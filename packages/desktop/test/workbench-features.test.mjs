@@ -39,7 +39,7 @@ test("review and undo use the requested closed Bash checkpoint and preserve late
 		handle: (channel, callback) => selected.set(channel, callback),
 		resolveSession: (sessionId) => {
 			assert.equal(sessionId, id);
-			return { workdir, open: () => session, undoTurn: (commit) => session.undoTurn(commit), busy: false };
+			return { workdir, open: () => session, undoTurn: (commit) => session.undoTurn(commit), busy: false, snapshotFailure: null };
 		},
 		send: () => {},
 	});
@@ -49,12 +49,15 @@ test("review and undo use the requested closed Bash checkpoint and preserve late
 	const unrelated = join(workdir, "unrelated.txt");
 	await writeFile(file, "before\n");
 	const bash = await session.snapshots.checkpoint("Bash turn");
+	assert.ok(bash, session.snapshots.disabledReason ?? "Expected the first Git checkpoint.");
 	await writeFile(file, "after\n");
 	await session.snapshots.finishTurn(bash, true);
 	const pure = await session.snapshots.checkpoint("Text-only");
 	await session.snapshots.finishTurn(pure, false);
 	const incomplete = await session.snapshots.checkpoint("Interrupted");
-	assert.deepEqual((await invoke(channels.turns)).map(({ commit, state, canUndo }) => [commit, state, canUndo]), [
+	const list = await invoke(channels.turns);
+	assert.equal(list.disabledReason, null);
+	assert.deepEqual(list.turns.map(({ commit, state, canUndo }) => [commit, state, canUndo]), [
 		[incomplete, "incomplete", false], [pure, "no-bash", false], [bash, "ready", true],
 	]);
 	assert.equal((await invoke(channels.diff, { commit: pure })).kind, "unavailable");
@@ -75,6 +78,10 @@ test("review and undo use the requested closed Bash checkpoint and preserve late
 	await invoke(channels.undo, { commit: bash });
 	assert.equal(await readFile(file, "utf8"), "before\n");
 	assert.equal(await readFile(unrelated, "utf8"), "keep\n");
-	assert.equal((await invoke(channels.turns))[0].commit, pure);
 	await assert.rejects(invoke(channels.diff, { commit: bash }), /no saved checkpoint/);
+	await writeFile(join(session.snapshots.gitDir, "index"), "damaged index");
+	assert.equal(await session.snapshots.checkpoint("Unavailable"), null);
+	const disabled = await invoke(channels.turns);
+	assert.equal(disabled.turns[0].commit, pure);
+	assert.match(disabled.disabledReason, /index/i);
 });

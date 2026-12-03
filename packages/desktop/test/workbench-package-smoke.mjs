@@ -77,7 +77,7 @@ try {
 	assert.equal(await readFile(join(cwd, "one.txt"), "utf8"), "after\n");
 	await page.getByRole("button", { name: "Review changes", exact: true }).click();
 	const turns = page.getByRole("combobox", { name: "Turn to review" });
-	await expect(turns.locator("option")).toHaveCount(2);
+	await expectCheckpoints(page, first, 2);
 	await turns.selectOption({ index: 1 });
 	const undo = page.getByRole("button", { name: "Undo this turn’s file changes" });
 	const confirmUndo = page.getByRole("button", { name: "Confirm undo" });
@@ -172,7 +172,7 @@ try {
 	for (const text of [selectedOutput, "one.txt", "two.txt", "Inspect overwritten content.", "Inspect the added file."]) assert.ok(sent.includes(text), text);
 	assert.ok(!sent.includes(privateOutput) && !sent.includes(retainedOutput));
 	await page.getByRole("button", { name: "Review changes", exact: true }).click();
-	await expect(turns.locator("option")).toHaveCount(3);
+	await expectCheckpoints(page, first, 3);
 	await turns.selectOption({ index: 1 });
 	await expect(page.locator("#turn-review")).toContainText("This turn did not run Bash.");
 	await expect(undo).toHaveCount(0);
@@ -180,7 +180,7 @@ try {
 	await undo.click();
 	await confirmUndo.click();
 	await expect(page.locator("#turn-review")).toContainText("This turn’s file changes were undone.");
-	await expect(turns.locator("option")).toHaveCount(2);
+	await expectCheckpoints(page, first, 2);
 	assert.equal(await readFile(join(cwd, "one.txt"), "utf8"), "before\n");
 	await assert.rejects(readFile(join(cwd, "two.txt")), { code: "ENOENT" });
 	assert.deepEqual(problems, []);
@@ -200,6 +200,40 @@ async function currentId(page) {
 	const view = await page.evaluate(() => window.freehand.view());
 	assert.ok(view.ok && view.data.session, JSON.stringify(view));
 	return view.data.session.meter.sessionId;
+}
+
+async function expectCheckpoints(page, id, optionCount) {
+	const turns = page.getByRole("combobox", { name: "Turn to review" });
+	try {
+		await expect(turns.locator("option")).toHaveCount(optionCount);
+	} catch (error) {
+		try {
+			const ui = await page.evaluate(async (sessionId) => {
+				const [view, review] = await Promise.all([window.freehand.view(), window.freehand.reviewTurns(sessionId)]);
+				const session = view.ok ? view.data.session : null;
+				return {
+					phase: document.querySelector("#phase")?.textContent,
+					panel: document.querySelector("#turn-review")?.innerText.slice(0, 600),
+					currentSession: session?.meter.sessionId, expectedSession: sessionId,
+					turn: session?.meter.turn, status: session?.meter.status,
+					running: view.ok ? view.data.running?.phase ?? null : view.error,
+					toolStates: session?.entries.filter((entry) => entry.kind === "tool").map((entry) => entry.status),
+					review: review.ok ? { disabledReason: review.data.disabledReason, states: review.data.turns.map((turn) => turn.state) } : review.error,
+				};
+			}, id);
+			let index;
+			try {
+				const entries = JSON.parse(await readFile(join(home, "sessions", id, "snapshots.json"), "utf8"));
+				index = entries.map(({ commit, end, hadBash }) => ({ commit, end, hadBash }));
+			} catch (readError) {
+				index = readError.code ?? readError.message.slice(0, 300);
+			}
+			process.stderr.write(`Workbench checkpoint diagnostics: ${JSON.stringify({ ui, index, providerCalls: requests.length })}\n`);
+		} catch (diagnosticError) {
+			process.stderr.write(`Could not read checkpoint diagnostics: ${diagnosticError.message}\n`);
+		}
+		throw error;
+	}
 }
 
 async function addComment(page, path, line, comment, end) {

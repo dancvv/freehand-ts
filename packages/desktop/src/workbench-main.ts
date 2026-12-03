@@ -9,6 +9,7 @@ type SelectedSession = {
 	readonly workdir: string;
 	readonly open: () => FreehandSession;
 	readonly busy: boolean;
+	readonly snapshotFailure: string | null;
 	readonly undoTurn: (commit: string) => Promise<void>;
 };
 
@@ -39,8 +40,9 @@ export function registerWorkbench({ handle, resolveSession, send }: {
 	});
 	handle(channels.turns, (value) => {
 		const target = resolveSession(desktopSessionId(request(value)["sessionId"]));
-		const entries = target.open().snapshots.entries();
-		return entries.map((entry) => reviewTurn(entry, !target.busy)).reverse();
+		const snapshots = target.open().snapshots;
+		const turns = snapshots.entries().map((entry) => reviewTurn(entry, !target.busy)).reverse();
+		return { turns, disabledReason: target.snapshotFailure ?? snapshots.disabledReason };
 	});
 	handle(channels.diff, async (value): Promise<TurnReview> => {
 		const { sessionId, commit } = turnRequest(value);

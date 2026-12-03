@@ -15,7 +15,7 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { devNull, homedir, tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { freehandHome, isJsonObject, withFileLock } from "@freehand/core";
 
@@ -34,7 +34,9 @@ const ALWAYS_LEFT_OUT = [
 	".DS_Store",
 ];
 
-const SAFE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", `core.hooksPath=${devNull}`] as const;
+// Git for Windows maps this spelling to NUL in its own file APIs.
+const GIT_NULL_DEVICE = "/dev/null";
+const SAFE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", `core.hooksPath=${GIT_NULL_DEVICE}`] as const;
 const GIT_IDENTITY_ARGS = [
 	"-c",
 	"user.name=freehand",
@@ -105,7 +107,7 @@ function cleanGitEnv(extra?: Readonly<Record<string, string>>): Record<string, s
 			out[k] = v;
 		}
 	}
-	return { ...out, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", ...extra };
+	return { ...out, GIT_CONFIG_GLOBAL: GIT_NULL_DEVICE, GIT_CONFIG_NOSYSTEM: "1", ...extra };
 }
 
 function escapeGitignoreLiteral(filePath: string): string {

@@ -42,6 +42,7 @@ export class DesktopWorkspace {
 	private running: LiveTurn | null = null;
 	private readonly drafts = new Map<SessionId, FollowUp[]>();
 	private readonly sessionErrors = new Map<SessionId, string>();
+	private readonly snapshotFailures = new Map<SessionId, string>();
 	private readonly activated = new Set<SessionId>();
 	private editing = false;
 	private revision = 0;
@@ -132,6 +133,7 @@ export class DesktopWorkspace {
 		return {
 			workdir: info.cwd,
 			busy: this.busy || this.externalWork(id).owner !== null,
+			snapshotFailure: this.running?.id === id ? this.running.session.snapshots.disabledReason : this.snapshotFailures.get(id) ?? null,
 			open: () => this.open(id),
 			undoTurn: (commit: string) => this.edit(async () => { await this.open(this.requireSelected(id)).undoTurn(commit); }),
 		};
@@ -516,6 +518,9 @@ export class DesktopWorkspace {
 	}
 
 	private settle(turn: LiveTurn, error: string | null, request: TurnRequest): void {
+		const snapshotFailure = turn.session.snapshots.disabledReason;
+		if (snapshotFailure) this.snapshotFailures.set(turn.id, snapshotFailure);
+		else this.snapshotFailures.delete(turn.id);
 		const unsent = turn.session.agent.takePending();
 		const drafts: FollowUp[] = unsent.map(({ id, text }) => ({
 			...turn.queued.find((item) => item.state === "queued" && item.id === id),

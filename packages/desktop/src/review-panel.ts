@@ -30,6 +30,7 @@ function unavailable(state: ReviewTurn["state"]): string {
 export class ReviewPanel {
 	private readonly select = element("select");
 	private readonly status = element("p", "", "workbench-status");
+	private readonly snapshotWarning = element("p", "", "workbench-status");
 	private readonly body = element("div", "", "review-patch");
 	private readonly editor = element("form", "", "review-comment");
 	private readonly location = element("label");
@@ -48,6 +49,8 @@ export class ReviewPanel {
 		this.select.setAttribute("aria-label", "Turn to review");
 		this.select.addEventListener("change", () => this.selectTurn(this.select.value || null));
 		this.status.setAttribute("role", "status");
+		this.snapshotWarning.setAttribute("role", "status");
+		this.snapshotWarning.hidden = true;
 		this.comment.setAttribute("aria-label", "Inline review comment");
 		this.comment.rows = 2;
 		this.comment.maxLength = 20_000;
@@ -61,7 +64,7 @@ export class ReviewPanel {
 			this.resetSelection();
 		});
 		this.editor.append(this.location, this.comment, this.add);
-		panel.append(this.select, this.status, this.body, this.editor);
+		panel.append(this.select, this.snapshotWarning, this.status, this.body, this.editor);
 		this.resetSelection();
 		this.select.replaceChildren(new Option("Choose a turn", ""));
 		this.select.disabled = true;
@@ -96,6 +99,7 @@ export class ReviewPanel {
 		const requestId = ++this.turnListRequestId;
 		this.select.replaceChildren(new Option("Choose a turn", ""));
 		this.select.disabled = true;
+		this.snapshotWarning.hidden = true;
 		if (!this.sessionId) return;
 		const response = await this.bridge.reviewTurns(this.sessionId);
 		if (requestId !== this.turnListRequestId) return;
@@ -103,14 +107,17 @@ export class ReviewPanel {
 			if (!this.commit) this.status.textContent = response.error;
 			return;
 		}
-		for (const [index, turn] of response.data.entries()) {
+		const { turns, disabledReason } = response.data;
+		this.snapshotWarning.textContent = disabledReason;
+		this.snapshotWarning.hidden = !disabledReason;
+		for (const [index, turn] of turns.entries()) {
 			const label = turn.label.replace(/\s+/g, " ").trim();
-			const number = response.data.length - index;
+			const number = turns.length - index;
 			this.select.append(new Option(`Turn ${number}${label ? ` · ${label}` : ""}`, turn.commit));
 		}
 		this.select.value = this.commit ?? "";
-		this.select.disabled = !response.data.length;
-		if (!response.data.length && !this.running && !this.commit) this.status.textContent = "No saved turn checkpoints.";
+		this.select.disabled = !turns.length;
+		if (!turns.length && !this.running && !this.commit) this.status.textContent = disabledReason ? "" : "No saved turn checkpoints.";
 	}
 
 	private async loadDiff(sessionId: string, commit: string, requestId: number): Promise<void> {

@@ -26,6 +26,11 @@ export type ReviewTurn = {
 	readonly canUndo: boolean;
 };
 
+export interface ReviewTurnList {
+	readonly turns: readonly ReviewTurn[];
+	readonly disabledReason: string | null;
+}
+
 export type TurnReview =
 	| { readonly kind: "ready"; readonly turn: ReviewTurn; readonly diff: SnapshotDiffResult }
 	| { readonly kind: "unavailable"; readonly turn: ReviewTurn };
@@ -46,7 +51,7 @@ export type TerminalEvent = { readonly sessionId: string; readonly id: string; r
 );
 
 export interface WorkbenchBridge {
-	reviewTurns(sessionId: string): Promise<Reply<readonly ReviewTurn[]>>;
+	reviewTurns(sessionId: string): Promise<Reply<ReviewTurnList>>;
 	reviewDiff(sessionId: string, commit: string): Promise<Reply<TurnReview>>;
 	reviewUndo(sessionId: string, commit: string): Promise<Reply<void>>;
 	terminalAttach(sessionId: string, size: TerminalSize, start: boolean): Promise<Reply<TerminalAttachment | null>>;
