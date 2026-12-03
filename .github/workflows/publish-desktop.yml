@@ -1,0 +1,69 @@
+name: Publish desktop release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-desktop
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Match the release tag to both verified runs
+        id: builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
+          for workflow in verify.yml desktop-packages.yml; do
+            run=$(gh run list --workflow "$workflow" --branch main --event push --commit "$GITHUB_SHA" --limit 1 --json databaseId,conclusion)
+            test "$(jq -r '.[0].conclusion' <<<"$run")" = success
+          done
+          echo "run_id=$(jq -r '.[0].databaseId' <<<"$run")" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.builds.outputs.run_id }}
+          pattern: freehand-ts-*
+          merge-multiple: true
+          path: artifacts
+      - name: Verify and publish four packages and their checksums
+        shell: bash
+        env:
+          VERSION: ${{ steps.builds.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          cd artifacts
+          assets=()
+          for target in darwin-arm64.dmg darwin-x64.dmg linux-x64.deb win32-x64.zip; do
+            file="freehand-ts-$VERSION-$target"
+            test -s "$file"
+            test "$(sha256sum "$file")" = "$(cat "$file.sha256")"
+            assets+=("$file" "$file.sha256")
+          done
+          if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release.json" 2>/dev/null; then
+            test "$(jq -r .isDraft "$RUNNER_TEMP/release.json")" = true
+          else
+            gh release create "$tag" --verify-tag --draft --title "FreeHand TS $VERSION" \
+              --notes "Independent TypeScript port of [Microsoft FreeHand](https://github.com/microsoft/FreeHand). Each download includes the desktop app and terminal client. The matching native runner installed and tested each package. These builds have no publisher signature or macOS notarization. [Setup and checksums](https://github.com/$GITHUB_REPOSITORY/blob/$tag/packages/desktop/PACKAGING.md) · [Original paper](https://arxiv.org/abs/2612.02442)."
+          fi
+          gh release upload "$tag" "${assets[@]}" --clobber
+          gh release edit "$tag" --draft=false

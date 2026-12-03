@@ -23,7 +23,7 @@ import {
 	SLAM_WAIT,
 } from "@freehand/cli";
 import { isJsonObject, type JsonObject } from "@freehand/core";
-import { setFolderTrust } from "@freehand/host";
+import { nativeSandbox, setFolderTrust } from "@freehand/host";
 import { FreehandSession, parseRpcCommand } from "@freehand/sdk";
 
 const ROOT_DIR = fileURLToPath(new URL("../..", import.meta.url));
@@ -388,8 +388,16 @@ test("CLI --rpc JSONL server and -p --json headless, trace --verify, persistent 
 				assert.equal(callTool.stdout.trim(), "hello freehand-ts");
 
 				const docRes = await runSubprocess(["doctor"], env, workdir);
-				assert.equal(docRes.code, 0, docRes.stderr);
-				assert.match(docRes.stdout, /sandbox/);
+				assert.equal(docRes.code, 0, docRes.stdout + docRes.stderr);
+				assert.match(docRes.stdout, /sandbox\s+host/);
+				const fresh = join(root, "doctor-home");
+				const freshEnv = { ...env, FREEHAND_HOME: fresh };
+				const freshDoctor = await runSubprocess(["doctor"], freshEnv, workdir);
+				assert.equal(freshDoctor.code, 0, freshDoctor.stdout + freshDoctor.stderr);
+				assert.equal(existsSync(fresh), false);
+				const native = await runSubprocess(["--sandbox", "native", "doctor"], freshEnv, workdir);
+				assert.equal(native.code, nativeSandbox() ? 0 : 1, native.stdout + native.stderr);
+				assert.match(native.stdout, /sandbox\s+native/);
 			},
 		);
 	} finally {

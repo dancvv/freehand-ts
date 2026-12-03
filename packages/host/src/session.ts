@@ -1029,7 +1029,7 @@ function formatSessionTimestamp(now: Date): string {
 
 export type SessionSurface = "headless" | "tui" | "graphical";
 
-export function configuredSandboxMode(homeDir: string): SandboxMode {
+export function configuredSandboxMode(homeDir: string, options?: { readonly initialize?: boolean }): SandboxMode {
 	const mode = readSettings(homeDir)["sandbox"];
 	if (mode === "host" || mode === "docker" || mode === "native") return mode;
 	if (mode !== undefined) throw new SettingsError("Unknown configured sandbox.");
@@ -1040,7 +1040,7 @@ export function configuredSandboxMode(homeDir: string): SandboxMode {
 		|| ["sessions", "trash"].some(dir => existsSync(join(homeDir, dir))
 			&& readdirSync(join(homeDir, dir), { withFileTypes: true }).some(entry => entry.isDirectory()));
 	if (prior) return "native";
-	mkdirSync(marker, { recursive: true });
+	if (options?.initialize !== false) mkdirSync(marker, { recursive: true });
 	return "host";
 }
 

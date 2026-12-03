@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable, type Readable } from "node:stream";
 import {
@@ -15,6 +15,7 @@ import {
 	isJsonObject,
 	isProviderName,
 	loginWithChatGpt,
+	resolveShellBinary,
 	TraceReader,
 	traceDir,
 	USAGE_URL,
@@ -1239,7 +1240,7 @@ async function handleMcpCommand(
 	return 2;
 }
 
-function handleDoctorCommand(io: Required<Pick<CliIo, "stdout" | "cwd" | "homeDir">>): number {
+function handleDoctorCommand(io: Required<Pick<CliIo, "stdout" | "cwd" | "homeDir">>, requestedMode?: SandboxMode): number {
 	let ok = true;
 	const row = (passed: boolean | null, label: string, detail: string) => {
 		if (passed === false) ok = false;
@@ -1257,16 +1258,22 @@ function handleDoctorCommand(io: Required<Pick<CliIo, "stdout" | "cwd" | "homeDi
 		row(null, "git", "not found (/undo snapshots disabled)");
 	}
 
-	const shellBin = whichBinary("bash") ?? whichBinary("sh");
-	row(Boolean(shellBin), "shell", shellBin ?? "neither bash nor sh found on PATH");
-
-	const sandbox = nativeSandbox();
-	row(
-		sandbox !== null,
-		"sandbox",
-		sandbox === "seatbelt" ? "macOS Seatbelt (/usr/bin/sandbox-exec)" :
-			sandbox === "bubblewrap" ? "Linux Bubblewrap (bwrap)" : "native unavailable (choose --sandbox docker or --sandbox host)",
-	);
+	const mode = requestedMode ?? configuredSandboxMode(io.homeDir, { initialize: false });
+	if (mode === "docker") {
+		const docker = whichBinary("docker");
+		row(Boolean(docker), "sandbox", docker ? `docker — CLI installed at ${docker}` : "docker — Docker CLI not found on PATH");
+	} else {
+		const { bin } = resolveShellBinary();
+		const shell = isAbsolute(bin) ? bin : whichBinary(bin);
+		row(Boolean(shell), "shell", shell ?? `${bin} not found on PATH`);
+		if (mode === "host") {
+			row(Boolean(shell), "sandbox", "host — current user permissions");
+		} else {
+			const sandbox = nativeSandbox();
+			row(sandbox !== null, "sandbox", sandbox === "seatbelt" ? "native — macOS Seatbelt (/usr/bin/sandbox-exec)" :
+				sandbox === "bubblewrap" ? "native — Linux Bubblewrap (bwrap)" : "native unavailable (choose --sandbox docker or --sandbox host)");
+		}
+	}
 
 	const cfg = newSessionConfig(io.cwd, { interactive: true, homeDir: io.homeDir });
 	const prob = credentialsProblem(cfg, io.homeDir);
@@ -1434,7 +1441,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 				return 0;
 			}
 			case "doctor":
-				return handleDoctorCommand(io);
+				return handleDoctorCommand(io, parsed.sandbox);
 			case "gc":
 				return handleGcCommand(parsed.subArgs, io);
 		}

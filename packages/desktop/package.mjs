@@ -10,6 +10,8 @@ import { downloadArtifact } from "@electron/get";
 const desktop = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(desktop, "../..");
 const require = createRequire(import.meta.url);
+// Git Bash also ships a GNU tar.exe, which treats a Windows drive letter as a remote archive.
+const tar = process.platform === "win32" ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
 const output = resolve(process.env.FREEHAND_DESKTOP_OUTPUT_DIR ?? join(repo, "dist", "desktop"));
 const slug = "freehand-ts";
 const appId = "org.freehandts.desktop";
@@ -32,7 +34,7 @@ try {
 	await mkdir(runtime);
 	const archive = await electronArchive();
 	if (process.platform === "darwin") run("ditto", ["-x", "-k", archive, runtime]);
-	else if (process.platform === "win32") run("tar.exe", ["-xf", archive, "-C", runtime]);
+	else if (process.platform === "win32") run(tar, ["-xf", archive, "-C", runtime]);
 	else run("unzip", ["-q", archive, "-d", runtime]);
 
 	const bundle = join(runtime, "Electron.app");
@@ -126,7 +128,7 @@ async function stagePty(destination, version) {
 		const tarball = join(work, `${variant}.tgz`);
 		await writeFile(tarball, bytes);
 		await mkdir(staged);
-		run(process.platform === "win32" ? "tar.exe" : "tar", ["-xf", tarball, "-C", staged, "--strip-components", "1", "--exclude", "*.pdb"]);
+		run(tar, ["-xf", tarball, "-C", staged, "--strip-components", "1", "--exclude", "*.pdb"]);
 	}
 	const binaryManifest = await readJson(join(staged, "package.json"));
 	if (binaryManifest.name !== name || binaryManifest.version !== version || !binaryManifest.os.includes(platform) || !binaryManifest.cpu.includes(arch)) {
@@ -157,7 +159,7 @@ async function zipWindows(runtime, artifact) {
 		"exit /b %errorlevel%", "",
 	].join("\r\n"));
 	await rename(runtime, join(work, productName));
-	if (process.platform === "win32") run("tar.exe", ["-a", "-cf", artifact, productName], work);
+	if (process.platform === "win32") run(tar, ["-a", "-cf", artifact, productName], work);
 	else run("zip", ["-q", "-r", artifact, productName], work);
 }
 

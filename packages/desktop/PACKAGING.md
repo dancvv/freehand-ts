@@ -56,3 +56,7 @@ node packages/desktop/test/package-smoke.mjs '/path/Freehand TS.app/Contents/Mac
 ```
 
 Cross-building and inspecting a package establishes its format, contents and target architecture. Native install and launch checks require the matching platform.
+
+## Publish a GitHub release
+
+Maintainers can tag the tested `main` commit as `v<package.json version>` and run **Publish desktop release** from that branch. It checks the tag, the runtime CI and the four native package jobs against the same commit. It verifies each downloaded package against its checksum, uploads all eight files to a draft release, then publishes it. A retry can finish an interrupted draft. The workflow refuses to replace an already published release.
