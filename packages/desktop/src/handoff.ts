@@ -13,7 +13,7 @@ export function installedResumeCommand(installation: InstalledCli, home: string,
 		return `env FREEHAND_HOME=${quote(home)} ${quote(launcher)} --resume ${quote(sessionId)}`;
 	}
 
-	const quote = (value: string) => `'${value.replace(/['‘’]/g, "$&$&")}'`;
+	const quote = (value: string) => `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
 	const entry = join(installation.resources, "app", "node_modules", "@freehand", "cli", "dist", "bin.js");
 	return [
 		`& { $start = [Diagnostics.ProcessStartInfo]::new(${quote(installation.executable)})`,

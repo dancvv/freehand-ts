@@ -11,7 +11,7 @@ const [executable, arch = process.arch] = process.argv.slice(2);
 assert.ok(executable, "Pass the installed executable path and expected architecture.");
 const root = await mkdtemp(join(tmpdir(), "freehand-package-smoke-"));
 const cwd = await realpath(root);
-const home = join(cwd, "Freehand 'home' & $ files");
+const home = join(cwd, "Freehand 'home' ‚ ‛ & $ files");
 const profile = join(cwd, "profile");
 const marker = "freehand-packaged-bash";
 const terminalPrompt = "Continue from the packaged terminal.";
