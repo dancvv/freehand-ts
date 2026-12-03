@@ -55,6 +55,7 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Build the desktop package
+        id: build_package
         env:
           TARGET_PLATFORM: ${{ matrix.platform }}
           TARGET_ARCH: ${{ matrix.arch }}
@@ -62,8 +63,6 @@ jobs:
         run: |
           node -e 'if (process.platform !== process.env.TARGET_PLATFORM || process.arch !== process.env.TARGET_ARCH) process.exit(1)'
           npm run package:desktop -- "$TARGET_PLATFORM" "$TARGET_ARCH"
-      - name: Replay and reconnect a live turn on this platform
-        run: node --test packages/desktop/test/external-turn.test.mjs
       - name: Extract ZIP and launch Windows application
         if: runner.os == 'Windows'
         shell: pwsh
@@ -107,6 +106,9 @@ jobs:
           sudo apt-get install -y xvfb xauth "${deb[0]}"
           xvfb-run -a node packages/desktop/test/package-smoke.mjs /usr/bin/freehand-ts x64
           xvfb-run -a node packages/desktop/test/workbench-package-smoke.mjs /usr/bin/freehand-ts
+      - name: Replay and reconnect a live turn on this platform
+        if: ${{ !cancelled() && steps.build_package.outcome == 'success' }}
+        run: node --test packages/desktop/test/external-turn.test.mjs
       - name: Upload the verified desktop package and checksum
         uses: actions/upload-artifact@v4
         with:

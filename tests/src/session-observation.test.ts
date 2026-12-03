@@ -94,3 +94,22 @@ test("observers report lost events and never follow a page symlink or publish in
 	await trashSession(session, home);
 	assert.equal(existsSync(store), false);
 });
+
+test("a cursor can replay both legacy pages while a newer run uses numbered pages", async t => {
+	const home = mkdtempSync(join(tmpdir(), "freehand-legacy-watch-"));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const session = join(home, "sessions", "demo");
+	mkdirSync(session, { recursive: true });
+	const store = sessionUiDirectory(session, "observations", home, true);
+	const oldId = randomUUID(), currentId = randomUUID();
+	writeFileSync(join(store, oldId + ".jsonl.previous"), '{"sequence":7,"kind":"event","event":{"type":"text_delta","delta":"before rotation"}}\n');
+	writeFileSync(join(store, oldId + ".jsonl"), '{"sequence":8,"kind":"closed"}\n');
+	const current = { version: 2, protocolVersion: 1, runId: currentId, pid: process.pid };
+	writeFileSync(join(store, "current.json"), JSON.stringify(current));
+	writeFileSync(join(store, currentId + ".0.jsonl"), '{"sequence":1,"kind":"closed"}\n');
+	const replay = [];
+	for await (const frame of observeSession(session, { runId: oldId, sequence: 6 })) replay.push([frame.runId, frame.sequence, frame.kind]);
+	assert.deepEqual(replay, [[oldId, 7, "event"], [oldId, 8, "closed"]]);
+	writeFileSync(join(store, "current.json"), JSON.stringify({ ...current, version: 999 }));
+	await assert.rejects(observeSession(session).next(), /storage version/);
+});

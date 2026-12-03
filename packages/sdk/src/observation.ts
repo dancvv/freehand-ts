@@ -10,6 +10,7 @@ import { sessionObservationDirectory } from "@freehand/host";
 import type { SessionEvent } from "./controller.js";
 
 export const SESSION_PROTOCOL_VERSION = 1;
+const storageVersion = 2;
 const pageLimit = 1024 * 1024;
 const idPattern = /^[a-f0-9-]{36}$/;
 
@@ -26,7 +27,7 @@ export type ObservationFrame = ObservationCursor & (
 );
 
 export interface ObservationOwner { readonly pid: number; readonly key: string }
-type Run = { version: number; runId: string; pid: number; lockKey?: string; writtenNs: bigint };
+type Run = { version: number; protocolVersion?: number; runId: string; pid: number; lockKey?: string; writtenNs: bigint };
 
 function openFile(path: string, access: number): number {
 	// O_NOFOLLOW is unavailable on some Windows hosts. Check the directory entry there too.
@@ -52,10 +53,11 @@ function readSmallObject(path: string) {
 function manifest(directory: string): Run | null {
 	const object = readSmallObject(join(directory, "current.json"));
 	if (!object) return null;
-	const { runId, pid, version, lockKey } = object.data;
+	const { runId, pid, version, protocolVersion, lockKey } = object.data;
 	if (typeof runId !== "string" || !idPattern.test(runId) || typeof pid !== "number" ||
 		!Number.isSafeInteger(pid) || pid < 1 || typeof version !== "number") return null;
-	return { runId, pid, version, lockKey: typeof lockKey === "string" ? lockKey : undefined, writtenNs: object.info.mtimeNs };
+	return { runId, pid, version, protocolVersion: typeof protocolVersion === "number" ? protocolVersion : undefined,
+		lockKey: typeof lockKey === "string" ? lockKey : undefined, writtenNs: object.info.mtimeNs };
 }
 
 function readLock(sessionDir: string) {
@@ -77,33 +79,70 @@ function belongsTo(run: Run, lock: NonNullable<ReturnType<typeof readLock>>): bo
 	return run.pid === lock.pid && (run.lockKey !== undefined ? run.lockKey === lock.key : run.writtenNs >= lock.writtenNs);
 }
 
+function pageName(runId: string, page: number): string {
+	return `${runId}.${page}.jsonl`;
+}
+
+function numberedPages(names: readonly string[], runId: string): string[] {
+	const prefix = runId + ".";
+	return names.filter(name => name.startsWith(prefix) && /^(0|[1-9]\d*)\.jsonl$/.test(name.slice(prefix.length)))
+		.sort((a, b) => a.length - b.length || a.localeCompare(b));
+}
+
+function replayPages(directory: string, runId: string): string[] {
+	const names = readdirSync(directory);
+	const pages = numberedPages(names, runId).slice(-2);
+	if (pages.length) return pages.map(name => join(directory, name));
+	// Existing v1 runs have one current file and, after rotation, a .previous file.
+	return [runId + ".jsonl.previous", runId + ".jsonl"].filter(name => names.includes(name)).map(name => join(directory, name));
+}
+
+function discardPage(path: string, attempt = 0): void {
+	try { rmSync(path, { force: true }); }
+	catch (error) {
+		// Windows can keep a retired page pinned until the observing process closes its handle.
+		if (attempt < 5 && error instanceof Error && "code" in error && ["EPERM", "EBUSY", "EACCES"].includes(String(error.code))) {
+			setTimeout(() => discardPage(path, attempt + 1), 100 * 2 ** attempt).unref();
+		}
+	}
+}
+
+function discardOldRuns(directory: string, runId: string, previousId?: string): void {
+	let names: string[];
+	try { names = readdirSync(directory); } catch { return; }
+	const keep = new Set(previousId ? numberedPages(names, previousId).slice(-2) : []);
+	for (const name of names) {
+		const match = /^([-a-f0-9]{36})\.(?:(\d+)\.jsonl|jsonl(?:\.previous)?|tmp)$/.exec(name);
+		if (!match || match[1] === runId) continue;
+		if (match[1] === previousId && (keep.has(name) || (!match[2] && !name.endsWith(".tmp")))) continue;
+		discardPage(join(directory, name));
+	}
+}
+
 /** A bounded, read-only feed for other processes. Its failure must never stop an accepted model turn. */
 export class TurnObservation {
+	private page = 0;
 	private sequence = 0;
 	private size = 0;
 	private pending = "";
 	private timer?: NodeJS.Timeout;
 	private disabled = false;
 
-	private constructor(private readonly file: string) {}
+	private constructor(private readonly directory: string, private readonly runId: string) {}
 
 	static start(sessionDir: string, homeDir: string): TurnObservation | undefined {
 		try {
 			const directory = sessionObservationDirectory(sessionDir, homeDir, true);
 			const previous = manifest(directory);
 			const runId = randomUUID();
-			const file = join(directory, runId + ".jsonl");
+			const file = join(directory, pageName(runId, 0));
 			writeFileSync(file, "", { flag: "wx", mode: 0o600 });
 			const tmp = join(directory, runId + ".tmp");
-			writeFileSync(tmp, JSON.stringify({ version: SESSION_PROTOCOL_VERSION, runId, pid: process.pid, lockKey: observationOwner(sessionDir)?.key }), { flag: "wx", mode: 0o600 });
+			writeFileSync(tmp, JSON.stringify({ version: storageVersion, protocolVersion: SESSION_PROTOCOL_VERSION,
+				runId, pid: process.pid, lockKey: observationOwner(sessionDir)?.key }), { flag: "wx", mode: 0o600 });
 			renameSync(tmp, join(directory, "current.json"));
-			for (const name of readdirSync(directory)) {
-				const id = name.split(".")[0] ?? "";
-				if (idPattern.test(id) && id !== runId && id !== previous?.runId && /^[-a-f0-9]+\.(?:jsonl(?:\.previous)?|tmp)$/.test(name)) {
-					rmSync(join(directory, name), { force: true });
-				}
-			}
-			return new TurnObservation(file);
+			discardOldRuns(directory, runId, previous?.runId);
+			return new TurnObservation(directory, runId);
 		} catch { return undefined; }
 	}
 
@@ -129,13 +168,16 @@ export class TurnObservation {
 		try {
 			const bytes = Buffer.byteLength(this.pending);
 			if (this.size > 0 && this.size + bytes > pageLimit) {
-				renameSync(this.file, this.file + ".previous");
-				writeFileSync(this.file, "", { flag: "wx", mode: 0o600 });
-				this.size = 0;
+				const next = this.page + 1;
+				writeFileSync(join(this.directory, pageName(this.runId, next)), this.pending, { flag: "wx", mode: 0o600 });
+				this.page = next;
+				this.size = bytes;
+				if (next >= 2) discardPage(join(this.directory, pageName(this.runId, next - 2)));
+			} else {
+				const fd = openFile(join(this.directory, pageName(this.runId, this.page)), constants.O_APPEND | constants.O_WRONLY);
+				try { writeFileSync(fd, this.pending); } finally { closeSync(fd); }
+				this.size += bytes;
 			}
-			const fd = openFile(this.file, constants.O_APPEND | constants.O_WRONLY);
-			try { writeFileSync(fd, this.pending); } finally { closeSync(fd); }
-			this.size += bytes;
 		} catch {
 			this.disabled = true;
 		} finally {
@@ -202,17 +244,18 @@ export async function* observeSession(
 	}
 	if (signal?.aborted) return;
 	if (!current) throw new Error("This session has no observed interactive run.");
-	if (current.version !== SESSION_PROTOCOL_VERSION) throw new Error("Unsupported session observation protocol version.");
+	if (current.version !== 1 && current.version !== storageVersion) throw new Error("Unsupported session observation storage version.");
+	if (current.version === storageVersion && current.protocolVersion !== SESSION_PROTOCOL_VERSION) throw new Error("Unsupported session observation protocol version.");
 	const runId = cursor?.runId ?? current.runId;
 	let sequence = cursor?.sequence ?? 0;
 	if (!idPattern.test(runId) || !Number.isSafeInteger(sequence) || sequence < 0) throw new Error("Invalid observation cursor.");
-	const file = join(directory, runId + ".jsonl");
-	if (!existsSync(file) && !existsSync(file + ".previous")) throw new Error("This run is no longer available for replay.");
+	if (!replayPages(directory, runId).length) throw new Error("This run is no longer available for replay.");
 	const positions = new Map<string, PagePosition>();
 	let detached = false;
 	while (!signal?.aborted) {
-		// A rotation can move the current page between the two opens. Read it first and replay both in sequence.
-		const rows = readPage(file, positions).concat(readPage(file + ".previous", positions));
+		const pages = replayPages(directory, runId);
+		for (const path of positions.keys()) if (!pages.includes(path)) positions.delete(path);
+		const rows = pages.flatMap(path => readPage(path, positions));
 		rows.sort((a, b) => Number(a["sequence"]) - Number(b["sequence"]));
 		for (const row of rows) {
 			const n = row["sequence"];

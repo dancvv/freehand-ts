@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -56,12 +56,12 @@ function fixture(t) {
 		child.send({ action, text });
 		assert.deepEqual((await response)[0], { ok: true });
 	}
-	async function until(predicate) {
+	async function until(predicate, describe = () => "external observation") {
 		const deadline = Date.now() + 5000;
 		for (;;) {
 			const found = updates.find(predicate);
 			if (found) return found;
-			assert.ok(Date.now() < deadline, "Timed out waiting for an external observation");
+			assert.ok(Date.now() < deadline, "Timed out waiting for " + describe());
 			await wait(15);
 		}
 	}
@@ -177,14 +177,21 @@ test("external observation rotates over 2 MiB across processes with a page handl
 	f.watch("live");
 	await f.command("emit", "prefix");
 	const first = (await f.until(u => u.frame?.event?.delta === "prefix")).frame;
-	const file = join(sessionObservationDirectory(f.directory, f.home), first.runId + ".jsonl");
+	const folder = sessionObservationDirectory(f.directory, f.home);
+	const manifest = JSON.parse(readFileSync(join(folder, "current.json"), "utf8"));
+	assert.equal(manifest.version, 2);
+	assert.equal(manifest.protocolVersion, 1);
+	const file = join(folder, first.runId + ".0.jsonl");
 	const fd = openSync(file, "r");
 	try {
 		// Force two rotations while a real OS handle references the original page.
 		for (let i = 0; i < 35; i++) {
 			const text = String(i).padStart(3, "0") + "x".repeat(70 * 1024);
 			await f.command("emit", text);
-			await f.until(u => u.token === "live" && u.frame?.sequence === i + 2);
+			await f.until(u => u.token === "live" && u.frame?.sequence === i + 2, () => {
+				const latest = f.updates.filter(u => u.token === "live").at(-1);
+				return `page write i=${i}, expected sequence=${i + 2}, latest=${latest?.frame?.sequence}, kind=${latest?.frame?.kind}, error=${latest?.error ?? "none"}`;
+			});
 		}
 		await f.command("close");
 		await f.until(u => u.token === "live" && u.frame?.kind === "closed");
@@ -192,10 +199,18 @@ test("external observation rotates over 2 MiB across processes with a page handl
 	const frames = f.updates.filter(u => u.token === "live").map(u => u.frame);
 	assert.deepEqual(frames.map(frame => frame.sequence), Array.from({ length: 37 }, (_, i) => i + 1));
 	assert.equal(frames.filter(frame => frame.kind === "gap").length, 0);
+	assert.ok(existsSync(join(folder, first.runId + ".2.jsonl")));
+	// A locked or undeletable old page may still have its original name. It is outside the replay window.
+	if (!existsSync(file)) writeFileSync(file, '{"sequence":2,"kind":"closed"}\n', { flag: "wx" });
 	f.watch("after-rotation", { runId: first.runId, sequence: 1 });
 	await f.until(u => u.token === "after-rotation" && u.frame?.kind === "closed");
 	const replay = f.updates.filter(u => u.token === "after-rotation").map(u => u.frame);
 	assert.equal(replay[0].kind, "gap");
 	assert.equal(replay.at(-1).sequence, frames.at(-1).sequence);
 	assert.equal(replay[1].sequence, replay[0].sequence + 1);
+	await f.command("lock");
+	await f.command("start");
+	await f.command("close");
+	assert.deepEqual(readdirSync(folder).filter(name => name.startsWith(first.runId)).sort(),
+		[first.runId + ".1.jsonl", first.runId + ".2.jsonl"]);
 });
