@@ -1,0 +1,23 @@
+{
+	"name": "@freehand/cli",
+	"version": "0.1.0",
+	"type": "module",
+	"bin": {
+		"freehand": "./dist/bin.js",
+		"fh": "./dist/bin.js"
+	},
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"dependencies": {
+		"@freehand/core": "0.1.0",
+		"@freehand/host": "0.1.0",
+		"@freehand/sdk": "0.1.0"
+	},
+	"files": ["dist"]
+}
