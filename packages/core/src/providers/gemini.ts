@@ -382,16 +382,35 @@ export class GeminiProvider implements ModelProvider {
 			const chunkParts = content && Array.isArray(content["parts"]) ? content["parts"] : [];
 			for (const cp of chunkParts) {
 				if (!isJsonObject(cp)) continue;
+				const hasMeta =
+					"thoughtSignature" in cp || "thought_signature" in cp || "functionCall" in cp || "inlineData" in cp;
 				if (cp["thought"] === true && typeof cp["text"] === "string") {
 					if (!startedThought) {
 						startedThought = true;
 						ctx.onStream({ kind: "response.reasoning_summary_part.added" });
 					}
 					ctx.onStream({ kind: "response.reasoning_summary_text.delta", delta: cp["text"] });
-				} else if (typeof cp["text"] === "string") {
-					ctx.onStream({ kind: "response.output_text.delta", delta: cp["text"] });
+					parts.push(cp);
+				} else if (typeof cp["text"] === "string" && !hasMeta) {
+					if (cp["text"].length > 0) {
+						ctx.onStream({ kind: "response.output_text.delta", delta: cp["text"] });
+						const prev = parts.at(-1);
+						if (
+							prev &&
+							typeof prev["text"] === "string" &&
+							prev["thought"] !== true &&
+							!("thoughtSignature" in prev) &&
+							!("thought_signature" in prev) &&
+							!("functionCall" in prev)
+						) {
+							parts[parts.length - 1] = { ...prev, text: `${prev["text"]}${cp["text"]}` };
+						} else {
+							parts.push(cp);
+						}
+					}
+				} else {
+					parts.push(cp);
 				}
-				parts.push(cp);
 			}
 		}
 

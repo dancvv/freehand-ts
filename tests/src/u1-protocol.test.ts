@@ -3,8 +3,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
 	VERBATIM_PROMPT,
+	extractErrorCode,
 	parseAgentConfig,
 	parseCompactionSettings,
+	parseRetryAfterFromBody,
 	parseSessionId,
 	parseSha256Hex,
 	renderPrompt,
@@ -80,4 +82,19 @@ test("branded primitive parsers enforce structural constraints", () => {
 	assert.throws(() => parseSessionId("../escape"), /Invalid session id/);
 	assert.throws(() => parseSha256Hex("short"), /Invalid sha256/);
 	assert.equal(parseSha256Hex("A".repeat(64)), "a".repeat(64));
+});
+
+test("extractErrorCode and parseRetryAfterFromBody handle Google Gemini RPC and array-wrapped error payloads", () => {
+	const googleRpc429 = JSON.stringify([
+		{
+			error: {
+				code: 429,
+				message: "Quota exceeded",
+				status: "RESOURCE_EXHAUSTED",
+				details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "15s" }],
+			},
+		},
+	]);
+	assert.equal(extractErrorCode(googleRpc429), "RESOURCE_EXHAUSTED");
+	assert.equal(parseRetryAfterFromBody(googleRpc429), 15);
 });

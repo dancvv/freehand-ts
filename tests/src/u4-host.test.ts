@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -17,6 +18,7 @@ import {
 	forkSession,
 	formatMcpToolResultText,
 	formatUsageStatsReport,
+	listRemoteModels,
 	McpClient,
 	mcpEndpointAddress,
 	SeatbeltBashExecutor,
@@ -358,5 +360,40 @@ test("folder trust gates repo AGENTS.md and skills, hooks block forbidden bash, 
 		assert.ok(lines.some((l) => l.startsWith("Codex")));
 	} finally {
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("listRemoteModels parses native Google AI Studio /v1beta/models with x-goog-api-key header", async () => {
+	let receivedGoogKey = "";
+	const srv = createServer((req, res) => {
+		receivedGoogKey = String(req.headers["x-goog-api-key"] ?? "");
+		res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+		res.end(
+			JSON.stringify({
+				models: [
+					{
+						name: "models/gemini-3.5-flash-lite",
+						displayName: "Gemini 3.5 Flash Lite",
+						inputTokenLimit: 1_048_576,
+					},
+				],
+			}),
+		);
+	});
+	await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+	const addr = srv.address();
+	const port = addr && typeof addr === "object" ? addr.port : 0;
+	try {
+		const models = await listRemoteModels(
+			"test-gem-key",
+			`http://127.0.0.1:${port}/generativelanguage.googleapis.com/v1beta`,
+		);
+		assert.equal(receivedGoogKey, "test-gem-key");
+		assert.deepEqual(models, [
+			{ slug: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash Lite", context_window: 1_048_576 },
+		]);
+	} finally {
+		srv.closeAllConnections();
+		await new Promise<void>((resolve) => srv.close(() => resolve()));
 	}
 });

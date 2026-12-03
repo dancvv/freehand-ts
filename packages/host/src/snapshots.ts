@@ -189,6 +189,7 @@ export class Snapshots {
 				env: cleanGitEnv(),
 				encoding: "utf8",
 				timeout: 5_000,
+				stdio: ["ignore", "pipe", "ignore"],
 			}).trim();
 			if (!common) return;
 			const objectsDir = join(resolve(this.workdir, common), "objects");

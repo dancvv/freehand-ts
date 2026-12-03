@@ -112,7 +112,7 @@ export const SERVICES: Readonly<Record<string, ServicePreset>> = {
 		provider: "gemini",
 		api_key_env: "GEMINI_API_KEY",
 		api_base: "https://generativelanguage.googleapis.com/v1beta",
-		model: "gemini-4-neon",
+		model: "gemini-3.5-flash-lite",
 	},
 	openrouter: {
 		label: "OpenRouter",
@@ -126,14 +126,14 @@ export const SERVICES: Readonly<Record<string, ServicePreset>> = {
 		provider: "openai-chat",
 		api_key_env: "GEMINI_API_KEY",
 		api_base: "https://generativelanguage.googleapis.com/v1beta/openai",
-		model: "gemini-4-neon",
+		model: "gemini-3.5-flash-lite",
 	},
 	deepseek: {
 		label: "DeepSeek",
 		provider: "openai-chat",
 		api_key_env: "DEEPSEEK_API_KEY",
 		api_base: "https://api.deepseek.com/v1",
-		model: "deepseek-v4-pro",
+		model: "deepseek-flash",
 	},
 	kimi: {
 		label: "Moonshot Kimi",
@@ -225,6 +225,9 @@ export const CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
 	"gpt-5.6-sol": 272_000,
 	"gpt-5.6-terra": 272_000,
 	"gpt-5.6-luna": 272_000,
+	"gpt-5.5": 400_000,
+	"gpt-5.4": 400_000,
+	"gpt-5.4-mini": 400_000,
 	"claude-fable-5-2": 1_000_000,
 	"claude-fable-5-1": 1_000_000,
 	"claude-fable-5": 1_000_000,
@@ -245,10 +248,16 @@ export const CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
 	"gemini-4-carbon": 1_048_576,
 	"gemini-4-argon": 1_048_576,
 	"gemini-3.8-flash": 1_048_576,
+	"gemini-3.7-flash": 1_048_576,
+	"gemini-3.6-flash": 1_048_576,
+	"gemini-3.5-flash": 1_048_576,
+	"gemini-3.5-flash-lite": 1_048_576,
+	"gemini-3.1-flash-lite": 1_048_576,
 	"gemini-3.1-pro-preview": 1_048_576,
 	"gemini-2.5-pro": 1_048_576,
 	"gemini-2.5-flash": 1_048_576,
 	"deepseek-v4-pro": 1_048_576,
+	"deepseek-flash": 1_048_576,
 	"deepseek-v4.1-flash": 1_048_576,
 	"deepseek-v4-flash": 1_048_576,
 	"deepseek-chat": 128_000,
@@ -417,9 +426,17 @@ export function contextWindowForModel(model: string, homeDir: string = freehandH
 	return CONTEXT_WINDOWS[model] ?? CONTEXT_WINDOWS[bm] ?? CONTEXT_WINDOWS[bm.toLowerCase()] ?? null;
 }
 
-async function fetchJsonObject(url: string, token: string | null, timeoutMs: number): Promise<JsonObject> {
+async function fetchJsonObject(
+	url: string,
+	token: string | null,
+	timeoutMs: number,
+	useGoogApiKey: boolean = false,
+): Promise<JsonObject> {
 	const headers: Record<string, string> = { Accept: "application/json" };
-	if (token) headers["Authorization"] = `Bearer ${token}`;
+	if (token) {
+		if (useGoogApiKey) headers["x-goog-api-key"] = token;
+		else headers["Authorization"] = `Bearer ${token}`;
+	}
 	const resp = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
 	if (!resp.ok) {
 		throw new Error(`HTTP ${resp.status} from ${url}`);
@@ -433,7 +450,10 @@ export async function listRemoteModels(
 	apiBase: string,
 	timeoutMs: number = 15_000,
 ): Promise<Array<{ readonly slug: string; readonly name: string; readonly context_window?: number }>> {
-	const data = await fetchJsonObject(`${apiBase.replace(/\/+$/, "")}/models`, token, timeoutMs);
+	const trimmedBase = apiBase.replace(/\/+$/, "");
+	const isNativeGemini =
+		trimmedBase.includes("generativelanguage.googleapis.com") && !trimmedBase.endsWith("/openai");
+	const data = await fetchJsonObject(`${trimmedBase}/models`, token, timeoutMs, isNativeGemini);
 	const rawList = Array.isArray(data["models"])
 		? data["models"]
 		: Array.isArray(data["data"])
@@ -442,14 +462,23 @@ export async function listRemoteModels(
 	const out: Array<{ slug: string; name: string; context_window?: number }> = [];
 	for (const item of rawList) {
 		if (!isJsonObject(item)) continue;
-		const slug = typeof item["slug"] === "string" ? item["slug"] : typeof item["id"] === "string" ? item["id"] : "";
+		const slug =
+			typeof item["slug"] === "string"
+				? item["slug"]
+				: typeof item["id"] === "string"
+					? item["id"]
+					: isNativeGemini && typeof item["name"] === "string"
+						? item["name"].replace(/^models\//, "")
+						: "";
 		if (!slug) continue;
 		const name =
 			typeof item["display_name"] === "string"
 				? item["display_name"]
-				: typeof item["name"] === "string"
-					? item["name"]
-					: slug;
+				: typeof item["displayName"] === "string"
+					? item["displayName"]
+					: typeof item["name"] === "string" && !isNativeGemini
+						? item["name"]
+						: slug;
 		const cw =
 			typeof item["context_window"] === "number"
 				? item["context_window"]
@@ -459,7 +488,9 @@ export async function listRemoteModels(
 						? item["max_model_len"]
 						: typeof item["input_token_limit"] === "number"
 							? item["input_token_limit"]
-							: undefined;
+							: typeof item["inputTokenLimit"] === "number"
+								? item["inputTokenLimit"]
+								: undefined;
 		out.push({ slug, name, ...(cw !== undefined ? { context_window: cw } : {}) });
 	}
 	return out;

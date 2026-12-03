@@ -1,3 +1,4 @@
+import http from "node:http";
 import type { ToolSpec } from "../prompt.js";
 import {
 	isJsonObject,
@@ -9,6 +10,26 @@ import {
 	type StreamEvent,
 	type UserInputPart,
 } from "../types.js";
+
+let envProxyApplied = false;
+
+export function ensureEnvProxy(): void {
+	if (envProxyApplied) return;
+	envProxyApplied = true;
+	if (
+		process.env["HTTP_PROXY"] ||
+		process.env["HTTPS_PROXY"] ||
+		process.env["http_proxy"] ||
+		process.env["https_proxy"]
+	) {
+		const mod = http as unknown as { setGlobalProxyFromEnv?: () => void };
+		if (typeof mod.setGlobalProxyFromEnv === "function") {
+			mod.setGlobalProxyFromEnv();
+		}
+	}
+}
+
+ensureEnvProxy();
 
 export const IMAGE_REMOVED_NOTE =
 	"[harness] an attached image was removed because the API rejected it as invalid image data]";
@@ -23,7 +44,7 @@ export class HTTPStatusError extends Error {
 		this.name = "HTTPStatusError";
 		this.status = status;
 		this.body = body;
-		this.retryAfterSec = retryAfterSec;
+		this.retryAfterSec = retryAfterSec ?? parseRetryAfterFromBody(body);
 	}
 }
 
@@ -92,15 +113,46 @@ export class SessionBusyError extends Error {
 
 export function extractErrorCode(body: string): string | null {
 	try {
-		const parsed: unknown = JSON.parse(body);
+		let parsed: unknown = JSON.parse(body);
+		if (Array.isArray(parsed) && parsed.length > 0) parsed = parsed[0];
 		if (!isJsonObject(parsed)) return null;
 		const err = parsed["error"];
 		if (isJsonObject(err)) {
 			if (typeof err["code"] === "string") return err["code"];
 			if (typeof err["type"] === "string") return err["type"];
+			if (typeof err["status"] === "string") return err["status"];
 		}
 		if (typeof err === "string") return err;
 		if (typeof parsed["code"] === "string") return parsed["code"];
+	} catch {
+		return null;
+	}
+	return null;
+}
+
+export function parseRetryAfterFromBody(body: string): number | null {
+	try {
+		let parsed: unknown = JSON.parse(body);
+		if (Array.isArray(parsed) && parsed.length > 0) parsed = parsed[0];
+		if (!isJsonObject(parsed)) return null;
+		const err = isJsonObject(parsed["error"]) ? parsed["error"] : parsed;
+		if (typeof err["retry_after_ms"] === "number") {
+			return Math.max(0, err["retry_after_ms"] / 1000);
+		}
+		if (typeof err["retry_after"] === "number") {
+			return Math.max(0, err["retry_after"]);
+		}
+		if (Array.isArray(err["details"])) {
+			for (const d of err["details"]) {
+				if (isJsonObject(d) && typeof d["retryDelay"] === "string") {
+					const m = /^(\d+(?:\.\d+)?)(ms|s)$/.exec(d["retryDelay"].trim());
+					if (m?.[1]) {
+						const v = Number(m[1]);
+						return m[2] === "ms" ? v / 1000 : v;
+					}
+				}
+			}
+		}
 	} catch {
 		return null;
 	}

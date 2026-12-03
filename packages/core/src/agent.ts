@@ -933,10 +933,15 @@ export class Agent {
 					if (me.code && NON_RETRYABLE_CODES.has(me.code)) {
 						throw me;
 					}
-					const isRateLimit = me.code === "rate_limit_exceeded" || me.code === "rate_limit_error";
+					const isRateLimit =
+						me.code === "rate_limit_exceeded" ||
+						me.code === "rate_limit_error" ||
+						me.code === "RESOURCE_EXHAUSTED" ||
+						err.status === 429;
 					const canRetry =
 						err.status === 408 ||
 						err.status === 409 ||
+						err.status === 503 ||
 						(err.status === 429 && isRateLimit) ||
 						((err.status === 429 || err.status >= 500) && err.retryAfterSec !== null);
 					if (!canRetry) {
