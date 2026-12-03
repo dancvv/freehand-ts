@@ -1,0 +1,174 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { isJsonObject, type ModelPricing, type TokenRate, type UsageDetails } from "./types.js";
+
+function perMillion(inp: number, cached: number, write: number, out: number): TokenRate {
+	return {
+		input: inp / 1e6,
+		cached_input: cached / 1e6,
+		cache_write: write / 1e6,
+		output: out / 1e6,
+	};
+}
+
+export const LONG_CONTEXT_ABOVE = 272_000;
+
+export const PRICING: Readonly<Record<string, ModelPricing>> = {
+	"gpt-6.2-astra": { ...perMillion(8, 0.4, 10, 40), long: perMillion(16, 0.8, 20, 60) },
+	"gpt-6.2-sol": { ...perMillion(2, 0.1, 2.5, 10), long: perMillion(4, 0.2, 5, 15) },
+	"gpt-6.1-sol": { ...perMillion(2, 0.1, 2.5, 10), long: perMillion(4, 0.2, 5, 15) },
+	"gpt-6.1-terra": { ...perMillion(1, 0.05, 1.25, 5), long: perMillion(2, 0.1, 2.5, 7.5) },
+	"gpt-6-astra": { ...perMillion(10, 1, 12.5, 50), long: perMillion(20, 2, 25, 75) },
+	"gpt-6-sol": { ...perMillion(2, 0.2, 2.5, 10), long: perMillion(4, 0.4, 5, 15) },
+	"gpt-6-luna": { ...perMillion(0.1, 0.01, 0.125, 0.5), long: perMillion(0.2, 0.02, 0.25, 0.75) },
+	"gpt-5.6-sol": { ...perMillion(4, 0.4, 5, 20), long: perMillion(8, 0.8, 10, 30) },
+	"gpt-5.6-terra": { ...perMillion(2, 0.2, 2.5, 12), long: perMillion(4, 0.4, 5, 18) },
+	"gpt-5.6-luna": { ...perMillion(0.2, 0.02, 0.25, 1.2), long: perMillion(0.4, 0.04, 0.5, 1.8) },
+	"claude-fable-5-2": perMillion(8, 0.2, 10, 40),
+	"claude-fable-5-1": perMillion(10, 0.25, 12.5, 50),
+	"claude-fable-5": perMillion(10, 1, 12.5, 50),
+	"claude-opus-5-5": perMillion(4, 0.2, 5, 20),
+	"claude-opus-5": perMillion(5, 0.5, 6.25, 25),
+	"claude-opus-4-8": perMillion(5, 0.5, 6.25, 25),
+	"claude-opus-4-7": perMillion(5, 0.5, 6.25, 25),
+	"claude-opus-4-6": perMillion(5, 0.5, 6.25, 25),
+	"claude-sonnet-4-6": perMillion(3, 0.3, 3.75, 15),
+	"claude-sonnet-5-5": perMillion(2, 0.2, 2.5, 10),
+	"claude-sonnet-5": perMillion(2, 0.2, 2.5, 10),
+	"claude-haiku-5-5": {
+		...perMillion(0.1, 0.01, 0.125, 0.5),
+		long: perMillion(0.5, 0.05, 0.625, 2.5),
+		long_above: 100_000,
+	},
+	"claude-haiku-4-5": perMillion(1, 0.1, 1.25, 5),
+	"claude-sonnet-4-5": perMillion(3, 0.3, 3.75, 15),
+	"claude-opus-4-5": perMillion(5, 0.5, 6.25, 25),
+	"gemini-4-neon": perMillion(3.0, 0.15, 3.0, 15.0),
+	"gemini-4-hydrogen": perMillion(1.5, 0.075, 1.5, 7.5),
+	"gemini-4-carbon": perMillion(2.0, 0.1, 2.0, 10.0),
+	"gemini-4-argon": perMillion(2.0, 0.1, 2.0, 10.0),
+	"gemini-2.5-pro": {
+		...perMillion(1.25, 0.125, 1.25, 10),
+		long: perMillion(2.5, 0.25, 2.5, 15),
+		long_above: 200_000,
+	},
+	"gemini-2.5-flash": perMillion(0.3, 0.03, 0.3, 2.5),
+	"gemini-2.5-flash-lite": perMillion(0.1, 0.01, 0.1, 0.4),
+	"deepseek-v4-pro": perMillion(0.66, 0.022, 0.66, 1.98),
+	"deepseek-v4.1-flash": perMillion(0.15, 0.003, 0.15, 0.6),
+	"deepseek-v4-flash": perMillion(0.15, 0.003, 0.15, 0.6),
+	"deepseek-chat": perMillion(0.28, 0.028, 0.28, 0.42),
+	"deepseek-reasoner": perMillion(0.28, 0.028, 0.28, 0.42),
+	"kimi-k3.1-pro": perMillion(2.0, 0.2, 2.0, 10.0),
+	"kimi-k3": perMillion(2.0, 0.2, 3.0, 10.0),
+	"kimi-k2.7-code": perMillion(0.6, 0.1, 0.6, 3.5),
+	"kimi-k2.6": perMillion(0.6, 0.1, 0.6, 3.0),
+	"qwen3.8-max": perMillion(2.0, 0.25, 2.5, 6.0),
+	"qwen3.8-flash": perMillion(0.15, 0.016, 0.2, 0.47),
+	"glm-5.3": perMillion(1.4, 0.26, 1.4, 4.4),
+	"glm-5": perMillion(1.0, 0.2, 1.0, 3.2),
+	"glm-4.7": perMillion(0.6, 0.11, 0.6, 2.2),
+	"minimax-m3": {
+		...perMillion(0.3, 0.06, 0.3, 1.2),
+		long: perMillion(0.6, 0.12, 0.6, 2.4),
+		long_above: 512_000,
+	},
+	"minimax-m3.1-flash": perMillion(0.15, 0.015, 0.15, 0.6),
+	"mistral-large-4": perMillion(0.7, 0.07, 0.7, 2.1),
+	"gpt-oss-120b": perMillion(0.15, 0.075, 0.15, 0.6),
+	"grok-4.7": {
+		...perMillion(2.0, 0.5, 2.0, 6.0),
+		long: perMillion(4.0, 1.0, 4.0, 12.0),
+		long_above: 200_000,
+	},
+	"grok-4": perMillion(3.0, 0.75, 3.0, 15.0),
+};
+
+export function freehandHome(): string {
+	return process.env["FREEHAND_HOME"] || join(homedir(), ".freehand");
+}
+
+export function baseModel(model: string): string {
+	const name = model.split("@", 1)[0] ?? "";
+	const afterSlash = name.split("/").at(-1) ?? name;
+	const slug = afterSlash.split(":", 1)[0] ?? afterSlash;
+	const low = slug.toLowerCase();
+	if (low in PRICING) {
+		return low;
+	}
+	for (const fam of ["claude-", "gemini-", "deepseek-", "kimi-", "qwen", "glm-", "minimax-", "grok-"]) {
+		const idx = low.indexOf(fam);
+		if (idx >= 0) {
+			return low.slice(idx);
+		}
+	}
+	let best = "";
+	for (const key of Object.keys(PRICING)) {
+		if (low.endsWith(`-${key}`) && key.length > best.length) {
+			best = key;
+		}
+	}
+	return best || slug;
+}
+
+export function cachedPricing(model: string, homeDir: string = freehandHome()): ModelPricing | null {
+	try {
+		const raw: unknown = JSON.parse(readFileSync(join(homeDir, "models.json"), "utf8"));
+		if (!isJsonObject(raw) || !isJsonObject(raw["models"])) {
+			return null;
+		}
+		const models = raw["models"];
+		const bm = baseModel(model);
+		for (const key of [model, bm, bm.toLowerCase()]) {
+			const entry = models[key];
+			if (isJsonObject(entry) && isJsonObject(entry["pricing"])) {
+				const p = entry["pricing"];
+				if (
+					typeof p["input"] === "number" &&
+					typeof p["cached_input"] === "number" &&
+					typeof p["output"] === "number"
+				) {
+					return {
+						input: p["input"],
+						cached_input: p["cached_input"],
+						output: p["output"],
+						...(typeof p["cache_write"] === "number" ? { cache_write: p["cache_write"] } : {}),
+					};
+				}
+			}
+		}
+	} catch {
+		return null;
+	}
+	return null;
+}
+
+export function computeUsageCost(options: {
+	readonly model: string;
+	readonly usage: UsageDetails;
+	readonly overridePricing: ModelPricing | null;
+	readonly homeDir?: string;
+}): { readonly costUsd: number; readonly known: boolean } {
+	const { model, usage, overridePricing } = options;
+	const pricing = overridePricing ?? PRICING[baseModel(model)] ?? cachedPricing(model, options.homeDir);
+	if (pricing) {
+		const inp = usage.input_tokens;
+		const cached = usage.input_tokens_details.cached_tokens;
+		const written = usage.input_tokens_details.cache_write_tokens;
+		const out = usage.output_tokens;
+		const rate: TokenRate =
+			pricing.long && inp > (pricing.long_above ?? LONG_CONTEXT_ABOVE) ? pricing.long : pricing;
+		const plain = Math.max(inp - cached - written, 0);
+		const cost =
+			plain * rate.input +
+			cached * rate.cached_input +
+			written * (rate.cache_write ?? rate.input) +
+			out * rate.output;
+		return { costUsd: cost, known: true };
+	}
+	if (typeof usage.cost_usd === "number") {
+		return { costUsd: usage.cost_usd, known: true };
+	}
+	return { costUsd: 0, known: false };
+}

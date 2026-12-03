@@ -1,0 +1,420 @@
+import { randomUUID } from "node:crypto";
+import type { ToolSpec } from "../prompt.js";
+import {
+	deploymentName,
+	HTTPStatusError,
+	IMAGE_REMOVED_NOTE,
+	iterSse,
+	parseDataUrl,
+	parseRetryAfter,
+	StreamFailure,
+	StreamInterrupted,
+	type DigestResult,
+	type ModelProvider,
+	type ProviderSendContext,
+} from "./base.js";
+import {
+	isJsonObject,
+	type AgentConfig,
+	type JsonObject,
+	type JsonValue,
+	type NormalizedModelResponse,
+	type ParsedToolCall,
+	type UserInputPart,
+} from "../types.js";
+
+export class GeminiProvider implements ModelProvider {
+	public readonly name = "gemini" as const;
+	public readonly defaultApiBase = "https://generativelanguage.googleapis.com/v1beta";
+	public readonly defaultApiKeyEnv = "GEMINI_API_KEY";
+	public readonly imagePart = "an inlineData part";
+
+	public user(parts: readonly UserInputPart[]): JsonObject {
+		const geminiParts: JsonObject[] = [];
+		for (const p of parts) {
+			if (p.type === "input_image") {
+				const parsed = parseDataUrl(p.image_url);
+				if (parsed) {
+					geminiParts.push({
+						inlineData: { mimeType: parsed.mediaType, data: parsed.data },
+					});
+					continue;
+				}
+			}
+			geminiParts.push({ text: p.type === "input_text" ? p.text : "" });
+		}
+		return { role: "user", parts: geminiParts };
+	}
+
+	public note(text: string): JsonObject {
+		return { role: "user", parts: [{ text }] };
+	}
+
+	public addNote(items: JsonObject[], _cfg: AgentConfig, text: string): void {
+		items.push(this.note(text));
+	}
+
+	public toolResult(callId: string, output: string): JsonObject {
+		const sep = callId.indexOf(":");
+		const fnName = sep >= 0 ? callId.slice(0, sep) : "bash";
+		return {
+			role: "user",
+			parts: [
+				{
+					functionResponse: {
+						id: callId,
+						name: fnName,
+						response: { output },
+					},
+				},
+			],
+		};
+	}
+
+	public openCalls(items: readonly JsonObject[]): string[] {
+		const answered = new Set<string>();
+		for (const it of items) {
+			if (!Array.isArray(it["parts"])) continue;
+			for (const p of it["parts"]) {
+				if (isJsonObject(p) && isJsonObject(p["functionResponse"])) {
+					const fr = p["functionResponse"];
+					const id = typeof fr["id"] === "string" ? fr["id"] : String(fr["name"] ?? "");
+					if (id) answered.add(id);
+				}
+			}
+		}
+		const open: string[] = [];
+		for (const it of items) {
+			if (it["role"] !== "model" || !Array.isArray(it["parts"])) continue;
+			for (const p of it["parts"]) {
+				if (isJsonObject(p) && isJsonObject(p["functionCall"])) {
+					const fc = p["functionCall"];
+					const id = typeof fc["id"] === "string" ? fc["id"] : String(fc["name"] ?? "");
+					if (id && !answered.has(id)) {
+						open.push(id);
+					}
+				}
+			}
+		}
+		return open;
+	}
+
+	public pairCalls(items: JsonObject[], errorText: string): number {
+		const missing = new Set(this.openCalls(items));
+		let added = 0;
+		let i = 0;
+		while (i < items.length) {
+			const it = items[i]!;
+			if (it["role"] === "model" && Array.isArray(it["parts"])) {
+				const responses: JsonObject[] = [];
+				for (const p of it["parts"]) {
+					if (isJsonObject(p) && isJsonObject(p["functionCall"])) {
+						const fc = p["functionCall"];
+						const id = typeof fc["id"] === "string" ? fc["id"] : String(fc["name"] ?? "bash");
+						const name = typeof fc["name"] === "string" ? fc["name"] : "bash";
+						if (missing.has(id)) {
+							responses.push({
+								functionResponse: {
+									id,
+									name,
+									response: { output: errorText, is_error: true },
+								},
+							});
+						}
+					}
+				}
+				if (responses.length > 0) {
+					items.splice(i + 1, 0, { role: "user", parts: responses });
+					added += responses.length;
+					i += 1;
+				}
+			}
+			i += 1;
+		}
+		return added;
+	}
+
+	public digest(resp: NormalizedModelResponse, keepReasoning: boolean): DigestResult {
+		const rawParts = Array.isArray(resp.output) ? resp.output : [];
+		const keptParts: JsonObject[] = [];
+		const calls: ParsedToolCall[] = [];
+		let text = "";
+
+		for (const p of rawParts) {
+			const isThought = p["thought"] === true;
+			if (isThought && !keepReasoning) {
+				continue;
+			}
+			if (isJsonObject(p["functionCall"])) {
+				const fc = p["functionCall"];
+				const name = typeof fc["name"] === "string" ? fc["name"] : "bash";
+				const callId =
+					typeof fc["id"] === "string" && fc["id"]
+						? fc["id"]
+						: `${name}:${randomUUID().slice(0, 8)}`;
+				const argsObj = isJsonObject(fc["args"]) ? fc["args"] : {};
+				keptParts.push({
+					...p,
+					functionCall: { ...fc, id: callId, name, args: argsObj },
+				});
+				calls.push({
+					call_id: callId,
+					name,
+					arguments: JSON.stringify(argsObj),
+				});
+			} else {
+				keptParts.push(p);
+				if (!isThought && typeof p["text"] === "string") {
+					text += p["text"];
+				}
+			}
+		}
+
+		return {
+			items: keptParts.length > 0 ? [{ role: "model", parts: keptParts }] : [],
+			calls,
+			reply: text,
+		};
+	}
+
+	public stripImages(items: JsonObject[]): number {
+		let removed = 0;
+		for (let i = 0; i < items.length; i += 1) {
+			const it = items[i]!;
+			if (!Array.isArray(it["parts"])) continue;
+			const nextParts: JsonValue[] = [];
+			for (const p of it["parts"]) {
+				if (isJsonObject(p) && isJsonObject(p["inlineData"])) {
+					removed += 1;
+					nextParts.push({ text: IMAGE_REMOVED_NOTE });
+				} else {
+					nextParts.push(p);
+				}
+			}
+			items[i] = { ...it, parts: nextParts };
+		}
+		return removed;
+	}
+
+	public stripReasoning(items: JsonObject[]): number {
+		let removed = 0;
+		for (let i = 0; i < items.length; i += 1) {
+			const it = items[i]!;
+			if (!Array.isArray(it["parts"])) continue;
+			const nextParts: JsonValue[] = [];
+			for (const p of it["parts"]) {
+				if (isJsonObject(p) && p["thought"] === true) {
+					removed += 1;
+					continue;
+				}
+				if (isJsonObject(p) && ("thoughtSignature" in p || "thought_signature" in p)) {
+					const clean: Record<string, JsonValue> = {};
+					for (const [k, v] of Object.entries(p)) {
+						if (k !== "thoughtSignature" && k !== "thought_signature" && v !== undefined) {
+							clean[k] = v;
+						}
+					}
+					removed += 1;
+					nextParts.push(clean);
+					continue;
+				}
+				nextParts.push(p);
+			}
+			items[i] = { ...it, parts: nextParts };
+		}
+		return removed;
+	}
+
+	private formatTools(specs: readonly ToolSpec[]): JsonObject[] {
+		return [
+			{
+				functionDeclarations: specs.map((t) => ({
+					name: t.name,
+					description: t.description,
+					parameters: {
+						type: "OBJECT",
+						properties: Object.fromEntries(
+							Object.entries(t.parameters.properties).map(([k, v]) => [
+								k,
+								{
+									type: v.type.toUpperCase(),
+									...(v.description ? { description: v.description } : {}),
+								},
+							]),
+						),
+						required: t.parameters.required,
+					},
+				})),
+			},
+		];
+	}
+
+	public async send(ctx: ProviderSendContext): Promise<NormalizedModelResponse> {
+		const { cfg } = ctx;
+		const baseUrl = (cfg.api_base || this.defaultApiBase).replace(/\/+$/, "");
+		const modelSlug = deploymentName(cfg.model, cfg.accounts).replace(/^models\//, "");
+		const generationConfig: Record<string, JsonValue> = {};
+		if (cfg.max_output_tokens !== null) {
+			generationConfig["maxOutputTokens"] = cfg.max_output_tokens;
+		}
+		if (cfg.reasoning_effort !== "none" && cfg.reasoning_effort !== "off") {
+			generationConfig["thinkingConfig"] = {
+				includeThoughts: Boolean(cfg.reasoning_summary),
+			};
+		}
+
+		const body: Record<string, JsonValue> = {
+			systemInstruction: { parts: [{ text: ctx.prompt }] },
+			contents: ctx.items,
+			tools: this.formatTools(ctx.tools),
+			...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
+		};
+		ctx.recordSending(body, "contents");
+
+		const action = cfg.stream ? "streamGenerateContent?alt=sse" : "generateContent";
+		const url = `${baseUrl}/models/${encodeURIComponent(modelSlug)}:${action}`;
+		const headers: Record<string, string> = { "Content-Type": "application/json" };
+		if (ctx.token) {
+			headers["x-goog-api-key"] = ctx.token;
+		}
+
+		const resp = await fetch(url, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+			signal: ctx.signal,
+		});
+		if (!resp.ok) {
+			throw new HTTPStatusError(resp.status, await resp.text(), parseRetryAfter(resp.headers));
+		}
+
+		const ctype = resp.headers.get("content-type") ?? "";
+		if (ctype.includes("event-stream") && resp.body) {
+			return await this.readGeminiStream(resp.body, modelSlug, ctx);
+		}
+		const jsonRaw: unknown = await resp.json();
+		if (!isJsonObject(jsonRaw)) {
+			throw new StreamInterrupted("Gemini returned a non-object JSON payload");
+		}
+		return this.parseGeminiObject(jsonRaw, modelSlug);
+	}
+
+	private parseGeminiUsage(meta: JsonObject | undefined): NormalizedModelResponse["usage"] {
+		const u = meta ?? {};
+		const prompt = typeof u["promptTokenCount"] === "number" ? u["promptTokenCount"] : 0;
+		const cached = typeof u["cachedContentTokenCount"] === "number" ? u["cachedContentTokenCount"] : 0;
+		const candidates = typeof u["candidatesTokenCount"] === "number" ? u["candidatesTokenCount"] : 0;
+		const thoughts = typeof u["thoughtsTokenCount"] === "number" ? u["thoughtsTokenCount"] : 0;
+		return {
+			input_tokens: prompt,
+			input_tokens_details: { cached_tokens: cached, cache_write_tokens: 0 },
+			output_tokens: candidates + thoughts,
+			output_tokens_details: { reasoning_tokens: thoughts },
+		};
+	}
+
+	private parseGeminiObject(data: JsonObject, fallbackModel: string): NormalizedModelResponse {
+		if (data["error"]) {
+			const errObj = isJsonObject(data["error"]) ? data["error"] : { message: String(data["error"]) };
+			throw new StreamFailure(
+				typeof errObj["status"] === "string" ? errObj["status"] : null,
+				JSON.stringify({ error: errObj }),
+			);
+		}
+		const candidates = Array.isArray(data["candidates"]) ? data["candidates"] : [];
+		const first = isJsonObject(candidates[0]) ? candidates[0] : {};
+		const finishReason = typeof first["finishReason"] === "string" ? first["finishReason"] : "STOP";
+		const content = isJsonObject(first["content"]) ? first["content"] : {};
+		const parts = Array.isArray(content["parts"]) ? content["parts"].filter(isJsonObject) : [];
+		const refused = finishReason === "SAFETY" || finishReason === "PROHIBITED_CONTENT" || finishReason === "BLOCKLIST";
+		const incomplete = finishReason === "MAX_TOKENS";
+		return {
+			output: parts,
+			model: typeof data["modelVersion"] === "string" ? data["modelVersion"] : fallbackModel,
+			stop_reason: finishReason,
+			status: incomplete ? "incomplete" : "completed",
+			refusal: refused ? { type: "refusal", category: finishReason } : null,
+			incomplete_details: incomplete ? { reason: "max_tokens" } : null,
+			usage: this.parseGeminiUsage(isJsonObject(data["usageMetadata"]) ? data["usageMetadata"] : undefined),
+		};
+	}
+
+	private async readGeminiStream(
+		stream: ReadableStream<Uint8Array>,
+		fallbackModel: string,
+		ctx: ProviderSendContext,
+	): Promise<NormalizedModelResponse> {
+		const parts: JsonObject[] = [];
+		let finishReason: string | null = null;
+		let usageMeta: JsonObject | undefined;
+		let modelVersion = fallbackModel;
+		let startedThought = false;
+
+		for await (const { data } of iterSse(stream, ctx.signal, ctx.cfg.stream_idle_timeout_ms)) {
+			if (data.trim() === "[DONE]") break;
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(data);
+			} catch {
+				continue;
+			}
+			if (!isJsonObject(parsed)) continue;
+			if (parsed["error"]) {
+				const errObj = isJsonObject(parsed["error"]) ? parsed["error"] : { message: String(parsed["error"]) };
+				throw new StreamFailure(
+					typeof errObj["status"] === "string" ? errObj["status"] : null,
+					JSON.stringify({ error: errObj }),
+				);
+			}
+			if (typeof parsed["modelVersion"] === "string") {
+				modelVersion = parsed["modelVersion"];
+			}
+			if (isJsonObject(parsed["usageMetadata"])) {
+				usageMeta = parsed["usageMetadata"];
+			}
+			const candidates = Array.isArray(parsed["candidates"]) ? parsed["candidates"] : [];
+			const first = isJsonObject(candidates[0]) ? candidates[0] : null;
+			if (!first) continue;
+			if (typeof first["finishReason"] === "string") {
+				finishReason = first["finishReason"];
+			}
+			const content = isJsonObject(first["content"]) ? first["content"] : null;
+			const chunkParts = content && Array.isArray(content["parts"]) ? content["parts"] : [];
+			for (const cp of chunkParts) {
+				if (!isJsonObject(cp)) continue;
+				if (cp["thought"] === true && typeof cp["text"] === "string") {
+					if (!startedThought) {
+						startedThought = true;
+						ctx.onStream({ kind: "response.reasoning_summary_part.added" });
+					}
+					ctx.onStream({ kind: "response.reasoning_summary_text.delta", delta: cp["text"] });
+				} else if (typeof cp["text"] === "string") {
+					ctx.onStream({ kind: "response.output_text.delta", delta: cp["text"] });
+				}
+				parts.push(cp);
+			}
+		}
+
+		if (parts.length === 0 && !finishReason) {
+			throw new StreamInterrupted("Gemini stream ended without parts or finishReason");
+		}
+		if (startedThought) {
+			ctx.onStream({ kind: "response.reasoning_summary_part.done" });
+		}
+		ctx.onStream({ kind: "response.output_item.done" });
+		ctx.onStream({ kind: "response.completed" });
+
+		const refused =
+			finishReason === "SAFETY" || finishReason === "PROHIBITED_CONTENT" || finishReason === "BLOCKLIST";
+		const incomplete = finishReason === "MAX_TOKENS";
+		return {
+			output: parts,
+			model: modelVersion,
+			stop_reason: finishReason,
+			status: incomplete ? "incomplete" : "completed",
+			refusal: refused ? { type: "refusal", category: finishReason ?? "SAFETY" } : null,
+			incomplete_details: incomplete ? { reason: "max_tokens" } : null,
+			usage: this.parseGeminiUsage(usageMeta),
+		};
+	}
+}

@@ -1,0 +1,282 @@
+import type { ToolSpec } from "../prompt.js";
+import {
+	isJsonObject,
+	type AgentConfig,
+	type JsonObject,
+	type NormalizedModelResponse,
+	type ParsedToolCall,
+	type ProviderName,
+	type StreamEvent,
+	type UserInputPart,
+} from "../types.js";
+
+export const IMAGE_REMOVED_NOTE =
+	"[harness] an attached image was removed because the API rejected it as invalid image data]";
+
+export class HTTPStatusError extends Error {
+	public readonly status: number;
+	public readonly body: string;
+	public readonly retryAfterSec: number | null;
+
+	public constructor(status: number, body: string, retryAfterSec: number | null = null) {
+		super(`HTTP ${status}`);
+		this.name = "HTTPStatusError";
+		this.status = status;
+		this.body = body;
+		this.retryAfterSec = retryAfterSec;
+	}
+}
+
+export class StreamFailure extends Error {
+	public readonly code: string | null;
+	public readonly body: string;
+	public retryAfterSec: number | null;
+
+	public constructor(code: string | null, body: string, retryAfterSec: number | null = null) {
+		super(`${code ?? "error"}: ${body.slice(0, 2000)}`);
+		this.name = "StreamFailure";
+		this.code = code;
+		this.body = body;
+		this.retryAfterSec = retryAfterSec;
+		if (this.retryAfterSec === null) {
+			try {
+				const parsed: unknown = JSON.parse(body);
+				if (isJsonObject(parsed)) {
+					const err = isJsonObject(parsed["error"]) ? parsed["error"] : parsed;
+					if (typeof err["retry_after_ms"] === "number") {
+						this.retryAfterSec = Math.max(0, err["retry_after_ms"] / 1000);
+					}
+				}
+			} catch {
+				// Leave retryAfterSec null.
+			}
+		}
+	}
+}
+
+export class StreamInterrupted extends Error {
+	public constructor(message: string) {
+		super(message);
+		this.name = "StreamInterrupted";
+	}
+}
+
+export class ModelError extends Error {
+	public readonly status: number;
+	public readonly body: string;
+	public readonly code: string | null;
+	public retriedSec = 0;
+
+	public constructor(status: number, body: string, code: string | null = extractErrorCode(body)) {
+		super(status ? `HTTP ${status}: ${body.slice(0, 2000)}` : body.slice(0, 2000));
+		this.name = "ModelError";
+		this.status = status;
+		this.body = body;
+		this.code = code;
+	}
+}
+
+export class CancelledError extends Error {
+	public constructor() {
+		super("Turn cancelled");
+		this.name = "CancelledError";
+	}
+}
+
+export class SessionBusyError extends Error {
+	public constructor(message: string) {
+		super(message);
+		this.name = "SessionBusyError";
+	}
+}
+
+export function extractErrorCode(body: string): string | null {
+	try {
+		const parsed: unknown = JSON.parse(body);
+		if (!isJsonObject(parsed)) return null;
+		const err = parsed["error"];
+		if (isJsonObject(err)) {
+			if (typeof err["code"] === "string") return err["code"];
+			if (typeof err["type"] === "string") return err["type"];
+		}
+		if (typeof err === "string") return err;
+		if (typeof parsed["code"] === "string") return parsed["code"];
+	} catch {
+		return null;
+	}
+	return null;
+}
+
+export function parseRetryAfter(headers: Headers): number | null {
+	const raw = headers.get("retry-after");
+	if (!raw) return null;
+	const asNum = Number(raw);
+	if (Number.isFinite(asNum)) {
+		return Math.max(0, asNum);
+	}
+	const parsedMs = Date.parse(raw);
+	if (Number.isFinite(parsedMs)) {
+		return Math.max(0, (parsedMs - Date.now()) / 1000);
+	}
+	return null;
+}
+
+export function deploymentName(
+	model: string,
+	accounts: Readonly<Record<string, string>> | null | undefined,
+): string {
+	if (!accounts) return model;
+	for (const [prefix, account] of Object.entries(accounts)) {
+		if (prefix && account && model.startsWith(prefix) && model.length > prefix.length) {
+			const cleanPrefix = prefix.replace(/-+$/, "");
+			return `${cleanPrefix}/${model.slice(prefix.length)}@${account}`;
+		}
+	}
+	return model;
+}
+
+export function parseDataUrl(url: string): { readonly mediaType: string; readonly data: string } | null {
+	if (!url.startsWith("data:") || !url.includes(";base64,")) {
+		return null;
+	}
+	const idx = url.indexOf(";base64,");
+	return {
+		mediaType: url.slice(5, idx),
+		data: url.slice(idx + 8),
+	};
+}
+
+export async function* iterSse(
+	stream: ReadableStream<Uint8Array>,
+	signal: AbortSignal,
+	idleTimeoutMs: number,
+): AsyncGenerator<{ readonly event: string | null; readonly data: string }> {
+	const reader = stream.getReader();
+	const decoder = new TextDecoder("utf-8");
+	let buffer = "";
+	let currentEvent: string | null = null;
+	let currentData: string[] = [];
+
+	const readWithIdleTimeout = async (): Promise<Awaited<ReturnType<typeof reader.read>>> => {
+		if (signal.aborted) {
+			throw new CancelledError();
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			return await Promise.race([
+				reader.read(),
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(() => {
+						reject(new TimeoutError(`Stream idle for ${idleTimeoutMs}ms`));
+					}, Math.max(10, idleTimeoutMs));
+				}),
+			]);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	};
+
+	try {
+		while (true) {
+			const { done, value } = await readWithIdleTimeout();
+			if (done) {
+				buffer += decoder.decode();
+				break;
+			}
+			buffer += decoder.decode(value, { stream: true });
+			let nlIdx = buffer.indexOf("\n");
+			while (nlIdx >= 0) {
+				const rawLine = buffer.slice(0, nlIdx).replace(/\r$/, "");
+				buffer = buffer.slice(nlIdx + 1);
+				if (rawLine === "") {
+					if (currentData.length > 0) {
+						yield { event: currentEvent, data: currentData.join("\n") };
+					}
+					currentEvent = null;
+					currentData = [];
+				} else if (!rawLine.startsWith(":")) {
+					const colon = rawLine.indexOf(":");
+					const field = colon >= 0 ? rawLine.slice(0, colon) : rawLine;
+					let val = colon >= 0 ? rawLine.slice(colon + 1) : "";
+					if (val.startsWith(" ")) val = val.slice(1);
+					if (field === "event") {
+						currentEvent = val;
+					} else if (field === "data") {
+						currentData.push(val);
+					}
+				}
+				nlIdx = buffer.indexOf("\n");
+			}
+		}
+		if (buffer.length > 0) {
+			const tailLine = buffer.replace(/\r$/, "");
+			if (tailLine.startsWith("data:")) {
+				let val = tailLine.slice(5);
+				if (val.startsWith(" ")) val = val.slice(1);
+				currentData.push(val);
+			}
+		}
+		if (currentData.length > 0) {
+			yield { event: currentEvent, data: currentData.join("\n") };
+		}
+	} finally {
+		try {
+			reader.releaseLock();
+		} catch {
+			// Ignore lock release errors.
+		}
+	}
+}
+
+export class TimeoutError extends Error {
+	public constructor(message: string) {
+		super(message);
+		this.name = "TimeoutError";
+	}
+}
+
+export interface ProviderSendContext {
+	readonly cfg: AgentConfig;
+	readonly prompt: string;
+	readonly items: readonly JsonObject[];
+	readonly tools: readonly ToolSpec[];
+	readonly sessionId: string;
+	readonly token: string | null;
+	readonly credentialKind: "chatgpt" | "api_key" | "none";
+	readonly signal: AbortSignal;
+	readonly steerable: boolean;
+	readonly wsDisabled: boolean;
+	readonly requestEnds: readonly number[];
+	readonly noStreamOptions: boolean;
+	setNoStreamOptions(): void;
+	updateRequestEnds(messageCount: number): void;
+	registerSteer(fn: ((text: string) => boolean) | null): void;
+	fallbackHttp(detail: string): void;
+	recordSending(body: JsonObject, key: string, cachePoints?: readonly number[]): void;
+	accountIntermediate(resp: NormalizedModelResponse): void;
+	onStream(event: StreamEvent): void;
+}
+
+export interface DigestResult {
+	readonly items: JsonObject[];
+	readonly calls: ParsedToolCall[];
+	readonly reply: string;
+}
+
+export interface ModelProvider {
+	readonly name: ProviderName;
+	readonly defaultApiBase: string;
+	readonly defaultApiKeyEnv: string;
+	readonly imagePart: string;
+
+	user(parts: readonly UserInputPart[]): JsonObject;
+	note(text: string): JsonObject;
+	addNote(items: JsonObject[], cfg: AgentConfig, text: string): void;
+	toolResult(callId: string, output: string): JsonObject;
+	digest(resp: NormalizedModelResponse, keepReasoning: boolean): DigestResult;
+	openCalls(items: readonly JsonObject[]): string[];
+	pairCalls(items: JsonObject[], errorText: string): number;
+	stripImages(items: JsonObject[]): number;
+	stripReasoning(items: JsonObject[]): number;
+	send(ctx: ProviderSendContext): Promise<NormalizedModelResponse>;
+}

@@ -1,0 +1,602 @@
+import { randomUUID } from "node:crypto";
+import {
+	CancelledError,
+	deploymentName,
+	HTTPStatusError,
+	IMAGE_REMOVED_NOTE,
+	iterSse,
+	parseRetryAfter,
+	StreamFailure,
+	StreamInterrupted,
+	type DigestResult,
+	type ModelProvider,
+	type ProviderSendContext,
+} from "./base.js";
+import {
+	isJsonObject,
+	type AgentConfig,
+	type JsonObject,
+	type JsonValue,
+	type NormalizedModelResponse,
+	type ParsedToolCall,
+	type UserInputPart,
+} from "../types.js";
+
+function extractOutputText(parts: JsonValue | undefined): string {
+	if (typeof parts === "string") return parts;
+	if (!Array.isArray(parts)) return "";
+	let out = "";
+	for (const p of parts) {
+		if (isJsonObject(p) && (p["type"] === "text" || p["type"] === "output_text") && typeof p["text"] === "string") {
+			out += p["text"];
+		}
+	}
+	return out;
+}
+
+function canonicalSessionUuid(sessionId: string): string {
+	const hex = sessionId.replace(/[^a-f0-9]/gi, "").padEnd(32, "0").slice(0, 32).toLowerCase();
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+const UNSENT_ID_TYPES = new Set(["message", "reasoning", "function_call"]);
+
+function sendableItems(items: readonly JsonObject[]): JsonObject[] {
+	const out: JsonObject[] = [];
+	for (const it of items) {
+		if (it["type"] === "reasoning" && !it["encrypted_content"]) {
+			continue;
+		}
+		if (typeof it["type"] === "string" && UNSENT_ID_TYPES.has(it["type"]) && "id" in it) {
+			const copy: Record<string, JsonValue> = {};
+			for (const [k, v] of Object.entries(it)) {
+				if (k !== "id" && v !== undefined) {
+					copy[k] = v;
+				}
+			}
+			out.push(copy);
+		} else {
+			out.push(it);
+		}
+	}
+	return out;
+}
+
+function parseResponsesUsage(rawUsage: JsonValue | undefined): NormalizedModelResponse["usage"] {
+	const u = isJsonObject(rawUsage) ? rawUsage : {};
+	const inpDetails = isJsonObject(u["input_tokens_details"]) ? u["input_tokens_details"] : {};
+	const outDetails = isJsonObject(u["output_tokens_details"]) ? u["output_tokens_details"] : {};
+	return {
+		input_tokens: typeof u["input_tokens"] === "number" ? u["input_tokens"] : 0,
+		input_tokens_details: {
+			cached_tokens: typeof inpDetails["cached_tokens"] === "number" ? inpDetails["cached_tokens"] : 0,
+			cache_write_tokens:
+				typeof inpDetails["cache_write_tokens"] === "number" ? inpDetails["cache_write_tokens"] : 0,
+		},
+		output_tokens: typeof u["output_tokens"] === "number" ? u["output_tokens"] : 0,
+		output_tokens_details: {
+			reasoning_tokens: typeof outDetails["reasoning_tokens"] === "number" ? outDetails["reasoning_tokens"] : 0,
+		},
+		...(typeof u["cost_usd"] === "number" ? { cost_usd: u["cost_usd"] } : {}),
+	};
+}
+
+function normalizeFinalResponse(finalObj: JsonObject, sortedItems?: readonly JsonObject[]): NormalizedModelResponse {
+	const output =
+		sortedItems && sortedItems.length > 0
+			? sortedItems
+			: Array.isArray(finalObj["output"])
+				? finalObj["output"].filter(isJsonObject)
+				: [];
+	const status = finalObj["status"] === "incomplete" ? "incomplete" : "completed";
+	return {
+		output,
+		usage: parseResponsesUsage(finalObj["usage"]),
+		model: typeof finalObj["model"] === "string" ? finalObj["model"] : null,
+		status,
+		refusal: isJsonObject(finalObj["refusal"]) ? finalObj["refusal"] : null,
+		incomplete_details: isJsonObject(finalObj["incomplete_details"]) ? finalObj["incomplete_details"] : null,
+	};
+}
+
+export class OpenAIResponsesProvider implements ModelProvider {
+	public readonly name = "openai-responses" as const;
+	public readonly defaultApiBase = "https://api.openai.com/v1";
+	public readonly defaultApiKeyEnv = "OPENAI_API_KEY";
+	public readonly imagePart = "an input_image part";
+
+	public user(parts: readonly UserInputPart[]): JsonObject {
+		return { type: "message", role: "user", content: parts as unknown as readonly JsonValue[] };
+	}
+
+	public note(text: string): JsonObject {
+		return { type: "message", role: "developer", content: [{ type: "input_text", text }] };
+	}
+
+	public addNote(items: JsonObject[], _cfg: AgentConfig, text: string): void {
+		items.push(this.note(text));
+	}
+
+	public toolResult(callId: string, output: string): JsonObject {
+		return { type: "function_call_output", call_id: callId, output };
+	}
+
+	public openCalls(items: readonly JsonObject[]): string[] {
+		const answered = new Set<string>();
+		for (const it of items) {
+			if (it["type"] === "function_call_output" && typeof it["call_id"] === "string") {
+				answered.add(it["call_id"]);
+			}
+		}
+		const open: string[] = [];
+		for (const it of items) {
+			if (
+				it["type"] === "function_call" &&
+				typeof it["call_id"] === "string" &&
+				!answered.has(it["call_id"])
+			) {
+				open.push(it["call_id"]);
+			}
+		}
+		return open;
+	}
+
+	public pairCalls(items: JsonObject[], errorText: string): number {
+		const have = new Set<string>();
+		for (const it of items) {
+			if (it["type"] === "function_call_output" && typeof it["call_id"] === "string") {
+				have.add(it["call_id"]);
+			}
+		}
+		const out: JsonObject[] = [];
+		let pending: string[] = [];
+		let added = 0;
+		for (const it of [...items, {} as JsonObject]) {
+			const isCallOrOut = it["type"] === "function_call" || it["type"] === "function_call_output";
+			if (pending.length > 0 && !isCallOrOut) {
+				for (const cid of pending) {
+					out.push({ type: "function_call_output", call_id: cid, output: errorText });
+				}
+				added += pending.length;
+				pending = [];
+			}
+			if (Object.keys(it).length > 0) {
+				out.push(it);
+			}
+			if (
+				it["type"] === "function_call" &&
+				typeof it["call_id"] === "string" &&
+				!have.has(it["call_id"])
+			) {
+				pending.push(it["call_id"]);
+			}
+		}
+		items.splice(0, items.length, ...out);
+		return added;
+	}
+
+	public digest(resp: NormalizedModelResponse, keepReasoning: boolean): DigestResult {
+		const rawOut = Array.isArray(resp.output) ? resp.output : [];
+		const kept: JsonObject[] = [];
+		const calls: ParsedToolCall[] = [];
+		let text = "";
+
+		for (const it of rawOut) {
+			const typ = it["type"];
+			if (typ === "reasoning") {
+				if (keepReasoning && it["encrypted_content"]) {
+					const picked: Record<string, JsonValue> = {};
+					for (const k of ["type", "id", "summary", "encrypted_content", "content"]) {
+						if (it[k] !== undefined) picked[k] = it[k] as JsonValue;
+					}
+					kept.push(picked);
+				}
+			} else if (typ === "message" && it["role"] === "user") {
+				kept.push(it);
+			} else if (typ === "message") {
+				kept.push({
+					type: "message",
+					role: typeof it["role"] === "string" ? it["role"] : "assistant",
+					...(it["id"] !== undefined ? { id: it["id"] } : {}),
+					content: Array.isArray(it["content"]) ? it["content"] : [],
+				});
+				text += extractOutputText(it["content"]);
+			} else if (typ === "function_call") {
+				const picked: Record<string, JsonValue> = {};
+				for (const k of ["type", "id", "call_id", "name", "arguments"]) {
+					if (it[k] !== undefined) picked[k] = it[k] as JsonValue;
+				}
+				kept.push(picked);
+				calls.push({
+					call_id: typeof it["call_id"] === "string" ? it["call_id"] : `call_${randomUUID().slice(0, 8)}`,
+					name: typeof it["name"] === "string" ? it["name"] : "",
+					arguments: typeof it["arguments"] === "string" ? it["arguments"] : "{}",
+				});
+			} else {
+				kept.push(it);
+			}
+		}
+		return { items: kept, calls, reply: text };
+	}
+
+	public stripImages(items: JsonObject[]): number {
+		let removed = 0;
+		for (let i = 0; i < items.length; i += 1) {
+			const it = items[i]!;
+			if (!Array.isArray(it["content"])) continue;
+			const nextContent: JsonValue[] = [];
+			for (const part of it["content"]) {
+				if (isJsonObject(part) && part["type"] === "input_image") {
+					removed += 1;
+					nextContent.push({ type: "input_text", text: IMAGE_REMOVED_NOTE });
+				} else {
+					nextContent.push(part);
+				}
+			}
+			items[i] = { ...it, content: nextContent };
+		}
+		return removed;
+	}
+
+	public stripReasoning(items: JsonObject[]): number {
+		const kept = items.filter((it) => it["type"] !== "reasoning");
+		const removed = items.length - kept.length;
+		items.splice(0, items.length, ...kept);
+		return removed;
+	}
+
+	private buildBody(ctx: ProviderSendContext): JsonObject {
+		const { cfg } = ctx;
+		const isPlan = ctx.credentialKind === "chatgpt";
+		const effort = cfg.reasoning_effort === "off" || cfg.reasoning_effort === "none" ? "low" : cfg.reasoning_effort;
+		const reasoning: Record<string, JsonValue> = { effort };
+		if (cfg.reasoning_summary) {
+			reasoning["summary"] = cfg.reasoning_summary;
+		}
+		const body: Record<string, JsonValue> = {
+			model: deploymentName(cfg.model, cfg.accounts),
+			instructions: ctx.prompt,
+			input: sendableItems(ctx.items),
+			tools: ctx.tools as unknown as readonly JsonValue[],
+			parallel_tool_calls: cfg.parallel_tool_calls,
+			reasoning,
+			store: false,
+			include: ["reasoning.encrypted_content"],
+			stream: cfg.stream || isPlan,
+		};
+		if (cfg.prompt_cache_key) {
+			body["prompt_cache_key"] = canonicalSessionUuid(ctx.sessionId);
+		}
+		if (cfg.max_output_tokens !== null && !isPlan) {
+			body["max_output_tokens"] = cfg.max_output_tokens;
+		}
+		return body;
+	}
+
+	private isSteerable(ctx: ProviderSendContext): boolean {
+		const setting = ctx.cfg.mid_turn_steering;
+		if (setting === false || !ctx.steerable || ctx.wsDisabled) {
+			return false;
+		}
+		if (setting === true) {
+			return true;
+		}
+		try {
+			const host = new URL(ctx.cfg.api_base).hostname.toLowerCase();
+			const slug = (ctx.cfg.model.split("/").at(-1) ?? "").toLowerCase();
+			return host === "api.openai.com" && /^gpt-(?:[6-9]|\d{2,})(?:[.-]|$)/.test(slug);
+		} catch {
+			return false;
+		}
+	}
+
+	public async send(ctx: ProviderSendContext): Promise<NormalizedModelResponse> {
+		const body = this.buildBody(ctx);
+		const headers: Record<string, string> = { "Content-Type": "application/json" };
+		if (ctx.token) {
+			headers["Authorization"] = `Bearer ${ctx.token}`;
+		}
+		if (ctx.cfg.prompt_cache_key) {
+			headers["session_id"] = canonicalSessionUuid(ctx.sessionId);
+		}
+		const baseUrl = (ctx.cfg.api_base || this.defaultApiBase).replace(/\/+$/, "");
+		const url = `${baseUrl}/responses`;
+		ctx.recordSending(body, "input");
+
+		if (this.isSteerable(ctx)) {
+			try {
+				return await this.sendWebSocket(ctx, url, headers, body);
+			} catch (err) {
+				if (ctx.signal.aborted || err instanceof CancelledError || err instanceof StreamFailure) {
+					throw err;
+				}
+				if (err instanceof HTTPStatusError && (err.status === 401 || err.status === 429 || err.status >= 500)) {
+					throw err;
+				}
+				ctx.fallbackHttp(`WebSocket connection failed (${err instanceof Error ? err.message : String(err)}).`);
+			}
+		}
+
+		const resp = await fetch(url, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+			signal: ctx.signal,
+		});
+		if (!resp.ok) {
+			throw new HTTPStatusError(resp.status, await resp.text(), parseRetryAfter(resp.headers));
+		}
+		const ctype = resp.headers.get("content-type") ?? "";
+		if ((ctype.includes("event-stream") || (body["stream"] === true && !ctype.includes("json"))) && resp.body) {
+			return await this.readSseResponse(resp.body, resp.headers, ctx);
+		}
+		const jsonRaw: unknown = await resp.json();
+		if (!isJsonObject(jsonRaw)) {
+			throw new StreamInterrupted("API returned a non-object JSON payload");
+		}
+		if (jsonRaw["error"]) {
+			const errObj = isJsonObject(jsonRaw["error"])
+				? jsonRaw["error"]
+				: { message: String(jsonRaw["error"]) };
+			throw new StreamFailure(
+				typeof errObj["code"] === "string" ? errObj["code"] : null,
+				JSON.stringify({ error: errObj }),
+			);
+		}
+		if (jsonRaw["status"] !== "completed" && jsonRaw["status"] !== "incomplete") {
+			throw new StreamInterrupted(`Unfinished response status: ${String(jsonRaw["status"])}`);
+		}
+		return normalizeFinalResponse(jsonRaw);
+	}
+
+	private async readSseResponse(
+		stream: ReadableStream<Uint8Array>,
+		headers: Headers,
+		ctx: ProviderSendContext,
+	): Promise<NormalizedModelResponse> {
+		const collected: Array<{ readonly index: number; readonly item: JsonObject }> = [];
+		for await (const { event, data } of iterSse(stream, ctx.signal, ctx.cfg.stream_idle_timeout_ms)) {
+			if (data.trim() === "[DONE]") {
+				break;
+			}
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(data);
+			} catch {
+				continue;
+			}
+			if (!isJsonObject(parsed)) continue;
+			const kind = typeof parsed["type"] === "string" ? parsed["type"] : (event ?? "");
+			this.forwardStreamEvent(ctx, kind, parsed);
+			if (kind === "response.output_item.done" && isJsonObject(parsed["item"])) {
+				const idx = typeof parsed["output_index"] === "number" ? parsed["output_index"] : collected.length;
+				collected.push({ index: idx, item: parsed["item"] });
+			} else if (kind === "response.completed" || kind === "response.incomplete") {
+				const finalObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
+				const sorted = [...collected].sort((a, b) => a.index - b.index).map((x) => x.item);
+				return normalizeFinalResponse(finalObj, sorted);
+			} else if (kind === "response.failed") {
+				const respObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
+				const errObj = isJsonObject(respObj["error"]) ? respObj["error"] : {};
+				throw new StreamFailure(
+					typeof errObj["code"] === "string" ? errObj["code"] : null,
+					JSON.stringify({ error: errObj }),
+					parseRetryAfter(headers),
+				);
+			} else if (kind === "error") {
+				const errObj = isJsonObject(parsed["error"]) ? parsed["error"] : parsed;
+				throw new StreamFailure(
+					typeof errObj["code"] === "string" ? errObj["code"] : null,
+					data,
+					parseRetryAfter(headers),
+				);
+			}
+		}
+		throw new StreamInterrupted("the stream ended before response.completed");
+	}
+
+	private forwardStreamEvent(ctx: ProviderSendContext, kind: string, parsed: JsonObject): void {
+		if (kind === "response.output_text.delta" && typeof parsed["delta"] === "string") {
+			ctx.onStream({ kind: "response.output_text.delta", delta: parsed["delta"] });
+		} else if (kind === "response.reasoning_summary_part.added") {
+			ctx.onStream({ kind: "response.reasoning_summary_part.added" });
+		} else if (kind === "response.reasoning_summary_text.delta" && typeof parsed["delta"] === "string") {
+			ctx.onStream({ kind: "response.reasoning_summary_text.delta", delta: parsed["delta"] });
+		} else if (kind === "response.reasoning_summary_part.done") {
+			ctx.onStream({ kind: "response.reasoning_summary_part.done" });
+		} else if (kind === "response.output_item.done") {
+			ctx.onStream({
+				kind: "response.output_item.done",
+				...(isJsonObject(parsed["item"]) ? { item: parsed["item"] } : {}),
+			});
+		} else if (kind === "response.completed") {
+			ctx.onStream({ kind: "response.completed" });
+		} else {
+			ctx.onStream({ kind: "other", eventType: kind, raw: parsed });
+		}
+	}
+
+	private async sendWebSocket(
+		ctx: ProviderSendContext,
+		httpUrl: string,
+		headers: Record<string, string>,
+		body: JsonObject,
+	): Promise<NormalizedModelResponse> {
+		const wsUrl = httpUrl.startsWith("http") ? `ws${httpUrl.slice(4)}` : httpUrl;
+		return await new Promise<NormalizedModelResponse>((resolve, reject) => {
+			let settled = false;
+			let open = true;
+			let currentRespId: string | null = null;
+			const pendingSteer: string[] = [];
+			const acceptedSteer: string[] = [];
+			const earlySteer: string[] = [];
+			const output: JsonObject[] = [];
+			const consumedSteer: string[] = [];
+			let chainItems: Array<{ readonly index: number; readonly item: JsonObject }> = [];
+			let lastFinal: JsonObject | null = null;
+			let streaming = true;
+
+			// Node 22+ global WebSocket accepts headers in the second options argument.
+			const ws = new WebSocket(wsUrl, { headers } as unknown as string[]);
+
+			const cleanup = () => {
+				open = false;
+				ctx.registerSteer(null);
+				ctx.signal.removeEventListener("abort", onAbort);
+				try {
+					ws.close();
+				} catch {
+					// Ignore close error.
+				}
+			};
+
+			const fail = (err: Error) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				reject(err);
+			};
+
+			const onAbort = () => {
+				fail(new CancelledError());
+			};
+			if (ctx.signal.aborted) {
+				fail(new CancelledError());
+				return;
+			}
+			ctx.signal.addEventListener("abort", onAbort, { once: true });
+
+			const sendSteerNow = (text: string): boolean => {
+				try {
+					ws.send(
+						JSON.stringify({
+							type: "response.steer",
+							previous_response_id: currentRespId,
+							input: text,
+						}),
+					);
+					pendingSteer.push(text);
+					return true;
+				} catch {
+					return false;
+				}
+			};
+
+			ctx.registerSteer((text: string) => {
+				if (!open) return false;
+				if (currentRespId === null) {
+					earlySteer.push(text);
+					return true;
+				}
+				return sendSteerNow(text);
+			});
+
+			ws.addEventListener("open", () => {
+				const reqPayload: Record<string, JsonValue> = { type: "response.create" };
+				for (const [k, v] of Object.entries(body)) {
+					if (k !== "stream" && k !== "background" && v !== undefined) {
+						reqPayload[k] = v;
+					}
+				}
+				ws.send(JSON.stringify(reqPayload));
+			});
+
+			ws.addEventListener("error", () => {
+				fail(new Error("WebSocket transport error"));
+			});
+
+			ws.addEventListener("close", () => {
+				if (!settled) {
+					fail(new StreamInterrupted("the WebSocket closed before the response finished"));
+				}
+			});
+
+			ws.addEventListener("message", (ev) => {
+				if (settled) return;
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(String(ev.data));
+				} catch {
+					return;
+				}
+				if (!isJsonObject(parsed)) return;
+				const kind = typeof parsed["type"] === "string" ? parsed["type"] : "";
+				let ended = false;
+
+				if (kind === "response.steer.accepted") {
+					const taken = pendingSteer.shift();
+					if (taken !== undefined) acceptedSteer.push(taken);
+				} else if (kind === "response.steer.failed") {
+					pendingSteer.shift();
+				} else {
+					if (kind === "response.created") {
+						if (currentRespId !== null) {
+							for (const steeredText of acceptedSteer) {
+								output.push(this.user([{ type: "input_text", text: steeredText }]));
+								consumedSteer.push(steeredText);
+							}
+							acceptedSteer.length = 0;
+						}
+						const respObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
+						currentRespId = typeof respObj["id"] === "string" ? respObj["id"] : null;
+						const queuedEarly = earlySteer.splice(0, earlySteer.length);
+						for (const text of queuedEarly) {
+							sendSteerNow(text);
+						}
+						chainItems = [];
+						streaming = true;
+					}
+					this.forwardStreamEvent(ctx, kind, parsed);
+					if (kind === "response.output_item.done" && isJsonObject(parsed["item"])) {
+						const idx = typeof parsed["output_index"] === "number" ? parsed["output_index"] : chainItems.length;
+						chainItems.push({ index: idx, item: parsed["item"] });
+					} else if (kind === "response.completed" || kind === "response.incomplete") {
+						const finalObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
+						const sorted = [...chainItems].sort((a, b) => a.index - b.index).map((x) => x.item);
+						const turnItems =
+							sorted.length > 0
+								? sorted
+								: Array.isArray(finalObj["output"])
+									? finalObj["output"].filter(isJsonObject)
+									: [];
+						output.push(...turnItems);
+						if (lastFinal !== null) {
+							ctx.accountIntermediate(normalizeFinalResponse(lastFinal));
+						}
+						lastFinal = { ...finalObj, output: turnItems };
+						streaming = false;
+						ended = true;
+					} else if (kind === "response.failed" || kind === "error") {
+						const respObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
+						const errObj = isJsonObject(respObj["error"])
+							? respObj["error"]
+							: isJsonObject(parsed["error"])
+								? parsed["error"]
+								: parsed;
+						fail(
+							new StreamFailure(
+								typeof errObj["code"] === "string" ? errObj["code"] : null,
+								JSON.stringify({ error: errObj }),
+							),
+						);
+						return;
+					}
+				}
+
+				if (!streaming && (ended || kind.startsWith("response.steer."))) {
+					const lastOut = lastFinal && Array.isArray(lastFinal["output"]) ? lastFinal["output"] : [];
+					const hasCalls = lastOut.some((it) => isJsonObject(it) && it["type"] === "function_call");
+					if (hasCalls || (pendingSteer.length === 0 && acceptedSteer.length === 0)) {
+						settled = true;
+						cleanup();
+						const baseNorm = normalizeFinalResponse(lastFinal ?? {}, output);
+						resolve({
+							...baseNorm,
+							_steered: consumedSteer,
+						});
+					}
+				}
+			});
+		});
+	}
+}
