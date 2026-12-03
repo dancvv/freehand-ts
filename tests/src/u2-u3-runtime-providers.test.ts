@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -584,6 +585,190 @@ test("Standalone single-file container bundle dist/freehand-runtime.mjs runs end
 				assert.match(readFileSync(join(sessionDir, "log/result.md"), "utf8"), /Container bundle verified/);
 			},
 		);
+	} finally {
+		rmSync(tempRoot, { recursive: true, force: true });
+	}
+});
+
+function encodeWsTextFrame(text: string): Buffer {
+	const payload = Buffer.from(text, "utf8");
+	if (payload.length < 126) {
+		return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+	}
+	const hdr = Buffer.alloc(4);
+	hdr[0] = 0x81;
+	hdr[1] = 126;
+	hdr.writeUInt16BE(payload.length, 2);
+	return Buffer.concat([hdr, payload]);
+}
+
+function decodeClientWsFrames(buf: Buffer): { readonly messages: string[]; readonly rest: Buffer } {
+	const messages: string[] = [];
+	let offset = 0;
+	while (offset + 6 <= buf.length) {
+		const b0 = buf[offset]!;
+		const b1 = buf[offset + 1]!;
+		const masked = (b1 & 0x80) !== 0;
+		let len = b1 & 0x7f;
+		let pos = offset + 2;
+		if (len === 126) {
+			if (pos + 2 > buf.length) break;
+			len = buf.readUInt16BE(pos);
+			pos += 2;
+		} else if (len === 127) {
+			if (pos + 8 > buf.length) break;
+			len = Number(buf.readBigUInt64BE(pos));
+			pos += 8;
+		}
+		const maskBytes = masked ? 4 : 0;
+		if (pos + maskBytes + len > buf.length) break;
+		const mask = masked ? buf.subarray(pos, pos + 4) : null;
+		pos += maskBytes;
+		const data = Buffer.from(buf.subarray(pos, pos + len));
+		if (mask) {
+			for (let i = 0; i < data.length; i += 1) {
+				data[i] = data[i]! ^ mask[i % 4]!;
+			}
+		}
+		if ((b0 & 0x0f) === 0x01) {
+			messages.push(data.toString("utf8"));
+		}
+		offset = pos + len;
+	}
+	return { messages, rest: buf.subarray(offset) };
+}
+
+test("OpenAI Responses WebSocket transport sends auth headers and chains live mid-turn response.steer", async () => {
+	const tempRoot = mkdtempSync(join(tmpdir(), "fh-ws-steer-"));
+	try {
+		const sessionDir = join(tempRoot, "session");
+		const homeDir = join(tempRoot, "home");
+		mkdirSync(sessionDir, { recursive: true });
+		mkdirSync(homeDir, { recursive: true });
+
+		let upgradeAuthHeader = "";
+		const receivedWsFrames: JsonObject[] = [];
+		const upgradedSockets = new Set<import("node:stream").Duplex>();
+
+		const srv = createServer();
+		srv.on("upgrade", (req, socket) => {
+			upgradedSockets.add(socket);
+			upgradeAuthHeader = String(req.headers["authorization"] ?? "");
+			const key = String(req.headers["sec-websocket-key"] ?? "");
+			const accept = createHash("sha1")
+				.update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+				.digest("base64");
+			socket.write(
+				[
+					"HTTP/1.1 101 Switching Protocols",
+					"Upgrade: websocket",
+					"Connection: Upgrade",
+					`Sec-WebSocket-Accept: ${accept}`,
+					"\r\n",
+				].join("\r\n"),
+			);
+
+			let recvBuf = Buffer.alloc(0);
+			socket.on("data", (chunk: Buffer) => {
+				recvBuf = Buffer.concat([recvBuf, chunk]);
+				const decoded = decodeClientWsFrames(recvBuf);
+				recvBuf = Buffer.from(decoded.rest);
+				for (const msgText of decoded.messages) {
+					const parsed: unknown = JSON.parse(msgText);
+					if (!isJsonObject(parsed)) continue;
+					receivedWsFrames.push(parsed);
+					if (parsed["type"] === "response.create") {
+						socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.created", response: { id: "resp_1" } })));
+						socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.output_text.delta", delta: "Initial " })));
+					} else if (parsed["type"] === "response.steer") {
+						socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.steer.accepted" })));
+						socket.write(
+							encodeWsTextFrame(
+								JSON.stringify({
+									type: "response.completed",
+									response: {
+										id: "resp_1",
+										status: "completed",
+										output: [
+											{
+												type: "message",
+												role: "assistant",
+												content: [{ type: "output_text", text: "Initial part." }],
+											},
+										],
+										usage: { input_tokens: 100, output_tokens: 10 },
+									},
+								}),
+							),
+						);
+						socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.created", response: { id: "resp_2" } })));
+						socket.write(
+							encodeWsTextFrame(
+								JSON.stringify({
+									type: "response.completed",
+									response: {
+										id: "resp_2",
+										status: "completed",
+										output: [
+											{
+												type: "message",
+												role: "assistant",
+												content: [{ type: "output_text", text: "Steered final answer." }],
+											},
+										],
+										usage: { input_tokens: 140, output_tokens: 12 },
+									},
+								}),
+							),
+						);
+					}
+				}
+			});
+		});
+
+		await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+		const addr = srv.address();
+		const port = addr && typeof addr === "object" ? addr.port : 0;
+
+		try {
+			writeFileSync(
+				join(sessionDir, "config.json"),
+				JSON.stringify({
+					provider: "openai-responses",
+					model: "gpt-6-astra",
+					api_base: `http://127.0.0.1:${port}/v1`,
+					auth: "api_key",
+					api_key_env: "TEST_WS_KEY",
+					mid_turn_steering: true,
+					workdir: tempRoot,
+				}),
+			);
+			process.env["TEST_WS_KEY"] = "sk-ws-live-check";
+			const agent = new Agent({ sessionDir, homeDir, logToStderr: false, steerable: true });
+			agent.start();
+
+			let steeredOnce = false;
+			agent.observer = (ev) => {
+				if (ev.kind === "stream" && ev.event.kind === "response.output_text.delta" && !steeredOnce) {
+					steeredOnce = true;
+					agent.queueMessage("Switch focus to B");
+				}
+			};
+
+			const res = await agent.submit("Start on A");
+			assert.equal(res.status, "replied");
+			assert.match(res.summary, /Steered final answer/);
+			assert.equal(upgradeAuthHeader, "Bearer sk-ws-live-check");
+			assert.ok(receivedWsFrames.some((f) => f["type"] === "response.steer" && f["input"] === "Switch focus to B"));
+			assert.equal(agent.meta.model_calls, 2);
+		} finally {
+			delete process.env["TEST_WS_KEY"];
+			for (const sock of upgradedSockets) {
+				sock.destroy();
+			}
+			srv.closeAllConnections();
+			await new Promise<void>((resolve) => srv.close(() => resolve()));
+		}
 	} finally {
 		rmSync(tempRoot, { recursive: true, force: true });
 	}
