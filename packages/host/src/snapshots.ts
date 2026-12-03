@@ -7,13 +7,15 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
+	renameSync,
+	rmdirSync,
 	rmSync,
 	statSync,
-	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { devNull, homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { freehandHome, isJsonObject, withFileLock } from "@freehand/core";
 
@@ -32,7 +34,7 @@ const ALWAYS_LEFT_OUT = [
 	".DS_Store",
 ];
 
-const SAFE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"] as const;
+const SAFE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", `core.hooksPath=${devNull}`] as const;
 const GIT_IDENTITY_ARGS = [
 	"-c",
 	"user.name=freehand",
@@ -53,9 +55,11 @@ export interface SnapshotCheckpoint {
 	commit: string;
 	label: string;
 	time: number;
-	owner: string;
+	owner?: string;
 	end?: string;
 	end_time?: number;
+	hadBash?: boolean;
+	workdir?: string;
 }
 
 export interface SnapshotFileStat {
@@ -74,6 +78,26 @@ export interface SnapshotDiffResult {
 	readonly cut: boolean;
 }
 
+function isCheckpoint(entry: unknown): entry is SnapshotCheckpoint {
+	if (!isJsonObject(entry)) return false;
+	const validHash = (value: unknown) => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+	return validHash(entry["commit"]) && typeof entry["time"] === "number" && typeof entry["label"] === "string"
+		&& (entry["owner"] === undefined || typeof entry["owner"] === "string")
+		&& (entry["end"] === undefined || validHash(entry["end"]))
+		&& (entry["end_time"] === undefined || typeof entry["end_time"] === "number")
+		&& (entry["workdir"] === undefined || typeof entry["workdir"] === "string")
+		&& (entry["hadBash"] === undefined || typeof entry["hadBash"] === "boolean");
+}
+
+function readCheckpoints(file: string): SnapshotCheckpoint[] {
+	if (!existsSync(file)) return [];
+	try {
+		const value: unknown = JSON.parse(readFileSync(file, "utf8"));
+		if (Array.isArray(value) && value.every(isCheckpoint)) return value;
+	} catch { /* Keep an unreadable index rather than overwrite the turn history. */ }
+	throw new SnapshotError(`Cannot read the snapshot index at ${file}. Existing checkpoints were kept.`);
+}
+
 function cleanGitEnv(extra?: Readonly<Record<string, string>>): Record<string, string> {
 	const out: Record<string, string> = {};
 	for (const [k, v] of Object.entries(process.env)) {
@@ -81,7 +105,7 @@ function cleanGitEnv(extra?: Readonly<Record<string, string>>): Record<string, s
 			out[k] = v;
 		}
 	}
-	return { ...out, ...extra };
+	return { ...out, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", ...extra };
 }
 
 function escapeGitignoreLiteral(filePath: string): string {
@@ -93,16 +117,37 @@ function escapeGitignoreLiteral(filePath: string): string {
 	return out.endsWith(" ") ? `${out.slice(0, -1)}\\ ` : out;
 }
 
+function physicalPath(path: string): string {
+	const absolute = resolve(path);
+	if (existsSync(absolute)) return realpathSync(absolute);
+	const parent = dirname(absolute);
+	return parent === absolute ? absolute : join(physicalPath(parent), basename(absolute));
+}
+
+function storePath(path: string, homeDir: string): string {
+	const key = createHash("sha256").update(path).digest("hex").slice(0, 16);
+	return join(homeDir, "snapshots", `${basename(path) || "root"}-${key}`);
+}
+
 export function snapshotStoreForWorkdir(workdir: string, homeDir: string = freehandHome()): string {
-	const resolved = resolve(workdir);
-	const key = createHash("sha256").update(resolved).digest("hex").slice(0, 16);
-	const folderName = basename(resolved) || "root";
-	return join(homeDir, "snapshots", `${folderName}-${key}`);
+	return storePath(physicalPath(workdir), homeDir);
+}
+
+function hasCheckpoint(repo: string, commit: string): boolean {
+	if (!existsSync(join(repo, "HEAD"))) return false;
+	try {
+		execFileSync("git", [...SAFE_GIT_ARGS, `--git-dir=${repo}`, "cat-file", "-e", `${commit}^{commit}`],
+			{ stdio: "ignore", env: cleanGitEnv(), timeout: 5000 });
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 export class Snapshots {
 	public readonly gitDir: string;
 	public readonly indexPath: string;
+	private readonly sharedStore: string;
 	public readonly workdir: string;
 	public disabledReason: string | null = null;
 
@@ -111,16 +156,42 @@ export class Snapshots {
 		readonly workdir: string;
 		readonly homeDir?: string;
 	}) {
-		const legacyOwn = join(options.sessionDir, "snapshots.git");
-		this.workdir = resolve(options.workdir);
-		this.gitDir = existsSync(join(legacyOwn, "HEAD"))
-			? legacyOwn
-			: snapshotStoreForWorkdir(this.workdir, options.homeDir);
-		this.indexPath = join(options.sessionDir, "snapshots.json");
-		const userHome = resolve(homedir());
-		if (this.workdir === userHome || this.workdir === resolve("/")) {
+		const session = physicalPath(options.sessionDir);
+		const home = options.homeDir ?? freehandHome();
+		this.workdir = physicalPath(options.workdir);
+		this.sharedStore = storePath(this.workdir, home);
+		this.indexPath = join(session, "snapshots.json");
+		const own = join(session, "snapshots.git");
+		this.gitDir = existsSync(join(own, "HEAD")) ? own : this.previousStore(options.workdir, home);
+		if (this.workdir === physicalPath(homedir()) || dirname(this.workdir) === this.workdir) {
 			this.disabledReason = `undo is off when working directly in ${this.workdir}`;
 		}
+	}
+
+	private previousStore(workdir: string, home: string): string {
+		if (!existsSync(this.indexPath)) return this.sharedStore;
+		let first: string | undefined;
+		try {
+			first = this.entries()[0]?.commit;
+		} catch (error) {
+			if (!(error instanceof SnapshotError)) throw error;
+			this.disabledReason = error.message;
+			return this.sharedStore;
+		}
+		if (!first) return this.sharedStore;
+		// Old TS stores used the path spelling in the session config, including symlinks.
+		const paths = new Set([resolve(workdir)]);
+		const cfgPath = join(dirname(this.indexPath), "config.json");
+		if (existsSync(cfgPath)) {
+			const cfg: unknown = JSON.parse(readFileSync(cfgPath, "utf8"));
+			if (isJsonObject(cfg) && typeof cfg["workdir"] === "string") paths.add(resolve(cfg["workdir"]));
+		}
+		if ((paths.size === 1 && paths.has(this.workdir)) || hasCheckpoint(this.sharedStore, first)) return this.sharedStore;
+		for (const path of paths) {
+			const repo = storePath(path, home);
+			if (path !== this.workdir && physicalPath(path) === this.workdir && hasCheckpoint(repo, first)) return repo;
+		}
+		return this.sharedStore;
 	}
 
 	private runGit(args: readonly string[], extraEnv?: Readonly<Record<string, string>>): string {
@@ -154,22 +225,24 @@ export class Snapshots {
 	}
 
 	private async withRepoLock<T>(fn: () => Promise<T> | T): Promise<T> {
-		mkdirSync(this.gitDir, { recursive: true });
-		return await withFileLock(join(this.gitDir, "freehand.lock"), async () => await fn());
+		return await withFileLock(join(this.sharedStore, "freehand.lock"), async () => {
+			if (this.gitDir === this.sharedStore) return await fn();
+			return await withFileLock(join(this.gitDir, "freehand.lock"), async () => await fn());
+		});
 	}
 
 	public entries(): SnapshotCheckpoint[] {
-		try {
-			const raw: unknown = JSON.parse(readFileSync(this.indexPath, "utf8"));
-			if (!Array.isArray(raw)) return [];
-			return raw.filter(isJsonObject) as unknown as SnapshotCheckpoint[];
-		} catch {
-			return [];
-		}
+		return readCheckpoints(this.indexPath);
 	}
 
 	private saveEntries(entries: readonly SnapshotCheckpoint[]): void {
-		writeFileSync(this.indexPath, `${JSON.stringify(entries, null, 1)}\n`, "utf8");
+		const temp = `${this.indexPath}.${randomUUID()}.tmp`;
+		try {
+			writeFileSync(temp, `${JSON.stringify(entries, null, 1)}\n`, { mode: 0o600, flag: "wx" });
+			renameSync(temp, this.indexPath);
+		} finally {
+			rmSync(temp, { force: true });
+		}
 	}
 
 	private ensureRepoInitialized(): void {
@@ -261,6 +334,7 @@ export class Snapshots {
 					label: label.slice(0, 200),
 					time: Date.now() / 1000,
 					owner: basename(dirname(this.indexPath)),
+					workdir: this.workdir,
 				});
 				this.saveEntries(list);
 				return commit;
@@ -282,7 +356,7 @@ export class Snapshots {
 		return { gate, commitPromise };
 	}
 
-	public async finishTurn(commit: string): Promise<string | null> {
+	public async finishTurn(commit: string, hadBash?: boolean): Promise<string | null> {
 		if (this.disabledReason) return null;
 		return await this.withRepoLock(() => {
 			const endTree = this.snapshotReadOnlyTreeSha();
@@ -290,11 +364,18 @@ export class Snapshots {
 			for (const entry of list) {
 				if (entry.commit === commit) {
 					entry.end = endTree;
+					if (hadBash !== undefined) entry.hadBash = hadBash;
 					entry.end_time = Date.now() / 1000;
 				}
 			}
 			this.saveEntries(list);
 			return endTree;
+		});
+	}
+
+	public async discardCheckpoint(commit: string): Promise<void> {
+		await this.withRepoLock(() => {
+			this.saveEntries(this.entries().filter((entry) => entry.commit !== commit));
 		});
 	}
 
@@ -307,12 +388,35 @@ export class Snapshots {
 		return out;
 	}
 
+	public async worktreeDiff(pathSpec?: string): Promise<SnapshotDiffResult | null> {
+		if (this.disabledReason) return null;
+		const readGit = (args: string[]) => execFileSync("git", [...SAFE_GIT_ARGS, ...args], {
+			cwd: this.workdir, env: cleanGitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		let prefix: string;
+		try {
+			prefix = readGit(["rev-parse", "--show-prefix"]).replace(/\/$/, "");
+		} catch {
+			return null;
+		}
+		const tree = await this.withRepoLock(() => {
+			this.ensureRepoInitialized();
+			this.borrowProjectObjects();
+			try {
+				return readGit(["rev-parse", "--verify", prefix ? `HEAD:${prefix}` : "HEAD^{tree}"]);
+			} catch {
+				return this.runGit(["hash-object", "-w", "-t", "tree", "--stdin"]).trim();
+			}
+		});
+		return await this.diff(tree, { pathSpec });
+	}
+
 	public async diff(
 		commit: string,
 		options?: { readonly toRef?: string; readonly maxChars?: number; readonly pathSpec?: string },
 	): Promise<SnapshotDiffResult> {
 		const maxChars = options?.maxChars ?? 400_000;
-		const spec = options?.pathSpec ? ["--", options.pathSpec] : [];
+		const spec = options?.pathSpec ? ["--", `:(literal)${options.pathSpec}`] : [];
 		return await this.withRepoLock(() => {
 			const to = options?.toRef ?? this.snapshotReadOnlyTreeSha();
 			const statusPairs = Snapshots.parseNullPairs(
@@ -325,7 +429,8 @@ export class Snapshots {
 			const files: SnapshotFileStat[] = [];
 			for (const row of this.runGit(["diff", "--numstat", "--no-renames", "-z", commit, to, ...spec]).split("\0")) {
 				if (!row) continue;
-				const [addedRaw, deletedRaw, filePath] = row.split("\t");
+				const [addedRaw, deletedRaw, ...parts] = row.split("\t");
+				const filePath = parts.join("\t");
 				if (filePath) {
 					files.push({
 						path: filePath,
@@ -362,21 +467,26 @@ export class Snapshots {
 		const last = entries.at(-1)!;
 		const sessionsRoot = dirname(dirname(this.indexPath));
 		if (existsSync(sessionsRoot)) {
-			const myCommits = new Set(entries.map((e) => e.commit));
+			const myCommits = new Map(entries.map((e) => [e.commit, e.owner]));
 			for (const sibling of readdirSync(sessionsRoot)) {
 				const sibIndex = join(sessionsRoot, sibling, "snapshots.json");
 				const sibCfg = join(sessionsRoot, sibling, "config.json");
 				if (sibIndex === this.indexPath || !existsSync(sibIndex) || !existsSync(sibCfg)) continue;
 				try {
-					const others: unknown = JSON.parse(readFileSync(sibIndex, "utf8"));
 					const cfg: unknown = JSON.parse(readFileSync(sibCfg, "utf8"));
-					if (!Array.isArray(others) || !isJsonObject(cfg)) continue;
-					if (resolve(String(cfg["workdir"] ?? "/")) !== this.workdir) continue;
+					const folder = isJsonObject(cfg) && typeof cfg["workdir"] === "string" ? physicalPath(cfg["workdir"]) : null;
+					let others: SnapshotCheckpoint[];
+					try {
+						others = readCheckpoints(sibIndex);
+					} catch (error) {
+						if (folder === this.workdir) throw error;
+						continue;
+					}
 					for (const other of others) {
-						if (!isJsonObject(other) || myCommits.has(String(other["commit"] ?? ""))) continue;
-						const oStart = typeof other["time"] === "number" ? other["time"] : 0;
-						const oEnd = typeof other["end_time"] === "number" ? other["end_time"] : Number.POSITIVE_INFINITY;
-						if (oStart < (last.end_time ?? Number.POSITIVE_INFINITY) && oEnd > first.time) {
+						if ((other.workdir ?? folder) !== this.workdir) continue;
+						if (other.owner && (other.owner !== sibling || myCommits.get(other.commit) === other.owner)) continue;
+						const otherEnd = other.end_time ?? Number.POSITIVE_INFINITY;
+						if (other.time < (last.end_time ?? Number.POSITIVE_INFINITY) && otherEnd > first.time) {
 							throw new SnapshotError(
 								"Another session overlapped this turn in the same folder. Authorship is ambiguous; review the diff in Git or use separate worktrees.",
 							);
@@ -429,23 +539,11 @@ export class Snapshots {
 			if (status === "A") {
 				rmSync(fullTarget, { recursive: true, force: true });
 				let parent = dirname(fullTarget);
-				while (parent !== this.workdir && existsSync(parent)) {
+				while (parent !== this.workdir) {
 					try {
-						if (readdirSync(parent).length === 0) {
-							unlinkSync(parent);
-						} else {
-							break;
-						}
+						rmdirSync(parent);
 					} catch {
-						try {
-							if (readdirSync(parent).length === 0) {
-								rmSync(parent, { recursive: true });
-							} else {
-								break;
-							}
-						} catch {
-							break;
-						}
+						break;
 					}
 					parent = dirname(parent);
 				}
@@ -454,19 +552,27 @@ export class Snapshots {
 			}
 		}
 		for (let i = 0; i < toCheckout.length; i += 200) {
-			this.runGit(["checkout", "-f", commit, "--", ...toCheckout.slice(i, i + 200)]);
+			this.runGit(["checkout", "-f", commit, "--", ...toCheckout.slice(i, i + 200).map(path => `:(literal)${path}`)]);
 		}
 		return targetChanges;
 	}
 
-	public async undo(options?: { readonly requireEnd?: boolean }): Promise<{
+	public async undo(options?: { readonly requireEnd?: boolean; readonly expectedTurn?: string }): Promise<{
 		readonly checkpoint: SnapshotCheckpoint;
 		readonly changes: ReadonlyArray<readonly [string, string]>;
 	} | null> {
-		const list = this.entries();
-		if (list.length === 0) return null;
-		const last = list.at(-1)!;
 		return await this.withRepoLock(() => {
+			const list = this.entries();
+			const exact = options?.expectedTurn;
+			const last = exact === undefined ? list.at(-1) : list.find(entry => entry.commit === exact);
+			if (exact !== undefined && (!last?.end || last.hadBash !== true)) {
+				throw new SnapshotError("Select a closed turn that ran Bash before undoing files.");
+			}
+			if (last && list.slice(list.indexOf(last) + 1).some(entry => !entry.end)) {
+				throw new SnapshotError("A later turn has no recorded end. Inspect the changes before restoring files.");
+			}
+			if (!last) return null;
+			if (last.workdir && last.workdir !== this.workdir) throw new SnapshotError("The selected turn belongs to another working directory.");
 			const safe = this.computeSafeChanges([last]);
 			if (options?.requireEnd && safe === null) {
 				throw new SnapshotError(
@@ -474,7 +580,7 @@ export class Snapshots {
 				);
 			}
 			const changes = this.applyRestore(last.commit, safe);
-			this.saveEntries(list.slice(0, -1));
+			this.saveEntries(list.filter(entry => entry.commit !== last.commit));
 			return { checkpoint: last, changes };
 		});
 	}

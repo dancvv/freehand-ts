@@ -1,0 +1,139 @@
+import { spawnSync } from "node:child_process";
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve, win32 } from "node:path";
+import { imagePart, type ResponseImagePart } from "@freehand/core";
+
+export interface PromptMessage {
+	readonly text: string;
+	readonly images: readonly ResponseImagePart[];
+}
+
+const imageNames = /'([^'\n]+?\.(?:png|jpe?g|gif|webp))'|"([^"\n]+?\.(?:png|jpe?g|gif|webp))"|((?:[^\s'"\\]|[\u00a0\u202f]|\\.)+\.(?:png|jpe?g|gif|webp))(?=$|[\s,.;:)!?])/gi;
+
+function imageFile(cwd: string, name: string): string | null {
+	const literal = name.startsWith("~/") ? join(homedir(), name.slice(2)) : name;
+	const candidates = [literal];
+	if (process.platform === "linux" && win32.isAbsolute(literal) && /^(?:[a-z]:|\\\\)/i.test(literal)) {
+		const translated = spawnSync("wslpath", ["-a", "-u", literal], { encoding: "utf8", timeout: 2000 });
+		if (translated.status === 0 && translated.stdout.startsWith("/")) candidates.push(translated.stdout.trimEnd());
+	} else {
+		candidates.push(literal.replace(/\\([ '"\\])/g, "$1"));
+	}
+	for (const candidate of candidates) {
+		const path = resolve(cwd, candidate);
+		if (statSync(path, { throwIfNoEntry: false })?.isFile()) return path;
+	}
+	return null;
+}
+
+function readImage(path: string, maxBytes: number): ResponseImagePart {
+	const fd = openSync(path, "r");
+	try {
+		const { size } = fstatSync(fd);
+		if (size > maxBytes) throw new Error(`Image exceeds the ${maxBytes} byte limit: ${path}`);
+		const data = Buffer.alloc(size);
+		let read = 0;
+		while (read < size) {
+			const count = readSync(fd, data, read, size - read, null);
+			if (count === 0) break;
+			read += count;
+		}
+		const part = imagePart(data.subarray(0, read));
+		if (!part) throw new Error(`Unsupported image: ${path}`);
+		return part;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+export class TerminalImages {
+	private readonly clipboard = new Map<number, ResponseImagePart>();
+	private serial = 0;
+
+	public clear(): void {
+		this.clipboard.clear();
+	}
+
+	private remember(image: ResponseImagePart): string {
+		this.clipboard.set(++this.serial, image);
+		return `[Image #${this.serial}] `;
+	}
+
+	public fromPaste(text: string, cwd: string, limit: number): string {
+		if (text.includes("\n")) return text;
+		const name = text.trim().replace(/^'(.*)'$|^"(.*)"$/, (_match, single, double) => single ?? double);
+		if (!/\.(?:png|jpe?g|gif|webp)$/i.test(name)) return text;
+		const path = imageFile(cwd, name);
+		return path ? this.remember(readImage(path, limit)) : text;
+	}
+
+	public fromClipboard(limit: number): string {
+		const options = { timeout: 3000, maxBuffer: 2 * limit + 512 };
+		let data: Buffer;
+		if (process.platform === "darwin") {
+			const result = spawnSync("osascript", ["-e", "the clipboard as «class PNGf»"], options);
+			const hex = result.stdout?.toString("utf8").trim().match(/^«data PNGf([0-9a-f]+)»$/i)?.[1];
+			data = hex ? Buffer.from(hex, "hex") : Buffer.alloc(0);
+		} else if (process.platform === "win32") {
+			const script = "Add-Type -AssemblyName System.Windows.Forms; $im=[Windows.Forms.Clipboard]::GetImage(); if($im){$ms=New-Object IO.MemoryStream; $im.Save($ms,[Drawing.Imaging.ImageFormat]::Png); [Console]::Write([Convert]::ToBase64String($ms.ToArray()))}";
+			const result = spawnSync("powershell.exe", ["-NoProfile", "-STA", "-Command", script], options);
+			data = Buffer.from(result.stdout?.toString().trim() ?? "", "base64");
+		} else {
+			const result = process.env["WAYLAND_DISPLAY"]
+				? spawnSync("wl-paste", ["--type", "image/png"], options)
+				: spawnSync("xclip", ["-selection", "clipboard", "-t", "image/png", "-o"], options);
+			data = result.status === 0 ? result.stdout : Buffer.alloc(0);
+		}
+		if (data.length > limit) throw new Error(`Clipboard image exceeds the ${limit} byte limit.`);
+		const image = imagePart(data);
+		if (!image) throw new Error("No PNG image on the clipboard. You can also paste an image file path.");
+		return this.remember(image);
+	}
+
+	public message(text: string, cwd: string, limit: number, warn: (note: string) => void): PromptMessage {
+		const images: ResponseImagePart[] = [];
+		const ids = new Set(Array.from(text.matchAll(/\[Image #(\d+)\]/g), (token) => Number(token[1])));
+		for (const id of ids) {
+			const part = this.clipboard.get(id);
+			if (part) images.push(part);
+		}
+		const paths = new Set<string>();
+		for (const match of text.matchAll(imageNames)) {
+			try {
+				const path = imageFile(cwd, match[1] ?? match[2] ?? match[3]!);
+				if (path && !paths.has(path)) {
+					paths.add(path);
+					images.push(readImage(path, limit));
+				}
+			} catch (error) { warn(error instanceof Error ? error.message : String(error)); }
+		}
+		return { text, images };
+	}
+}
+
+const ignored = /(^|\/)(?:node_modules|__pycache__|\.git|\.venv|\.pytest_cache|\.DS_Store)(?:\/|$)/;
+
+export function projectCompletions(cwd: string, query: string): string[] {
+	const list = spawnSync("git", ["-c", "core.fsmonitor=false", "ls-files", "-co", "--exclude-standard", "-z"], {
+		cwd, encoding: "utf8", timeout: 2000, maxBuffer: 8 * 1024 * 1024,
+	});
+	const names: string[] = [];
+	if (list.status === 0) names.push(...list.stdout.split("\0").slice(0, 20000));
+	else {
+		const dirs = [""];
+		for (let i = 0; i < dirs.length && i < 2000 && names.length < 20000; i++) {
+			const dir = dirs[i]!;
+			let entries;
+			try { entries = readdirSync(join(cwd, dir), { withFileTypes: true }); } catch { continue; }
+			for (const entry of entries) {
+				const path = dir + entry.name;
+				if (entry.name.startsWith(".") || ignored.test(path)) continue;
+				if (entry.isDirectory()) dirs.push(path + "/");
+				else if (entry.isFile()) names.push(path);
+			}
+		}
+	}
+	return names.filter((name) => name && !ignored.test(name) && !/[\x00-\x1f\x7f]/.test(name) &&
+		name.toLowerCase().includes(query.toLowerCase())).sort((a, b) => a.length - b.length || a.localeCompare(b)).slice(0, 30);
+}

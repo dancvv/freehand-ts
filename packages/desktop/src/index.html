@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'">
+	<title>Freehand TS</title>
+	<link rel="stylesheet" href="style.css">
+	<link rel="stylesheet" href="message-content.css">
+	<script type="module" src="renderer.bundle.js"></script>
+</head>
+<body>
+	<header class="windowbar">
+		<button type="button" id="toggle-sidebar" class="quiet icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Sessions sidebar" title="Sessions sidebar">
+			<span class="panel-icon" aria-hidden="true"></span>
+		</button>
+		<span class="product"><span class="product-mark" aria-hidden="true">F</span> Freehand</span>
+		<div class="conversation-heading">
+			<h1 id="conversation-title">Sessions</h1>
+			<p id="conversation-folder">All local sessions</p>
+		</div>
+		<div class="window-actions">
+			<span id="phase" role="status" class="phase">Loading workspace</span>
+			<button type="button" class="quiet" id="follow-external" hidden>Watch external turn</button>
+			<button type="button" id="toggle-meter" class="quiet icon-button" aria-controls="inspector" aria-expanded="false" aria-label="Session details" title="Session details">
+				<span class="panel-icon panel-right" aria-hidden="true"></span>
+			</button>
+			<button type="button" id="open-settings" class="quiet icon-button" aria-label="Settings" title="Settings"><span aria-hidden="true">⚙︎</span></button>
+		</div>
+	</header>
+	<div class="layout">
+		<aside id="sidebar" class="sidebar" aria-label="Workspace" tabindex="-1">
+			<div class="project">
+				<div class="section-label">Project</div>
+				<button type="button" class="folder" id="pick-project" title="Open project folder (Ctrl/⌘+O)">
+					<span class="folder-icon" aria-hidden="true"></span>
+					<span id="project-name">Choose a folder</span>
+					<span class="ellipsis" aria-hidden="true">…</span>
+				</button>
+				<div class="project-tools">
+					<button type="button" id="clear-project" class="quiet" hidden>Show all sessions</button>
+					<button type="button" id="project-trust" class="quiet" aria-label="Project trust" hidden></button>
+				</div>
+			</div>
+			<button type="button" id="new-session" class="new-session" title="New session (Ctrl/⌘+N)"><span aria-hidden="true">+</span> New session</button>
+			<div class="session-heading">
+				<h2 class="section-label">Sessions</h2>
+				<button type="button" class="quiet icon-button" id="refresh" title="Refresh sessions" aria-label="Refresh sessions">↻</button>
+			</div>
+			<nav id="sessions" class="sessions" aria-label="Saved sessions"></nav>
+		</aside>
+		<main id="workbench" class="workbench">
+			<div class="notice" id="notice" hidden role="alert">
+				<span id="notice-text"></span>
+				<button class="outline" type="button" id="notice-settings" hidden>Open settings</button>
+				<button class="quiet icon-button" type="button" id="dismiss" aria-label="Dismiss error">×</button>
+			</div>
+			<nav class="workbench-views" id="workbench-views" aria-label="Session views" hidden>
+				<button type="button" class="quiet" aria-controls="scroll" aria-pressed="true">Conversation</button>
+				<button type="button" class="quiet" aria-controls="turn-review" aria-pressed="false">Review changes</button>
+				<button type="button" class="quiet" aria-controls="human-terminal-panel" aria-pressed="false">Terminal</button>
+			</nav>
+			<section id="turn-review" class="session-panel" aria-label="Turn changes" hidden></section>
+			<section id="human-terminal-panel" class="session-panel" aria-label="Worktree terminal" hidden></section>
+			<div class="scroll" id="scroll" tabindex="0" aria-label="Conversation">
+				<div class="empty" id="empty">
+					<span class="empty-mark" aria-hidden="true"><span></span></span>
+					<h2 id="empty-title">Choose a working folder</h2>
+					<p id="empty-copy">Start a session in a local folder, or pick a saved session from the sidebar.</p>
+					<button type="button" class="primary" id="empty-action">Open project folder</button>
+				</div>
+				<div id="timeline" class="timeline" aria-label="Transcript"></div>
+			</div>
+			<form id="composer" class="composer" hidden>
+				<div id="draft-warning" hidden>
+					<p id="draft-warning-text" role="alert"></p>
+					<button type="button" class="outline" id="recover-draft">Archive unreadable draft and reopen</button>
+				</div>
+				<label class="sr-only" for="prompt">Message</label>
+				<div class="composer-chips" id="composer-chips" aria-label="Attachments and comments" hidden></div>
+				<div class="prompt-box">
+					<textarea id="prompt" rows="2" maxlength="1000000" placeholder="Message Freehand…" aria-describedby="compose-shortcuts"></textarea>
+					<div class="compose-tools">
+						<span id="compose-shortcuts" class="key-guide"><kbd>Enter</kbd> to send <span aria-hidden="true">·</span> <kbd>Shift Enter</kbd> for a new line</span>
+						<button type="button" id="attach-image" class="quiet" title="Attach an image">Attach</button>
+						<input type="file" id="image-picker" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+						<button type="button" id="queue-next" class="quiet" title="Queue next turn (Ctrl/⌘+Enter)" hidden>Queue next</button>
+						<span id="compose-model" class="compose-model"></span>
+						<button type="submit" class="primary icon-button" id="send" aria-label="Send message" title="Send message (Enter)"><span aria-hidden="true">↑</span></button>
+						<button type="button" class="stop icon-button" id="stop" aria-label="Stop" title="Stop turn (Esc)" hidden><span aria-hidden="true"></span></button>
+					</div>
+				</div>
+				<div class="compose-meter" aria-label="Session usage and Bash mode">
+					<span id="compose-context"></span>
+					<span id="compose-cost"></span>
+					<span id="compose-bash"></span>
+				</div>
+			</form>
+		</main>
+		<div id="panel-scrim" class="panel-scrim" aria-hidden="true" hidden></div>
+		<aside id="inspector" class="inspector" aria-label="Session details" tabindex="-1" hidden>
+			<section>
+				<h2 class="section-label">Usage</h2>
+				<p id="meter-empty" class="aside-copy">Open a session to see its token usage and cost.</p>
+				<div id="meter-data" hidden>
+					<div class="context-caption"><span>Context</span><strong id="context">—</strong></div>
+					<progress id="context-bar" value="0" max="1" aria-label="Context window" hidden></progress>
+					<dl id="usage" class="readings"></dl>
+				</div>
+			</section>
+			<section id="runtime" hidden>
+				<h2 class="section-label">Runtime</h2>
+				<dl id="runtime-readings" class="readings runtime"></dl>
+			</section>
+			<section id="handoff" hidden>
+				<h2 class="section-label">Continue in terminal</h2>
+				<p class="aside-copy">Open this session in the Freehand CLI with its existing context.</p>
+				<button type="button" id="copy-resume" class="outline">Copy resume command</button>
+			</section>
+		</aside>
+	</div>
+	<dialog class="settings-dialog" id="external-dialog" aria-labelledby="external-title">
+		<form method="dialog">
+			<header class="settings-header"><h2 id="external-title">External turn · Read only</h2><button type="submit" class="outline">Close observer</button></header>
+		</form>
+		<div class="settings-fields"><p role="status" id="external-status"></p><pre id="external-log" tabindex="0" aria-label="External activity"></pre></div>
+	</dialog>
+	<dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
+		<form id="settings-form">
+			<header class="settings-header">
+				<div>
+					<h2 id="settings-title">Settings</h2>
+				</div>
+				<button type="button" class="quiet icon-button" id="settings-close" aria-label="Close settings">×</button>
+			</header>
+			<div class="settings-fields">
+				<p id="settings-error" class="settings-error" role="alert" hidden></p>
+				<div class="appearance">
+					<label for="theme">Appearance</label>
+					<select id="theme">
+						<option value="system">System</option>
+						<option value="light">Light</option>
+						<option value="dark">Dark</option>
+					</select>
+				</div>
+				<fieldset id="settings-controls" disabled>
+					<h3 class="section-label">Model connection</h3>
+					<label for="settings-scope">Apply to</label>
+					<select id="settings-scope">
+						<option value="defaults">New sessions</option>
+						<option value="session" id="settings-current">Current session</option>
+					</select>
+					<p id="settings-scope-hint" class="field-hint"></p>
+					<div class="settings-grid">
+						<label>Model ID<input id="settings-model" maxlength="300" spellcheck="false" required></label>
+						<label>API protocol
+							<select id="settings-provider">
+								<option value="openai-responses">OpenAI Responses</option>
+								<option value="openai-chat">OpenAI Chat Completions</option>
+								<option value="anthropic">Anthropic Messages</option>
+								<option value="gemini">Google Gemini</option>
+							</select>
+						</label>
+					</div>
+					<label for="settings-endpoint">API address</label>
+					<input id="settings-endpoint" type="url" spellcheck="false" maxlength="2048" placeholder="Provider default" aria-describedby="settings-endpoint-hint">
+					<p id="settings-endpoint-hint" class="field-hint"></p>
+					<div class="settings-grid">
+						<label>Authentication
+							<select id="settings-auth">
+								<option value="auto">Automatic</option>
+								<option value="api_key">API key</option>
+								<option value="none">No authentication</option>
+								<option value="chatgpt">Existing ChatGPT sign-in</option>
+							</select>
+						</label>
+						<label>Key variable<input id="settings-key-name" maxlength="101" spellcheck="false"></label>
+					</div>
+					<label for="settings-key">API key</label>
+					<input id="settings-key" type="password" autocomplete="new-password" maxlength="8192" placeholder="Paste a new key" aria-describedby="settings-key-hint">
+					<p id="settings-key-hint" class="field-hint"></p>
+					<div id="settings-bash" class="settings-bash">
+						<label for="settings-sandbox">Bash mode</label>
+						<select id="settings-sandbox" aria-describedby="settings-sandbox-hint">
+							<option value="native" id="settings-native">Native sandbox</option>
+							<option value="docker">Docker sandbox</option>
+							<option value="host">Host Bash</option>
+						</select>
+						<p id="settings-sandbox-hint" class="field-hint"></p>
+					</div>
+				</fieldset>
+			</div>
+			<footer class="settings-actions">
+				<button type="button" class="quiet" id="settings-cancel">Cancel</button>
+				<button type="submit" class="primary" id="settings-save" disabled>Save changes</button>
+			</footer>
+		</form>
+	</dialog>
+</body>
+</html>

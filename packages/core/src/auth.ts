@@ -420,7 +420,7 @@ export async function loginWithChatGpt(
 	const nonce = base64Url(randomBytes(24));
 	const challenge = base64Url(createHash("sha256").update(verifier).digest());
 
-	const callbackResult = await new Promise<{ readonly port: number; readonly wait: () => Promise<Record<string, string>> }>(
+	const callbackResult = await new Promise<{ readonly port: number; readonly wait: () => Promise<Record<string, string>>; readonly close: () => void }>(
 		(resolveServer, rejectServer) => {
 			let resolveCode!: (q: Record<string, string>) => void;
 			const waitPromise = new Promise<Record<string, string>>((r) => {
@@ -454,7 +454,6 @@ export async function loginWithChatGpt(
 				} else {
 					replyHtml(200, "Signed in. You can close this window and return to the terminal.");
 				}
-				srv.close();
 				resolveCode(q);
 			});
 
@@ -463,7 +462,7 @@ export async function loginWithChatGpt(
 				srv.listen(0, "127.0.0.1", () => {
 					const addr = srv.address();
 					if (addr && typeof addr === "object") {
-						resolveServer({ port: addr.port, wait: () => waitPromise });
+						resolveServer({ port: addr.port, wait: () => waitPromise, close: () => srv.close() });
 					} else {
 						rejectServer(new AuthError("Could not bind loopback callback port"));
 					}
@@ -472,7 +471,7 @@ export async function loginWithChatGpt(
 			srv.listen(desiredPort, "127.0.0.1", () => {
 				const addr = srv.address();
 				if (addr && typeof addr === "object") {
-					resolveServer({ port: addr.port, wait: () => waitPromise });
+					resolveServer({ port: addr.port, wait: () => waitPromise, close: () => srv.close() });
 				}
 			});
 		},
@@ -502,18 +501,21 @@ export async function loginWithChatGpt(
 	const authorizeUrl = `${authBase()}/api/accounts/authorize?${search}`;
 
 	const notify = options?.notify ?? ((m: string) => process.stderr.write(`${m}\n`));
-	notify(`Continue with ChatGPT in your browser. If it does not open, visit:\n${authorizeUrl}`);
-	if (options?.openBrowser) {
-		options.openBrowser(authorizeUrl);
+	let timer: NodeJS.Timeout | undefined;
+	let result: Record<string, string>;
+	try {
+		notify(`Continue with ChatGPT in your browser. If it does not open, visit:\n${authorizeUrl}`);
+		options?.openBrowser?.(authorizeUrl);
+		result = await Promise.race([
+			callbackResult.wait(),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new AuthError("timed out waiting for the browser sign-in")), options?.timeoutMs ?? 600_000);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+		callbackResult.close();
 	}
-
-	const timeoutMs = options?.timeoutMs ?? 600_000;
-	const result = await Promise.race([
-		callbackResult.wait(),
-		new Promise<never>((_, reject) =>
-			setTimeout(() => reject(new AuthError("timed out waiting for the browser sign-in")), timeoutMs),
-		),
-	]);
 
 	if (result["error"]) {
 		throw new AuthError(`ChatGPT sign-in was not completed (${result["error"]})`);

@@ -1,7 +1,6 @@
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { Agent } from "./agent.js";
 import { VERBATIM_PROMPT } from "./prompt.js";
+import { CancelledError, SessionBusyError } from "./providers/base.js";
 
 async function main(): Promise<number> {
 	if (process.argv.includes("--print-prompt")) {
@@ -9,22 +8,28 @@ async function main(): Promise<number> {
 		return 0;
 	}
 	const agent = new Agent();
+	let interruptCode = 130;
+	const interrupt = () => agent.cancel();
+	const terminate = () => {
+		interruptCode = 143;
+		agent.cancel();
+	};
+	process.on("SIGINT", interrupt);
+	process.on("SIGTERM", terminate);
 	try {
 		return await agent.runHeadless();
 	} catch (err) {
-		const stack = err instanceof Error ? (err.stack ?? err.message) : String(err);
-		agent.log(`crash:\n${stack}`);
-		agent.meta.status = "error";
-		agent.meta.crashes += 1;
-		agent.meta.finish_summary = "harness process crashed; see .state/last_error.txt";
-		try {
-			agent.saveTranscript(false);
-			agent.saveMeta();
-		} catch {
-			// Ignore secondary persistence errors during crash handling.
+		if (err instanceof CancelledError) return interruptCode;
+		if (err instanceof SessionBusyError) {
+			process.stderr.write(`${err.message}\n`);
+			return 1;
 		}
-		writeFileSync(join(agent.stateDir, "last_error.txt"), stack, "utf8");
+		const stack = err instanceof Error ? (err.stack ?? err.message) : String(err);
+		process.stderr.write(`crash:\n${stack}\n`);
 		return 1;
+	} finally {
+		process.off("SIGINT", interrupt);
+		process.off("SIGTERM", terminate);
 	}
 }
 

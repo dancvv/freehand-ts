@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	cellsToAnsi,
 	ContextSlam,
@@ -25,7 +26,7 @@ import { isJsonObject, type JsonObject } from "@freehand/core";
 import { setFolderTrust } from "@freehand/host";
 import { FreehandSession, parseRpcCommand } from "@freehand/sdk";
 
-const ROOT_DIR = new URL("../..", import.meta.url).pathname;
+const ROOT_DIR = fileURLToPath(new URL("../..", import.meta.url));
 const CLI_BIN = join(ROOT_DIR, "packages/cli/dist/bin.js");
 
 async function withMockSseServer(
@@ -202,7 +203,7 @@ test("FreehandSession SDK streams events, prepends Turn 1 context, supports unif
 				assert.ok(undone);
 				assert.equal(existsSync(join(repoDir, "hello.txt")), false);
 
-				session.switchModel("claude-opus-5-5", { provider: "anthropic" });
+				await session.switchModel("claude-opus-5-5", { provider: "anthropic" });
 				assert.equal(session.agent.cfg.provider, "anthropic");
 				const diskTranscript: unknown = JSON.parse(
 					readFileSync(join(session.sessionDir, "transcript.json"), "utf8"),

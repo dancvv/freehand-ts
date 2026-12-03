@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import {
 	CancelledError,
 	deploymentName,
@@ -6,8 +5,10 @@ import {
 	IMAGE_REMOVED_NOTE,
 	iterSse,
 	parseRetryAfter,
+	sessionUuid,
 	StreamFailure,
 	StreamInterrupted,
+	TimeoutError,
 	type DigestResult,
 	type ModelProvider,
 	type ProviderSendContext,
@@ -34,11 +35,6 @@ function extractOutputText(parts: JsonValue | undefined): string {
 	return out;
 }
 
-function canonicalSessionUuid(sessionId: string): string {
-	const hex = sessionId.replace(/[^a-f0-9]/gi, "").padEnd(32, "0").slice(0, 32).toLowerCase();
-	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
 const UNSENT_ID_TYPES = new Set(["message", "reasoning", "function_call"]);
 
 function sendableItems(items: readonly JsonObject[]): JsonObject[] {
@@ -63,7 +59,10 @@ function sendableItems(items: readonly JsonObject[]): JsonObject[] {
 }
 
 function parseResponsesUsage(rawUsage: JsonValue | undefined): NormalizedModelResponse["usage"] {
-	const u = isJsonObject(rawUsage) ? rawUsage : {};
+	if (!isJsonObject(rawUsage)) return null;
+	const u = rawUsage;
+	if (typeof u["input_tokens"] !== "number" && typeof u["output_tokens"] !== "number" &&
+		typeof u["cost_usd"] !== "number") return null;
 	const inpDetails = isJsonObject(u["input_tokens_details"]) ? u["input_tokens_details"] : {};
 	const outDetails = isJsonObject(u["output_tokens_details"]) ? u["output_tokens_details"] : {};
 	return {
@@ -81,22 +80,66 @@ function parseResponsesUsage(rawUsage: JsonValue | undefined): NormalizedModelRe
 	};
 }
 
-function normalizeFinalResponse(finalObj: JsonObject, sortedItems?: readonly JsonObject[]): NormalizedModelResponse {
-	const output =
-		sortedItems && sortedItems.length > 0
-			? sortedItems
-			: Array.isArray(finalObj["output"])
-				? finalObj["output"].filter(isJsonObject)
-				: [];
-	const status = finalObj["status"] === "incomplete" ? "incomplete" : "completed";
+function normalizeFinalResponse(
+	finalObj: JsonObject,
+	items: ReadonlyMap<number, JsonObject> = new Map(),
+	fallbackId?: string,
+): NormalizedModelResponse {
+	const status = finalObj["status"];
+	if (status !== "completed" && status !== "incomplete") {
+		throw new StreamInterrupted(`Unfinished response status: ${String(status)}`);
+	}
+	const output = new Map<number, JsonObject>();
+	const finalItems = Array.isArray(finalObj["output"]) ? finalObj["output"] : [];
+	for (const [index, item] of finalItems.entries()) {
+		if (isJsonObject(item)) output.set(index, item);
+	}
+	for (const [index, item] of items) {
+		const finalItem = output.get(index);
+		if (finalItem) {
+			const status = finalItem["status"] ?? item["status"];
+			output.set(index, { ...finalItem, ...item, ...(status !== undefined ? { status } : {}) });
+		} else {
+			output.set(index, item);
+		}
+	}
+	const incompleteDetails = finalObj["incomplete_details"];
+	const refused = finalItems.some(hasRefusalPart) || [...items.values()].some(hasRefusalPart);
+	const id = typeof finalObj["id"] === "string" && finalObj["id"] ? finalObj["id"] : fallbackId;
 	return {
-		output,
+		output: [...output].sort(([a], [b]) => a - b).map(([, item]) => item),
 		usage: parseResponsesUsage(finalObj["usage"]),
+		...(id ? { response_id: id } : {}),
 		model: typeof finalObj["model"] === "string" ? finalObj["model"] : null,
 		status,
-		refusal: isJsonObject(finalObj["refusal"]) ? finalObj["refusal"] : null,
-		incomplete_details: isJsonObject(finalObj["incomplete_details"]) ? finalObj["incomplete_details"] : null,
+		refusal: isJsonObject(finalObj["refusal"]) ? finalObj["refusal"] : refused ? { type: "refusal" } : null,
+		incomplete_details: isJsonObject(incompleteDetails) ? incompleteDetails : null,
 	};
+}
+
+function hasRefusalPart(item: unknown): boolean {
+	return isJsonObject(item) && item["type"] === "message" && Array.isArray(item["content"]) &&
+		item["content"].some((part) => isJsonObject(part) && part["type"] === "refusal");
+}
+
+function terminalEventResponse(
+	event: JsonObject,
+	items: ReadonlyMap<number, JsonObject>,
+	fallbackId?: string,
+): NormalizedModelResponse {
+	if (!isJsonObject(event["response"])) {
+		throw new StreamInterrupted("the stream ended without a final response object");
+	}
+	return normalizeFinalResponse(event["response"], items, fallbackId);
+}
+
+function runnableCallId(item: JsonObject): string | null {
+	const callId = item["call_id"];
+	if (item["type"] !== "function_call" || typeof callId !== "string" || !callId ||
+		item["status"] === "incomplete" || item["status"] === "in_progress") {
+		return null;
+	}
+	return callId;
 }
 
 export class OpenAIResponsesProvider implements ModelProvider {
@@ -197,18 +240,20 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				kept.push({
 					type: "message",
 					role: typeof it["role"] === "string" ? it["role"] : "assistant",
-					...(it["id"] !== undefined ? { id: it["id"] } : {}),
+					id: it["id"] ?? null,
 					content: Array.isArray(it["content"]) ? it["content"] : [],
 				});
 				text += extractOutputText(it["content"]);
 			} else if (typ === "function_call") {
+				const callId = runnableCallId(it);
+				if (callId === null) continue;
 				const picked: Record<string, JsonValue> = {};
 				for (const k of ["type", "id", "call_id", "name", "arguments"]) {
 					if (it[k] !== undefined) picked[k] = it[k] as JsonValue;
 				}
 				kept.push(picked);
 				calls.push({
-					call_id: typeof it["call_id"] === "string" ? it["call_id"] : `call_${randomUUID().slice(0, 8)}`,
+					call_id: callId,
 					name: typeof it["name"] === "string" ? it["name"] : "",
 					arguments: typeof it["arguments"] === "string" ? it["arguments"] : "{}",
 				});
@@ -248,8 +293,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 	private buildBody(ctx: ProviderSendContext): JsonObject {
 		const { cfg } = ctx;
 		const isPlan = ctx.credentialKind === "chatgpt";
-		const effort = cfg.reasoning_effort === "off" || cfg.reasoning_effort === "none" ? "low" : cfg.reasoning_effort;
-		const reasoning: Record<string, JsonValue> = { effort };
+		const reasoning: Record<string, JsonValue> = { effort: cfg.reasoning_effort };
 		if (cfg.reasoning_summary) {
 			reasoning["summary"] = cfg.reasoning_summary;
 		}
@@ -265,7 +309,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			stream: cfg.stream || isPlan,
 		};
 		if (cfg.prompt_cache_key) {
-			body["prompt_cache_key"] = canonicalSessionUuid(ctx.sessionId);
+			body["prompt_cache_key"] = ctx.sessionId;
 		}
 		if (cfg.max_output_tokens !== null && !isPlan) {
 			body["max_output_tokens"] = cfg.max_output_tokens;
@@ -297,15 +341,17 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			headers["Authorization"] = `Bearer ${ctx.token}`;
 		}
 		if (ctx.cfg.prompt_cache_key) {
-			headers["session_id"] = canonicalSessionUuid(ctx.sessionId);
+			headers["session_id"] = sessionUuid(ctx.sessionId);
 		}
 		const baseUrl = (ctx.cfg.api_base || this.defaultApiBase).replace(/\/+$/, "");
 		const url = `${baseUrl}/responses`;
-		ctx.recordSending(body, "input");
 
 		if (this.isSteerable(ctx)) {
+			const { stream: _stream, background: _background, ...payload } = body;
+			const wsBody: JsonObject = { type: "response.create", ...payload };
+			ctx.recordSending(wsBody, "input");
 			try {
-				return await this.sendWebSocket(ctx, url, headers, body);
+				return await this.sendWebSocket(ctx, url, headers, wsBody);
 			} catch (err) {
 				if (ctx.signal.aborted || err instanceof CancelledError || err instanceof StreamFailure) {
 					throw err;
@@ -313,10 +359,12 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				if (err instanceof HTTPStatusError && (err.status === 401 || err.status === 429 || err.status >= 500)) {
 					throw err;
 				}
+				ctx.recordAttemptFailure(err);
 				ctx.fallbackHttp(`WebSocket connection failed (${err instanceof Error ? err.message : String(err)}).`);
 			}
 		}
 
+		ctx.recordSending(body, "input");
 		const resp = await fetch(url, {
 			method: "POST",
 			headers,
@@ -343,9 +391,6 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				JSON.stringify({ error: errObj }),
 			);
 		}
-		if (jsonRaw["status"] !== "completed" && jsonRaw["status"] !== "incomplete") {
-			throw new StreamInterrupted(`Unfinished response status: ${String(jsonRaw["status"])}`);
-		}
 		return normalizeFinalResponse(jsonRaw);
 	}
 
@@ -354,7 +399,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 		headers: Headers,
 		ctx: ProviderSendContext,
 	): Promise<NormalizedModelResponse> {
-		const collected: Array<{ readonly index: number; readonly item: JsonObject }> = [];
+		const collected = new Map<number, JsonObject>();
 		for await (const { event, data } of iterSse(stream, ctx.signal, ctx.cfg.stream_idle_timeout_ms)) {
 			if (data.trim() === "[DONE]") {
 				break;
@@ -369,12 +414,10 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			const kind = typeof parsed["type"] === "string" ? parsed["type"] : (event ?? "");
 			this.forwardStreamEvent(ctx, kind, parsed);
 			if (kind === "response.output_item.done" && isJsonObject(parsed["item"])) {
-				const idx = typeof parsed["output_index"] === "number" ? parsed["output_index"] : collected.length;
-				collected.push({ index: idx, item: parsed["item"] });
+				const idx = typeof parsed["output_index"] === "number" ? parsed["output_index"] : collected.size;
+				collected.set(idx, parsed["item"]);
 			} else if (kind === "response.completed" || kind === "response.incomplete") {
-				const finalObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
-				const sorted = [...collected].sort((a, b) => a.index - b.index).map((x) => x.item);
-				return normalizeFinalResponse(finalObj, sorted);
+				return terminalEventResponse(parsed, collected);
 			} else if (kind === "response.failed") {
 				const respObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
 				const errObj = isJsonObject(respObj["error"]) ? respObj["error"] : {};
@@ -432,15 +475,18 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			const earlySteer: string[] = [];
 			const output: JsonObject[] = [];
 			const consumedSteer: string[] = [];
-			let chainItems: Array<{ readonly index: number; readonly item: JsonObject }> = [];
-			let lastFinal: JsonObject | null = null;
+			const chainItems = new Map<number, JsonObject>();
+			const completedWithUsage = new Map<string, boolean>();
+			let lastFinal: NormalizedModelResponse | null = null;
 			let streaming = true;
+			let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
 			// Node 22+ global WebSocket accepts headers in the second options argument.
 			const ws = new WebSocket(wsUrl, { headers } as unknown as string[]);
 
 			const cleanup = () => {
 				open = false;
+				clearTimeout(idleTimer);
 				ctx.registerSteer(null);
 				ctx.signal.removeEventListener("abort", onAbort);
 				try {
@@ -453,8 +499,20 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			const fail = (err: Error) => {
 				if (settled) return;
 				settled = true;
-				cleanup();
-				reject(err);
+				try {
+					if (lastFinal?.usage) ctx.accountIntermediate(lastFinal);
+					reject(err);
+				} catch (accountError) {
+					reject(accountError);
+				} finally {
+					cleanup();
+				}
+			};
+
+			const resetIdleTimer = () => {
+				clearTimeout(idleTimer);
+				const timeoutMs = Math.max(10, ctx.cfg.stream_idle_timeout_ms);
+				idleTimer = setTimeout(() => fail(new TimeoutError(`WebSocket idle for ${timeoutMs}ms`)), timeoutMs);
 			};
 
 			const onAbort = () => {
@@ -465,6 +523,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				return;
 			}
 			ctx.signal.addEventListener("abort", onAbort, { once: true });
+			resetIdleTimer();
 
 			const sendSteerNow = (text: string): boolean => {
 				try {
@@ -492,13 +551,8 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			});
 
 			ws.addEventListener("open", () => {
-				const reqPayload: Record<string, JsonValue> = { type: "response.create" };
-				for (const [k, v] of Object.entries(body)) {
-					if (k !== "stream" && k !== "background" && v !== undefined) {
-						reqPayload[k] = v;
-					}
-				}
-				ws.send(JSON.stringify(reqPayload));
+				resetIdleTimer();
+				ws.send(JSON.stringify(body));
 			});
 
 			ws.addEventListener("error", () => {
@@ -513,6 +567,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 
 			ws.addEventListener("message", (ev) => {
 				if (settled) return;
+				resetIdleTimer();
 				let parsed: unknown;
 				try {
 					parsed = JSON.parse(String(ev.data));
@@ -543,30 +598,34 @@ export class OpenAIResponsesProvider implements ModelProvider {
 						for (const text of queuedEarly) {
 							sendSteerNow(text);
 						}
-						chainItems = [];
+						chainItems.clear();
 						streaming = true;
 					}
-					this.forwardStreamEvent(ctx, kind, parsed);
-					if (kind === "response.output_item.done" && isJsonObject(parsed["item"])) {
-						const idx = typeof parsed["output_index"] === "number" ? parsed["output_index"] : chainItems.length;
-						chainItems.push({ index: idx, item: parsed["item"] });
-					} else if (kind === "response.completed" || kind === "response.incomplete") {
-						const finalObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
-						const sorted = [...chainItems].sort((a, b) => a.index - b.index).map((x) => x.item);
-						const turnItems =
-							sorted.length > 0
-								? sorted
-								: Array.isArray(finalObj["output"])
-									? finalObj["output"].filter(isJsonObject)
-									: [];
-						output.push(...turnItems);
-						if (lastFinal !== null) {
-							ctx.accountIntermediate(normalizeFinalResponse(lastFinal));
+					if (kind === "response.completed" || kind === "response.incomplete") {
+						try {
+							const final = terminalEventResponse(parsed, chainItems, currentRespId ?? undefined);
+							const id = final.response_id;
+							if (id && completedWithUsage.has(id)) {
+								if (final.usage && !completedWithUsage.get(id)) {
+									completedWithUsage.set(id, true);
+									if (lastFinal?.response_id === id) lastFinal = { ...lastFinal, usage: final.usage };
+									else ctx.accountIntermediate(final);
+								}
+								return;
+							}
+							if (id) completedWithUsage.set(id, final.usage !== null);
+							if (lastFinal?.usage) ctx.accountIntermediate(lastFinal);
+							if (Array.isArray(final.output)) output.push(...final.output);
+							lastFinal = final;
+							streaming = false;
+							ended = true;
+						} catch (err) {
+							fail(err instanceof Error ? err : new StreamInterrupted(String(err)));
+							return;
 						}
-						lastFinal = { ...finalObj, output: turnItems };
-						streaming = false;
-						ended = true;
+						this.forwardStreamEvent(ctx, kind, parsed);
 					} else if (kind === "response.failed" || kind === "error") {
+						this.forwardStreamEvent(ctx, kind, parsed);
 						const respObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
 						const errObj = isJsonObject(respObj["error"])
 							? respObj["error"]
@@ -580,18 +639,24 @@ export class OpenAIResponsesProvider implements ModelProvider {
 							),
 						);
 						return;
+					} else {
+						this.forwardStreamEvent(ctx, kind, parsed);
+						if (kind === "response.output_item.done" && isJsonObject(parsed["item"])) {
+							const idx = typeof parsed["output_index"] === "number" ? parsed["output_index"] : chainItems.size;
+							chainItems.set(idx, parsed["item"]);
+						}
 					}
 				}
 
-				if (!streaming && (ended || kind.startsWith("response.steer."))) {
-					const lastOut = lastFinal && Array.isArray(lastFinal["output"]) ? lastFinal["output"] : [];
-					const hasCalls = lastOut.some((it) => isJsonObject(it) && it["type"] === "function_call");
-					if (hasCalls || (pendingSteer.length === 0 && acceptedSteer.length === 0)) {
+				if (!streaming && lastFinal && (ended || kind.startsWith("response.steer."))) {
+					const lastOut = Array.isArray(lastFinal.output) ? lastFinal.output : [];
+					const hasCalls = lastOut.some((it) => runnableCallId(it) !== null);
+					if (lastFinal.refusal || hasCalls || (pendingSteer.length === 0 && acceptedSteer.length === 0)) {
 						settled = true;
 						cleanup();
-						const baseNorm = normalizeFinalResponse(lastFinal ?? {}, output);
 						resolve({
-							...baseNorm,
+							...lastFinal,
+							output,
 							_steered: consumedSteer,
 						});
 					}

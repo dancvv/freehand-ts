@@ -200,7 +200,8 @@ test("HTTP 422 on malformed edited transcript rolls back to transcript.last_good
 		await withMockServer(
 			(_req, body, res) => {
 				callCount += 1;
-				const inputStr = JSON.stringify(body["input"] ?? []);
+				const input = body["input"];
+				const inputStr = JSON.stringify(input ?? []);
 				if (callCount === 1) {
 					const corruptCmd = `node -e 'const fs=require("fs"); const p=process.env.FREEHAND_SESSION+"/transcript.json"; fs.writeFileSync(p, JSON.stringify({items:[{bad_schema:true}]}));'`;
 					writeSseEvents(res, [
@@ -226,7 +227,7 @@ test("HTTP 422 on malformed edited transcript rolls back to transcript.last_good
 							},
 						},
 					]);
-				} else if (inputStr.includes("bad_schema")) {
+				} else if (Array.isArray(input) && input.some((item) => isJsonObject(item) && item["bad_schema"] === true)) {
 					res.writeHead(422, { "Content-Type": "application/json" });
 					res.end(JSON.stringify({ error: { code: "invalid_request_error", message: "missing type on item" } }));
 				} else {
@@ -276,7 +277,7 @@ test("HTTP 422 on malformed edited transcript rolls back to transcript.last_good
 	}
 });
 
-test("Crash tool-pair repair and per-run max_turns work across resumed headless runs (Issue #37 fix)", async () => {
+test("Crash repair and per-submit max_turns work alongside a cumulative session limit", async () => {
 	const tempRoot = mkdtempSync(join(tmpdir(), "fh-resume-"));
 	const sessionDir = join(tempRoot, "session");
 	const workdir = join(tempRoot, "work");
@@ -320,6 +321,7 @@ test("Crash tool-pair repair and per-run max_turns work across resumed headless 
 						auth: "none",
 						workdir,
 						max_turns: 1,
+						max_session_turns: 5,
 					}),
 				);
 				initAgent.start();
@@ -333,10 +335,19 @@ test("Crash tool-pair repair and per-run max_turns work across resumed headless 
 
 				const resumedAgent = new Agent({ sessionDir, homeDir: join(tempRoot, "home"), logToStderr: false });
 				resumedAgent.start();
+				const stopped = await resumedAgent.submit("Continue at the turn limit");
+				assert.equal(stopped.status, "stopped_max_turns");
+				assert.equal(resumedAgent.meta.turn, 5);
+				assert.equal(seenRepairNote, false);
+
+				resumedAgent.cfg.max_session_turns = null;
 				const res = await resumedAgent.submit("Continue after crash");
 				assert.equal(res.status, "replied");
 				assert.equal(seenRepairNote, true);
 				assert.equal(resumedAgent.meta.turn, 6);
+				assert.equal((await resumedAgent.submit("New user turn")).status, "replied");
+				assert.equal(resumedAgent.meta.turn, 7);
+				assert.match(resumedAgent.meta.src_hash, /^[a-f0-9]{64}$/);
 			},
 		);
 	} finally {
@@ -344,7 +355,7 @@ test("Crash tool-pair repair and per-run max_turns work across resumed headless 
 	}
 });
 
-test("Anthropic provider streams SSE, sets gateway block cache_control (Issue #30), and materializes path images (Issue #33)", async () => {
+test("Anthropic provider streams SSE and sends native cache control and inline images", async () => {
 	const tempRoot = mkdtempSync(join(tmpdir(), "fh-anth-"));
 	const sessionDir = join(tempRoot, "session");
 	const workdir = join(tempRoot, "work");
@@ -407,14 +418,15 @@ test("Anthropic provider streams SSE, sets gateway block cache_control (Issue #3
 					}),
 				);
 				agent.start();
-				mkdirSync(workdir, { recursive: true });
-				writeFileSync(join(workdir, "shot.png"), TINY_PNG);
 				agent.items = [
 					{
 						role: "user",
 						content: [
 							{ type: "text", text: "Check screenshot" },
-							{ type: "image", path: "shot.png" },
+								{
+									type: "image",
+									source: { type: "base64", media_type: "image/png", data: TINY_PNG.toString("base64") },
+								},
 						],
 					},
 				];
@@ -424,7 +436,8 @@ test("Anthropic provider streams SSE, sets gateway block cache_control (Issue #3
 				assert.equal(out.status, "replied");
 				assert.equal(out.summary, "Image verified.");
 				assert.ok(capturedWire);
-				assert.equal(Array.isArray(capturedWire["system"]), true);
+					assert.equal(typeof capturedWire["system"], "string");
+					assert.deepEqual(capturedWire["cache_control"], { type: "ephemeral" });
 				const wireStr = JSON.stringify(capturedWire);
 				assert.ok(wireStr.includes('"cache_control":{"type":"ephemeral"}'));
 				assert.ok(wireStr.includes('"media_type":"image/png"'));
@@ -685,15 +698,23 @@ test("OpenAI Responses WebSocket transport sends auth headers and chains live mi
 						socket.write(
 							encodeWsTextFrame(
 								JSON.stringify({
-									type: "response.completed",
+									type: "response.incomplete",
 									response: {
 										id: "resp_1",
-										status: "completed",
+										status: "incomplete",
+										incomplete_details: { reason: "steered" },
 										output: [
 											{
 												type: "message",
 												role: "assistant",
 												content: [{ type: "output_text", text: "Initial part." }],
+											},
+											{
+												type: "function_call",
+												status: "incomplete",
+												call_id: "unfinished",
+												name: "bash",
+												arguments: '{"command":"pwd","description":"Print the working directory"}',
 											},
 										],
 										usage: { input_tokens: 100, output_tokens: 10 },
@@ -761,6 +782,7 @@ test("OpenAI Responses WebSocket transport sends auth headers and chains live mi
 			assert.equal(upgradeAuthHeader, "Bearer sk-ws-live-check");
 			assert.ok(receivedWsFrames.some((f) => f["type"] === "response.steer" && f["input"] === "Switch focus to B"));
 			assert.equal(agent.meta.model_calls, 2);
+				assert.equal(agent.meta.bash_calls, 0);
 		} finally {
 			delete process.env["TEST_WS_KEY"];
 			for (const sock of upgradedSockets) {

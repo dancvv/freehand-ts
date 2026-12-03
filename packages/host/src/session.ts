@@ -1,18 +1,21 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
 	copyFileSync,
 	cpSync,
+	lstatSync,
 	existsSync,
 	mkdirSync,
 	readdirSync,
+	realpathSync,
 	readFileSync,
 	renameSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { arch, homedir, platform, release } from "node:os";
+import { homedir, machine, release, type as osType } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	Agent,
@@ -20,39 +23,34 @@ import {
 	baseModel,
 	cachedPricing,
 	DEFAULT_CONFIG,
+	DISPLAY_NOTE,
+	INTERACTIVE_NOTE,
 	freehandHome,
 	getProvider,
 	isJsonObject,
 	isProviderName,
+	parseAgentConfig,
 	parseCompactionSettings,
 	parseSessionId,
 	PRICING,
 	VERBATIM_PROMPT,
 	withFileLock,
+	type AgentConfig,
 	type JsonObject,
 	type JsonValue,
 	type MutableJsonObject,
 	type ProviderName,
 	type SessionId,
 } from "@freehand/core";
+import { linkedWorktree } from "./linked-worktree.js";
 import { configuredMcpServers, mcpFirstMessageNote } from "./mcp.js";
+import { defaultDeniedReadPaths, removeDockerSession, type SandboxConfig, type SandboxMode } from "./sandbox.js";
 
 export const DEFAULT_SESSION_MODEL = "gpt-6.1-sol";
 export const DEFAULT_CATALOG_URL = "https://models.dev/api.json";
 const MODELS_TTL_S = 24 * 3600;
 
-export const DISPLAY_NOTE =
-	"\n## Displaying images\n\n" +
-	"In the web and desktop interfaces, show a local image in your reply with " +
-	"`![description](path/to/image.png)`.\n" +
-	"Paths can be absolute or relative to the working directory. Images must be in the working directory, " +
-	"session directory,\n" +
-	"or system temporary directory. Adding an image to your transcript lets you inspect it; it does not " +
-	"display it in your\nreply.\n";
-
-export const INTERACTIVE_NOTE =
-	"\nThis is an interactive session with a person. A reply without a tool call ends your turn and is " +
-	"shown to them; their next message continues the session.\n";
+export { DISPLAY_NOTE, INTERACTIVE_NOTE };
 
 const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<ProviderName, string | null>> = {
 	"openai-responses": DEFAULT_SESSION_MODEL,
@@ -80,6 +78,10 @@ const USER_SETTINGS_KEYS = new Set([
 	"next_question",
 	"context_window",
 	"max_output_tokens",
+	"max_turns",
+	"max_session_turns",
+	"max_cost_usd",
+	"max_session_cost_usd",
 	"model_options",
 ]);
 
@@ -126,14 +128,14 @@ export const SERVICES: Readonly<Record<string, ServicePreset>> = {
 		provider: "openai-chat",
 		api_key_env: "GEMINI_API_KEY",
 		api_base: "https://generativelanguage.googleapis.com/v1beta/openai",
-		model: "gemini-3.5-flash-lite",
+		model: "gemini-4-neon",
 	},
 	deepseek: {
 		label: "DeepSeek",
 		provider: "openai-chat",
 		api_key_env: "DEEPSEEK_API_KEY",
 		api_base: "https://api.deepseek.com/v1",
-		model: "deepseek-flash",
+		model: "deepseek-v4-pro",
 	},
 	kimi: {
 		label: "Moonshot Kimi",
@@ -296,6 +298,28 @@ export class SettingsError extends Error {
 
 export function sessionsRootDir(homeDir: string = freehandHome()): string {
 	return join(homeDir, "sessions");
+}
+
+/** UI state belongs to the host, outside the model-editable session directory. */
+export function sessionUiDirectory(sessionDir: string, area: "drafts" | "observations", homeDir?: string, create = false): string {
+	const parent = dirname(resolve(sessionDir));
+	const home = homeDir ?? (basename(parent) === "sessions" ? dirname(parent) : freehandHome());
+	const local = resolve(sessionsRootDir(home)) === parent;
+	const key = createHash("sha256").update(local ? basename(sessionDir) : resolve(sessionDir)).digest("hex");
+	let directory = home;
+	for (const component of ["ui", area, key]) {
+		directory = join(directory, component);
+		if (create) {
+			try { mkdirSync(directory, { mode: 0o700 }); }
+			catch (error) { if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error; }
+		}
+		if (!lstatSync(directory).isDirectory()) throw new Error("Invalid session UI directory.");
+	}
+	return directory;
+}
+
+export function sessionObservationDirectory(sessionDir: string, homeDir?: string, create = false): string {
+	return sessionUiDirectory(sessionDir, "observations", homeDir, create);
 }
 
 export function settingsPath(homeDir: string = freehandHome()): string {
@@ -696,7 +720,10 @@ export function projectKey(cwd: string): string {
 export function folderTrust(cwd: string, homeDir: string = freehandHome()): boolean | null {
 	const projects = loadSettings(homeDir)["projects"];
 	if (!isJsonObject(projects)) return null;
-	const level = projects[projectKey(cwd)];
+	const key = projectKey(cwd);
+	const own = projects[key];
+	const parent = own === undefined ? linkedWorktree(cwd)?.project : undefined;
+	const level = parent ? projects[parent] : own;
 	if (level === "trusted") return true;
 	if (level === "untrusted") return false;
 	return null;
@@ -743,13 +770,20 @@ export function projectInstructionFiles(cwd: string): string[] {
 }
 
 export function environmentSummary(cwd: string): string {
-	const sys = platform();
-	const osName = sys === "darwin" ? `macOS ${release()}` : `${sys} ${release()}`;
+	const sys = osType();
+	let osName = `${sys} ${release()}`;
+	if (sys === "Darwin") {
+		try {
+			osName = `macOS ${execFileSync("/usr/bin/sw_vers", ["-productVersion"], { encoding: "utf8" }).trim()}`;
+		} catch {
+			// A minimal macOS environment may expose only the Darwin kernel version.
+		}
+	}
 	const shellName = basename(process.env["SHELL"] || "sh");
-	const today = new Date().toISOString().slice(0, 10);
+	const today = new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 	const lines = [
 		`cwd: ${resolve(cwd)}`,
-		`os: ${osName} (${arch()})`,
+		`os: ${osName} (${machine()})`,
 		`shell: ${shellName} (commands run in bash -lc)`,
 		`date: ${today}`,
 	];
@@ -877,6 +911,26 @@ export function buildContextBlock(
 	return `<context>\n${parts.join("\n")}\n</context>\n\n`;
 }
 
+export function modelChanges(config: JsonObject, model: string, homeDir: string): MutableJsonObject {
+	const defaults = isJsonObject(config["model_defaults"]) ? config["model_defaults"] : {};
+	const options = config["model_options"];
+	if (!isJsonObject(options) || Object.keys(options).length === 0) {
+		return { context_window: defaults["context_window"] || contextWindowForModel(model, homeDir) };
+	}
+	const changed: MutableJsonObject = {
+		context_window: defaults["context_window"] ?? null,
+		max_output_tokens: defaults["max_output_tokens"] ?? null,
+		request_extra: defaults["request_extra"] ?? null,
+		reasoning_effort: defaults["reasoning_effort"] ?? DEFAULT_CONFIG.reasoning_effort,
+	};
+	const overrides = options[model];
+	if (isJsonObject(overrides)) {
+		for (const [key, value] of Object.entries(overrides)) if (value != null) changed[key] = value;
+	}
+	if (!changed["context_window"]) changed["context_window"] = contextWindowForModel(model, homeDir);
+	return changed;
+}
+
 export function newSessionConfig(
 	cwd: string,
 	options: {
@@ -929,14 +983,40 @@ export function newSessionConfig(
 	config["connection_id"] =
 		typeof settings["active_connection"] === "string" ? settings["active_connection"] : "current";
 
+	const defaults: MutableJsonObject = {};
+	for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra"]) {
+		defaults[key] = Object.hasOwn(overrides, key) ? overrides[key] ?? null : config[key] ?? null;
+	}
+	config["model_defaults"] = defaults;
+	Object.assign(config, modelChanges(config, String(overrides["model"] ?? config["model"] ?? ""), homeDir));
 	for (const [k, v] of Object.entries(overrides)) {
 		if (v !== undefined) config[k] = v;
 	}
-	if (config["context_window"] === undefined || config["context_window"] === null) {
+	if (config["context_window"] === undefined) {
 		const m = typeof config["model"] === "string" ? config["model"] : "";
 		config["context_window"] = m ? contextWindowForModel(m, homeDir) : null;
 	}
 	return config;
+}
+
+export const SESSION_BOUND_OVERRIDES = ["provider", "api_base", "api_key_env"] as const;
+
+export function readSessionConfig(sessionDir: string): JsonObject {
+	const raw: unknown = JSON.parse(readFileSync(join(sessionDir, "config.json"), "utf8"));
+	if (!isJsonObject(raw)) throw new SettingsError("Session config must be a JSON object.");
+	return raw;
+}
+
+export function writeSessionConfig(sessionDir: string, config: JsonObject): void {
+	atomicWriteJson(join(sessionDir, "config.json"), config);
+}
+
+export function resumeConfig(config: AgentConfig, overrides: JsonObject): AgentConfig {
+	const keys = ["model", "reasoning_effort", "max_turns", "max_cost_usd", "max_session_turns", "max_session_cost_usd"];
+	const allowed = Object.fromEntries(
+		keys.filter((key) => overrides[key] !== undefined).map((key) => [key, overrides[key]]),
+	);
+	return parseAgentConfig({ ...config, ...allowed });
 }
 
 function formatSessionTimestamp(now: Date): string {
@@ -947,15 +1027,74 @@ function formatSessionTimestamp(now: Date): string {
 	);
 }
 
+export type SessionSurface = "headless" | "tui" | "graphical";
+
+export function configuredSandboxMode(homeDir: string): SandboxMode {
+	const mode = readSettings(homeDir)["sandbox"];
+	if (mode === "host" || mode === "docker" || mode === "native") return mode;
+	if (mode !== undefined) throw new SettingsError("Unknown configured sandbox.");
+	const marker = join(homeDir, "sandbox-policies", "new-install-host");
+	if (existsSync(marker)) return "host";
+	// Existing installations used native. Empty desktop cache and sessions directories can precede first launch.
+	const prior = ["config.json", "auth.json", "host_id", "models.json"].some(file => existsSync(join(homeDir, file)))
+		|| ["sessions", "trash"].some(dir => existsSync(join(homeDir, dir))
+			&& readdirSync(join(homeDir, dir), { withFileTypes: true }).some(entry => entry.isDirectory()));
+	if (prior) return "native";
+	mkdirSync(marker, { recursive: true });
+	return "host";
+}
+
+function sandboxPolicyFile(sessionDir: string, homeDir: string): string {
+	const key = createHash("sha256").update(realpathSync(sessionDir)).digest("hex");
+	return join(homeDir, "sandbox-policies", key + ".json");
+}
+
+function parseSandboxPolicy(value: unknown, homeDir: string): SandboxConfig {
+	if (!isJsonObject(value)) throw new SettingsError("Invalid saved session sandbox.");
+	const mode = value["mode"];
+	if (mode !== "host" && mode !== "native" && mode !== "docker") throw new SettingsError("Unknown saved session sandbox.");
+	const readPaths = (key: string): string[] | undefined => {
+		const items = value[key];
+		if (items === undefined) return undefined;
+		if (!Array.isArray(items) || !items.every((item): item is string => typeof item === "string")) {
+			throw new SettingsError(`Invalid session sandbox ${key}.`);
+		}
+		return items.map(path => resolve(path));
+	};
+	const network = value["allowNetwork"];
+	const image = value["dockerImage"];
+	const workdir = value["boundWorkdir"];
+	if ((network !== undefined && typeof network !== "boolean") || (image !== undefined && typeof image !== "string")
+		|| (workdir !== undefined && typeof workdir !== "string")) throw new SettingsError("Invalid saved session sandbox.");
+	return { mode, homeDir, allowNetwork: network, dockerImage: image, boundWorkdir: workdir,
+		writableRoots: readPaths("writableRoots"), deniedReadPaths: readPaths("deniedReadPaths") };
+}
+
+export function sessionSandboxConfig(sessionDir: string, homeDir: string): SandboxConfig {
+	const file = sandboxPolicyFile(sessionDir, homeDir);
+	if (existsSync(file)) return parseSandboxPolicy(JSON.parse(readFileSync(file, "utf8")), homeDir);
+	// Older sessions have no host-owned record. Writable session metadata cannot grant host access.
+	return { mode: existsSync(join(sessionDir, ".state", "docker-used")) || configuredSandboxMode(homeDir) === "docker" ? "docker" : "native", homeDir };
+}
+
+export function sessionSandboxMode(sessionDir: string, homeDir: string): SandboxMode {
+	return sessionSandboxConfig(sessionDir, homeDir).mode;
+}
+
 export function createSession(options: {
 	readonly cwd: string | null;
-	readonly interactive: boolean;
+	readonly surface?: SessionSurface;
+	readonly sandbox?: SandboxMode | SandboxConfig;
+	readonly interactive?: boolean;
 	readonly overrides?: JsonObject;
 	readonly project?: boolean;
 	readonly web?: boolean;
 	readonly homeDir?: string;
 }): { readonly id: SessionId; readonly dir: string; readonly cwd: string } {
 	const homeDir = options.homeDir ?? freehandHome();
+	const defaultMode = configuredSandboxMode(homeDir);
+	const surface = options.surface ?? (options.web ? "graphical" : options.interactive ? "tui" : "headless");
+	const interactive = surface !== "headless";
 	const sid = parseSessionId(`${formatSessionTimestamp(new Date())}-${randomUUID().replaceAll("-", "").slice(0, 6)}`);
 	const dir = join(sessionsRootDir(homeDir), sid);
 	mkdirSync(dir, { recursive: true });
@@ -966,27 +1105,36 @@ export function createSession(options: {
 	mkdirSync(effectiveCwd, { recursive: true });
 
 	const promptText =
-		VERBATIM_PROMPT + (options.web ? DISPLAY_NOTE : "") + (options.interactive ? INTERACTIVE_NOTE : "");
+		VERBATIM_PROMPT + (surface === "graphical" ? DISPLAY_NOTE : "") + (interactive ? INTERACTIVE_NOTE : "");
 	writeFileSync(join(dir, "prompt.md"), promptText, "utf8");
 
 	const config = newSessionConfig(effectiveCwd, {
-		interactive: options.interactive,
+		interactive,
 		overrides: options.overrides,
 		homeDir,
 	});
-	config["project_instructions"] = isProject ? folderTrust(effectiveCwd, homeDir) === true : false;
+	if (config["project_instructions"] === undefined) {
+		config["project_instructions"] = isProject && folderTrust(effectiveCwd, homeDir) === true;
+	}
 	if (!isProject) {
 		config["workdir"] = effectiveCwd;
 		config["project_instructions"] = false;
 	}
 	writeFileSync(join(dir, "config.json"), `${JSON.stringify(config, null, 1)}\n`, "utf8");
 
+	const policy = typeof options.sandbox === "object" ? options.sandbox : { mode: options.sandbox ?? defaultMode };
+	const deniedReadPaths = policy.homeDir && resolve(policy.homeDir) !== resolve(homeDir)
+		? [...defaultDeniedReadPaths(policy.homeDir), ...(policy.deniedReadPaths ?? [])] : policy.deniedReadPaths;
+	const saved = parseSandboxPolicy({ ...policy, deniedReadPaths, boundWorkdir: realpathSync(effectiveCwd) }, homeDir);
+	atomicWriteJson(sandboxPolicyFile(dir, homeDir), { ...saved, homeDir: undefined });
 	const info: JsonObject = {
 		id: sid,
 		cwd: effectiveCwd,
-		project: isProject ? effectiveCwd : null,
+		project: isProject ? (linkedWorktree(effectiveCwd)?.project ?? effectiveCwd) : null,
 		created: new Date().toISOString(),
-		interactive: options.interactive,
+		surface,
+		sandbox: saved.mode,
+		interactive,
 	};
 	writeFileSync(join(dir, "session.json"), `${JSON.stringify(info, null, 1)}\n`, "utf8");
 	return { id: sid, dir, cwd: effectiveCwd };
@@ -999,6 +1147,7 @@ export interface SessionSummary {
 	readonly project: string | null;
 	readonly created: string;
 	readonly interactive: boolean;
+	readonly surface?: SessionSurface;
 	readonly turns: number;
 	readonly updated: number;
 	readonly asked: number;
@@ -1090,6 +1239,7 @@ export function sessionInfo(sessionDir: string): SessionSummary | null {
 			project: typeof data["project"] === "string" ? data["project"] : null,
 			created: typeof data["created"] === "string" ? data["created"] : "",
 			interactive: Boolean(data["interactive"]),
+			surface: data["surface"] === "graphical" || data["surface"] === "headless" || data["surface"] === "tui" ? data["surface"] : undefined,
 			turns,
 			updated,
 			asked,
@@ -1151,9 +1301,11 @@ export function forkSession(
 ): string {
 	const homeDir = options?.homeDir ?? freehandHome();
 	const src = sessionInfo(sourceDir);
+	const sandbox = sessionSandboxConfig(sourceDir, homeDir);
 	const created = createSession({
-		cwd: src?.cwd ?? process.cwd(),
-		interactive: src?.interactive ?? true,
+		cwd: sandbox.boundWorkdir ?? src?.cwd ?? process.cwd(),
+		surface: src?.surface ?? (src?.interactive === false ? "headless" : "tui"),
+		sandbox,
 		project: src?.project !== null,
 		homeDir,
 	});
@@ -1222,22 +1374,22 @@ export function forkSession(
 
 export async function trashSession(sessionDir: string, homeDir: string = freehandHome()): Promise<string> {
 	const lockFile = join(sessionDir, ".state", "session.lock");
-	if (existsSync(lockFile)) {
-		await withFileLock(
-			lockFile,
-			async () => undefined,
-			{ nonBlocking: true },
-		);
-	}
-	const trashRoot = join(homeDir, "trash");
-	mkdirSync(trashRoot, { recursive: true });
-	const name = basename(sessionDir);
-	let target = join(trashRoot, name);
-	if (existsSync(target)) {
-		target = join(trashRoot, `${name}-${Math.trunc(Date.now() / 1000)}`);
-	}
-	renameSync(sessionDir, target);
-	return target;
+	return await withFileLock(lockFile, async () => {
+		await removeDockerSession(sessionDir);
+		const trashRoot = join(homeDir, "trash");
+		mkdirSync(trashRoot, { recursive: true });
+		const name = basename(sessionDir);
+		const target = existsSync(join(trashRoot, name))
+			? join(trashRoot, `${name}-${Math.trunc(Date.now() / 1000)}`)
+			: join(trashRoot, name);
+		renameSync(sessionDir, target);
+		for (const area of ["drafts", "observations"] as const) {
+			try { rmSync(sessionUiDirectory(sessionDir, area, homeDir), { recursive: true, force: true }); }
+			catch { /* UI clients may never have created state for this session. */ }
+		}
+		rmSync(join(target, ".state", "session.lock"), { force: true });
+		return target;
+	}, { nonBlocking: true });
 }
 
 function stripContextFromUserText(raw: string): string {

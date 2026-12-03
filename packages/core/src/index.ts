@@ -6,6 +6,7 @@ export * from "./executor.js";
 export * from "./media.js";
 export * from "./pricing.js";
 export * from "./progress.js";
+export { readFailedRequest } from "./recovery.js";
 export * from "./prompt.js";
 export * from "./providers/index.js";
 export * from "./shellenv.js";

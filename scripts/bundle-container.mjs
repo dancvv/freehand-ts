@@ -1,8 +1,9 @@
 import { build } from "esbuild";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ROOT = new URL("..", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 mkdirSync(join(ROOT, "dist"), { recursive: true });
 const outfile = join(ROOT, "dist/freehand-runtime.mjs");
 

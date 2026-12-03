@@ -174,6 +174,32 @@ export function isProviderName(value: unknown): value is ProviderName {
 	);
 }
 
+function tokenRate(raw: unknown): TokenRate | null {
+	if (!isJsonObject(raw) || Object.keys(raw).length === 0) return null;
+	const input = raw["input"] ?? 0;
+	const cached = raw["cached_input"] ?? 0;
+	const output = raw["output"] ?? 0;
+	if (typeof input !== "number" || typeof cached !== "number" || typeof output !== "number") return null;
+	return {
+		input,
+		cached_input: cached,
+		output,
+		...(typeof raw["cache_write"] === "number" ? { cache_write: raw["cache_write"] } : {}),
+	};
+}
+
+export function parseModelPricing(raw: unknown): ModelPricing | null {
+	if (!isJsonObject(raw)) return null;
+	const rate = tokenRate(raw);
+	if (!rate) return null;
+	const long = tokenRate(raw["long"]);
+	return {
+		...rate,
+		...(long ? { long } : {}),
+		...(typeof raw["long_above"] === "number" ? { long_above: raw["long_above"] } : {}),
+	};
+}
+
 function validateSafeNonNegativeInt(value: unknown, label: string, min: number): number {
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) {
 		throw new Error(`${label} must be an integer >= ${min}`);
@@ -335,21 +361,7 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 	if (raw["context_window"] === null || typeof raw["context_window"] === "number") {
 		cfg.context_window = raw["context_window"];
 	}
-	if (isJsonObject(raw["pricing_per_token"])) {
-		const p = raw["pricing_per_token"];
-		if (
-			typeof p["input"] === "number" &&
-			typeof p["cached_input"] === "number" &&
-			typeof p["output"] === "number"
-		) {
-			cfg.pricing_per_token = {
-				input: p["input"],
-				cached_input: p["cached_input"],
-				output: p["output"],
-				...(typeof p["cache_write"] === "number" ? { cache_write: p["cache_write"] } : {}),
-			};
-		}
-	}
+	cfg.pricing_per_token = parseModelPricing(raw["pricing_per_token"]);
 	if (isJsonObject(raw["shell_environment_policy"])) {
 		const pol = raw["shell_environment_policy"];
 		cfg.shell_environment_policy = {
@@ -445,7 +457,8 @@ export interface UsageDetails {
 
 export interface NormalizedModelResponse {
 	readonly output: readonly JsonObject[] | JsonObject;
-	readonly usage: UsageDetails;
+	readonly usage: UsageDetails | null;
+	readonly response_id?: string;
 	readonly model: string | null;
 	readonly status: "completed" | "incomplete";
 	readonly stop_reason?: string | null;
@@ -481,6 +494,7 @@ export type StreamEvent =
 export type ObserverEvent =
 	| { readonly kind: "log"; readonly message: string }
 	| { readonly kind: "model_call"; readonly turn: number }
+	| { readonly kind: "assistant_part"; readonly text: string }
 	| { readonly kind: "stream"; readonly event: StreamEvent }
 	| {
 			readonly kind: "tool_start";
@@ -518,7 +532,7 @@ export type ObserverEvent =
 			readonly detail: string;
 	  }
 	| { readonly kind: "transport_fallback"; readonly message: string; readonly detail: string }
-	| { readonly kind: "delivered"; readonly text: string; readonly steered?: boolean; readonly images?: number }
+	| { readonly kind: "delivered"; readonly text: string; readonly id?: string; readonly steered?: boolean; readonly images?: number }
 	| { readonly kind: "compaction_start"; readonly tokensBefore: number; readonly reason: "threshold" | "overflow" }
 	| {
 			readonly kind: "compaction";
@@ -536,6 +550,8 @@ export interface BashExecutionRequest {
 	readonly cwd: string;
 	readonly timeoutSec: number;
 	readonly env: Readonly<Record<string, string>>;
+	/** Agent policy for the execution host. Direct callers can omit it and supply env. */
+	readonly shellEnvironmentPolicy?: ShellEnvironmentPolicy | null;
 	readonly outputFilePath: string;
 	readonly signal: AbortSignal;
 }
@@ -547,6 +563,7 @@ export interface BashExecutionResult {
 }
 
 export interface BashExecutor {
+	allowLocalImage?(path: string, cwd: string, sessionDir: string): boolean;
 	execute(req: BashExecutionRequest): Promise<BashExecutionResult>;
 }
 
@@ -556,6 +573,12 @@ export interface AgentMeta {
 	elapsed_s?: number;
 	status: string;
 	finish_summary: string | null;
+	failed_request?: {
+		readonly id: string;
+		readonly turn: number;
+		readonly transcript_sha: string;
+		readonly request: string;
+	};
 	model_calls: number;
 	input_tokens: number;
 	cached_tokens: number;

@@ -1,0 +1,69 @@
+.message-text.markdown { white-space: normal; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown :is(p, ul, ol, figure, blockquote, hr) { margin-block: 0 12px; }
+.markdown :is(h1, h2, h3, h4, h5, h6) {
+	margin: 17px 0 7px;
+	color: var(--ink);
+	font-size: 1em;
+	line-height: 1.3;
+}
+.markdown h1 { font-size: 1.35em; }
+.markdown h2 { font-size: 1.18em; }
+.markdown h3 { font-size: 1.07em; }
+.markdown li > :is(p, ul, ol) { margin-block: 4px; }
+.markdown :is(ul, ol) { padding-inline-start: 24px; }
+.markdown blockquote {
+	padding-inline-start: 12px;
+	border-inline-start: 3px solid var(--line);
+	color: var(--muted);
+}
+.markdown hr { border: 0; border-top: 1px solid var(--line); }
+.markdown code { font: .92em var(--mono); }
+.markdown :not(pre) > code { padding: 2px 4px; border-radius: 3px; background: var(--chrome); }
+.markdown-code, .markdown-preview {
+	border: 1px solid var(--line);
+	border-radius: 7px;
+	background: var(--surface);
+	color: var(--ink);
+}
+.markdown-code { margin-inline: 0; }
+.markdown-code figcaption, .markdown-preview header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 7px 11px;
+	border-bottom: 1px solid var(--line);
+	font-size: 12px;
+	color: var(--muted);
+}
+.markdown-code pre, .markdown-preview pre {
+	margin: 0;
+	padding: 11px;
+	font: 12px/1.55 var(--mono);
+	overflow: auto;
+}
+.markdown-copy, .markdown-file {
+	border: 1px solid var(--line);
+	border-radius: 4px;
+	padding: 2px 7px;
+	background: var(--canvas);
+	color: var(--ink);
+	font-size: 12px;
+}
+.markdown-file { color: var(--accent); vertical-align: baseline; max-width: 100%; overflow-wrap: anywhere; }
+.markdown-table { overflow-x: auto; margin-block: 0 12px; }
+.markdown table { border-collapse: collapse; }
+.markdown :is(th, td) { border: 1px solid var(--line); padding: 4px 8px; text-align: start; }
+.markdown-preview {
+	padding: 0;
+	width: min(620px, calc(100vw - 32px));
+	max-height: calc(100vh - 48px);
+}
+.markdown-preview::backdrop { background: rgb(0 0 0 / 36%); }
+.markdown-preview header strong { overflow-wrap: anywhere; }
+.markdown-preview header button { flex-shrink: 0; }
+.markdown-preview section { padding: 11px; overflow-wrap: anywhere; }
+.markdown-preview pre { white-space: pre-wrap; padding: 0; }
+.markdown-preview img { display: block; max-width: 100%; max-height: 65vh; object-fit: contain; margin: auto; }

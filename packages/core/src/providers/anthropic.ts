@@ -1,7 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { markCachePoints } from "../calltrace.js";
 import { imageMime } from "../media.js";
+import { markCachePoints } from "../calltrace.js";
 import type { ToolSpec } from "../prompt.js";
 import {
 	deploymentName,
@@ -29,6 +30,7 @@ import {
 const MAX_TOKENS_MODERN = 128_000;
 const MAX_TOKENS_LEGACY = 64_000;
 const CACHE_BREAKPOINTS = 4;
+const EPHEMERAL_CACHE = { type: "ephemeral" };
 
 const SYSTEM_MESSAGE_PREFIXES = [
 	"claude-opus-5-5",
@@ -57,13 +59,20 @@ function claudeModelName(model: string): string {
 	return idx >= 0 ? model.slice(idx).toLowerCase() : model.toLowerCase();
 }
 
-function takesMidConversationSystem(model: string, isDirectAnthropic: boolean): boolean {
-	if (!isDirectAnthropic) return false;
+function takesMidConversationSystem(model: string): boolean {
 	const name = claudeModelName(model);
 	return (
 		SYSTEM_MESSAGE_PREFIXES.some((p) => name.startsWith(p)) ||
 		/^claude-(?:opus|sonnet|haiku|fable)-(?:[6-9]|\d{2,})/.test(name)
 	);
+}
+
+function rejectsTopLevelCacheControl(error: HTTPStatusError): boolean {
+	if (error.status !== 400 && error.status !== 422) return false;
+	const body = error.body;
+	return /(?:^|[\s"'])cache_control\s*:\s*(?:extra inputs? (?:are|is) not permitted|not supported)/i.test(body) ||
+		/\b(?:unknown|unrecognized|unsupported|unexpected) (?:parameter|field|argument)\s*:?\s*["'`]*cache_control\b/i.test(body) ||
+		(/"loc"\s*:\s*\[\s*"body"\s*,\s*"cache_control"\s*\]/.test(body) && /\bextra_forbidden\b/.test(body));
 }
 
 function isDirectAnthropicHost(apiBase: string): boolean {
@@ -74,40 +83,45 @@ function isDirectAnthropicHost(apiBase: string): boolean {
 	}
 }
 
-function materializeWireImageBlock(block: JsonObject, workdir: string): JsonObject {
+function materializeBlock(block: JsonValue, ctx: ProviderSendContext): JsonValue {
+	if (!isJsonObject(block)) return block;
+	if (block["type"] === "tool_result" && Array.isArray(block["content"])) {
+		return { ...block, content: block["content"].map(b => materializeBlock(b, ctx)) };
+	}
 	if (block["type"] !== "image") return block;
-	if (isJsonObject(block["source"]) && (block["source"]["data"] || block["source"]["url"])) {
-		return block;
+	const src = block["source"];
+	if (isJsonObject(src) && (
+		(src["type"] === "url" && typeof src["url"] === "string" && src["url"]) ||
+		(src["type"] === "base64" && ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(String(src["media_type"])) &&
+			typeof src["data"] === "string" && src["data"])
+	)) return block;
+	const cache = block["cache_control"] !== undefined ? { cache_control: block["cache_control"] } : {};
+	const missing = (reason: string): JsonObject => ({ type: "text", text: "[harness] image not sent: " + reason, ...cache });
+	const raw = block["path"];
+	if (typeof raw !== "string" || !raw) return missing("missing or invalid source and no local image path.");
+	if (raw.includes("\0")) return missing("local image path contains a NUL byte.");
+	const label = "'" + raw.replaceAll("\\", "\\\\").replaceAll("'", "\\'") + "'";
+	const path = resolve(ctx.cfg.workdir || "/app", raw.startsWith("~/") ? resolve(homedir(), raw.slice(2)) : raw);
+	let fd: number | undefined;
+	try {
+		if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return missing(label + " does not exist or is not a regular file.");
+		const resolved = realpathSync(path);
+		if (ctx.allowLocalImage && !ctx.allowLocalImage(resolved)) return missing(label + " is outside the session's readable paths.");
+		fd = openSync(resolved, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+		if (!fstatSync(fd).isFile()) return missing(label + " does not exist or is not a regular file.");
+		const head = Buffer.alloc(12);
+		const size = readSync(fd, head, 0, head.length, 0);
+		const mime = imageMime(head.subarray(0, size));
+		if (!mime) return missing(label + " is not a supported PNG, JPEG, GIF or WEBP image.");
+		return { type: "image", source: { type: "base64", media_type: mime, data: readFileSync(fd).toString("base64") }, ...cache };
+	} catch (error) {
+		return missing("could not read " + label + ": " + (error instanceof Error ? error.message : String(error)));
+	} finally {
+		if (fd !== undefined) closeSync(fd);
 	}
-	const rawPath = typeof block["path"] === "string" ? block["path"] : null;
-	if (rawPath) {
-		try {
-			const abs = resolve(workdir, rawPath);
-			if (existsSync(abs)) {
-				const bytes = readFileSync(abs);
-				const mime = imageMime(bytes);
-				if (mime) {
-					return {
-						type: "image",
-						source: {
-							type: "base64",
-							media_type: mime,
-							data: bytes.toString("base64"),
-						},
-					};
-				}
-			}
-		} catch {
-			// Fall through to safe text replacement on the wire.
-		}
-	}
-	return {
-		type: "text",
-		text: `[harness] skipped malformed or unreadable image block on wire (${rawPath ?? "missing source"})`,
-	};
 }
 
-function sendableMessages(items: readonly JsonObject[], workdir: string): JsonObject[] {
+function sendableMessages(items: readonly JsonObject[]): JsonObject[] {
 	const isBlockValid = (b: JsonValue): boolean => {
 		if (!isJsonObject(b)) return true;
 		const kind = b["type"];
@@ -121,26 +135,8 @@ function sendableMessages(items: readonly JsonObject[], workdir: string): JsonOb
 	for (const m of items) {
 		const c = m["content"];
 		if (Array.isArray(c)) {
-			const normalized: JsonValue[] = [];
-			for (const rawBlock of c) {
-				if (!isJsonObject(rawBlock)) {
-					normalized.push(rawBlock);
-					continue;
-				}
-				if (rawBlock["type"] === "tool_result" && Array.isArray(rawBlock["content"])) {
-					const inner = rawBlock["content"].map((sub) =>
-						isJsonObject(sub) ? materializeWireImageBlock(sub, workdir) : sub,
-					);
-					normalized.push({ ...rawBlock, content: inner });
-				} else {
-					const mat = materializeWireImageBlock(rawBlock, workdir);
-					if (isBlockValid(mat)) {
-						normalized.push(mat);
-					}
-				}
-			}
-			if (normalized.length === 0) continue;
-			out.push({ ...m, content: normalized });
+			const blocks = c.filter(isBlockValid);
+			if (blocks.length > 0) out.push(blocks.length === c.length ? m : { ...m, content: blocks });
 		} else if (typeof c === "string" && c.length > 0) {
 			out.push(m);
 		}
@@ -152,6 +148,7 @@ export function computeAnthropicCachePoints(
 	ends: readonly number[],
 	messages: readonly JsonObject[],
 	extraReservedSlots: number = 1,
+	cacheTail = false,
 ): number[] {
 	const isCacheable = (m: JsonObject): boolean => {
 		if (m["role"] !== "user" && m["role"] !== "assistant") return false;
@@ -172,12 +169,12 @@ export function computeAnthropicCachePoints(
 		}
 	}
 
-	const uniqueEnds = [...new Set(ends)].sort((a, b) => b - a);
+	const uniqueEnds = [...new Set(cacheTail ? [...ends, messages.length] : ends)].sort((a, b) => b - a);
 	const points: number[] = [];
 	const maxPoints = Math.max(0, CACHE_BREAKPOINTS - extraReservedSlots - used);
 	for (const end of uniqueEnds) {
 		if (points.length >= maxPoints) break;
-		let i = Math.min(end - 1, messages.length - 2);
+		let i = Math.min(end - 1, messages.length - (cacheTail ? 1 : 2));
 		while (i >= 0 && !isCacheable(messages[i]!)) {
 			i -= 1;
 		}
@@ -193,6 +190,7 @@ export class AnthropicProvider implements ModelProvider {
 	public readonly defaultApiBase = "https://api.anthropic.com";
 	public readonly defaultApiKeyEnv = "ANTHROPIC_API_KEY";
 	public readonly imagePart = "an image block";
+	private blockCacheApiBase: string | null = null;
 
 	public user(parts: readonly UserInputPart[]): JsonObject {
 		const content: JsonObject[] = [];
@@ -217,8 +215,7 @@ export class AnthropicProvider implements ModelProvider {
 	}
 
 	public addNote(items: JsonObject[], cfg: AgentConfig, text: string): void {
-		const direct = isDirectAnthropicHost(cfg.api_base || this.defaultApiBase);
-		const allowSystem = takesMidConversationSystem(cfg.model, direct);
+		const allowSystem = takesMidConversationSystem(cfg.model);
 		const last = items.at(-1);
 		if (allowSystem && last && last["role"] === "system" && typeof last["content"] === "string") {
 			items[items.length - 1] = { ...last, content: `${last["content"]}\n${text}` };
@@ -380,7 +377,7 @@ export class AnthropicProvider implements ModelProvider {
 			input_schema: t.parameters,
 			eager_input_streaming: true,
 			...(markLastForGateway && idx === specs.length - 1
-				? { cache_control: { type: "ephemeral" } }
+				? { cache_control: EPHEMERAL_CACHE }
 				: {}),
 		}));
 	}
@@ -404,83 +401,83 @@ export class AnthropicProvider implements ModelProvider {
 		const cName = claudeModelName(cfg.model);
 		const isOld = NO_ADAPTIVE_THINKING_PREFIXES.some((p) => cName.startsWith(p));
 		const maxTokens = cfg.max_output_tokens ?? (isOld ? MAX_TOKENS_LEGACY : MAX_TOKENS_MODERN);
-		const rawSendable = sendableMessages(ctx.items, cfg.workdir);
-		const allowSys = takesMidConversationSystem(cfg.model, direct);
+		const rawSendable = sendableMessages(ctx.items).map(m => Array.isArray(m["content"])
+			? { ...m, content: m["content"].map(b => materializeBlock(b, ctx)) } : m);
+		const allowSys = takesMidConversationSystem(cfg.model);
 		const messages: JsonObject[] = rawSendable.map((m, idx) => {
 			if (m["role"] === "system") {
 				const next = rawSendable[idx + 1];
 				const validPos = allowSys && (idx + 1 === rawSendable.length || next?.["role"] === "assistant");
 				if (!validPos) {
-					return {
-						role: "user",
-						content: [{ type: "text", text: String(m["content"] ?? "") }],
-					};
+					return { ...m, role: "user" };
 				}
 			}
 			return m;
 		});
 
-		const systemPayload: JsonValue = direct
-			? ctx.prompt
-			: [{ type: "text", text: ctx.prompt, cache_control: { type: "ephemeral" } }];
-
-		const reservedSlots = direct ? 1 : 2;
-		const points = computeAnthropicCachePoints(ctx.requestEnds, messages, reservedSlots);
-		const tailPoints =
-			!direct && messages.length > 0 && !points.includes(messages.length - 1)
-				? [...points.slice(0, Math.max(0, 2 - points.length)), messages.length - 1]
-				: points;
-
 		const baseParams: Record<string, JsonValue> = {
 			model: deploymentName(cfg.model, cfg.accounts),
 			max_tokens: maxTokens,
-			system: systemPayload,
 			messages,
-			tools: this.formatTools(ctx.tools, !direct),
 			stream: cfg.stream,
-			...(direct ? { cache_control: { type: "ephemeral" } } : {}),
 		};
-		if (!isOld && cfg.reasoning_effort !== "none" && cfg.reasoning_effort !== "off") {
+		if (!isOld) {
 			const thinking: Record<string, JsonValue> = { type: "adaptive" };
 			if (cfg.reasoning_summary) {
 				thinking["display"] = "summarized";
 			}
 			baseParams["thinking"] = thinking;
-			baseParams["output_config"] = {
-				effort: cfg.reasoning_effort === "xhigh" || cfg.reasoning_effort === "max" ? "high" : cfg.reasoning_effort,
-			};
+			baseParams["output_config"] = { effort: cfg.reasoning_effort };
 		}
 		if (!cfg.parallel_tool_calls) {
 			baseParams["tool_choice"] = { type: "auto", disable_parallel_tool_use: true };
 		}
 
-		ctx.recordSending(baseParams, "messages", tailPoints);
-		const wireBody: JsonObject =
-			tailPoints.length > 0
-				? { ...baseParams, messages: markCachePoints(messages, tailPoints) }
-				: baseParams;
-
 		const url = apiBase.endsWith("/v1") ? `${apiBase}/messages` : `${apiBase}/v1/messages`;
 		const headers: Record<string, string> = {
 			"Content-Type": "application/json",
 			"anthropic-version": "2023-06-01",
-			"anthropic-beta": "prompt-caching-2024-07-31,fine-grained-tool-streaming-2025-05-14",
 		};
 		if (ctx.token) {
 			headers["x-api-key"] = ctx.token;
 		}
-		if (!direct && cfg.prompt_cache_key) {
-			headers["x-session-id"] = ctx.sessionId;
-		}
+		const post = async (blockCache: boolean): Promise<Response> => {
+			const params: JsonObject = {
+				...baseParams,
+				system: blockCache ? [{ type: "text", text: ctx.prompt, cache_control: EPHEMERAL_CACHE }] : ctx.prompt,
+				tools: this.formatTools(ctx.tools, blockCache),
+				...(!blockCache ? { cache_control: EPHEMERAL_CACHE } : {}),
+			};
+			const points = computeAnthropicCachePoints(ctx.requestEnds, messages, blockCache ? 2 : 1, blockCache);
+			ctx.recordSending(params, "messages", points);
+			const body = points.length > 0 ? { ...params, messages: markCachePoints(messages, points) } : params;
+			const response = await fetch(blockCache ? url : `${url}?beta=true`, {
+				method: "POST",
+				headers: blockCache ? {
+					...headers,
+					"anthropic-beta": "prompt-caching-2024-07-31,fine-grained-tool-streaming-2025-05-14",
+					...(cfg.prompt_cache_key ? { "x-session-id": ctx.sessionId } : {}),
+				} : headers,
+				body: JSON.stringify(body),
+				signal: ctx.signal,
+			});
+			if (!response.ok) {
+				throw new HTTPStatusError(response.status, await response.text(), parseRetryAfter(response.headers));
+			}
+			return response;
+		};
 
-		const resp = await fetch(url, {
-			method: "POST",
-			headers,
-			body: JSON.stringify(wireBody),
-			signal: ctx.signal,
-		});
-		if (!resp.ok) {
-			throw new HTTPStatusError(resp.status, await resp.text(), parseRetryAfter(resp.headers));
+		const blockCache = this.blockCacheApiBase === apiBase;
+		let resp: Response;
+		try {
+			resp = await post(blockCache);
+		} catch (error) {
+			if (direct || blockCache || !(error instanceof HTTPStatusError) || !rejectsTopLevelCacheControl(error)) {
+				throw error;
+			}
+			ctx.recordAttemptFailure(error);
+			this.blockCacheApiBase = apiBase;
+			resp = await post(true);
 		}
 
 		const ctype = resp.headers.get("content-type") ?? "";
@@ -514,14 +511,16 @@ export class AnthropicProvider implements ModelProvider {
 		const outTok = typeof u["output_tokens"] === "number" ? u["output_tokens"] : 0;
 
 		const isIncomplete = stopReason === "max_tokens" || stopReason === "model_context_window_exceeded";
+		const stopDetails = isJsonObject(finalMsg["stop_details"]) ? finalMsg["stop_details"] : null;
 		return {
 			output: Array.isArray(finalMsg["content"]) ? finalMsg["content"].filter(isJsonObject) : [],
 			model: typeof finalMsg["model"] === "string" ? finalMsg["model"] : null,
 			stop_reason: stopReason,
 			status: isIncomplete ? "incomplete" : "completed",
-			incomplete_details:
-				isIncomplete || stopReason === "refusal" ? { reason: stopReason } : null,
-			refusal: stopReason === "refusal" ? { type: "refusal" } : null,
+			incomplete_details: isIncomplete || stopReason === "refusal"
+				? { reason: stopReason, ...(stopDetails ? { stop_details: stopDetails } : {}) }
+				: null,
+			refusal: stopReason === "refusal" ? stopDetails ?? { type: "refusal" } : null,
 			...(finalMsg["input_transformations"] !== undefined
 				? { input_transformations: finalMsg["input_transformations"] }
 				: {}),
@@ -540,7 +539,9 @@ export class AnthropicProvider implements ModelProvider {
 	): Promise<JsonObject> {
 		let model: string | null = null;
 		let stopReason: string | null = null;
+		let stopDetails: JsonValue | undefined;
 		let usage: Record<string, JsonValue> = {};
+		let inputTransformations: JsonValue | undefined;
 		const blocks = new Map<number, Record<string, JsonValue>>();
 		const inputJsonBuf = new Map<number, string>();
 		let sawMessageStop = false;
@@ -565,6 +566,7 @@ export class AnthropicProvider implements ModelProvider {
 			if (kind === "message_start" && isJsonObject(parsed["message"])) {
 				const msg = parsed["message"];
 				if (typeof msg["model"] === "string") model = msg["model"];
+				inputTransformations = msg["input_transformations"];
 				if (isJsonObject(msg["usage"])) {
 					usage = { ...usage, ...(msg["usage"] as Record<string, JsonValue>) };
 				}
@@ -609,8 +611,11 @@ export class AnthropicProvider implements ModelProvider {
 					ctx.onStream({ kind: "response.output_item.done" });
 				}
 			} else if (kind === "message_delta") {
-				if (isJsonObject(parsed["delta"]) && typeof parsed["delta"]["stop_reason"] === "string") {
-					stopReason = parsed["delta"]["stop_reason"];
+				const delta = parsed["delta"];
+				if (isJsonObject(delta)) {
+					if (typeof delta["stop_reason"] === "string") stopReason = delta["stop_reason"];
+					stopDetails = delta["stop_details"] ?? stopDetails;
+					inputTransformations = delta["input_transformations"] ?? inputTransformations;
 				}
 				if (isJsonObject(parsed["usage"])) {
 					usage = { ...usage, ...(parsed["usage"] as Record<string, JsonValue>) };
@@ -618,10 +623,11 @@ export class AnthropicProvider implements ModelProvider {
 			} else if (kind === "message_stop") {
 				sawMessageStop = true;
 				ctx.onStream({ kind: "response.completed" });
+				break;
 			}
 		}
 
-		if (!sawMessageStop && !stopReason) {
+		if (!sawMessageStop || !stopReason) {
 			throw new StreamInterrupted("the stream ended before message_stop");
 		}
 		const orderedContent = [...blocks.entries()]
@@ -633,6 +639,8 @@ export class AnthropicProvider implements ModelProvider {
 			stop_reason: stopReason,
 			content: orderedContent,
 			usage,
+			...(stopDetails !== undefined ? { stop_details: stopDetails } : {}),
+			...(inputTransformations !== undefined ? { input_transformations: inputTransformations } : {}),
 		};
 	}
 }

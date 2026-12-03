@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect } from "@playwright/test";
+import electronPath from "electron";
+import { _electron as electron } from "playwright-core";
+
+const root = await mkdtemp(join(tmpdir(), "freehand-markdown-smoke-"));
+const home = join(root, "home");
+const project = join(root, "cedar-report");
+const output = resolve(process.env.FREEHAND_DESKTOP_MARKDOWN_OUTPUT ?? join(tmpdir(), "freehand-markdown-shots"));
+const appDir = fileURLToPath(new URL("..", import.meta.url));
+const model = "gpt-6.1-sol";
+const first = "# Build status\n\n- Cedar notes";
+const code = "printf 'ready\\n'";
+const last = [
+	" are ready.", "- The measurements passed review.", "", "1. Keep the raw notes.", "",
+	"```bash", code, "```", "",
+	"[Read the notes](./notes%20report.txt) and ![Cedar chart](chart.png).", "",
+	"![Remote image](https://remote.invalid/image.png)",
+	"[Executable link](javascript:demo()) [Outside](../outside.txt)", "",
+	"<img src=\"https://remote.invalid/raw.png\" onerror=\"throw new Error('raw HTML executed')\">",
+].join("\n");
+const reply = first + last;
+const secondChunk = Promise.withResolvers();
+const finish = Promise.withResolvers();
+const problems = [];
+const requests = [];
+const remoteRequests = [];
+let app;
+
+const server = createServer(async (req, res) => {
+	try {
+		assert.equal(req.url, "/responses");
+		const chunks = [];
+		for await (const part of req) chunks.push(part);
+		const request = JSON.parse(Buffer.concat(chunks).toString());
+		requests.push(request);
+		assert.deepEqual(request.tools.map((tool) => tool.name), ["bash"]);
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		const event = (value) => res.write("data: " + JSON.stringify(value) + "\n\n");
+		event({ type: "response.output_text.delta", delta: first });
+		await secondChunk.promise;
+		event({ type: "response.output_text.delta", delta: last });
+		await finish.promise;
+		event({
+			type: "response.completed",
+			response: {
+				status: "completed", model,
+				output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: reply }] }],
+				usage: { input_tokens: 25, output_tokens: 40 },
+			},
+		});
+		res.end();
+	} catch (error) {
+		problems.push(error);
+		res.end();
+	}
+});
+
+async function launch() {
+	const instance = await electron.launch({
+		executablePath: electronPath,
+		args: [appDir, "--user-data-dir=" + join(root, "profile")],
+		env: { ...process.env, FREEHAND_HOME: home },
+	});
+	app = instance;
+	const page = await instance.firstWindow();
+	page.on("pageerror", (error) => problems.push(error));
+	page.on("request", (request) => {
+		if (/^https?:/i.test(request.url())) remoteRequests.push(request.url());
+	});
+	await expect(page.locator("#phase")).toHaveText("Ready");
+	return page;
+}
+
+try {
+	await Promise.all([mkdir(project), mkdir(home), mkdir(output, { recursive: true })]);
+	await writeFile(join(project, "notes report.txt"), "Cedar bench measurements\n42 mm ± 1 mm.\n");
+	await writeFile(join(root, "outside.txt"), "Outside the selected project");
+	await writeFile(join(project, "chart.png"), Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAKAAAABYCAIAAAD9bGsOAAAA8klEQVR42u3coQ2AQBBFwesEQ1UUcTWgMCgkilAfCoOGGi4bCJ" +
+		"tJnv1mx285zquhcdnbhnq5AhgwYMACLMACLMACDBgwYLcDLMCJmoctJMCAAQMGDBgwYAEGDBgwYMCAAQMGDBgwYMDf1081JMCA" +
+		"AQMGDBgwYMCAAQMGDBgwYMCAAQMGDBgwYMCAAQMGDBgw4JTAXV1DAgwYMGDAgAEDBgwYMGDAgAEDBgwYMGDAgAEDBgwYMGDAgA" +
+		"EDBgwYMGDAgAEDBgwYMGDAgAEDBvw74IdKifNOOHmAAQMGLMACLMACLMCAAQMGDFiABViABRgw4JzdEGpz2nBO1ZAAAAAASUVO" +
+		"RK5CYII=",
+		"base64",
+	));
+	if (process.platform !== "win32") await symlink(join(root, "outside.txt"), join(project, "symlink.txt"));
+	await new Promise((done) => server.listen(0, "127.0.0.1", done));
+	await writeFile(join(home, "config.json"), JSON.stringify({
+		model, api_base: "http://127.0.0.1:" + server.address().port, auth: "none",
+		sandbox: process.platform === "darwin" ? "native" : "host", progress_updates: false,
+	}));
+	let page = await launch();
+	await app.evaluate(({ dialog, clipboard }, folder) => {
+		dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] });
+		dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false });
+		clipboard.writeText = (text) => { globalThis.copiedFixture = text; };
+	}, project);
+	await page.locator("#pick-project").click();
+	await expect(page.locator("#project-name")).toHaveText("cedar-report");
+	await page.getByRole("button", { name: /new session/i }).first().click();
+	await page.locator("#prompt").fill("Read the cedar notes");
+	await page.locator("#prompt").press("Enter");
+	const body = () => page.locator(".assistant .message-text");
+	await expect(body()).toHaveText(first);
+	await body().evaluate((node) => {
+		const select = getSelection();
+		const range = document.createRange();
+		range.setStart(node.firstChild, 0);
+		range.setEnd(node.firstChild, 14);
+		select.removeAllRanges();
+		select.addRange(range);
+		window.streamTextNode = node.firstChild;
+	});
+	secondChunk.resolve();
+	await expect(body()).toContainText("The measurements passed review.");
+	assert.equal(await body().evaluate((node) => node.firstChild === window.streamTextNode), true);
+	assert.equal(await page.evaluate(() => getSelection().toString()), "# Build status");
+	finish.resolve();
+	await expect(page.locator("#phase")).toHaveText("Ready");
+	assert.equal(await page.evaluate(() => getSelection().toString()), "# Build status");
+	await expect(body().getByRole("heading", { name: "Build status" })).toHaveCount(0);
+	await page.evaluate(() => getSelection().removeAllRanges());
+	await expect(body().getByRole("heading", { name: "Build status" })).toBeVisible();
+	await expect(body().locator("ul li")).toHaveCount(2);
+	await expect(body().locator("ol li")).toHaveCount(1);
+	await expect(body().locator("pre code")).toHaveText(code);
+	await expect(body().locator("a, img, script")).toHaveCount(0);
+	await expect(body().getByRole("button", { name: "Outside", exact: true })).toHaveCount(0);
+	await expect(body().getByRole("button", { name: "Executable link", exact: true })).toHaveCount(0);
+	await page.screenshot({ path: join(output, "01-markdown.png") });
+
+	await body().getByRole("button", { name: "Copy code" }).click();
+	assert.equal(await app.evaluate(() => globalThis.copiedFixture), code);
+	await body().getByRole("button", { name: "Read the notes" }).click();
+	const preview = () => page.getByRole("dialog", { name: "File preview" });
+	await expect(preview().locator("pre")).toContainText("42 mm ± 1 mm.");
+	await page.screenshot({ path: join(output, "02-project-file-preview.png") });
+	await page.keyboard.press("Escape");
+	await expect(preview()).toHaveCount(0);
+	await body().getByRole("button", { name: "Preview image: Cedar chart" }).click();
+	const image = preview().getByRole("img", { name: "Cedar chart" });
+	await expect(image).toBeVisible();
+	await expect.poll(() => image.evaluate((element) => element.naturalWidth)).toBe(160);
+	await page.screenshot({ path: join(output, "03-project-image-preview.png") });
+	await preview().getByRole("button", { name: "Close preview" }).click();
+	const hostile = await page.evaluate(async () => {
+		const session = await window.freehand.view();
+		const id = session.data.session.meter.sessionId;
+		const paths = ["../outside.txt", "https://remote.invalid/evil", "symlink.txt"];
+		return await Promise.all([
+			...paths.map((path) => window.freehand.projectPreview(id, path)),
+			window.freehand.projectPreview("different-session", "notes report.txt"),
+		]);
+	});
+	assert.ok(hostile.every((result) => !result.ok));
+	assert.deepEqual(remoteRequests, []);
+
+	await app.close();
+	app = undefined;
+	const [id] = await readdir(join(home, "sessions"));
+	const transcriptPath = join(home, "sessions", id, "transcript.json");
+	const original = await readFile(transcriptPath, "utf8");
+	const items = JSON.parse(original).items;
+	assert.ok(items.some((item) => item.role === "assistant" && item.content.some((part) => part.text === reply)));
+	page = await launch();
+	await expect(body().getByRole("heading", { name: "Build status" })).toBeVisible();
+	await expect(body().getByRole("button", { name: "Read the notes" })).toBeVisible();
+	assert.equal(await readFile(transcriptPath, "utf8"), original);
+	assert.equal(requests.length, 1);
+	assert.deepEqual(problems, []);
+	assert.deepEqual(remoteRequests, []);
+	process.stdout.write("Electron Markdown smoke passed. Screenshots: " + output + "\n");
+} finally {
+	secondChunk.resolve();
+	finish.resolve();
+	await app?.close();
+	server.closeAllConnections();
+	await new Promise((done) => server.close(done));
+	await rm(root, { recursive: true, force: true });
+}

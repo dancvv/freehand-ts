@@ -4,6 +4,10 @@
 	"private": true,
 	"description": "TypeScript agent runtime faithful to Microsoft FreeHand: ~200-word prompt, one bash tool, editable native transcript, and meter.",
 	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/dancvv/freehand-ts.git"
+	},
 	"type": "module",
 	"engines": {
 		"node": ">=22.12.0"
@@ -12,11 +16,16 @@
 		"packages/*"
 	],
 	"scripts": {
-		"build": "tsc -b && node scripts/bundle-container.mjs",
+		"build": "tsc -b && node scripts/bundle-container.mjs && node packages/desktop/build.mjs",
 		"typecheck": "tsc -b --pretty false",
+		"check:reference": "npm run build && node scripts/check-reference.mjs",
 		"check:invariants": "node scripts/check-invariants.mjs",
 		"check": "npm run typecheck && npm run check:invariants",
-		"test": "npm run build && node --test 'tests/dist/**/*.test.js'"
+		"test": "npm run build && node --test 'tests/dist/**/*.test.js'",
+		"desktop": "npm run build && npm run start -w @freehand/desktop",
+		"package:desktop": "tsc -b packages/cli packages/desktop && node packages/desktop/build.mjs && node packages/desktop/package.mjs",
+		"test:desktop": "npm run build && npm run test -w @freehand/desktop",
+		"test:desktop:smoke": "npm run build && npm run smoke -w @freehand/desktop"
 	},
 	"devDependencies": {
 		"@types/node": "^22.15.0",

@@ -14,14 +14,73 @@ import {
 	type ProviderSendContext,
 } from "./base.js";
 import {
+	DEFAULT_CONFIG,
 	isJsonObject,
 	type AgentConfig,
 	type JsonObject,
 	type JsonValue,
 	type NormalizedModelResponse,
+	type ReasoningEffort,
 	type ParsedToolCall,
 	type UserInputPart,
 } from "../types.js";
+
+type ThinkingLevel = "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
+const lowHigh = ["LOW", "HIGH"] as const;
+const throughHigh = ["LOW", "MEDIUM", "HIGH"] as const;
+const throughXhigh = ["LOW", "MEDIUM", "HIGH", "XHIGH"] as const;
+const thinkingLevels = new Map<string, readonly ThinkingLevel[]>([
+	["gemini-4-neon", throughXhigh],
+	["gemini-4-hydrogen", throughXhigh],
+	["gemini-4-carbon", throughHigh],
+	["gemini-4-argon", throughHigh],
+	["gemini-3.8-flash", throughHigh],
+	["gemini-3.7-flash", throughHigh],
+	["gemini-3.6-flash", throughHigh],
+	["gemini-3.5-flash", throughHigh],
+	["gemini-3.5-flash-lite", throughHigh],
+	["gemini-3.1-pro-preview", throughHigh],
+	["gemini-3.1-flash-lite", throughHigh],
+	["gemini-3-flash-preview", throughHigh],
+	["gemini-3-pro-preview", lowHigh],
+]);
+const thinkingBudgets = new Map<string, { readonly max: number; readonly canDisable: boolean }>([
+	["gemini-2.5-pro", { max: 32_768, canDisable: false }],
+	["gemini-2.5-flash", { max: 24_576, canDisable: true }],
+	["gemini-2.5-flash-lite", { max: 24_576, canDisable: true }],
+]);
+
+function geminiThinking(model: string, effort: ReasoningEffort, includeThoughts: boolean): JsonObject | null {
+	const off = effort === "off" || effort === "none";
+	const levels = thinkingLevels.get(model);
+	const budget = thinkingBudgets.get(model);
+	if (levels) {
+		const level = effort === "max" ? levels.at(-1) : levels.find((value) => value.toLowerCase() === effort);
+		if (level) return { includeThoughts, thinkingLevel: level };
+	} else if (budget) {
+		if (off && budget.canDisable) return { includeThoughts: false, thinkingBudget: 0 };
+		if (effort === "high") return { includeThoughts, thinkingBudget: -1 };
+		if (effort === "max") return { includeThoughts, thinkingBudget: budget.max };
+	} else if (effort === DEFAULT_CONFIG.reasoning_effort) {
+		return includeThoughts ? { includeThoughts } : null;
+	}
+	const supported = levels ? levels.map((value) => value.toLowerCase()).concat("max").join(", ")
+		: budget ? (budget.canDisable ? "off, none, high (dynamic), max" : "high (dynamic), max") : "";
+	const detail = supported ? " Supported values: " + supported + "."
+		: ` This model has no verified GenerateContent thinking mapping in Freehand. The default ${DEFAULT_CONFIG.reasoning_effort} leaves effort to the model.`;
+	throw new HTTPStatusError(400, JSON.stringify({ error: {
+		message: "Gemini model " + model + " does not support reasoning_effort " + effort + "." + detail,
+	} }));
+}
+
+const BLOCKED_FINISH_REASONS = new Set([
+	"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT",
+]);
+
+function promptBlockReason(value: JsonValue | undefined): string | null {
+	const reason = isJsonObject(value) ? value["blockReason"] : null;
+	return typeof reason === "string" && reason !== "BLOCK_REASON_UNSPECIFIED" ? reason : null;
+}
 
 export class GeminiProvider implements ModelProvider {
 	public readonly name = "gemini" as const;
@@ -257,11 +316,8 @@ export class GeminiProvider implements ModelProvider {
 		if (cfg.max_output_tokens !== null) {
 			generationConfig["maxOutputTokens"] = cfg.max_output_tokens;
 		}
-		if (cfg.reasoning_effort !== "none" && cfg.reasoning_effort !== "off") {
-			generationConfig["thinkingConfig"] = {
-				includeThoughts: Boolean(cfg.reasoning_summary),
-			};
-		}
+		const thinking = geminiThinking(modelSlug, cfg.reasoning_effort, Boolean(cfg.reasoning_summary));
+		if (thinking) generationConfig["thinkingConfig"] = thinking;
 
 		const body: Record<string, JsonValue> = {
 			systemInstruction: { parts: [{ text: ctx.prompt }] },
@@ -323,20 +379,16 @@ export class GeminiProvider implements ModelProvider {
 		}
 		const candidates = Array.isArray(data["candidates"]) ? data["candidates"] : [];
 		const first = isJsonObject(candidates[0]) ? candidates[0] : {};
-		const finishReason = typeof first["finishReason"] === "string" ? first["finishReason"] : "STOP";
+		const finishReason = typeof first["finishReason"] === "string" ? first["finishReason"] : null;
 		const content = isJsonObject(first["content"]) ? first["content"] : {};
 		const parts = Array.isArray(content["parts"]) ? content["parts"].filter(isJsonObject) : [];
-		const refused = finishReason === "SAFETY" || finishReason === "PROHIBITED_CONTENT" || finishReason === "BLOCKLIST";
-		const incomplete = finishReason === "MAX_TOKENS";
-		return {
-			output: parts,
-			model: typeof data["modelVersion"] === "string" ? data["modelVersion"] : fallbackModel,
-			stop_reason: finishReason,
-			status: incomplete ? "incomplete" : "completed",
-			refusal: refused ? { type: "refusal", category: finishReason } : null,
-			incomplete_details: incomplete ? { reason: "max_tokens" } : null,
-			usage: this.parseGeminiUsage(isJsonObject(data["usageMetadata"]) ? data["usageMetadata"] : undefined),
-		};
+		return this.finishResponse(
+			parts,
+			typeof data["modelVersion"] === "string" ? data["modelVersion"] : fallbackModel,
+			isJsonObject(data["usageMetadata"]) ? data["usageMetadata"] : undefined,
+			finishReason,
+			promptBlockReason(data["promptFeedback"]),
+		);
 	}
 
 	private async readGeminiStream(
@@ -346,6 +398,7 @@ export class GeminiProvider implements ModelProvider {
 	): Promise<NormalizedModelResponse> {
 		const parts: JsonObject[] = [];
 		let finishReason: string | null = null;
+		let blocked: string | null = null;
 		let usageMeta: JsonObject | undefined;
 		let modelVersion = fallbackModel;
 		let startedThought = false;
@@ -372,6 +425,7 @@ export class GeminiProvider implements ModelProvider {
 			if (isJsonObject(parsed["usageMetadata"])) {
 				usageMeta = parsed["usageMetadata"];
 			}
+			blocked = promptBlockReason(parsed["promptFeedback"]) ?? blocked;
 			const candidates = Array.isArray(parsed["candidates"]) ? parsed["candidates"] : [];
 			const first = isJsonObject(candidates[0]) ? candidates[0] : null;
 			if (!first) continue;
@@ -414,24 +468,33 @@ export class GeminiProvider implements ModelProvider {
 			}
 		}
 
-		if (parts.length === 0 && !finishReason) {
-			throw new StreamInterrupted("Gemini stream ended without parts or finishReason");
-		}
+		const response = this.finishResponse(parts, modelVersion, usageMeta, finishReason, blocked);
 		if (startedThought) {
 			ctx.onStream({ kind: "response.reasoning_summary_part.done" });
 		}
 		ctx.onStream({ kind: "response.output_item.done" });
 		ctx.onStream({ kind: "response.completed" });
+		return response;
+	}
 
-		const refused =
-			finishReason === "SAFETY" || finishReason === "PROHIBITED_CONTENT" || finishReason === "BLOCKLIST";
+	private finishResponse(
+		parts: JsonObject[],
+		model: string,
+		usageMeta: JsonObject | undefined,
+		finishReason: string | null,
+		promptBlock: string | null,
+	): NormalizedModelResponse {
+		if (!promptBlock && (!finishReason || finishReason === "FINISH_REASON_UNSPECIFIED")) {
+			throw new StreamInterrupted("Gemini response ended without a finish reason");
+		}
+		const refusal = promptBlock ?? (finishReason && BLOCKED_FINISH_REASONS.has(finishReason) ? finishReason : null);
 		const incomplete = finishReason === "MAX_TOKENS";
 		return {
 			output: parts,
-			model: modelVersion,
-			stop_reason: finishReason,
+			model,
+			stop_reason: finishReason ?? refusal,
 			status: incomplete ? "incomplete" : "completed",
-			refusal: refused ? { type: "refusal", category: finishReason ?? "SAFETY" } : null,
+			refusal: refusal ? { type: "refusal", category: refusal } : null,
 			incomplete_details: incomplete ? { reason: "max_tokens" } : null,
 			usage: this.parseGeminiUsage(usageMeta),
 		};

@@ -6,6 +6,7 @@ import {
 	IMAGE_REMOVED_NOTE,
 	iterSse,
 	parseRetryAfter,
+	sessionUuid,
 	StreamFailure,
 	StreamInterrupted,
 	type DigestResult,
@@ -114,6 +115,15 @@ function chatEffortFields(effort: ReasoningEffort, host: string, slug: string): 
 		}
 		return { thinking: { type: off ? "disabled" : "enabled" } };
 	}
+	if (
+		["minimax.io", "minimax.cn", "minimaxi.com"].some((h) => host.endsWith(h)) ||
+		/^minimax-m[23]/.test(slug)
+	) {
+		if (slug.startsWith("minimax-m3") && !slug.startsWith("minimax-m3.1")) {
+			return { thinking: { type: off ? "disabled" : "adaptive" } };
+		}
+		return {};
+	}
 	if (host.endsWith("aliyuncs.com") || host.endsWith("qwencloud.com")) {
 		if (off) return { enable_thinking: false };
 		const out: Record<string, JsonValue> = { enable_thinking: true };
@@ -122,12 +132,21 @@ function chatEffortFields(effort: ReasoningEffort, host: string, slug: string): 
 		}
 		return out;
 	}
+	if (host.endsWith("mistral.ai") || /^mistral-(?:large-4|medium-26|medium-3)/.test(slug)) {
+		if (slug.startsWith("mistral-large-4")) return off ? {} : { reasoning_effort: effort };
+		if (/^mistral-medium-(?:26|3)/.test(slug)) return { reasoning_effort: off ? "none" : effort };
+		return {};
+	}
+	if (host.endsWith("groq.com") && /^(?:gpt-oss|qwen3)/.test(slug)) {
+		if (off) return slug.startsWith("qwen3") ? { reasoning_effort: "none" } : {};
+		return { reasoning_effort: effort };
+	}
 	if (
 		host.includes("generativelanguage.googleapis.com") ||
 		/^(?:gemini-2\.5|gemini-3|gemini-4|o1|o3|o4|gpt-5|gpt-6|grok-3-mini|grok-4|qwen3|qwen4)/.test(slug)
 	) {
 		if (off && host.includes("generativelanguage.googleapis.com")) return {};
-		return { reasoning_effort: off ? "none" : effort };
+		return { reasoning_effort: effort };
 	}
 	return {};
 }
@@ -449,8 +468,8 @@ export class OpenAIChatProvider implements ModelProvider {
 		if (ctx.token) {
 			headers["Authorization"] = `Bearer ${ctx.token}`;
 		}
-		if (ctx.cfg.prompt_cache_key) {
-			headers["x-session-id"] = ctx.sessionId;
+		if (chatTarget(ctx.cfg.api_base, ctx.cfg.model).host.includes("openrouter.ai")) {
+			headers["x-session-id"] = sessionUuid(ctx.sessionId);
 		}
 
 		const attemptPost = async (): Promise<Response> => {
@@ -468,6 +487,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		if (!resp.ok) {
 			const errBody = await resp.text();
 			if (resp.status === 400 && errBody.includes("stream_options") && !ctx.noStreamOptions) {
+				ctx.recordAttemptFailure(new HTTPStatusError(resp.status, errBody, parseRetryAfter(resp.headers)));
 				ctx.setNoStreamOptions();
 				resp = await attemptPost();
 				if (!resp.ok) {
@@ -495,7 +515,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		}
 		const choices = Array.isArray(data["choices"]) ? data["choices"] : [];
 		const choice = isJsonObject(choices[0]) ? choices[0] : null;
-		if (!choice || !isJsonObject(choice["message"]) || choice["finish_reason"] === undefined) {
+		if (!choice || !isJsonObject(choice["message"]) || typeof choice["finish_reason"] !== "string") {
 			throw new StreamInterrupted("Chat API returned an unfinished response");
 		}
 		const msg = choice["message"];
@@ -534,6 +554,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		let done = false;
 		let startedReasoning = false;
 		let refused = false;
+		const reasoningDetails: JsonObject[] = [];
 		const calls = new Map<
 			number,
 			{ id: string | null; type: "function"; function: { name: string; arguments: string }; extra: Record<string, JsonValue> }
@@ -559,12 +580,15 @@ export class OpenAIChatProvider implements ModelProvider {
 				);
 			}
 			if (typeof chunk["model"] === "string") model = chunk["model"];
-			if (chunk["usage"] !== undefined) usage = chunk["usage"];
+			if (isJsonObject(chunk["usage"])) usage = chunk["usage"];
 			const choices = Array.isArray(chunk["choices"]) ? chunk["choices"] : [];
 			for (const c of choices) {
-				if (!isJsonObject(c)) continue;
+				if (!isJsonObject(c) || (c["index"] !== undefined && c["index"] !== 0)) continue;
 				const delta = isJsonObject(c["delta"]) ? c["delta"] : {};
 				if (delta["refusal"]) refused = true;
+				if (Array.isArray(delta["reasoning_details"])) {
+					mergeReasoningDetails(reasoningDetails, delta["reasoning_details"]);
+				}
 				const rPiece = delta["reasoning_content"] ?? delta["reasoning"];
 				if (typeof rPiece === "string" && rPiece.length > 0) {
 					if (!startedReasoning) {
@@ -595,8 +619,9 @@ export class OpenAIChatProvider implements ModelProvider {
 							}
 						}
 						for (const [k, v] of Object.entries(tc)) {
-							if (k !== "index" && k !== "id" && k !== "type" && k !== "function" && v !== undefined) {
-								slot.extra[k] = v;
+							if (k !== "index" && k !== "id" && k !== "type" && k !== "function" && v != null) {
+								const previous = slot.extra[k];
+								slot.extra[k] = isJsonObject(previous) && isJsonObject(v) ? { ...previous, ...v } : v;
 							}
 						}
 					}
@@ -623,7 +648,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		if (calls.size > 0) {
 			outMsg["tool_calls"] = [...calls.entries()]
 				.sort((a, b) => a[0] - b[0])
-				.map(([n, slot]) => ({
+				.map(([, slot], n) => ({
 					id: slot.id ?? `call_${n}`,
 					type: "function",
 					function: slot.function,
@@ -633,6 +658,9 @@ export class OpenAIChatProvider implements ModelProvider {
 		if (reasoning) {
 			outMsg["reasoning_content"] = reasoning;
 		}
+		if (reasoningDetails.length > 0) {
+			outMsg["reasoning_details"] = reasoningDetails;
+		}
 		return {
 			output: outMsg,
 			usage: this.parseUsage(usage),
@@ -641,5 +669,28 @@ export class OpenAIChatProvider implements ModelProvider {
 			refusal: refused || finish === "content_filter" ? { type: "refusal" } : null,
 			incomplete_details: finish === "length" ? { reason: "length" } : null,
 		};
+	}
+}
+
+const REASONING_DELTA_KEYS = new Set(["text", "summary", "data", "signature"]);
+
+function mergeReasoningDetails(details: JsonObject[], deltas: readonly JsonValue[]): void {
+	for (const delta of deltas) {
+		if (!isJsonObject(delta)) continue;
+		const index = delta["index"];
+		const previous = typeof index === "number" ? details[index] : undefined;
+		if (!previous || previous["type"] !== delta["type"] || typeof index !== "number") {
+			details.push(delta);
+			continue;
+		}
+		const merged: MutableJsonObject = { ...previous };
+		for (const [key, value] of Object.entries(delta)) {
+			if (typeof value === "string" && REASONING_DELTA_KEYS.has(key)) {
+				merged[key] = String(previous[key] ?? "") + value;
+			} else if (value != null) {
+				merged[key] = value;
+			}
+		}
+		details[index] = merged;
 	}
 }

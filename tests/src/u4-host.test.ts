@@ -47,6 +47,9 @@ test("SeatbeltBashExecutor allows workspace writes while blocking auth.json read
 
 		const secretToken = "sk-top-secret-credential-999";
 		const authPath = join(homeDir, "auth.json");
+		const draftPath = join(homeDir, "ui", "draft.json");
+		mkdirSync(join(homeDir, "ui"));
+		writeFileSync(draftPath, "private draft");
 		writeFileSync(authPath, JSON.stringify({ api_keys: { OPENAI_API_KEY: secretToken } }), { mode: 0o600 });
 
 		const executor = createBashExecutor({ mode: "native", homeDir });
@@ -66,7 +69,7 @@ test("SeatbeltBashExecutor allows workspace writes while blocking auth.json read
 
 		const out2 = join(sessionDir, "out2.txt");
 		const res2 = await executor.execute({
-			command: `cat "${authPath}"`,
+			command: `cat "${authPath}" "${draftPath}"; echo changed > "${draftPath}"`,
 			cwd: workdir,
 			timeoutSec: 10,
 			env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", FREEHAND_SESSION: sessionDir },
@@ -75,6 +78,8 @@ test("SeatbeltBashExecutor allows workspace writes while blocking auth.json read
 		});
 		assert.notEqual(res2.exitCode, 0);
 		assert.ok(!readFileSync(out2, "utf8").includes(secretToken));
+		assert.ok(!readFileSync(out2, "utf8").includes("private draft"));
+		assert.equal(readFileSync(draftPath, "utf8"), "private draft");
 
 		const outsideTarget = join(outsideDir, "escaped.txt");
 		const out3 = join(sessionDir, "out3.txt");

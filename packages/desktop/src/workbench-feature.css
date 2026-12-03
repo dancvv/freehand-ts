@@ -1,0 +1,21 @@
+.workbench-tools { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 6px; }
+.workbench-status { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.workbench-status:empty { display: none; }
+.human-terminal { height: clamp(160px, 32vh, 425px); min-width: 0; background: #141916; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.human-terminal:empty { display: none; }
+.human-terminal .xterm { height: 100%; }
+.review-patch { min-width: 0; margin-block: 8px; }
+.review-file { border: 1px solid var(--line); border-radius: 6px; margin-block: 6px; }
+.review-file summary { cursor: pointer; padding: 5px 8px; overflow-wrap: anywhere; }
+.review-lines { overflow: auto; font: 11px/1.5 var(--mono); }
+.review-line, .review-context, .review-hunk { display: block; min-width: 100%; width: max-content; padding: 1px 6px; white-space: pre; text-align: left; }
+.review-line { border: 0; cursor: pointer; }
+.review-line.added { background: light-dark(#e6f3e7, #263d2b); }
+.review-line.removed { background: var(--danger-bg); }
+.review-line[aria-pressed="true"], .review-line:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.review-context, .review-hunk { color: var(--muted); }
+.review-hunk { background: var(--surface); }
+.review-comment { display: grid; justify-items: start; gap: 6px; padding: 6px; background: var(--surface); }
+.review-comment[hidden] { display: none; }
+.review-comment label { overflow-wrap: anywhere; font-size: 12px; }
+.review-comment textarea { resize: vertical; width: 100%; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }

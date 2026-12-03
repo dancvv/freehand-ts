@@ -1,15 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
-	copyFileSync,
 	existsSync,
 	mkdirSync,
 	readFileSync,
+	readdirSync,
 	renameSync,
 	writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { AuthError, AuthStore, NeedLoginError, USAGE_URL, withFileLock } from "./auth.js";
 import { CallTrace, traceDir } from "./calltrace.js";
 import {
@@ -21,6 +22,7 @@ import {
 	estimateTokensForValue,
 	fingerprintJson,
 	isContextOverflowError,
+	matchesFingerprint,
 	prepareCompaction,
 	resolvedCompactionSettings,
 } from "./compaction.js";
@@ -33,6 +35,7 @@ import {
 	CancelledError,
 	convertTranscript,
 	FORMAT_NAMES,
+	formatModelJson,
 	getProvider,
 	HTTPStatusError,
 	ModelError,
@@ -43,6 +46,7 @@ import {
 	type ModelProvider,
 	type ProviderSendContext,
 } from "./providers/index.js";
+import { readFailedRequest, recordedCallIds, retainNewCalls } from "./recovery.js";
 import { filterEnv } from "./shellenv.js";
 import {
 	DEFAULT_CONFIG,
@@ -88,11 +92,34 @@ const NON_RETRYABLE_CODES = new Set([
 	"content_policy_violation",
 ]);
 
+const SUMMARY_REQUEST_FIELDS = new Set([
+	"tools", "tool_choice", "parallel_tool_calls", "messages", "input", "system",
+	"instructions", "max_tokens", "max_completion_tokens", "max_output_tokens", "response_format", "text",
+]);
+
 const NO_RESULT_TEXT =
 	"[harness] this tool call has no result: the agent process stopped before it returned";
 
 const UNPAIRED_TOOL_RE =
 	/`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|must be followed by tool messages responding to each|number of function response parts|not the same number of function calls and responses/i;
+
+let runtimeHash: string | undefined;
+function runtimeSourceHash(): string {
+	if (runtimeHash !== undefined) return runtimeHash;
+	const entry = fileURLToPath(import.meta.url);
+	const root = dirname(entry);
+	const hash = createHash("sha256");
+	if (basename(entry) === "agent.js") {
+		const files = readdirSync(root, { recursive: true, withFileTypes: true })
+			.filter(item => item.isFile() && item.name.endsWith(".js"))
+			.map(item => relative(root, join(item.parentPath, item.name)).replaceAll("\\", "/")).sort();
+		for (const file of files) hash.update(file).update(readFileSync(join(root, file)));
+	} else {
+		hash.update(readFileSync(entry)); // The standalone runtime ships as one file.
+	}
+	runtimeHash = hash.digest("hex");
+	return runtimeHash;
+}
 
 function sha256Bytes(data: string | Uint8Array): string {
 	return createHash("sha256").update(data).digest("hex");
@@ -114,10 +141,33 @@ function readJsonOrNull(filePath: string): unknown {
 	}
 }
 
+function transcriptItems(value: unknown): JsonObject[] | null {
+	const items = isJsonObject(value) ? value["items"] : value;
+	return Array.isArray(items) && items.every(isJsonObject) ? items : null;
+}
+
+function refusalDetails(resp: NormalizedModelResponse): JsonObject | null {
+	if (resp.refusal) return resp.refusal;
+	if (Array.isArray(resp.output) && resp.output.some((item) =>
+		item["type"] === "message" && Array.isArray(item["content"]) &&
+		item["content"].some((part) => isJsonObject(part) && part["type"] === "refusal"),
+	)) {
+		return { type: "refusal" };
+	}
+	return null;
+}
+
 function isImageInputError(body: string): boolean {
 	return /input_image image_url normalization error|\binvalid_image(?:_[a-z]+)?\b|\binvalid image\b|\bimage data\b.*\b(?:invalid|valid image|decode)\b/i.test(
 		body,
 	);
+}
+
+function rejectedModelInput(error: ModelError): boolean {
+	if (error.status === 400 || error.status === 422) return true;
+	if (error.status !== 200) return false;
+	return error.code === "invalid_request_error" || error.code === "INVALID_ARGUMENT" ||
+		((error.code === null || error.code.startsWith("invalid_image")) && isImageInputError(error.body));
 }
 
 function extractErrorDetail(body: string): string {
@@ -169,11 +219,12 @@ function validateBashArguments(name: string, args: unknown): string | null {
 	}
 	if (name === "bash") {
 		if (typeof args["command"] !== "string") {
-			return `bash: missing or invalid argument(s) command; nothing was run. Received: ${JSON.stringify(args).slice(0, 500)}`;
+			return `bash: missing or invalid argument(s) command; nothing was run. Received: ${formatModelJson(args).slice(0, 500)}`;
 		}
 		const t = args["timeout_s"];
 		if (
 			t !== undefined &&
+			t !== null &&
 			typeof t !== "number" &&
 			!(typeof t === "string" && /^\d+$/.test(t.trim()))
 		) {
@@ -205,6 +256,17 @@ export interface AgentOptions {
 	readonly steerable?: boolean;
 }
 
+interface InteractiveTurnHooks {
+	readonly onAccepted?: () => void;
+	readonly onSettled?: (result: TurnResult | null) => Promise<void>;
+}
+
+interface PendingMessage {
+	readonly text: string;
+	readonly images: readonly ResponseImagePart[];
+	readonly id?: string;
+}
+
 export class Agent {
 	public readonly sessionDir: string;
 	public readonly logDir: string;
@@ -229,6 +291,7 @@ export class Agent {
 	public postBashHook:
 		| ((command: string, exitCode: number, durationSec: number) => Promise<void> | void)
 		| null = null;
+	public onBashStart: (() => void) | null = null;
 	public toolsGate: (() => Promise<void>) | null = null;
 	public logToStderr: boolean;
 	public steerable: boolean;
@@ -241,16 +304,24 @@ export class Agent {
 	private steerFn: ((text: string) => boolean) | null = null;
 	private wsDisabled = false;
 	private noStreamOptions = false;
-	private inbox: Array<{ readonly text: string; readonly images: readonly ResponseImagePart[] }> = [];
+	private inbox: PendingMessage[] = [];
 	private activeReqNum: number | null = null;
+	private readonly accountedResponseIds = new Set<string>();
 	private summaryAcc = "";
 	private pendingSummaries: string[] = [];
 	private compacting = false;
-	private summaryOverride: { readonly prompt: string; readonly items: readonly JsonObject[]; readonly cfg: AgentConfig } | null =
-		null;
+	private summaryOverride: {
+		readonly prompt: string;
+		readonly items: readonly JsonObject[];
+		readonly cfg: AgentConfig;
+		requestEnds: number[];
+	} | null = null;
 	private requestEnds: number[] = [];
 	private retryWaitedSec = 0;
+	private failedRequestHistory: string | null = null;
 	private readonly user: string;
+	private configSource: string | null = null;
+	private savedMeta: string | null = null;
 
 	public constructor(options?: AgentOptions) {
 		this.sessionDir = options?.sessionDir ?? process.env["FREEHAND_SESSION"] ?? "/freehand";
@@ -373,18 +444,18 @@ export class Agent {
 		});
 	}
 
-	public queueMessage(text: string, images: readonly ResponseImagePart[] = []): void {
-		this.inbox.push({ text, images });
+	public queueMessage(text: string, images: readonly ResponseImagePart[] = [], id?: string): void {
+		this.inbox.push({ text, images, ...(id === undefined ? {} : { id }) });
 		const anyImagesWaiting = this.inbox.some((entry) => entry.images.length > 0);
 		if (!anyImagesWaiting && this.steerFn) {
 			this.steerFn(text);
 		}
 	}
 
-	public unqueueMessage(text: string): boolean {
+	public unqueueMessage(text: string, id?: string): boolean {
 		for (let i = this.inbox.length - 1; i >= 0; i -= 1) {
 			const item = this.inbox[i]!;
-			if (item.text === text) {
+			if (item.text === text && (id === undefined || item.id === id)) {
 				if (this.steerFn !== null && item.images.length === 0) {
 					return false;
 				}
@@ -395,7 +466,7 @@ export class Agent {
 		return false;
 	}
 
-	public takePending(limit?: number): Array<{ readonly text: string; readonly images: readonly ResponseImagePart[] }> {
+	public takePending(limit?: number): PendingMessage[] {
 		const count = limit ?? this.inbox.length;
 		return this.inbox.splice(0, count);
 	}
@@ -403,11 +474,9 @@ export class Agent {
 	private markSteered(texts: readonly string[]): void {
 		for (const text of texts) {
 			const idx = this.inbox.findIndex((e) => e.text === text && e.images.length === 0);
-			if (idx >= 0) {
-				this.inbox.splice(idx, 1);
-			}
+			const [entry] = idx >= 0 ? this.inbox.splice(idx, 1) : [];
 			this.journal("user", { text, queued: true, steered: true });
-			this.observe({ kind: "delivered", text, steered: true });
+			this.observe({ kind: "delivered", text, steered: true, ...(entry?.id === undefined ? {} : { id: entry.id }) });
 		}
 	}
 
@@ -419,6 +488,7 @@ export class Agent {
 		} else {
 			rawText = readFileSync(configPath, "utf8");
 		}
+		this.configSource = rawText;
 		try {
 			const parsed: unknown = JSON.parse(rawText);
 			this.cfg = parseAgentConfig(parsed);
@@ -466,13 +536,39 @@ export class Agent {
 		this.savedLen = this.items.length;
 		this.meta.transcript_sha = this.transcriptSha;
 		if (good && !this.editedPending) {
-			copyFileSync(transcriptPath, join(this.stateDir, "transcript.last_good.json"));
+			this.saveLastGood(this.items);
+		}
+	}
+
+	private saveLastGood(items: JsonObject[]): void {
+		writeJsonAtomic(join(this.stateDir, "transcript.last_good.json"), { items });
+	}
+
+	private readLastGood(): JsonObject[] | null {
+		return transcriptItems(readJsonOrNull(join(this.stateDir, "transcript.last_good.json")));
+	}
+
+	private adoptEdit(items: JsonObject[]): void {
+		if (!this.editedPending) {
+			this.saveLastGood(this.items);
+		}
+		this.items = items;
+		this.editedPending = true;
+	}
+
+	private appendUserItem(text: string, images: readonly ResponseImagePart[] = []): void {
+		const item = this.provider.user([{ type: "input_text", text }, ...images]);
+		this.items.push(item);
+		if (this.editedPending) {
+			const good = this.readLastGood();
+			if (good) this.saveLastGood([...good, item]);
 		}
 	}
 
 	public saveMeta(): void {
 		this.meta.elapsed_s = Math.round((Date.now() / 1000 - this.meta.t0) * 10) / 10;
 		writeJsonAtomic(join(this.stateDir, "meta.json"), this.meta);
+		this.savedMeta = JSON.stringify(this.meta);
 	}
 
 	public loadState(): boolean {
@@ -480,27 +576,30 @@ export class Agent {
 		if (!isJsonObject(metaRaw)) {
 			return false;
 		}
+		this.savedMeta = JSON.stringify(metaRaw);
 		this.meta = { ...this.meta, ...(metaRaw as unknown as Partial<AgentMeta>) };
 		this.editedPending = Boolean(this.meta.transcript_edit_pending);
 		const transcriptPath = join(this.sessionDir, "transcript.json");
+		this.transcriptSha = this.meta.transcript_sha;
+		this.savedBytes = 0;
+		let items: JsonObject[] | null = null;
 		if (existsSync(transcriptPath)) {
 			const rawBytes = readFileSync(transcriptPath);
-			try {
-				const parsed: unknown = JSON.parse(rawBytes.toString("utf8"));
-				if (!isJsonObject(parsed) || !Array.isArray(parsed["items"])) {
-					throw new Error("missing items array");
+			const sha = sha256Bytes(rawBytes);
+			if (sha === this.transcriptSha || !this.transcriptSha) {
+				try {
+					items = transcriptItems(JSON.parse(rawBytes.toString("utf8")));
+				} catch {
+					// The edit reader will report the bad file.
 				}
-				this.items = parsed["items"].filter(isJsonObject);
-				this.transcriptSha = sha256Bytes(rawBytes);
-			} catch {
-				const goodRaw = readJsonOrNull(join(this.stateDir, "transcript.last_good.json"));
-				if (isJsonObject(goodRaw) && Array.isArray(goodRaw["items"])) {
-					this.items = goodRaw["items"].filter(isJsonObject);
+				if (items) {
+					this.transcriptSha = sha;
+					this.savedBytes = rawBytes.byteLength;
 				}
-				this.transcriptSha = "";
 			}
-			this.savedLen = this.items.length;
 		}
+		this.items = items ?? this.readLastGood() ?? [];
+		this.savedLen = this.items.length;
 		return true;
 	}
 
@@ -514,12 +613,11 @@ export class Agent {
 		const tail = this.items.slice(this.savedLen);
 		let parsedItems: JsonObject[];
 		try {
-			const data: unknown = JSON.parse(rawBytes.toString("utf8"));
-			const rawList = isJsonObject(data) ? data["items"] : data;
-			if (!Array.isArray(rawList) || !rawList.every(isJsonObject)) {
+			const items = transcriptItems(JSON.parse(rawBytes.toString("utf8")));
+			if (!items) {
 				throw new Error('expected {"items": [ {...}, ... ]}');
 			}
-			parsedItems = rawList;
+			parsedItems = items;
 		} catch (err) {
 			this.notes.push(
 				`[harness] transcript.json was edited but could not be loaded (${err instanceof Error ? err.message : String(err)}); the previous transcript is used.`,
@@ -531,9 +629,8 @@ export class Agent {
 		const beforeCount = this.savedLen;
 		const oldItems = this.items.slice(0, beforeCount);
 		this.trace.edit(this.meta.turn, when, oldItems, parsedItems);
-		this.items = [...parsedItems, ...tail];
+		this.adoptEdit([...parsedItems, ...tail]);
 		this.transcriptSha = currentSha;
-		this.editedPending = true;
 		this.meta.transcript_edits += 1;
 		const keptNote =
 			tail.length > 0 ? `; the ${tail.length} items of the current turn were appended after them` : "";
@@ -575,22 +672,32 @@ export class Agent {
 	}
 
 	public syncFromOtherProcess(): boolean {
+		const configPath = join(this.sessionDir, "config.json");
+		const configChanged = existsSync(configPath) && readFileSync(configPath, "utf8") !== this.configSource;
+		if (configChanged) this.loadConfig();
+		const providerChanged = this.provider.name !== this.cfg.provider;
+		if (providerChanged) {
+			this.provider = this.providerFactory(this.cfg.provider);
+			this.requestEnds = [];
+			this.wsDisabled = false;
+			this.noStreamOptions = false;
+		}
+		if (configChanged || providerChanged || !this.prompt) this.loadPrompt();
 		const diskMeta = readJsonOrNull(join(this.stateDir, "meta.json"));
-		if (!isJsonObject(diskMeta) || typeof diskMeta["transcript_sha"] !== "string") {
-			return false;
+		if (isJsonObject(diskMeta) && JSON.stringify(diskMeta) !== this.savedMeta) {
+			this.loadState();
+			this.contextEst = null;
+			this.requestEnds = [];
+			return true;
 		}
-		const theirs = diskMeta["transcript_sha"];
-		if (!theirs || theirs === this.transcriptSha) {
-			return false;
-		}
-		const transcriptPath = join(this.sessionDir, "transcript.json");
-		if (!existsSync(transcriptPath)) return false;
-		if (sha256Bytes(readFileSync(transcriptPath)) !== theirs) {
-			return false;
-		}
-		this.loadState();
-		this.contextEst = null;
-		return true;
+		return configChanged;
+	}
+
+	public async editSession<T>(edit: () => T | Promise<T>): Promise<T> {
+		return await this.withSessionLock(async () => {
+			this.syncFromOtherProcess();
+			return await edit();
+		});
 	}
 
 	public repairToolPairs(): number {
@@ -661,9 +768,6 @@ export class Agent {
 		this.loadConfig();
 		this.provider = this.providerFactory(this.cfg.provider);
 		this.loadPrompt();
-		if (resumed) {
-			this.repairToolPairs();
-		}
 		return resumed;
 	}
 
@@ -699,17 +803,29 @@ export class Agent {
 
 	private async sendOnce(token: string | null, kind: "chatgpt" | "api_key" | "none"): Promise<NormalizedModelResponse> {
 		const startedAt = performance.now();
+		let attemptStartedAt = startedAt;
 		this.activeReqNum = null;
 		this.summaryAcc = "";
 		this.pendingSummaries = [];
-		const activeCfg = this.summaryOverride ? this.summaryOverride.cfg : this.cfg;
-		const activePrompt = this.summaryOverride ? this.summaryOverride.prompt : this.prompt;
-		const activeItems = this.summaryOverride ? this.summaryOverride.items : this.items;
+		const summary = this.summaryOverride;
+		const request = summary ?? this;
+		const attemptLatency = () => Math.round(performance.now() - attemptStartedAt) / 1000;
+		const recordAttemptFailure = (err: unknown) => {
+			if (this.activeReqNum === null) return;
+			this.trace.response(this.activeReqNum, false, {
+				latency_s: attemptLatency(),
+				error_type: err instanceof Error ? err.name : "Error",
+				status: err instanceof HTTPStatusError || err instanceof ModelError ? err.status : null,
+				error: err instanceof HTTPStatusError ? err.body : err instanceof Error ? err.message : String(err),
+			});
+			this.activeReqNum = null;
+		};
 
 		const ctx: ProviderSendContext = {
-			cfg: activeCfg,
-			prompt: activePrompt,
-			items: activeItems,
+			allowLocalImage: (path) => this.bashExecutor.allowLocalImage?.(path, this.cfg.workdir, this.sessionDir) ?? true,
+			cfg: request.cfg,
+			prompt: request.prompt,
+			items: request.items,
 			tools: this.tools,
 			sessionId: this.meta.session_id,
 			token,
@@ -717,13 +833,17 @@ export class Agent {
 			signal: this.abortController.signal,
 			steerable: this.steerable && !this.summaryOverride,
 			wsDisabled: this.wsDisabled,
-			requestEnds: this.requestEnds,
+			requestEnds: summary?.requestEnds ?? this.requestEnds,
 			noStreamOptions: this.noStreamOptions,
 			setNoStreamOptions: () => {
 				this.noStreamOptions = true;
 			},
 			updateRequestEnds: (count: number) => {
-				this.requestEnds = [...this.requestEnds, count].slice(-3);
+				if (summary) {
+					summary.requestEnds = [...summary.requestEnds, count].slice(-3);
+				} else {
+					this.requestEnds = [...this.requestEnds, count].slice(-3);
+				}
 			},
 			registerSteer: (fn) => {
 				this.steerFn = fn;
@@ -737,22 +857,27 @@ export class Agent {
 			recordSending: (body, key, cachePoints) => {
 				const { reqNum } = this.trace.request(body, key, this.meta.turn, cachePoints);
 				this.activeReqNum = reqNum;
+				attemptStartedAt = performance.now();
 			},
+			recordAttemptFailure,
 			accountIntermediate: (intermediate) => {
 				this.accountUsage(intermediate);
+				this.saveMeta();
 			},
 			onStream: (ev) => this.onStreamEvent(ev),
 		};
 
 		try {
 			const resp = await this.provider.send(ctx);
+			this.checkCancel();
 			resp._latency_s = (performance.now() - startedAt) / 1000;
 			if (this.activeReqNum !== null) {
 				this.trace.response(this.activeReqNum, true, {
-					latency_s: Math.round(resp._latency_s * 1000) / 1000,
+					latency_s: attemptLatency(),
 					status: resp.status,
 					output: resp.output as JsonValue,
-					usage: resp.usage as unknown as JsonObject,
+					usage: resp.usage ? { ...resp.usage } : null,
+					...(resp.response_id ? { response_id: resp.response_id } : {}),
 					...(resp.incomplete_details ? { incomplete_details: resp.incomplete_details } : {}),
 					...(resp.refusal ? { refusal: resp.refusal } : {}),
 					...(resp.stop_reason ? { stop_reason: resp.stop_reason } : {}),
@@ -764,15 +889,7 @@ export class Agent {
 			this.pendingSummaries = [];
 			return resp;
 		} catch (err) {
-			const latency = Math.round(((performance.now() - startedAt) / 1000) * 1000) / 1000;
-			if (this.activeReqNum !== null) {
-				this.trace.response(this.activeReqNum, false, {
-					latency_s: latency,
-					error_type: err instanceof Error ? err.name : "Error",
-					status: err instanceof HTTPStatusError || err instanceof ModelError ? err.status : null,
-					error: err instanceof HTTPStatusError ? err.body : err instanceof Error ? err.message : String(err),
-				});
-			}
+			recordAttemptFailure(err);
 			throw err;
 		}
 	}
@@ -954,9 +1071,9 @@ export class Agent {
 					detail = extractErrorDetail(err.body);
 				} else if (err instanceof StreamFailure) {
 					const mappedStatus = err.code === USAGE_LIMIT_CODE ? 429 : 200;
-					const me = new ModelError(mappedStatus, err.body, err.code);
+					const me = new ModelError(mappedStatus, err.body, err.code ?? undefined);
 					lastErr = me;
-					if ((err.code && NON_RETRYABLE_CODES.has(err.code)) || isImageInputError(err.body)) {
+					if ((me.code && NON_RETRYABLE_CODES.has(me.code)) || rejectedModelInput(me)) {
 						throw me;
 					}
 					retryAfter = err.retryAfterSec;
@@ -1018,6 +1135,12 @@ export class Agent {
 
 	public accountUsage(resp: NormalizedModelResponse): void {
 		const u = resp.usage;
+		if (!u) return;
+		if (resp.response_id) {
+			const key = JSON.stringify([this.provider.name, this.cfg.api_base, resp.response_id]);
+			if (this.accountedResponseIds.has(key)) return;
+			this.accountedResponseIds.add(key);
+		}
 		const inp = u.input_tokens;
 		const cached = u.input_tokens_details.cached_tokens;
 		const written = u.input_tokens_details.cache_write_tokens;
@@ -1047,6 +1170,7 @@ export class Agent {
 
 		this.journal("model_call", {
 			request: this.activeReqNum,
+			...(resp.response_id ? { response_id: resp.response_id } : {}),
 			model: resp.model,
 			request_model: this.cfg.model,
 			...(this.compacting ? { purpose: "compaction" } : {}),
@@ -1068,9 +1192,11 @@ export class Agent {
 			baseline &&
 			baseline.tokens > 0 &&
 			baseline.count <= this.items.length &&
-			baseline.prefix === fingerprintJson(this.items.slice(0, baseline.count)) &&
-			baseline.request ===
-				fingerprintJson([this.cfg.model, this.provider.name, this.prompt, this.tools as unknown as JsonValue])
+			matchesFingerprint(this.items.slice(0, baseline.count), baseline.prefix) &&
+			matchesFingerprint(
+				[this.cfg.model, this.provider.name, this.prompt, this.tools as unknown as JsonValue],
+				baseline.request,
+			)
 		) {
 			return baseline.tokens + estimateTokensForValue(this.items.slice(baseline.count));
 		}
@@ -1109,9 +1235,14 @@ export class Agent {
 			if (prepared.prefix.length > 0) {
 				tasks.push({ msgs: prepared.prefix, prev: "", split: true });
 			}
+			const requestExtra = Object.fromEntries(
+				Object.entries(this.cfg.request_extra ?? {}).filter(([key]) => !SUMMARY_REQUEST_FIELDS.has(key)),
+			);
 			const parts: string[] = [];
 			for (const task of tasks) {
 				if (task.msgs.length === 0 && !task.prev) continue;
+				const costStop = this.costStop();
+				if (costStop) throw new Error(costStop.summary);
 				const content = buildCompactionPrompt(task.msgs, this.provider, task.prev, task.split);
 				const summaryItems = [this.provider.user([{ type: "input_text", text: content }])];
 				let cap = this.cfg.max_output_tokens ?? 16_384;
@@ -1130,12 +1261,13 @@ export class Agent {
 				this.summaryOverride = {
 					prompt: COMPACTION_SYSTEM,
 					items: summaryItems,
+					requestEnds: this.summaryOverride?.requestEnds ?? [],
 					cfg: {
 						...this.cfg,
 						max_output_tokens: cap,
 						mid_turn_steering: false,
 						parallel_tool_calls: true,
-						request_extra: null,
+						request_extra: requestExtra,
 					},
 				};
 				const resp = await this.callModel();
@@ -1147,7 +1279,7 @@ export class Agent {
 					resp.status !== "completed" ||
 					digest.calls.length > 0 ||
 					!digest.reply.trim() ||
-					resp.refusal ||
+					refusalDetails(resp) ||
 					resp.stop_reason === "refusal"
 				) {
 					throw new Error("the summary was empty, incomplete, refused, or contained tool calls");
@@ -1195,11 +1327,10 @@ export class Agent {
 		);
 		writeJsonAtomic(archive, { items: originalItems });
 		this.trace.edit(this.meta.turn, "compaction", originalItems, replacement);
-		this.items = replacement;
+		this.adoptEdit(replacement);
 		this.requestEnds = [];
 		delete this.meta.compaction_usage;
 		this.contextEst = this.currentContextTokensEstimate();
-		this.editedPending = true;
 		this.saveTranscript();
 		this.saveMeta();
 		this.journal("compaction", {
@@ -1226,7 +1357,7 @@ export class Agent {
 		return join(this.outDir, `t${String(this.meta.turn).padStart(3, "0")}_c${callIndex}.txt`);
 	}
 
-	private async executeBashTool(args: JsonObject, callIndex: number): Promise<string> {
+	private async executeBashTool(args: JsonObject, callIndex: number, callId: string): Promise<string> {
 		if (this.toolsGate) {
 			await this.toolsGate();
 		}
@@ -1248,16 +1379,19 @@ export class Agent {
 				return `bash: blocked by hook: ${blocked}`;
 			}
 		}
+		this.checkCancel();
 
 		const env = filterEnv(process.env, this.cfg.shell_environment_policy);
 		env["FREEHAND_SESSION"] = this.sessionDir;
 		const outputFilePath = this.outPath(callIndex);
 
+		this.onBashStart?.();
 		const execResult = await this.bashExecutor.execute({
 			command: cmd,
 			cwd: this.cfg.workdir || "/app",
 			timeoutSec,
 			env,
+			shellEnvironmentPolicy: this.cfg.shell_environment_policy,
 			outputFilePath,
 			signal: this.abortController.signal,
 		});
@@ -1274,6 +1408,7 @@ export class Agent {
 		const fullText = readOutputWithMiddleCap(outputFilePath, cmd);
 		this.meta.bash_calls += 1;
 		this.journal("tool_result", {
+			call_id: callId,
 			tool: "bash",
 			exit_code: execResult.exitCode,
 			killed: execResult.killedByTimeout,
@@ -1289,19 +1424,7 @@ export class Agent {
 	}
 
 	private handleRefusal(resp: NormalizedModelResponse): string | null {
-		let details = resp.refusal ?? null;
-		if (!details && Array.isArray(resp.output)) {
-			for (const it of resp.output) {
-				if (
-					it["type"] === "message" &&
-					Array.isArray(it["content"]) &&
-					it["content"].some((p) => isJsonObject(p) && p["type"] === "refusal")
-				) {
-					details = { type: "refusal" };
-					break;
-				}
-			}
-		}
+		const details = refusalDetails(resp);
 		if (!details) return null;
 		const category = typeof details["category"] === "string" ? details["category"] : null;
 		const discarded = Array.isArray(resp.output) ? resp.output.length : 1;
@@ -1346,9 +1469,8 @@ export class Agent {
 	}
 
 	public interrupted(): void {
-		for (const callId of this.provider.openCalls(this.items)) {
-			this.items.push(this.provider.toolResult(callId, "[interrupted by the user before this finished]"));
-		}
+		this.loadTranscriptIfEdited("mid-turn");
+		this.provider.pairCalls(this.items, "[interrupted by the user before this finished]");
 		this.notes.push("[harness] the user interrupted your previous turn.");
 		this.journal("interrupt");
 		this.meta.status = "idle";
@@ -1357,16 +1479,29 @@ export class Agent {
 		this.saveMeta();
 	}
 
-	public async runTurn(interactive: boolean = false): Promise<TurnResult> {
+	private costStop(): TurnResult | null {
+		const cost = this.meta.cost_usd;
+		if (this.cfg.max_cost_usd !== null && cost >= this.cfg.max_cost_usd) {
+			return { status: "stopped_max_cost", summary: `max_cost_usd=${this.cfg.max_cost_usd} reached` };
+		}
+		if (this.cfg.max_session_cost_usd !== null && cost >= this.cfg.max_session_cost_usd) {
+			return {
+				status: "stopped_max_cost",
+				summary: `max_session_cost_usd=${this.cfg.max_session_cost_usd} reached`,
+			};
+		}
+		return null;
+	}
+
+	public async runTurn(interactive: boolean = false, knownCalls?: Set<string>): Promise<TurnResult> {
+		const startTurn = this.meta.turn;
+		this.meta.src_hash = runtimeSourceHash();
 		let emptyReplies = 0;
 		const progress = this.cfg.progress_updates ? new ProgressReminder() : null;
 		let overflowCompacted = false;
-		const startTurn = this.meta.turn;
-		const startCost = this.meta.cost_usd;
 
 		while (true) {
-			const runTurnsElapsed = this.meta.turn - startTurn;
-			if (this.cfg.max_turns !== null && runTurnsElapsed >= this.cfg.max_turns) {
+			if (this.cfg.max_turns && this.meta.turn - startTurn >= this.cfg.max_turns) {
 				return { status: "stopped_max_turns", summary: `max_turns=${this.cfg.max_turns} reached` };
 			}
 			if (this.cfg.max_session_turns !== null && this.meta.turn >= this.cfg.max_session_turns) {
@@ -1375,30 +1510,24 @@ export class Agent {
 					summary: `max_session_turns=${this.cfg.max_session_turns} reached`,
 				};
 			}
-			const runCostElapsed = this.meta.cost_usd - startCost;
-			if (this.cfg.max_cost_usd !== null && runCostElapsed >= this.cfg.max_cost_usd) {
-				return { status: "stopped_max_cost", summary: `max_cost_usd=${this.cfg.max_cost_usd} reached` };
-			}
-			if (this.cfg.max_session_cost_usd !== null && this.meta.cost_usd >= this.cfg.max_session_cost_usd) {
-				return {
-					status: "stopped_max_cost",
-					summary: `max_session_cost_usd=${this.cfg.max_session_cost_usd} reached`,
-				};
-			}
+			const costStop = this.costStop();
+			if (costStop) return costStop;
 
 			this.checkCancel();
 			this.loadTranscriptIfEdited();
 			this.flushNotes();
 
 			for (const pending of this.takePending()) {
-				this.items.push(this.provider.user([{ type: "input_text", text: pending.text }, ...pending.images]));
+				this.appendUserItem(pending.text, pending.images);
 				this.journal("user", { text: pending.text, queued: true, images: pending.images.length });
-				this.observe({ kind: "delivered", text: pending.text, images: pending.images.length });
+				this.observe({ kind: "delivered", text: pending.text, images: pending.images.length, ...(pending.id === undefined ? {} : { id: pending.id }) });
 			}
 
 			this.meta.turn += 1;
 			if (!overflowCompacted) {
 				await this.compactContext(false);
+				const costStop = this.costStop();
+				if (costStop) return costStop;
 			}
 
 			if (progress !== null) {
@@ -1425,6 +1554,7 @@ export class Agent {
 					}
 				: null;
 
+			this.failedRequestHistory = null;
 			let resp: NormalizedModelResponse;
 			try {
 				resp = await this.callModel();
@@ -1436,7 +1566,10 @@ export class Agent {
 				if (!(err instanceof ModelError)) {
 					throw err;
 				}
-				if (err.status === 400 && /\beffort\b|\breasoning_effort\b/i.test(err.body)) {
+				this.failedRequestHistory = fingerprintJson(this.items);
+				const rejectedInput = rejectedModelInput(err);
+				const rejectionSource = err.status === 200 ? "stream error" : `HTTP ${err.status}`;
+				if (rejectedInput && /\beffort\b|\breasoning_effort\b/i.test(err.body)) {
 					return { status: "error", summary: this.failureText(err) };
 				}
 				if (compactionEnabled && isContextOverflowError(err.status, err.code, err.body)) {
@@ -1444,26 +1577,24 @@ export class Agent {
 						overflowCompacted = true;
 						continue;
 					}
+					const costStop = this.costStop();
+					if (costStop) return costStop;
 					const win = this.cfg.context_window ? ` of ${this.cfg.context_window.toLocaleString("en-US")}` : "";
 					return {
 						status: "context_full",
 						summary: `the context no longer fits the model's window${win} tokens (last request: ${this.meta.last_context_tokens.toLocaleString("en-US")} tokens before this turn)`,
 					};
 				}
-				const lastGoodPath = join(this.stateDir, "transcript.last_good.json");
-				if (
-					(err.status === 400 || err.status === 422) &&
-					existsSync(lastGoodPath) &&
-					this.editedPending
-				) {
-					const goodData = readJsonOrNull(lastGoodPath);
-					if (isJsonObject(goodData) && Array.isArray(goodData["items"])) {
-						this.items = goodData["items"].filter(isJsonObject);
+				if (rejectedInput && this.editedPending) {
+					const good = this.readLastGood();
+					if (good) {
+						this.items = good;
 						this.appendNote(
-							`[harness] the API rejected your edited transcript (HTTP ${err.status}); the last accepted transcript was restored. Error: ${err.body.slice(0, 1500)}`,
+							`[harness] the API rejected your edited transcript (${rejectionSource}); the last accepted transcript was restored. Error: ${err.body.slice(0, 1500)}`,
 						);
 						this.journal("transcript_revert", { error: err.body.slice(0, 1500) });
 						this.editedPending = false;
+						this.contextEst = null;
 						this.saveTranscript();
 						this.saveMeta();
 						continue;
@@ -1473,15 +1604,12 @@ export class Agent {
 					continue;
 				}
 				if (
-					(((err.status === 400 || err.status === 422) && /image|vision|multimodal|inlineData/i.test(err.body)) ||
-						(err.status === 200 && isImageInputError(err.body))) &&
+					rejectedInput && (err.status === 200 ? isImageInputError(err.body) : /image|vision|multimodal|inlineData/i.test(err.body)) &&
 					this.provider.stripImages(this.items) > 0
 				) {
-					if (err.status === 400 || err.status === 422) {
-						this.appendNote(
-							`[harness] the API rejected an attached image (HTTP ${err.status}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: ${err.body.slice(0, 1000)}`,
-						);
-					}
+					this.appendNote(
+						`[harness] the API rejected an attached image (${rejectionSource}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: ${err.body.slice(0, 1000)}`,
+					);
 					this.journal("image_strip", { error: err.body.slice(0, 1000) });
 					this.saveTranscript();
 					this.saveMeta();
@@ -1533,7 +1661,11 @@ export class Agent {
 				return { status: "stopped_refusal", summary: refused };
 			}
 
-			const digest = this.provider.digest(resp, this.cfg.keep_reasoning_items);
+			const response = this.provider.digest(resp, this.cfg.keep_reasoning_items);
+			const digest = knownCalls ? retainNewCalls(this.provider.name, response, knownCalls) : response;
+			if (!digest) {
+				return { status: "error", summary: "The provider returned duplicate tool call IDs without a usable reply. No commands from that response were run." };
+			}
 			if (digest.calls.length === 0 && !digest.reply.trim() && resp.status !== "incomplete") {
 				emptyReplies += 1;
 				for (const item of digest.items) {
@@ -1569,11 +1701,14 @@ export class Agent {
 			this.items.push(...digest.items);
 			if (resp.status === "incomplete") {
 				this.notes.push(
-					`[harness] the model response was cut off: ${JSON.stringify(resp.incomplete_details)}`,
+					`[harness] the model response was cut off: ${formatModelJson(resp.incomplete_details ?? null)}`,
 				);
 			}
 			if (digest.reply) {
 				this.journal("assistant", { text: digest.reply });
+			}
+			if (digest.calls.length > 0 || resp.status === "incomplete") {
+				this.observe({ kind: "assistant_part", text: digest.reply });
 			}
 			if (resp.input_transformations !== undefined) {
 				this.journal("input_transformations", { entries: resp.input_transformations });
@@ -1598,6 +1733,7 @@ export class Agent {
 
 				this.meta.tool_calls += 1;
 				this.journal("tool_call", {
+					call_id: call.call_id,
 					tool: call.name,
 					args: JSON.stringify(parsedArgs),
 				});
@@ -1611,14 +1747,14 @@ export class Agent {
 				if (toolResultText === null) {
 					try {
 						if (call.name === "bash") {
-							toolResultText = await this.executeBashTool(parsedArgs, k);
+							toolResultText = await this.executeBashTool(parsedArgs, k, call.call_id);
 						} else {
 							toolResultText = `unknown tool ${call.name}`;
 						}
 					} catch (err) {
 						if (err instanceof CancelledError) throw err;
 						toolResultText = `${call.name}: the tool call failed (${err instanceof Error ? `${err.name}: ${err.message}` : String(err)})`;
-						this.journal("tool_error", { tool: call.name, error: toolResultText.slice(0, 3000) });
+						this.journal("tool_error", { call_id: call.call_id, tool: call.name, error: toolResultText.slice(0, 3000) });
 					}
 				}
 
@@ -1651,10 +1787,24 @@ export class Agent {
 		}
 	}
 
-	private async withSessionLock<T>(fn: () => Promise<T>): Promise<T> {
+	private async withSessionLock<T>(fn: () => Promise<T>, headless = false): Promise<T> {
 		const lockPath = join(this.stateDir, "session.lock");
 		try {
-			return await withFileLock(lockPath, fn, { nonBlocking: true });
+			return await withFileLock(
+				lockPath,
+				async () => {
+					try {
+						return await fn();
+					} catch (err) {
+						if (err instanceof CancelledError) {
+							this.interrupted();
+							if (headless) this.finish("interrupted", "interrupted by the user");
+						}
+						throw err;
+					}
+				},
+				{ nonBlocking: true },
+			);
 		} catch (err) {
 			if (err instanceof Error && err.message.startsWith("LOCK_HELD:")) {
 				throw new SessionBusyError(
@@ -1684,51 +1834,123 @@ export class Agent {
 				const taskText = existsSync(taskFile) ? readFileSync(taskFile, "utf8") : "No task given.";
 				this.items = [this.provider.user([{ type: "input_text", text: taskText }])];
 				this.saveTranscript();
+				this.saveMeta();
 				this.log(
 					`start: model=${this.cfg.model} effort=${this.cfg.reasoning_effort} api=${this.cfg.api_base}`,
 				);
 			} else {
+				this.loadTranscriptIfEdited("between turns");
+				if (!this.editedPending) this.repairToolPairs();
 				this.log(`resumed at turn ${this.meta.turn} (${this.items.length} items)`);
 			}
-			const result = await this.runTurn(false);
-			this.finish(result.status, result.summary);
-			return result.status === "error" || result.status === "stopped_usage_limit" ? 1 : 0;
-		});
+			try {
+				const result = await this.runTurn(false);
+				this.finish(result.status, result.summary);
+				return result.status === "error" || result.status === "stopped_usage_limit" ? 1 : 0;
+			} catch (err) {
+				if (!(err instanceof CancelledError)) this.saveCrash(err);
+				throw err;
+			}
+		}, true);
+	}
+
+	private saveCrash(err: unknown): void {
+		const stack = err instanceof Error ? (err.stack ?? err.message) : String(err);
+		this.meta.status = "error";
+		this.meta.crashes += 1;
+		this.meta.finish_summary = "harness process crashed; see .state/last_error.txt";
+		try {
+			writeFileSync(join(this.stateDir, "last_error.txt"), stack, "utf8");
+			this.loadTranscriptIfEdited("mid-turn");
+			this.saveTranscript(false);
+			this.saveMeta();
+		} catch {
+			// Keep the original error when the session files cannot be saved.
+		}
 	}
 
 	public addUserContext(text: string): void {
 		this.loadTranscriptIfEdited("between turns");
-		this.items.push(this.provider.user([{ type: "input_text", text }]));
+		this.appendUserItem(text);
 		this.journal("user", { text, context_only: true });
 		this.saveTranscript();
+		this.saveMeta();
 	}
 
 	public async submit(
 		text: string,
 		images: readonly ResponseImagePart[] = [],
 		clearCancel: boolean = true,
+		options?: InteractiveTurnHooks & {
+			readonly headless?: boolean;
+			readonly prepare?: (text: string) => string;
+		},
 	): Promise<TurnResult> {
 		return await this.withSessionLock(async () => {
 			if (clearCancel) {
 				this.resetCancel();
 			}
-			this.checkCancel();
 			this.syncFromOtherProcess();
+			this.checkCancel();
 			this.loadTranscriptIfEdited("between turns");
+			if (!this.editedPending) this.repairToolPairs();
+			text = options?.prepare?.(text) ?? text;
 			this.flushNotes();
-			this.items.push(this.provider.user([{ type: "input_text", text }, ...images]));
+			this.appendUserItem(text, images);
 			this.journal("user", { text, images: images.length });
-			this.meta.status = "running";
-			this.saveTranscript();
-			const result = await this.runTurn(true);
+			return await this.runInteractive(options);
+		}, options?.headless);
+	}
+
+	public async retryFailedRequest(id: string, hooks?: InteractiveTurnHooks): Promise<TurnResult> {
+		return await this.withSessionLock(async () => {
+			this.resetCancel();
+			this.syncFromOtherProcess();
+			this.checkCancel();
+			this.loadPrompt();
+			const failure = readFailedRequest(this.meta);
+			const transcript = join(this.sessionDir, "transcript.json");
+			if (!failure || failure.id !== id || failure.request !== this.requestIdentity() ||
+				this.editedPending || !existsSync(transcript) ||
+				sha256Bytes(readFileSync(transcript)) !== failure.transcript_sha || this.provider.openCalls(this.items).length) {
+				throw new Error("This failed request can no longer be resumed. Review the session or send a new message.");
+			}
+			return await this.runInteractive(hooks, recordedCallIds(this.provider.name, this.items));
+		});
+	}
+
+	private requestIdentity(): string {
+		return sha256Bytes(JSON.stringify([this.cfg, this.prompt]));
+	}
+
+	private async runInteractive(hooks?: InteractiveTurnHooks, knownCalls?: Set<string>): Promise<TurnResult> {
+		this.meta.status = "running";
+		delete this.meta.failed_request;
+		this.failedRequestHistory = null;
+		this.saveTranscript();
+		this.saveMeta();
+		let result: TurnResult | null = null;
+		try {
+			hooks?.onAccepted?.();
+			result = await this.runTurn(true, knownCalls);
 			const isNormalEnd = result.status === "replied" || result.status === "done";
 			this.meta.status = isNormalEnd ? "idle" : result.status;
 			this.meta.finish_summary = isNormalEnd ? null : result.summary;
 			if (result.status === "error") {
 				this.journal("turn_end", { status: result.status, summary: result.summary });
 			}
+			this.loadTranscriptIfEdited("between turns");
+			this.saveTranscript();
+			if (result.status === "error" && this.failedRequestHistory !== null && !this.editedPending && this.inbox.length === 0 &&
+				this.failedRequestHistory === fingerprintJson(this.items) && this.provider.openCalls(this.items).length === 0) {
+				this.meta.failed_request = {
+					id: randomUUID(), turn: this.meta.turn, transcript_sha: this.transcriptSha, request: this.requestIdentity(),
+				};
+			}
 			this.saveMeta();
 			return result;
-		});
+		} finally {
+			await hooks?.onSettled?.(result);
+		}
 	}
 }

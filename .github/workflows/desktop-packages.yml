@@ -1,0 +1,115 @@
+name: Desktop packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop-packages.yml'
+      - 'packages/**'
+      - 'scripts/bundle-container.mjs'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'package*.json'
+      - 'tsconfig*.json'
+  pull_request:
+    paths:
+      - '.github/workflows/desktop-packages.yml'
+      - 'packages/**'
+      - 'scripts/bundle-container.mjs'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'package*.json'
+      - 'tsconfig*.json'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: win32
+            arch: x64
+          - runner: macos-15
+            platform: darwin
+            arch: arm64
+          - runner: macos-15-intel
+            platform: darwin
+            arch: x64
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Build the desktop package
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          node -e 'if (process.platform !== process.env.TARGET_PLATFORM || process.arch !== process.env.TARGET_ARCH) process.exit(1)'
+          npm run package:desktop -- "$TARGET_PLATFORM" "$TARGET_ARCH"
+      - name: Replay and reconnect a live turn on this platform
+        run: node --test packages/desktop/test/external-turn.test.mjs
+      - name: Extract ZIP and launch Windows application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem dist/desktop/*-win32-x64.zip
+          $hash = (Get-Content "$($archive.FullName).sha256").Split(' ')[0]
+          if ((Get-FileHash $archive.FullName -Algorithm SHA256).Hash -ine $hash) { throw 'ZIP SHA256 mismatch' }
+          $install = Join-Path $env:RUNNER_TEMP 'Freehand Windows Smoke'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $install
+          $env:FREEHAND_BASH_PATH = 'C:\Program Files\Git\bin\bash.exe'
+          if (!(Test-Path $env:FREEHAND_BASH_PATH)) { throw 'Git Bash is required for the Windows smoke' }
+          $executable = Join-Path $install 'Freehand TS\Freehand TS.exe'
+          node packages/desktop/test/package-smoke.mjs $executable x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node packages/desktop/test/workbench-package-smoke.mjs $executable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install from DMG and launch macOS application
+        if: runner.os == 'macOS'
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          (cd dist/desktop && shasum -a 256 -c ./*.sha256)
+          dmg=(dist/desktop/*-darwin-*.dmg)
+          hdiutil verify "${dmg[0]}"
+          install=$(mktemp -d "$RUNNER_TEMP/freehand-mac.XXXXXX")
+          mkdir "$install/volume"
+          trap 'hdiutil detach "$install/volume" -quiet || true; rm -rf "$install"' EXIT
+          hdiutil attach "${dmg[0]}" -nobrowse -readonly -mountpoint "$install/volume"
+          ditto "$install/volume/Freehand TS.app" "$install/Freehand TS.app"
+          executable="$install/Freehand TS.app/Contents/MacOS/Freehand TS"
+          node packages/desktop/test/package-smoke.mjs "$executable" "$TARGET_ARCH"
+          node packages/desktop/test/workbench-package-smoke.mjs "$executable"
+      - name: Install DEB and launch Linux application
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          (cd dist/desktop && sha256sum -c ./*.sha256)
+          deb=("$PWD"/dist/desktop/*-linux-x64.deb)
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth "${deb[0]}"
+          xvfb-run -a node packages/desktop/test/package-smoke.mjs /usr/bin/freehand-ts x64
+          xvfb-run -a node packages/desktop/test/workbench-package-smoke.mjs /usr/bin/freehand-ts
+      - name: Upload the verified desktop package and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: freehand-ts-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/desktop/freehand-ts-*
+          if-no-files-found: error

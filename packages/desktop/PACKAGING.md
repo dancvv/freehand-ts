@@ -1,0 +1,58 @@
+# Desktop releases
+
+The release packages include the TypeScript desktop and terminal clients, the Freehand SDK, host and core workspaces, and the renderer and preload assets. Both clients use the bundled Electron runtime and run without a separate Node.js installation or source checkout.
+
+## Build and find the packages
+
+Use Node.js 22.12 or later and the workspace lockfile. Run a target from the repository root.
+
+```sh
+npm ci
+npm run package:desktop -- win32 x64
+npm run package:desktop -- darwin arm64
+npm run package:desktop -- darwin x64
+npm run package:desktop -- linux x64
+```
+
+| Target | Output in `dist/desktop/` | Build host and tools |
+|---|---|---|
+| Windows x64 | `freehand-ts-<version>-win32-x64.zip` | Windows (`tar.exe`), macOS (`ditto`, `zip`), or Linux (`unzip`, `zip`) |
+| Apple silicon | `freehand-ts-<version>-darwin-arm64.dmg` | macOS with `ditto`, `plutil`, and `hdiutil` |
+| Intel Mac | `freehand-ts-<version>-darwin-x64.dmg` | macOS with the same tools, including on Apple silicon |
+| Linux x64 | `freehand-ts-<version>-linux-x64.deb` | Linux (`unzip`, `dpkg-deb`) or macOS (`ditto`, `tar`, `ar`) |
+
+Copy the desired file and its adjacent `.sha256` file from `dist/desktop/`. The command prints the absolute path and SHA256. It uses the pinned Electron runtime and checks the downloaded archive against the checksum bundled with the Electron npm package. It reuses the Electron download cache and removes its temporary staging directory after the build. If the network is unavailable, set `FREEHAND_ELECTRON_ARCHIVE` to the original Electron ZIP for the target. The same checksum check applies. A clean checkout and `npm ci` reproduce the build inputs. ZIP, DMG, and DEB container metadata may change the resulting hashes between builds.
+
+From `dist/desktop/`, verify a package with `shasum -a 256 -c FILE.sha256` on macOS or `sha256sum -c FILE.sha256` on Linux, replacing `FILE` with the package's filename. On Windows use `(Get-FileHash -Algorithm SHA256 '.\FILE').Hash` and compare it with the adjacent sidecar.
+
+## Install and run
+
+- **Windows x64** — Extract the entire ZIP to a user-writable folder, then launch `Freehand TS\Freehand TS.exe`. To use the Bash tool, install Git for Windows. Freehand detects the standard Git Bash install or `bash.exe` on `PATH`. Set `FREEHAND_BASH_PATH` to the full path to Git's `bin\bash.exe` if you installed it elsewhere.
+- **macOS** — Open the matching DMG and drag `Freehand TS.app` to Applications. Apple silicon uses the arm64 build. Intel uses the x64 build. These packages have no Developer ID signature or notarization. If Gatekeeper blocks a package you built or verified, use macOS Privacy & Security to allow that specific app. The app bundle uses the independent identifier `org.freehandts.desktop`.
+- **Linux x64** — On a Debian-based distribution, install with `sudo apt install ./freehand-ts-<version>-linux-x64.deb`. Launch **Freehand TS** from the app menu or run `freehand-ts`. The package recommends Bubblewrap for the native Bash sandbox. The CI test targets Ubuntu 24.04.
+
+Each target is produced without publisher signing. The bundled Electron binaries retain their original metadata, including any linker signatures. Windows may show SmartScreen prompts for the portable package.
+
+The desktop reads the shared Freehand settings from `~/.freehand/config.json`, or `%USERPROFILE%\.freehand\config.json` on Windows, and honors `FREEHAND_HOME`. Configure your model before starting a turn. A new installation uses **Host Bash**, matching upstream. Commands run with your user account's permissions. Existing installations keep their previous sandbox selection or legacy native default. A previous Windows installation set to **Native sandbox** needs a supported backend. In **Settings**, choose **Git Bash (host)** or configure Docker before starting a new session. macOS uses Seatbelt and Linux uses Bubblewrap in `native` mode.
+
+## Open the terminal client
+
+| Platform | Launcher and a first command |
+|---|---|
+| Windows | Open PowerShell in the extracted `Freehand TS` folder and run `.\freehand.cmd --help`. Use `freehand.cmd --help` from the same directory in Command Prompt. |
+| macOS | Run `"/Applications/Freehand TS.app/Contents/MacOS/freehand" --help`. Adjust the path if you installed the app elsewhere. |
+| Linux | Run `freehand-ts-cli --help`, or use its absolute path `/usr/bin/freehand-ts-cli`. The package installs this command alongside the `freehand-ts` app launcher. |
+
+Pass `sessions list --all` to the launcher to list saved sessions. After a desktop turn finishes, **Copy resume command** includes the installed runtime path, session ID and the desktop's Freehand home. Paste it in PowerShell on Windows or a shell such as Zsh or Bash on macOS and Linux. The clients share the native transcript, so you can refresh the desktop to read a terminal turn. Sessions created by this release retain their creation-time sandbox policy across clients. A legacy session without a saved policy resumes with native isolation, or Docker when its Docker marker or configured Docker mode is present. The CLI accepts an explicit `--sandbox` choice for recovery. The Bash mode requirements above apply to both clients.
+
+## Smoke checks
+
+The [Desktop packages workflow](../../.github/workflows/desktop-packages.yml) builds Windows and Linux x64 plus both macOS architectures on matching runners. It verifies the SHA256, expands the Windows ZIP, copies the app from the mounted DMG, or installs the DEB with apt. It launches that copy from a temporary working directory with a temporary profile, opens a session and runs Bash against a loopback provider. The smoke runs the terminal `--help` and `sessions list --all` commands, executes the copied resume command and follows the terminal turn back into the same desktop history. The macOS smoke uses Seatbelt. The Windows smoke checks the native mode error and switches to Git Bash through Settings. The Linux smoke uses host mode. The installed workbench smoke opens the bundled PTY, reads a failed turn’s diff and sends selected lines and terminal output back through the composer. Successful jobs publish the archive and checksum under **Artifacts** on the GitHub Actions run.
+
+To run the same smoke locally, install or extract the package, then run this command from the repository root. Pass the absolute executable path and expected architecture. It needs a graphical session, such as Xvfb on Linux.
+
+```sh
+node packages/desktop/test/package-smoke.mjs '/path/Freehand TS.app/Contents/MacOS/Freehand TS' arm64
+```
+
+Cross-building and inspecting a package establishes its format, contents and target architecture. Native install and launch checks require the matching platform.

@@ -1,18 +1,10 @@
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_CONFIG, PROGRESS_PROMPT, VERBATIM_PROMPT, toolSpecs } from "@freehand/core";
 
-const ROOT = new URL("..", import.meta.url).pathname;
-
-const EXPECTED_PROMPT = [
-	"You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.",
-	"",
-	"Tool: bash.",
-	"",
-	"Your editable context is stored in {transcript_path}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work. To view an image, add it as {image_part} to {transcript_path}; you will see it on the next turn.",
-	"",
-	"After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.",
-	"",
-].join("\n");
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 function collectTsFiles(dir) {
 	const out = [];
@@ -36,13 +28,17 @@ if (corePkg.dependencies && Object.keys(corePkg.dependencies).length > 0) {
 	errors.push("@freehand/core must have zero runtime dependencies for container portability.");
 }
 
-const promptMod = await import(join(ROOT, "packages/core/dist/prompt.js"));
-if (promptMod.VERBATIM_PROMPT !== EXPECTED_PROMPT) {
-	errors.push("VERBATIM_PROMPT in @freehand/core drifted from the canonical 7-line FreeHand prompt.md.");
+// Generated from prompt.md, runtime/progress.py and runtime/agent.py at the check-reference revision.
+const contract = [
+	["base prompt", VERBATIM_PROMPT, "aea7a9a804c2c1fa32fc42b90b36dd4cc49cc320afddf1f8ea624766e010802c"],
+	["progress prompt", PROGRESS_PROMPT, "09b753398feb13122e8a2b08e3d81a4c478489f8443d6a9851be0fd5e66836be"],
+	["bash schema", JSON.stringify(toolSpecs("root")), "cfa7e76a3f2319a882da6c7801983aaa3958194fc2e1b64754a54394e6c6b76b"],
+];
+for (const [name, value, expected] of contract) {
+	if (createHash("sha256").update(value).digest("hex") !== expected) errors.push(`Upstream ${name} differs.`);
 }
-const specs = promptMod.toolSpecs("root");
-if (!Array.isArray(specs) || specs.length !== 1 || specs[0]?.name !== "bash") {
-	errors.push("toolSpecs() must expose bash as the sole model-facing tool.");
+if (DEFAULT_CONFIG.compaction.enabled || DEFAULT_CONFIG.progress_updates || !DEFAULT_CONFIG.status_line) {
+	errors.push("The headless defaults require manual context management, progress updates off and the meter on.");
 }
 
 const anyPattern = /(:\s*any\b|<any>|as\s+any\b|\bany\[\])/;

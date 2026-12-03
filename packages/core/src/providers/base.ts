@@ -187,6 +187,11 @@ export function deploymentName(
 	return model;
 }
 
+export function sessionUuid(sessionId: string): string {
+	const hex = sessionId.replace(/[^a-f0-9]/gi, "").padEnd(32, "0").slice(0, 32).toLowerCase();
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 export function parseDataUrl(url: string): { readonly mediaType: string; readonly data: string } | null {
 	if (!url.startsWith("data:") || !url.includes(";base64,")) {
 		return null;
@@ -214,10 +219,13 @@ export async function* iterSse(
 			throw new CancelledError();
 		}
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		let abortRead: (() => void) | undefined;
 		try {
 			return await Promise.race([
 				reader.read(),
 				new Promise<never>((_, reject) => {
+					abortRead = () => reject(new CancelledError());
+					signal.addEventListener("abort", abortRead, { once: true });
 					timer = setTimeout(() => {
 						reject(new TimeoutError(`Stream idle for ${idleTimeoutMs}ms`));
 					}, Math.max(10, idleTimeoutMs));
@@ -225,6 +233,7 @@ export async function* iterSse(
 			]);
 		} finally {
 			if (timer) clearTimeout(timer);
+			if (abortRead) signal.removeEventListener("abort", abortRead);
 		}
 	};
 
@@ -272,11 +281,8 @@ export async function* iterSse(
 			yield { event: currentEvent, data: currentData.join("\n") };
 		}
 	} finally {
-		try {
-			reader.releaseLock();
-		} catch {
-			// Ignore lock release errors.
-		}
+		void reader.cancel().catch(() => {});
+		reader.releaseLock();
 	}
 }
 
@@ -288,6 +294,7 @@ export class TimeoutError extends Error {
 }
 
 export interface ProviderSendContext {
+	readonly allowLocalImage?: (path: string) => boolean;
 	readonly cfg: AgentConfig;
 	readonly prompt: string;
 	readonly items: readonly JsonObject[];
@@ -305,6 +312,7 @@ export interface ProviderSendContext {
 	registerSteer(fn: ((text: string) => boolean) | null): void;
 	fallbackHttp(detail: string): void;
 	recordSending(body: JsonObject, key: string, cachePoints?: readonly number[]): void;
+	recordAttemptFailure(error: unknown): void;
 	accountIntermediate(resp: NormalizedModelResponse): void;
 	onStream(event: StreamEvent): void;
 }

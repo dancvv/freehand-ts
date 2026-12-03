@@ -56,14 +56,14 @@ export function toolSpecs(user: string = "root", options?: { readonly includeDes
 				"person's language. Never use words like 'complex' or 'risk'; just describe what it does. " +
 				"Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: " +
 				"the person often reads this description without seeing the command. " +
-				"For simple commands (git, npm, standard CLI tools), keep it brief (about 5-10 English words, " +
+				"For simple commands (git, npm, standard CLI tools), keep it brief (about 5–10 English words, " +
 				"or similarly concise in the person's language): " +
-				"ls -> 'List files in current directory'; git status -> 'Show working tree status'; " +
-				"npm install -> 'Install package dependencies'. " +
+				"ls → 'List files in current directory'; git status → 'Show working tree status'; " +
+				"npm install → 'Install package dependencies'. " +
 				"For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to " +
-				"clarify what they do: find . -name '*.tmp' -delete -> 'Find and delete temporary files recursively'; " +
-				"git reset --hard origin/main -> 'Discard all local changes and match remote main'; " +
-				"curl -s url | jq '.data[]' -> 'Fetch JSON from URL and extract data array elements'.",
+				"clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; " +
+				"git reset --hard origin/main → 'Discard all local changes and match remote main'; " +
+				"curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'.",
 		};
 		required.push("description");
 	}
@@ -92,7 +92,7 @@ export function renderPrompt(options: {
 	readonly progressPrompt?: string;
 }): string {
 	const filled = options.rawPrompt
-		.replaceAll("{transcript_path}", options.transcriptPath)
-		.replaceAll("{image_part}", options.imagePartLabel);
+		.replaceAll("{transcript_path}", () => options.transcriptPath)
+		.replaceAll("{image_part}", () => options.imagePartLabel);
 	return options.progressPrompt ? filled + options.progressPrompt : filled;
 }

@@ -2,11 +2,12 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import type { Readable, Writable } from "node:stream";
+import { Writable, type Readable } from "node:stream";
 import {
 	Agent,
 	AuthError,
 	AuthStore,
+	CancelledError,
 	CORE_VERSION,
 	DEFAULT_OAUTH_PORT,
 	freehandHome,
@@ -31,6 +32,8 @@ import {
 	callMcpProxyEndpoint,
 	collectUsageStats,
 	configuredMcpServers,
+	configuredSandboxMode,
+	sessionSandboxConfig,
 	createBashExecutor,
 	createSession,
 	credentialsProblem,
@@ -48,10 +51,13 @@ import {
 	McpClient,
 	McpError,
 	mcpEndpointAddress,
+	nativeSandbox,
 	newSessionConfig,
 	readSettings,
 	refreshModelsCache,
+	resumeConfig,
 	SERVICES,
+	SESSION_BOUND_OVERRIDES,
 	saveSetting,
 	servePersistentMcpDaemon,
 	SettingsError,
@@ -59,10 +65,11 @@ import {
 	sessionsRootDir,
 	skillDirs,
 	syncModelCatalog,
+	trashSession,
 	type McpServerSpec,
 	type SandboxMode,
 } from "@freehand/host";
-import { FreehandSession, runJsonlRpcServer } from "@freehand/sdk";
+import { FreehandSession, observeSession, runJsonlRpcServer } from "@freehand/sdk";
 import { runInteractiveTui } from "./tui.js";
 
 export const JSON_EVENT_SCHEMA = 1;
@@ -106,18 +113,23 @@ function readAllStream(stream: Readable): Promise<string> {
 	});
 }
 
-function readOneLine(stream: Readable, promptText: string, errOut: Writable): Promise<string> {
+function readSecret(stream: Readable, promptText: string, errOut: Writable): Promise<string> {
 	const isTty = Boolean((stream as { isTTY?: boolean }).isTTY);
-	if (isTty) {
-		errOut.write(promptText);
-	}
-	const rl = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
+	// Raw readline editing disables TTY echo. Discard its screen updates so typed keys stay private.
+	const sink = isTty ? new Writable({ write(_chunk, _encoding, done) { done(); } }) : undefined;
+	const rl = createInterface({ input: stream, output: sink, terminal: isTty, historySize: 0, crlfDelay: Infinity });
+	if (isTty) errOut.write(promptText);
 	return new Promise((resolvePromise) => {
 		rl.once("line", (line) => {
-			rl.close();
 			resolvePromise(line.trim());
+			rl.close();
 		});
-		rl.once("close", () => resolvePromise(""));
+		rl.once("SIGINT", () => rl.close());
+		rl.once("close", () => {
+			sink?.end();
+			if (isTty) errOut.write("\n");
+			resolvePromise("");
+		});
 	});
 }
 
@@ -208,7 +220,9 @@ function printHelp(out: Writable): void {
 			"  -c, --continue           Continue the most recent session in this directory",
 			"  --resume [ID]            Resume session matching ID prefix (or latest in directory)",
 			"  --fork                   Fork the resumed session into a new branch session",
-			"  --sandbox <MODE>         Bash isolation mode: native (default), host, or docker",
+			"  --sandbox <MODE>         Bash mode for this run: host, native, or docker",
+			"                          Fresh installs use host (your account permissions).",
+			"                          Existing installs keep their mode. Resumed sessions use their saved mode.",
 			"  --model <SLUG>           Model slug for this session",
 			"  --effort <LEVEL>         Reasoning effort: low, medium, high, xhigh, max",
 			"  --provider <NAME>        Provider: openai-responses, anthropic, gemini, openai-chat",
@@ -225,6 +239,7 @@ function printHelp(out: Writable): void {
 			"  status                   Show configured sign-in and API keys",
 			"  models [--sync]          List available models or sync pricing/windows from catalog",
 			"  sessions [list|export|rm] Manage saved sessions",
+			"  sessions follow ID [--json] [--run ID --after N]  Observe an interactive run without submitting",
 			"  trace [id] [--verify]    Inspect or verify content-addressed CallTrace requests",
 			"  skills                   List skills visible in this folder",
 			"  mcp [list|add|remove|tools|call] Manage or invoke MCP servers",
@@ -403,6 +418,33 @@ function parseRootArgs(argv: readonly string[]): ParsedRootFlags {
 	return out;
 }
 
+function resumeSessionDir(
+	flags: Pick<ParsedRootFlags, "resume" | "cont" | "fork">,
+	io: Required<Pick<CliIo, "stderr" | "cwd" | "homeDir">>,
+	interactiveOnly: boolean,
+): string | undefined | null {
+	let sessionDir: string | undefined;
+	if (flags.resume) {
+		const found = findSession(flags.resume, io.homeDir);
+		if (!found) {
+			io.stderr.write(`No single session matches ${JSON.stringify(flags.resume)} (see \`freehand sessions --all\`).\n`);
+			return null;
+		}
+		sessionDir = found;
+	} else if (flags.cont || flags.resume === "") {
+		sessionDir = sessionsForCwd(io.cwd, { interactiveOnly, homeDir: io.homeDir })[0]?.path;
+		if (!sessionDir) io.stderr.write("No earlier session in this directory; starting a new one.\n");
+	}
+	return sessionDir && flags.fork ? forkSession(sessionDir, { homeDir: io.homeDir }) : sessionDir;
+}
+
+function warnBoundOverrides(overrides: JsonObject, stderr: Writable): void {
+	const flags = SESSION_BOUND_OVERRIDES
+		.filter((key) => overrides[key] !== undefined)
+		.map((key) => `--${key.replaceAll("_", "-")}`);
+	if (flags.length > 0) stderr.write(`Ignored for a resumed session: ${flags.join(", ")}.\n`);
+}
+
 async function runHeadlessCli(options: {
 	readonly rawTask: string;
 	readonly asJson: boolean;
@@ -424,39 +466,16 @@ async function runHeadlessCli(options: {
 		return 2;
 	}
 
-	let sessionDir: string | null = null;
-	if (options.resume) {
-		sessionDir = findSession(options.resume, io.homeDir);
-		if (!sessionDir) {
-			io.stderr.write(`No single session matches ${JSON.stringify(options.resume)} (see \`freehand sessions --all\`).\n`);
-			return 2;
-		}
-	} else if (options.cont || options.resume === "") {
-		const found = sessionsForCwd(io.cwd, { interactiveOnly: false, homeDir: io.homeDir });
-		if (found[0]) {
-			sessionDir = found[0].path;
-		} else {
-			io.stderr.write("No earlier session in this directory; starting a new one.\n");
-		}
-	}
-
-	if (sessionDir && options.fork) {
-		sessionDir = forkSession(sessionDir, { homeDir: io.homeDir });
-	}
+	const sessionDir = resumeSessionDir(options, io, false);
+	if (sessionDir === null) return 2;
 
 	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand mcp";
-	const settings = loadSettings(io.homeDir);
-	const sandboxMode: SandboxMode =
-		options.sandbox ??
-		(settings["sandbox"] === "host" || settings["sandbox"] === "native" || settings["sandbox"] === "docker"
-			? settings["sandbox"]
-			: "native");
 
 	const emitJson = (obj: JsonObject) => {
 		io.stdout.write(`${JSON.stringify(obj)}\n`);
 	};
 
-	const isResumed = sessionDir !== null;
+	const isResumed = sessionDir !== undefined;
 	let activeDir: string;
 	if (!sessionDir) {
 		const trusted = folderTrust(io.cwd, io.homeDir) === true;
@@ -470,7 +489,8 @@ async function runHeadlessCli(options: {
 		}
 		const created = createSession({
 			cwd: io.cwd,
-			interactive: false,
+			surface: "headless",
+			sandbox: options.sandbox,
 			overrides: options.overrides,
 			homeDir: io.homeDir,
 		});
@@ -498,7 +518,8 @@ async function runHeadlessCli(options: {
 		activeDir = sessionDir;
 	}
 
-	const executor = createBashExecutor({ mode: sandboxMode, homeDir: io.homeDir });
+	const saved = sessionSandboxConfig(activeDir, io.homeDir);
+	const executor = createBashExecutor(options.sandbox ? { ...saved, mode: options.sandbox } : saved);
 	const agent = new Agent({
 		sessionDir: activeDir,
 		homeDir: io.homeDir,
@@ -507,7 +528,8 @@ async function runHeadlessCli(options: {
 		steerable: false,
 		...(io.providerFactory ? { providerFactory: io.providerFactory } : {}),
 	});
-	const hooks = attachHooks(agent, activeDir, io.cwd, io.homeDir);
+	agent.loadConfig();
+	const hooks = attachHooks(agent, activeDir, agent.cfg.workdir, io.homeDir, !isResumed);
 
 	if (options.asJson) {
 		emitJson({
@@ -559,18 +581,36 @@ async function runHeadlessCli(options: {
 	let rc: number;
 	let status: string;
 	let summary: string;
-	if (!isResumed) {
-		rc = await agent.runHeadless();
-		status = agent.meta.status;
-		summary = agent.meta.finish_summary ?? "";
-	} else {
-		agent.start();
-		if (typeof options.overrides["model"] === "string") agent.cfg.model = options.overrides["model"];
-		if (typeof options.overrides["max_turns"] === "number") agent.cfg.max_turns = options.overrides["max_turns"];
-		const res = await agent.submit(task.trim());
-		status = res.status;
-		summary = res.summary;
-		rc = status === "error" || status === "stopped_usage_limit" ? 1 : 0;
+	const interrupt = () => agent.cancel();
+	process.on("SIGINT", interrupt);
+	process.on("SIGTERM", interrupt);
+	try {
+		if (!isResumed) {
+			rc = await agent.runHeadless();
+			status = agent.meta.status;
+			summary = agent.meta.finish_summary ?? "";
+		} else {
+			warnBoundOverrides(options.overrides, io.stderr);
+			const res = await agent.submit(task.trim(), [], false, {
+				headless: true,
+				onAccepted: hooks.notifySessionStart,
+				prepare: (text) => {
+					agent.cfg = resumeConfig(agent.cfg, options.overrides);
+					return text;
+				},
+			});
+			status = res.status;
+			summary = res.summary;
+			rc = status === "error" || status === "stopped_usage_limit" ? 1 : 0;
+		}
+	} catch (error) {
+		if (!(error instanceof CancelledError)) throw error;
+		rc = 130;
+		status = "interrupted";
+		summary = "interrupted by the user";
+	} finally {
+		process.off("SIGINT", interrupt);
+		process.off("SIGTERM", interrupt);
 	}
 
 	await hooks.firePostTurn(status, summary);
@@ -639,11 +679,12 @@ async function handleLoginCommand(
 		}
 		const targetEnv = keyEnv ?? preset!.api_key_env;
 		const label = keyEnv ?? preset!.label;
-		const key = await readOneLine(io.stdin, `${label} API key: `, io.stderr);
+		const key = await readSecret(io.stdin, `${label} API key (not shown): `, io.stderr);
 		if (!key) {
 			io.stderr.write("No key given; nothing was saved.\n");
 			return 1;
 		}
+		configuredSandboxMode(io.homeDir);
 		await store.setApiKey(targetEnv, key);
 		io.stdout.write(`Saved ${targetEnv} in ${store.path} (mode 0600).\n`);
 		if (preset && (makeDefault || Object.keys(loadSettings(io.homeDir)).length === 0)) {
@@ -657,6 +698,7 @@ async function handleLoginCommand(
 	}
 
 	try {
+		configuredSandboxMode(io.homeDir);
 		const { account } = await loginWithChatGpt(store, {
 			newAccount,
 			port,
@@ -669,6 +711,10 @@ async function handleLoginCommand(
 					},
 		});
 		io.stdout.write(`Signed in with ChatGPT as ${account.email ?? account.subject}.\n`);
+		if (!account.plan_usage) {
+			io.stderr.write("Plan usage was not granted. Run freehand login again and allow plan usage, or use freehand login openai for an API key.\n");
+			return 1;
+		}
 		io.stdout.write(`Using ChatGPT plan · Manage usage: ${USAGE_URL}\n`);
 		return 0;
 	} catch (err) {
@@ -747,6 +793,7 @@ async function handleModelsCommand(
 	args: readonly string[],
 	io: Required<Pick<CliIo, "stdout" | "stderr" | "homeDir">>,
 ): Promise<number> {
+	configuredSandboxMode(io.homeDir);
 	if (args.includes("--sync")) {
 		const urlIdx = args.indexOf("--catalog-url");
 		const catalogUrl = urlIdx >= 0 ? args[urlIdx + 1] : undefined;
@@ -805,12 +852,12 @@ async function handleModelsCommand(
 	}
 }
 
-function handleSessionsCommand(
+async function handleSessionsCommand(
 	args: readonly string[],
 	io: Required<Pick<CliIo, "stdout" | "stderr" | "cwd" | "homeDir">>,
-): number {
+): Promise<number> {
 	const action = args[0] && !args[0].startsWith("-") ? args[0] : "list";
-	if (action === "export" || action === "rm") {
+	if (action === "export" || action === "rm" || action === "follow") {
 		const idPrefix = args[1];
 		if (!idPrefix) {
 			io.stderr.write(`Usage: freehand sessions ${action} <session-id-prefix>\n`);
@@ -820,6 +867,43 @@ function handleSessionsCommand(
 		if (!found) {
 			io.stderr.write(`No single session matches ${JSON.stringify(idPrefix)}.\n`);
 			return 1;
+		}
+		if (action === "follow") {
+			const argsAfterId = args.slice(2);
+			const runIndex = argsAfterId.indexOf("--run");
+			const afterIndex = argsAfterId.indexOf("--after");
+			const runId = argsAfterId[runIndex + 1];
+			const rawSequence = argsAfterId[afterIndex + 1];
+			const sequence = rawSequence && /^\d+$/.test(rawSequence) ? Number(rawSequence) : NaN;
+			if ((runIndex >= 0 || afterIndex >= 0) && (runIndex < 0 || afterIndex < 0 || !runId || !Number.isSafeInteger(sequence) || sequence < 0)) {
+				io.stderr.write("To reconnect, pass both --run RUN_ID and --after SEQUENCE.\n");
+				return 2;
+			}
+			let receivedText = false;
+			try {
+				for await (const frame of observeSession(found, runIndex >= 0 && runId ? { runId, sequence } : undefined, undefined, io.homeDir)) {
+					if (argsAfterId.includes("--json")) io.stdout.write(JSON.stringify(frame) + "\n");
+					else if (frame.kind === "event") {
+						const e = frame.event;
+						if (e["type"] === "text_delta" && typeof e["delta"] === "string") {
+							io.stdout.write(e["delta"]);
+							receivedText = true;
+						}
+						if (e["type"] === "turn_result" && isJsonObject(e["result"]) && typeof e["result"]["summary"] === "string") {
+							if (e["result"]["status"] === "error") io.stderr.write("\n" + e["result"]["summary"] + "\n");
+							else if (!receivedText) io.stdout.write(e["result"]["summary"]);
+						}
+						if (e["type"] === "tool_start" && isJsonObject(e["args"])) io.stderr.write(`\n$ ${String(e["args"]["command"] ?? e["name"])}\n`);
+						if (e["type"] === "tool_end" && typeof e["result"] === "string") io.stderr.write(e["result"] + "\n");
+					} else if (frame.kind === "gap") io.stderr.write("\nEarlier events are outside the live replay window.\n");
+					else if (frame.kind === "interrupted") io.stderr.write("\nThe session owner disconnected before recording the end of this turn.\n");
+					else io.stdout.write("\n");
+				}
+				return 0;
+			} catch (error) {
+				io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+				return 1;
+			}
 		}
 		if (action === "export") {
 			const outIdx = args.findIndex((a) => a === "-o" || a === "--output");
@@ -834,10 +918,14 @@ function handleSessionsCommand(
 			}
 			return 0;
 		}
-		rmSync(found, { recursive: true, force: true });
-		rmSync(traceDir(found), { recursive: true, force: true });
-		io.stdout.write(`Deleted ${basename(found)}\n`);
-		return 0;
+		try {
+			const trashed = await trashSession(found, io.homeDir);
+			io.stdout.write(`Moved ${basename(found)} to ${trashed}\n`);
+			return 0;
+		} catch (error) {
+			io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+			return 1;
+		}
 	}
 
 	const showAll = args.includes("--all");
@@ -1023,6 +1111,7 @@ async function handleMcpCommand(
 					...(Object.keys(envMap).length > 0 ? { env: envMap } : {}),
 					...(persistent ? { persistent: true } : {}),
 				};
+		configuredSandboxMode(io.homeDir);
 		await saveSetting("mcp_servers", { ...rawServers, [serverName]: spec }, io.homeDir);
 		io.stdout.write(`Added ${serverName}: ${describeMcpSpec(spec as unknown as McpServerSpec)}\n`);
 		return 0;
@@ -1171,14 +1260,13 @@ function handleDoctorCommand(io: Required<Pick<CliIo, "stdout" | "cwd" | "homeDi
 	const shellBin = whichBinary("bash") ?? whichBinary("sh");
 	row(Boolean(shellBin), "shell", shellBin ?? "neither bash nor sh found on PATH");
 
-	if (process.platform === "darwin") {
-		row(existsSync("/usr/bin/sandbox-exec"), "sandbox", existsSync("/usr/bin/sandbox-exec") ? "macOS Seatbelt (/usr/bin/sandbox-exec)" : "host fallback");
-	} else if (process.platform === "linux") {
-		const bwrap = whichBinary("bwrap");
-		row(Boolean(bwrap), "sandbox", bwrap ? `Bubblewrap (${bwrap})` : "bwrap not installed (falling back to host)");
-	} else {
-		row(null, "sandbox", "host process isolation");
-	}
+	const sandbox = nativeSandbox();
+	row(
+		sandbox !== null,
+		"sandbox",
+		sandbox === "seatbelt" ? "macOS Seatbelt (/usr/bin/sandbox-exec)" :
+			sandbox === "bubblewrap" ? "Linux Bubblewrap (bwrap)" : "native unavailable (choose --sandbox docker or --sandbox host)",
+	);
 
 	const cfg = newSessionConfig(io.cwd, { interactive: true, homeDir: io.homeDir });
 	const prob = credentialsProblem(cfg, io.homeDir);
@@ -1311,7 +1399,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 			case "models":
 				return await handleModelsCommand(parsed.subArgs, io);
 			case "sessions":
-				return handleSessionsCommand(parsed.subArgs, io);
+				return await handleSessionsCommand(parsed.subArgs, io);
 			case "trace":
 				return handleTraceCommand(parsed.subArgs, io);
 			case "skills": {
@@ -1352,20 +1440,6 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 		}
 	}
 
-	if (parsed.rpc) {
-		const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand mcp";
-		await runJsonlRpcServer(io.stdin, io.stdout, {
-			cwd: io.cwd,
-			interactive: true,
-			overrides: parsed.overrides,
-			sandbox: parsed.sandbox,
-			homeDir: io.homeDir,
-			mcpCliCommand: mcpCmd,
-			providerFactory: io.providerFactory,
-		});
-		return 0;
-	}
-
 	if (parsed.task !== null) {
 		return await runHeadlessCli({
 			rawTask: parsed.task,
@@ -1379,51 +1453,37 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 		});
 	}
 
-	let resumeDir: string | undefined;
-	if (parsed.resume) {
-		const found = findSession(parsed.resume, io.homeDir);
-		if (!found) {
-			io.stderr.write(`No single session matches ${JSON.stringify(parsed.resume)}.\n`);
-			return 2;
-		}
-		resumeDir = parsed.fork ? forkSession(found, { homeDir: io.homeDir }) : found;
-	} else if (parsed.cont || parsed.resume === "") {
-		const here = sessionsForCwd(io.cwd, { homeDir: io.homeDir });
-		if (here[0]) {
-			resumeDir = parsed.fork ? forkSession(here[0].path, { homeDir: io.homeDir }) : here[0].path;
-		}
-	}
+	const resumeDir = resumeSessionDir(parsed, io, !parsed.rpc);
+	if (resumeDir === null) return 2;
+	if (resumeDir) warnBoundOverrides(parsed.overrides, io.stderr);
 
 	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand mcp";
-	const openNew = () =>
+	const openSession = (sessionDir?: string, cwd = io.cwd) =>
 		FreehandSession.open({
-			cwd: io.cwd,
-			interactive: true,
+			cwd,
+			sessionDir,
+			surface: "tui",
 			overrides: parsed.overrides,
 			sandbox: parsed.sandbox,
 			homeDir: io.homeDir,
 			mcpCliCommand: mcpCmd,
+			notifySessionStart: !parsed.rpc,
 			providerFactory: io.providerFactory,
 		});
 
-	const session = resumeDir
-		? FreehandSession.open({
-				cwd: io.cwd,
-				sessionDir: resumeDir,
-				interactive: true,
-				overrides: parsed.overrides,
-				sandbox: parsed.sandbox,
-				homeDir: io.homeDir,
-				mcpCliCommand: mcpCmd,
-				providerFactory: io.providerFactory,
-			})
-		: openNew();
+	const session = openSession(resumeDir);
+	if (parsed.rpc) {
+		await runJsonlRpcServer(io.stdin, io.stdout, { session });
+		return 0;
+	}
 
 	return await runInteractiveTui({
 		session,
+		resumed: resumeDir !== undefined,
 		initialMessage: parsed.firstMessage ?? undefined,
 		input: io.stdin,
 		output: io.stdout,
-		onNewSession: openNew,
+		onNewSession: (cwd) => openSession(undefined, cwd),
+		onResumeSession: (sessionDir) => openSession(sessionDir),
 	});
 }

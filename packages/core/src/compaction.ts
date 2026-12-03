@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ModelProvider } from "./providers/base.js";
+import { convertTranscript, formatModelJson } from "./providers/convert.js";
 import {
 	DEFAULT_COMPACTION,
 	isJsonObject,
@@ -87,7 +88,7 @@ export function extractPlainText(content: JsonValue | undefined): string {
 export function estimateTokensForValue(value: JsonValue | undefined): number {
 	function chars(v: JsonValue | undefined): number {
 		if (v === undefined || v === null) return 0;
-		if (typeof v === "string") return v.length;
+		if (typeof v === "string") return [...v].length;
 		if (Array.isArray(v)) {
 			let sum = 0;
 			for (const item of v) sum += chars(item);
@@ -123,7 +124,14 @@ export function estimateTokensForValue(value: JsonValue | undefined): number {
 }
 
 export function fingerprintJson(value: JsonValue): string {
-	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+	const encoded = formatModelJson(value, { ensureAscii: false, sortKeys: true });
+	return createHash("sha256").update(encoded).digest("hex");
+}
+
+export function matchesFingerprint(value: JsonValue, expected: string): boolean {
+	if (fingerprintJson(value) === expected) return true;
+	// Older TS sessions saved a hash of the original key order.
+	return createHash("sha256").update(JSON.stringify(value)).digest("hex") === expected;
 }
 
 function callsAndResults(item: JsonObject): { readonly calls: string[]; readonly results: string[] } {
@@ -257,62 +265,27 @@ export function prepareCompaction(
 	};
 }
 
-export function serializeItemsForSummary(items: readonly JsonObject[], _provider: ModelProvider): string {
+export function serializeItemsForSummary(items: readonly JsonObject[], provider: ModelProvider): string {
 	const lines: string[] = [];
-	for (const item of items) {
+	for (const item of convertTranscript(items, provider.name, "openai-responses")) {
 		if (item["type"] === "reasoning") continue;
 		if (item["type"] === "function_call") {
 			lines.push(
-				`[Assistant tool call]: ${String(item["name"] ?? "bash")}(${String(item["arguments"] ?? "{}")})`,
+				`[Assistant tool call]: ${String(item["name"] ?? "bash")}(${String(item["arguments"] || "{}")})`,
 			);
 			continue;
 		}
-		if (item["type"] === "function_call_output" || item["role"] === "tool") {
-			const rawOut = item["output"] ?? item["content"];
-			const outStr = typeof rawOut === "string" ? rawOut : extractPlainText(rawOut);
+		if (item["type"] === "function_call_output") {
+			const outStr = extractPlainText(item["output"]);
+			const chars = [...outStr];
 			const clipped =
-				outStr.length > 2000
-					? `${outStr.slice(0, 2000)}\n[... ${outStr.length - 2000} more characters truncated]`
+				chars.length > 2000
+					? `${chars.slice(0, 2000).join("")}\n[... ${chars.length - 2000} more characters truncated]`
 					: outStr;
 			lines.push(`[Tool result]: ${clipped}`);
 			continue;
 		}
-		const blocks = Array.isArray(item["content"])
-			? item["content"]
-			: Array.isArray(item["parts"])
-				? item["parts"]
-				: null;
-		if (blocks) {
-			for (const b of blocks) {
-				if (!isJsonObject(b)) continue;
-				if (b["type"] === "tool_use") {
-					lines.push(
-						`[Assistant tool call]: ${String(b["name"] ?? "bash")}(${JSON.stringify(b["input"] ?? {})})`,
-					);
-				} else if (b["type"] === "tool_result") {
-					const outStr = extractPlainText(b["content"]) || String(b["content"] ?? "");
-					const clipped =
-						outStr.length > 2000
-							? `${outStr.slice(0, 2000)}\n[... ${outStr.length - 2000} more characters truncated]`
-							: outStr;
-					lines.push(`[Tool result]: ${clipped}`);
-				} else if (isJsonObject(b["functionCall"])) {
-					const fc = b["functionCall"];
-					lines.push(
-						`[Assistant tool call]: ${String(fc["name"] ?? "bash")}(${JSON.stringify(fc["args"] ?? {})})`,
-					);
-				} else if (isJsonObject(b["functionResponse"])) {
-					const fr = b["functionResponse"];
-					const outStr = JSON.stringify(fr["response"] ?? {});
-					const clipped =
-						outStr.length > 2000
-							? `${outStr.slice(0, 2000)}\n[... ${outStr.length - 2000} more characters truncated]`
-							: outStr;
-					lines.push(`[Tool result]: ${clipped}`);
-				}
-			}
-		}
-		const contentText = extractPlainText(item["content"] ?? item["parts"]);
+		const contentText = extractPlainText(item["content"]);
 		if (contentText) {
 			const roleTitle = String(item["role"] ?? "user");
 			const capitalized = roleTitle.charAt(0).toUpperCase() + roleTitle.slice(1);

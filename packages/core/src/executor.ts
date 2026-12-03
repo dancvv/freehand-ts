@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, statSync, writeSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { dirname } from "node:path";
 import type { BashExecutionRequest, BashExecutionResult, BashExecutor } from "./types.js";
 
-function resolveShellBinary(): { readonly bin: string; readonly argsPrefix: readonly string[] } {
+export function resolveShellBinary(): { readonly bin: string; readonly argsPrefix: readonly string[] } {
 	if (process.platform === "win32") {
 		const gitBashCandidates = [
 			process.env["FREEHAND_BASH_PATH"],
@@ -15,7 +16,7 @@ function resolveShellBinary(): { readonly bin: string; readonly argsPrefix: read
 				return { bin: candidate, argsPrefix: ["-lc"] };
 			}
 		}
-		return { bin: "powershell.exe", argsPrefix: ["-NoProfile", "-NonInteractive", "-Command"] };
+		return { bin: "bash.exe", argsPrefix: ["-lc"] };
 	}
 	for (const candidate of ["/bin/bash", "/usr/bin/bash", "/bin/sh"]) {
 		if (existsSync(candidate)) {
@@ -126,7 +127,7 @@ export class HostBashExecutor implements BashExecutor {
 			});
 
 			child.on("close", (code, sig) => {
-				const normalizedCode = code ?? (sig ? 128 : 1);
+				const normalizedCode = code ?? (sig ? -osConstants.signals[sig] : 1);
 				finish(normalizedCode);
 			});
 		});
@@ -155,7 +156,7 @@ export function readOutputWithMiddleCap(filePath: string, command: string): stri
 			requireFsRead(fd, head, 0, 2_000_000, 0);
 			requireFsRead(fd, tail, 0, 2_000_000, size - 2_000_000);
 			const marker = Buffer.from(
-				`\n...[${size - 4_000_000} bytes omitted here; full output: ${filePath}]...\n`,
+				`\n…[${size - 4_000_000} bytes omitted here; full output: ${filePath}]…\n`,
 				"utf8",
 			);
 			raw = Buffer.concat([head, marker, tail]);

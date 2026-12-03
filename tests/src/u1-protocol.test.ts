@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
 	VERBATIM_PROMPT,
@@ -20,19 +19,12 @@ test("VERBATIM_PROMPT matches canonical 7-line FreeHand prompt and renders place
 	assert.equal(lines[2], "Tool: bash.");
 	const rendered = renderPrompt({
 		rawPrompt: VERBATIM_PROMPT,
-		transcriptPath: "/freehand/transcript.json",
+		transcriptPath: "/space $&/transcript.json",
 		imagePartLabel: "an input_image part",
 	});
-	assert.ok(rendered.includes("/freehand/transcript.json"));
+	assert.ok(rendered.includes("/space $&/transcript.json"));
 	assert.ok(rendered.includes("an input_image part"));
 	assert.ok(!rendered.includes("{transcript_path}"));
-
-	try {
-		const upstream = readFileSync("/tmp/FreeHand/src/freehand/prompt.md", "utf8");
-		assert.equal(VERBATIM_PROMPT, upstream);
-	} catch {
-		// Upstream reference checkout is optional outside local comparison runs.
-	}
 });
 
 test("toolSpecs exposes only bash with optional description toggle", () => {

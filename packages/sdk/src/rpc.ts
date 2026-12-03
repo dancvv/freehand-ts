@@ -9,6 +9,7 @@ import {
 	type ResponseImagePart,
 } from "@freehand/core";
 import { FreehandSession, type OpenSessionOptions, type SessionEvent } from "./controller.js";
+import { observeSession, SESSION_PROTOCOL_VERSION, type ObservationCursor, type ObservationFrame } from "./observation.js";
 
 export type RpcCommand =
 	| {
@@ -28,11 +29,13 @@ export type RpcCommand =
 			readonly provider?: ProviderName;
 			readonly reasoning_effort?: ReasoningEffort;
 	  }
+	| { readonly op: "observe"; readonly id?: string; readonly cursor?: ObservationCursor }
 	| { readonly op: "status"; readonly id?: string }
 	| { readonly op: "ping"; readonly id?: string };
 
 export type RpcOutboundMessage =
-	| { readonly type: "ready"; readonly session: ReturnType<FreehandSession["statusSnapshot"]> }
+	| { readonly type: "ready"; readonly protocolVersion: number; readonly session: ReturnType<FreehandSession["statusSnapshot"]> }
+	| { readonly type: "observation"; readonly id?: string; readonly frame: ObservationFrame }
 	| { readonly type: "event"; readonly id?: string; readonly event: SessionEvent }
 	| { readonly type: "response"; readonly id?: string; readonly op: RpcCommand["op"]; readonly ok: true; readonly data: unknown }
 	| { readonly type: "error"; readonly id?: string; readonly op?: string; readonly message: string };
@@ -54,6 +57,9 @@ export function parseRpcCommand(raw: unknown): RpcCommand {
 		throw new Error('RPC command must be a JSON object with string "op"');
 	}
 	const id = typeof raw["id"] === "string" ? raw["id"] : undefined;
+	if (raw["protocolVersion"] !== undefined && raw["protocolVersion"] !== SESSION_PROTOCOL_VERSION) {
+		throw new Error(`Unsupported session protocol version. This runtime supports ${SESSION_PROTOCOL_VERSION}.`);
+	}
 	switch (raw["op"]) {
 		case "submit": {
 			if (typeof raw["text"] !== "string" || !raw["text"].trim()) {
@@ -107,6 +113,15 @@ export function parseRpcCommand(raw: unknown): RpcCommand {
 		}
 		case "status":
 			return { op: "status", ...(id ? { id } : {}) };
+		case "observe": {
+			const cursor = raw["cursor"];
+			if (cursor === undefined) return { op: "observe", id };
+			if (!isJsonObject(cursor) || typeof cursor["runId"] !== "string" ||
+				typeof cursor["sequence"] !== "number" || !Number.isSafeInteger(cursor["sequence"]) || cursor["sequence"] < 0) {
+				throw new Error("observe requires a valid runId and sequence when a cursor is supplied.");
+			}
+			return { op: "observe", id, cursor: { runId: cursor["runId"], sequence: cursor["sequence"] } };
+		}
 		case "ping":
 			return { op: "ping", ...(id ? { id } : {}) };
 		default:
@@ -120,13 +135,16 @@ export async function runJsonlRpcServer(
 	options?: OpenSessionOptions | { readonly session: FreehandSession },
 ): Promise<void> {
 	const session =
-		options && "session" in options ? options.session : FreehandSession.open({ ...(options ?? {}), logToStderr: false });
+		options && "session" in options ? options.session : FreehandSession.open({ notifySessionStart: false, ...(options ?? {}), logToStderr: false });
 
 	const writeMsg = (msg: RpcOutboundMessage) => {
 		output.write(`${JSON.stringify(msg)}\n`);
 	};
 
-	writeMsg({ type: "ready", session: session.statusSnapshot() });
+	writeMsg({ type: "ready", protocolVersion: SESSION_PROTOCOL_VERSION, session: session.statusSnapshot() });
+	const disconnected = new AbortController();
+	const onDisconnect = () => disconnected.abort();
+	output.once("close", onDisconnect);
 
 	const activeTasks = new Set<Promise<void>>();
 	let mutationChain = Promise.resolve();
@@ -169,6 +187,13 @@ export async function runJsonlRpcServer(
 
 		try {
 			switch (cmd.op) {
+				case "observe":
+					for await (const frame of observeSession(session.sessionDir, cmd.cursor, disconnected.signal, session.homeDir)) {
+						if (disconnected.signal.aborted) return;
+						writeMsg({ type: "observation", id: cmd.id, frame });
+					}
+					if (!disconnected.signal.aborted) writeMsg({ type: "response", id: cmd.id, op: cmd.op, ok: true, data: null });
+					return;
 				case "ping":
 					writeMsg({ type: "response", ...(cmd.id ? { id: cmd.id } : {}), op: "ping", ok: true, data: { pong: true } });
 					return;
@@ -227,7 +252,7 @@ export async function runJsonlRpcServer(
 					return;
 				case "switch_model":
 					await enqueueMutation(async () => {
-						session.switchModel(cmd.model, {
+						await session.switchModel(cmd.model, {
 							provider: cmd.provider,
 							reasoningEffort: cmd.reasoning_effort,
 						});
@@ -244,6 +269,7 @@ export async function runJsonlRpcServer(
 					await enqueueMutation(async () => {
 						let finalResult: unknown = null;
 						for await (const ev of session.submitStream(cmd.text, cmd.images)) {
+							if (ev.type === "model_call") session.notifySessionStart();
 							writeMsg({ type: "event", ...(cmd.id ? { id: cmd.id } : {}), event: ev });
 							if (ev.type === "turn_result") {
 								finalResult = ev.result;
@@ -282,4 +308,5 @@ export async function runJsonlRpcServer(
 	if (activeTasks.size > 0) {
 		await Promise.allSettled([...activeTasks]);
 	}
+	output.off("close", onDisconnect);
 }

@@ -1,16 +1,20 @@
-import { execFileSync, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import type { ReasoningEffort } from "@freehand/core";
+import { ReadStream, WriteStream } from "node:tty";
+import { SessionBusyError, type ReasoningEffort } from "@freehand/core";
+import { projectCompletions, TerminalImages, type PromptMessage } from "./terminal-input.js";
 import {
+	allSessions,
 	configuredMcpServers,
 	discoverSkills,
+	findSession,
 	folderTrust,
 	loadSettings,
 	saveSetting,
 	setFolderTrust,
+	sessionsForCwd,
 	SnapshotError,
 } from "@freehand/host";
 import type { FreehandSession, SessionEvent } from "@freehand/sdk";
@@ -24,6 +28,8 @@ import {
 	type BarKind,
 	type MeterPalette,
 } from "./meter.js";
+import { openTranscriptEditor, TerminalPrompt, terminalText } from "./terminal.js";
+import { runUserShell } from "./user-shell.js";
 
 const SYNC_BEGIN = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
@@ -113,10 +119,10 @@ function formatCompactTokens(n: number): string {
 
 function buildFooterLine(session: FreehandSession, columns: number, palette: MeterPalette, barKind: BarKind): string {
 	const snap = session.statusSnapshot();
-	const left = `  ${snap.model} · ${snap.reasoningEffort} · sandbox:${snap.sandboxMode}`;
-	const right = snap.costKnown && snap.costUsd >= 0.01 ? ` · $${snap.costUsd.toFixed(2)}` : "";
+	const left = `  ${terminalText(snap.model)} · in ${formatCompactTokens(snap.inputTokens)} · out ${formatCompactTokens(snap.outputTokens)}`;
+	const right = snap.costKnown ? ` · $${snap.costUsd.toFixed(snap.costUsd >= 0.01 ? 2 : 4)}` : " · cost unknown";
 	const bw = barWidth(columns, barKind);
-	if (bw > 0 && snap.contextWindow && snap.lastContextTokens > 0) {
+	if (bw > 0 && columns >= left.length + right.length + bw + 12 && snap.contextWindow && snap.lastContextTokens > 0) {
 		const share = Math.min(1, snap.lastContextTokens / snap.contextWindow);
 		const barAnsi = cellsToAnsi(renderFooterCells(share, bw, palette, barKind));
 		return `\x1b[2m${left} · context \x1b[0m${barAnsi}\x1b[2m${right}\x1b[0m`;
@@ -130,10 +136,12 @@ function buildFooterLine(session: FreehandSession, columns: number, palette: Met
 
 export interface InteractiveTuiOptions {
 	readonly session: FreehandSession;
+	readonly resumed?: boolean;
 	readonly initialMessage?: string;
 	readonly input?: Readable;
 	readonly output?: Writable;
-	readonly onNewSession?: () => FreehandSession;
+	readonly onNewSession?: (cwd: string) => FreehandSession;
+	readonly onResumeSession?: (sessionDir: string) => FreehandSession;
 }
 
 export async function promptFolderTrustIfNeeded(
@@ -146,7 +154,12 @@ export async function promptFolderTrustIfNeeded(
 	if (existing !== null) return existing;
 	output.write(`\nDo you trust the files in ${cwd}? (loads AGENTS.md and project skills) [Y/n/q] `);
 	const answer = await new Promise<string | null>((resolve) => {
-		rl.question("", (ans) => resolve(ans.trim().toLowerCase()));
+		const onClose = () => resolve(null);
+		rl.once("close", onClose);
+		rl.question("", (ans) => {
+			rl.off("close", onClose);
+			resolve(ans.trim().toLowerCase());
+		});
 	});
 	if (answer === null || answer === "q" || answer === "quit") return null;
 	const trusted = answer === "" || answer === "y" || answer === "yes";
@@ -158,38 +171,86 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	let session = options.session;
 	const input = options.input ?? process.stdin;
 	const output = options.output ?? process.stdout;
-	const isTty = Boolean((output as { isTTY?: boolean }).isTTY);
-	const cols = () => ((output as { columns?: number }).columns ?? 100);
+	const terminal = input instanceof ReadStream && output instanceof WriteStream && process.env["TERM"] !== "dumb"
+		? new TerminalPrompt(input, output)
+		: null;
+	const cols = () => terminal?.columns ?? 100;
 
 	const settings = loadSettings(session.homeDir);
 	const palette: MeterPalette = settings["theme"] === "light" ? PALETTES.light : PALETTES.dark;
 	const barKind: BarKind =
 		settings["context_bar"] === "line" || settings["context_bar"] === "block" ? settings["context_bar"] : "wide";
 
-	const region = new DifferentialRegion(output, isTty);
-	const rl = createInterface({ input, output, terminal: isTty });
+	const rl = terminal?.reader ?? createInterface({ input, crlfDelay: Infinity });
+	const lineQueue: string[] = [];
+	let lineWaiter: ((line: string | null) => void) | null = null;
+	let closed = false;
+	const attachments = new TerminalImages();
+	const makeMessage = (text: string) => attachments.message(text, session.workdir, session.agent.cfg.image_max_bytes, print);
+	type PendingPrompt = PromptMessage & { readonly sequence: number };
+	let sequence = 0;
+	const steering: PendingPrompt[] = [];
+	const nextTurns: PendingPrompt[] = [];
+	const returned: string[] = [];
+	const returnDraft = (text: string) => {
+		if (terminal && !terminal.reader.line) terminal.insert(text);
+		else returned.push(text);
+	};
+	let processLine = (line: string): void => { lineQueue.push(line); };
+	let onClose = () => {};
+	rl.on("line", (line) => processLine(terminal?.submittedLine(line) ?? line));
+	rl.once("close", () => {
+		closed = true;
+		onClose();
+	});
+	const print = (line: string) => {
+		const text = terminalText(line);
+		if (terminal) terminal.print(text);
+		else output.write(`${text}\n`);
+	};
 
-	const trusted = await promptFolderTrustIfNeeded(session.workdir, session.homeDir, rl, output);
-	if (trusted === null) {
+	const showSession = (resumed: boolean): void => {
+		const snap = session.statusSnapshot();
+		print(`${resumed ? "Resumed" : "FreeHand TS"} ${snap.sessionId} · ${session.workdir}`);
+		if (resumed) print(session.exportMarkdown());
+		print(`${snap.model} (${snap.provider}) · sandbox:${snap.sandboxMode} · /help for commands\nShell shortcuts have changed: ! shares output with the model, !! keeps it local.\nTab completes @files and /commands. Ctrl+J adds a line. Ctrl+V attaches a clipboard image.\n`);
+	};
+	try {
+		if (!options.resumed) {
+			const trusted = await promptFolderTrustIfNeeded(session.workdir, session.homeDir, rl, output);
+			if (trusted === null) {
+				rl.close();
+				return 0;
+			}
+			await session.setProjectInstructions(trusted);
+		}
+		showSession(options.resumed ?? false);
+		terminal?.start();
+	} catch (error) {
 		rl.close();
-		return 0;
+		throw error;
 	}
 
-	output.write(
-		`\x1b[1mfreehand-ts\x1b[0m · ${session.workdir}\n` +
-			`\x1b[2m${session.agent.cfg.model} (${session.agent.cfg.provider}) · /help for commands · !cmd runs bash\x1b[0m\n\n`,
-	);
-
-	let turnRunning = false;
+	let turnState: "idle" | "running" | "stopping" = "idle";
 	let activeSlam: ContextSlam | null = null;
 	let slamTimer: ReturnType<typeof setInterval> | null = null;
 	let activityText = "";
+	let preview = "";
+	let userShell: AbortController | null = null;
 
 	const renderDynamicFooter = (): string[] => {
-		const width = Math.max(40, cols());
+		const width = cols();
 		const lines: string[] = [];
+		if (preview) {
+			const tail = terminalText(preview);
+			lines.push(tail.length > width - 4 ? `… ${tail.slice(4 - width)}` : tail);
+		}
 		if (activityText) {
-			lines.push(`  \x1b[36m⠋\x1b[0m \x1b[2m${activityText.slice(0, width - 6)}\x1b[0m`);
+			const activity = turnState === "stopping" ? "Stopping…" : `${activityText} · Ctrl+C to stop`;
+			lines.push(`  \x1b[36m⠋\x1b[0m \x1b[2m${terminalText(activity).slice(0, width - 5)}\x1b[0m`);
+		}
+		if (steering.length || nextTurns.length) {
+			lines.push(`  Waiting for a model request: ${steering.length} · Queued for a separate turn: ${nextTurns.length}`);
 		}
 		if (activeSlam && !activeSlam.isDone()) {
 			const bw = Math.max(12, barWidth(width, barKind) || 20);
@@ -208,128 +269,153 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		lines.push(buildFooterLine(session, width, palette, barKind));
 		return lines;
 	};
+	const refresh = () => terminal?.update(renderDynamicFooter());
 
-	const stopSlamTimer = () => {
-		if (slamTimer) {
-			clearInterval(slamTimer);
-			slamTimer = null;
-		}
+	const finishSlam = () => {
+		if (slamTimer) clearInterval(slamTimer);
+		slamTimer = null;
+		if (!activeSlam) return;
+		print(cellsToAnsi(activeSlam.resultLine(palette)));
+		activeSlam = null;
 	};
 
-	const runUserTurn = async (text: string): Promise<void> => {
-		turnRunning = true;
-		activityText = "thinking";
-		region.printAbove(`\x1b[1m› ${text}\x1b[0m`, renderDynamicFooter());
+	const runUserTurn = async ({ text, images }: PromptMessage): Promise<boolean> => {
+		turnState = "running";
+		activityText = "Thinking";
+		const started = Date.now();
+		print(`› ${text}`);
+		refresh();
 
-		let partialText = "";
-		let partialReasoning = "";
+		const draft: Array<{ kind: "text" | "reasoning"; text: string }> = [];
+		let succeeded = false;
 
-		const flushPartial = () => {
-			if (partialReasoning.trim()) {
-				region.printAbove(`  \x1b[2;3m${partialReasoning.trim()}\x1b[0m`, renderDynamicFooter());
-				partialReasoning = "";
+		const clearDraft = () => {
+			draft.length = 0;
+			preview = "";
+			refresh();
+		};
+
+		const showDelta = (nextKind: "text" | "reasoning", delta: string) => {
+			let part = draft.at(-1);
+			if (part?.kind !== nextKind) {
+				part = { kind: nextKind, text: "" };
+				draft.push(part);
 			}
-			if (partialText) {
-				region.printAbove(partialText, renderDynamicFooter());
-				partialText = "";
+			part.text += delta;
+			const text = part.text.trimEnd();
+			preview = text.slice(text.lastIndexOf("\n") + 1);
+			refresh();
+		};
+
+		const commitDraft = (text: string) => {
+			const parts = draft.slice();
+			clearDraft();
+			for (const part of parts) {
+				if (part.kind === "reasoning" && part.text) print(`  ${part.text}`);
 			}
+			if (text) print(text);
 		};
 
 		try {
-			for await (const ev of session.submitStream(text)) {
+			for await (const ev of session.submitStream(text, images)) {
 				handleStreamEvent(ev);
 			}
+		} catch (error) {
+			clearDraft();
+			if (error instanceof SessionBusyError) returnDraft(text);
+			print(`Turn failed: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
-			flushPartial();
-			stopSlamTimer();
-			activeSlam = null;
+			clearDraft();
+			finishSlam();
 			activityText = "";
-			region.clear();
-			output.write(`${buildFooterLine(session, Math.max(40, cols()), palette, barKind)}\n\n`);
-			turnRunning = false;
+			turnState = "idle";
+			refresh();
+			const elapsed = ((Date.now() - started) / 1000).toFixed(1);
+			print(`${buildFooterLine(session, cols(), palette, barKind)} · ${elapsed}s\n`);
 		}
+		return succeeded;
 
 		function handleStreamEvent(ev: SessionEvent): void {
 			switch (ev.type) {
 				case "model_call":
-					activityText = `calling ${session.agent.cfg.model} (turn ${ev.turn})`;
-					region.update(renderDynamicFooter());
+					if (turnState === "stopping") session.cancel();
+					clearDraft();
+					activityText = `Calling ${session.agent.cfg.model} (turn ${ev.turn})`;
+					refresh();
 					break;
 				case "reasoning_delta":
-					activityText = "thinking";
-					partialReasoning += ev.delta;
-					while (partialReasoning.includes("\n")) {
-						const idx = partialReasoning.indexOf("\n");
-						const line = partialReasoning.slice(0, idx);
-						partialReasoning = partialReasoning.slice(idx + 1);
-						if (line.trim()) {
-							region.printAbove(`  \x1b[2;3m${line}\x1b[0m`, renderDynamicFooter());
-						}
-					}
+					activityText = "Thinking";
+					showDelta("reasoning", ev.delta);
 					break;
 				case "text_delta":
-					activityText = "writing";
-					partialText += ev.delta;
-					while (partialText.includes("\n")) {
-						const idx = partialText.indexOf("\n");
-						const line = partialText.slice(0, idx);
-						partialText = partialText.slice(idx + 1);
-						region.printAbove(`  ${line}`, renderDynamicFooter());
-					}
+					activityText = "Writing";
+					showDelta("text", ev.delta);
+					break;
+				case "assistant_part":
+					commitDraft(ev.text);
 					break;
 				case "tool_start": {
-					flushPartial();
 					const cmd = typeof ev.args["command"] === "string" ? ev.args["command"] : JSON.stringify(ev.args);
 					const oneLine = cmd.split(/\r?\n/, 1)[0] ?? cmd;
-					activityText = `$ ${oneLine}`;
-					region.printAbove(`  \x1b[36m$ ${oneLine}\x1b[0m`, renderDynamicFooter());
+					const timeout = ev.args["timeout_s"] ?? session.agent.cfg.bash_timeout_s;
+					activityText = `Running ${ev.name}`;
+					print(`  $ ${oneLine}${ev.name === "bash" && timeout ? ` (timeout ${String(timeout)}s)` : ""}`);
+					refresh();
 					break;
 				}
 				case "tool_end": {
 					const lines = ev.result.split(/\r?\n/);
-					const tail = lines.at(-1) ?? "";
-					region.printAbove(`    \x1b[2m${tail}\x1b[0m`, renderDynamicFooter());
-					activityText = "thinking";
+					if (lines.length > 8) print(`    … ${lines.length - 8} earlier lines · /history for bash output`);
+					print(lines.slice(-8).map((line) => `    ${line}`).join("\n"));
+					activityText = "Thinking";
+					refresh();
 					break;
 				}
 				case "context_edit": {
-					flushPartial();
+					finishSlam();
 					const win = session.agent.cfg.context_window ?? 272_000;
 					const beforeShare = ev.tokensBefore ? ev.tokensBefore / win : 0.4;
 					const afterShare = ev.tokensAfterEst ? ev.tokensAfterEst / win : beforeShare * 0.5;
 					const note = `${ev.before} → ${ev.after} items`;
-					if (isTty && ev.after < ev.before) {
+					if (terminal && cols() >= 72 && ev.after < ev.before) {
 						activeSlam = new ContextSlam({
 							beforeShare,
 							afterShare,
 							note,
 							byModel: ev.when !== "between turns",
 						});
-						stopSlamTimer();
 						slamTimer = setInterval(() => {
-							if (!activeSlam || activeSlam.isDone()) {
-								if (activeSlam) {
-									region.printAbove(cellsToAnsi(activeSlam.resultLine(palette)), renderDynamicFooter());
-								}
-								activeSlam = null;
-								stopSlamTimer();
-							} else {
-								region.update(renderDynamicFooter());
-							}
-						}, Math.round(1000 / 60));
+							if (activeSlam?.isDone()) finishSlam();
+							refresh();
+						}, 33);
 					} else {
-						region.printAbove(`  \x1b[35m◆ Context edited (${note})\x1b[0m`, renderDynamicFooter());
+						print(`  ◆ Context edited (${note})`);
 					}
 					break;
 				}
 				case "retry":
-					activityText = `retrying (${ev.reason}, attempt ${ev.attempt})`;
-					region.update(renderDynamicFooter());
+					clearDraft();
+					activityText = `Retrying (${ev.reason}, attempt ${ev.attempt})`;
+					refresh();
 					break;
+				case "transport_fallback":
+					clearDraft();
+					activityText = ev.message;
+					refresh();
+					break;
+				case "delivered": {
+					const index = steering.findIndex((message) => message.text === ev.text);
+					if (index >= 0) steering.splice(index, 1);
+					print(`  ↳ Sent to the model: ${ev.text}${ev.steered ? " (live)" : ""}`);
+					refresh();
+					break;
+				}
 				case "turn_result":
-					flushPartial();
-					if (ev.result.status !== "replied" && ev.result.status !== "done") {
-						region.printAbove(`  \x1b[31m[${ev.result.status}] ${ev.result.summary}\x1b[0m`, renderDynamicFooter());
+					succeeded = ev.result.status === "replied" || ev.result.status === "done";
+					if (succeeded) commitDraft(ev.result.summary);
+					else {
+						clearDraft();
+						print(`  [${ev.result.status}] ${ev.result.summary}`);
 					}
 					break;
 				default:
@@ -341,103 +427,146 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	const handleSlashCommand = async (rawLine: string): Promise<"continue" | "quit"> => {
 		const [cmd, ...rest] = rawLine.trim().split(/\s+/);
 		const arg = rest.join(" ").trim();
+		const write = (text: string) => print(text.replace(/\n$/, ""));
 		switch (cmd) {
 			case "/quit":
 			case "/exit":
 				return "quit";
 			case "/help":
-				output.write(
+				write(
 					[
 						"Slash commands:",
 						"  /status              session tokens, cost, model, and sandbox",
 						"  /model [slug]        show or switch model (converts transcript if provider changes)",
 						"  /effort [level]      set reasoning effort (low, medium, high, xhigh, max)",
 						"  /undo                restore files from the previous turn's checkpoint",
-						"  /diff [path]         show read-only unified diff since session start",
+						"  /diff [path]         show changes since last message (/diff all for session)",
 						"  /fork                branch this conversation into a new session",
 						"  /context             open transcript.json in $VISUAL / $EDITOR",
 						"  /skills              list discovered skills",
 						"  /mcp                 list configured MCP servers",
 						"  /export [file]       export session Markdown or .html",
+						"  /history             show the current conversation",
+						"  /sessions [--all]    list saved conversations",
+						"  /resume [id]         open a saved conversation by ID or use the latest here",
 						"  /new                 start a fresh session in this folder",
+						"  /cancel              stop the current turn (Ctrl+C or Esc)",
+						"  /queue TEXT          send as a separate turn after the current one",
+						"  ↑ on empty input     take back the latest pending message",
 						"  /quit                exit freehand",
-						"  !cmd / !!cmd         run local bash (!! also shares output with the model)",
+						"  !cmd / !!cmd         share output with the model / run locally without sharing",
 						"",
 					].join("\n"),
 				);
 				return "continue";
 			case "/status": {
 				const s = session.statusSnapshot();
-				output.write(
+				write(
 					`Session ${s.sessionId} · turn ${s.turn} · ${s.provider} ${s.model} (${s.reasoningEffort}) · sandbox:${s.sandboxMode}\n` +
 						`Tokens: in ${s.inputTokens.toLocaleString("en-US")} (cached ${s.cachedTokens.toLocaleString("en-US")}), out ${s.outputTokens.toLocaleString("en-US")}` +
 						(s.costKnown ? ` · $${s.costUsd.toFixed(2)}\n\n` : "\n\n"),
 				);
 				return "continue";
 			}
-			case "/model": {
-				if (!arg) {
-					output.write(`Current model: ${session.agent.cfg.model} (${session.agent.cfg.provider})\n\n`);
+			case "/cancel":
+				write("No turn is running.\n");
+				return "continue";
+			case "/history":
+				write(session.exportMarkdown());
+				return "continue";
+			case "/sessions": {
+				const rows = arg === "--all"
+					? allSessions(session.homeDir)
+					: sessionsForCwd(session.workdir, { interactiveOnly: false, homeDir: session.homeDir });
+				write(rows.length === 0 ? "No saved conversations.\n" : rows.map((row) =>
+					`${row.id}  ${row.title || "(untitled)"}${arg === "--all" ? `  ${row.cwd}` : ""}`,
+				).join("\n"));
+				return "continue";
+			}
+			case "/resume": {
+				if (!options.onResumeSession) return "continue";
+				const path = arg ? findSession(arg, session.homeDir) : sessionsForCwd(session.workdir, {
+					homeDir: session.homeDir,
+				}).find((row) => row.path !== session.sessionDir)?.path;
+				if (!path) {
+					write("No single saved conversation matches. Use /sessions --all to find its ID.\n");
 					return "continue";
 				}
-				session.switchModel(arg);
+				session = options.onResumeSession(path);
+				attachments.clear();
+				returned.length = 0;
+				showSession(true);
+				refresh();
+				return "continue";
+			}
+			case "/model": {
+				if (!arg) {
+					await session.editSession(() => {});
+					write(`Current model: ${session.agent.cfg.model} (${session.agent.cfg.provider})\n\n`);
+					return "continue";
+				}
+				await session.switchModel(arg);
 				await saveSetting("model", arg, session.homeDir);
-				output.write(`Switched model to ${session.agent.cfg.model} (${session.agent.cfg.provider}).\n\n`);
+				write(`Switched model to ${session.agent.cfg.model} (${session.agent.cfg.provider}).\n\n`);
 				return "continue";
 			}
 			case "/effort": {
 				const valid: readonly ReasoningEffort[] = ["none", "off", "low", "medium", "high", "xhigh", "max"];
-				if (!arg || !valid.includes(arg as ReasoningEffort)) {
-					output.write(`Current effort: ${session.agent.cfg.reasoning_effort}. Options: ${valid.join(", ")}\n\n`);
+				const effort = valid.find((level) => level === arg);
+				if (!effort) {
+					await session.editSession(() => {});
+					write(`Current effort: ${session.agent.cfg.reasoning_effort}. Options: ${valid.join(", ")}\n\n`);
 					return "continue";
 				}
-				session.agent.cfg.reasoning_effort = arg as ReasoningEffort;
+				await session.editSession((edit) => edit.setReasoningEffort(effort));
 				await saveSetting("reasoning_effort", arg, session.homeDir);
-				output.write(`Reasoning effort set to ${arg}.\n\n`);
+				write(`Reasoning effort set to ${arg}.\n\n`);
 				return "continue";
 			}
 			case "/undo": {
 				try {
 					const undone = await session.undo();
 					if (!undone) {
-						output.write("No checkpoints to undo.\n\n");
+						write("No checkpoints to undo.\n\n");
 					} else {
-						output.write(`Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}".\n\n`);
+						write(`Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}".\n\n`);
 					}
 				} catch (err) {
-					output.write(`Undo refused: ${err instanceof SnapshotError ? err.message : String(err)}\n\n`);
+					write(`Undo refused: ${err instanceof SnapshotError ? err.message : String(err)}\n\n`);
 				}
 				return "continue";
 			}
 			case "/diff": {
 				try {
-					const d = await session.diff(arg || undefined);
+					const d = arg === "all" ? await session.diffScope({ kind: "session" }) : await session.diff(arg || undefined);
 					if (!d || d.files.length === 0) {
-						output.write("No file changes since session start.\n\n");
+						write(arg === "all" ? "No file changes since session start.\n\n" : "No file changes since the last message.\n\n");
 					} else {
-						output.write(`${d.files.length} file(s) changed:\n${d.patch}\n\n`);
+						write(`${d.files.length} file(s) changed:\n${d.patch}\n\n`);
 					}
 				} catch (err) {
-					output.write(`Diff failed: ${err instanceof Error ? err.message : String(err)}\n\n`);
+					write(`Diff failed: ${err instanceof Error ? err.message : String(err)}\n\n`);
 				}
 				return "continue";
 			}
 			case "/fork": {
 				const forkedDir = session.fork();
-				output.write(`Forked into ${basename(forkedDir)} (${forkedDir}).\n\n`);
+				write(`Forked into ${basename(forkedDir)} (${forkedDir}).\n\n`);
 				return "continue";
 			}
 			case "/context": {
 				const editor = process.env["VISUAL"] || process.env["EDITOR"];
 				const transcriptPath = join(session.sessionDir, "transcript.json");
 				if (!editor) {
-					output.write(`Transcript path: ${transcriptPath} (set $EDITOR to open directly)\n\n`);
+					write(`Transcript path: ${transcriptPath} (set $EDITOR to open directly)\n\n`);
 					return "continue";
 				}
-				spawnSync(editor, [transcriptPath], { stdio: "inherit", shell: true });
-				session.agent.loadTranscriptIfEdited("between turns");
-				session.agent.saveTranscript();
-				output.write("Reloaded transcript.json.\n\n");
+				await session.editSession(async () => {
+					const openEditor = () => openTranscriptEditor(editor, transcriptPath);
+					if (terminal) await terminal.withTerminal(openEditor);
+					else await openEditor();
+				});
+				write("Transcript edits are read with the next message.\n\n");
 				return "continue";
 			}
 			case "/skills": {
@@ -445,18 +574,18 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					project: folderTrust(session.workdir, session.homeDir) === true,
 					homeDir: session.homeDir,
 				});
-				if (skills.length === 0) output.write("No skills discovered.\n\n");
+				if (skills.length === 0) write("No skills discovered.\n\n");
 				else {
-					for (const sk of skills) output.write(`- ${sk.name}: ${sk.description} (${sk.path})\n`);
-					output.write("\n");
+					for (const sk of skills) write(`- ${sk.name}: ${sk.description} (${sk.path})\n`);
+					write("\n");
 				}
 				return "continue";
 			}
 			case "/mcp": {
 				const servers = configuredMcpServers(loadSettings(session.homeDir));
 				const names = Object.keys(servers);
-				if (names.length === 0) output.write("No MCP servers configured.\n\n");
-				else output.write(`MCP servers: ${names.join(", ")}\n\n`);
+				if (names.length === 0) write("No MCP servers configured.\n\n");
+				else write(`MCP servers: ${names.join(", ")}\n\n`);
 				return "continue";
 			}
 			case "/export": {
@@ -464,50 +593,122 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				const content = isHtml ? session.exportHtml() : session.exportMarkdown();
 				if (arg) {
 					writeFileSync(arg, content, "utf8");
-					output.write(`Exported session to ${arg}.\n\n`);
+					write(`Exported session to ${arg}.\n\n`);
 				} else {
-					output.write(`${content}\n`);
+					write(`${content}\n`);
 				}
 				return "continue";
 			}
 			case "/new": {
 				if (options.onNewSession) {
-					session = options.onNewSession();
-					output.write(`Started new session ${basename(session.sessionDir)}.\n\n`);
+					session = options.onNewSession(session.workdir);
+					attachments.clear();
+					returned.length = 0;
+					write(`Started new session ${basename(session.sessionDir)}.\n\n`);
+					refresh();
 				}
 				return "continue";
 			}
 			default:
-				output.write(`Unknown command: ${cmd}. Type /help for available commands.\n\n`);
+				write(`Unknown command: ${cmd}. Type /help for available commands.\n\n`);
 				return "continue";
 		}
 	};
 
-	const onSigInt = () => {
-		if (turnRunning) {
+	const stopTurn = () => {
+		if (userShell) { userShell.abort(); return; }
+		if (turnState === "running") {
+			turnState = "stopping";
 			session.cancel();
+			refresh();
+		}
+	};
+	const onSigInt = () => {
+		if (terminal?.suspended) return;
+		if (turnState !== "idle" || userShell) {
+			stopTurn();
 		} else {
 			rl.close();
 		}
 	};
 	process.on("SIGINT", onSigInt);
+	rl.on("SIGINT", onSigInt);
+	terminal?.onEscape(stopTurn);
+	const queueNext = (text: string) => {
+		if (turnState === "stopping") { returnDraft(text); return; }
+		if (turnState === "idle") { processLine("/queue " + text); return; }
+		const message = makeMessage(text);
+		nextTurns.push({ ...message, sequence: ++sequence });
+		print(`  ↳ Queued for next turn: ${text}`);
+		refresh();
+	};
+	const slashCommands = ["/help", "/status", "/model", "/effort", "/undo", "/diff", "/fork", "/context",
+		"/skills", "/mcp", "/export", "/history", "/sessions", "/resume", "/new", "/cancel", "/queue", "/quit"];
+	terminal?.setActions({
+		withdraw: () => {
+			if (returned.length) return returned.pop()!;
+			const last = nextTurns.at(-1);
+			const waiting = steering.at(-1);
+			if (last && (!waiting || last.sequence > waiting.sequence)) {
+				nextTurns.pop();
+				print("Next turn taken back.");
+				refresh();
+				return last.text;
+			}
+			if (waiting && session.agent.unqueueMessage(waiting.text)) {
+				steering.pop();
+				print("Pending message taken back.");
+				refresh();
+				return waiting.text;
+			}
+			if (waiting) {
+				print("The model is already receiving that message.");
+				return "";
+			}
+			return null;
+		},
+		clipboard: () => attachments.fromClipboard(session.agent.cfg.image_max_bytes),
+		paste: (text) => attachments.fromPaste(text, session.workdir, session.agent.cfg.image_max_bytes),
+		complete: (word) => word.startsWith("@")
+			? projectCompletions(session.workdir, word.slice(1)).map((name) => "@" + name)
+			: slashCommands.filter((cmd) => cmd.startsWith(word)),
+		queueNext: (line) => {
+			try { queueNext(line); } catch (error) { print(String(error)); returnDraft(line); }
+		},
+	});
 
 	try {
-		if (options.initialMessage) {
-			await runUserTurn(options.initialMessage);
-		}
-
-		const lineQueue: string[] = [];
-		let lineWaiter: ((line: string | null) => void) | null = null;
-		let closed = false;
-
-		rl.on("line", (line) => {
-			if (turnRunning) {
-				const trimmed = line.trim();
-				if (trimmed) {
-					session.steer(trimmed);
-					region.printAbove(`  \x1b[33m↳ steered: ${trimmed}\x1b[0m`, renderDynamicFooter());
-				}
+		processLine = (line) => {
+			const trimmed = line.trim();
+			if (!trimmed) return;
+			if ((turnState !== "idle" || userShell) && line === "/cancel") {
+				stopTurn();
+				return;
+			}
+			if ((turnState !== "idle" || userShell) && (line === "/quit" || line === "/exit")) {
+				rl.close();
+				return;
+			}
+			if (turnState !== "idle" && line.startsWith("/queue ")) {
+				const value = line.slice(7);
+				if (!value.trim()) return;
+				try { queueNext(value); } catch (error) { print(String(error)); returnDraft(value); }
+				return;
+			}
+			if (turnState !== "idle" && !line.startsWith("/") && !line.startsWith("!")) {
+				if (turnState === "stopping") { returnDraft(line); return; }
+				try {
+					const message = makeMessage(line);
+					if (message.images.length) {
+						returnDraft(line);
+						print("Images can be sent in a separate turn. Use /queue or Ctrl+Enter.");
+						return;
+					}
+					session.queueFollowUp(message.text, message.images);
+					steering.push({ ...message, sequence: ++sequence });
+					print(`  ↳ Queued: ${line}`);
+					refresh();
+				} catch (error) { print(String(error)); returnDraft(line); }
 				return;
 			}
 			if (lineWaiter) {
@@ -517,19 +718,43 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			} else {
 				lineQueue.push(line);
 			}
-		});
+		};
 
-		rl.on("close", () => {
-			closed = true;
+		onClose = () => {
+			if (terminal) stopTurn();
 			if (lineWaiter) {
 				const w = lineWaiter;
 				lineWaiter = null;
 				w(null);
 			}
-		});
+		};
 
-		while (!closed) {
-			if (isTty) output.write("› ");
+		const runMessage = async (line: string) => {
+			let next: PromptMessage | undefined;
+			try { next = makeMessage(line); }
+			catch (error) { print(String(error)); returnDraft(line); return; }
+			while (next) {
+				const succeeded = await runUserTurn(next);
+				const pending = session.agent.takePending();
+				steering.length = 0;
+				if (!succeeded || (terminal && closed)) {
+					const unsent = [...pending, ...nextTurns.splice(0)];
+					for (const message of unsent) returnDraft(message.text);
+					if (unsent.length) print("Queued messages were left unsent. Use ↑ on empty input to retrieve drafts.");
+					refresh();
+					break;
+				}
+				next = pending.length ? {
+					text: pending.map((message) => message.text).join("\n\n"),
+					images: pending.flatMap((message) => message.images),
+				} : nextTurns.shift();
+			}
+		};
+
+		refresh();
+		if (options.initialMessage) await runMessage(options.initialMessage);
+
+		while (!closed || lineQueue.length > 0) {
 			const nextLine =
 				lineQueue.length > 0
 					? (lineQueue.shift() ?? null)
@@ -539,43 +764,62 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			if (nextLine === null) break;
 			const trimmed = nextLine.trim();
 			if (!trimmed) continue;
-
-			if (trimmed.startsWith("/")) {
-				const action = await handleSlashCommand(trimmed);
-				if (action === "quit") break;
+			if (nextLine.startsWith("/queue ")) {
+				const message = nextLine.slice(7);
+				if (message.trim()) await runMessage(message);
 				continue;
 			}
 
-			if (trimmed.startsWith("!")) {
-				const share = trimmed.startsWith("!!");
-				const shellCmd = (share ? trimmed.slice(2) : trimmed.slice(1)).trim();
-				if (!shellCmd) continue;
-				let outText = "";
+			if (nextLine.startsWith("/")) {
 				try {
-					outText = execFileSync("/bin/bash", ["-lc", shellCmd], {
-						cwd: session.workdir,
-						encoding: "utf8",
-						stdio: ["ignore", "pipe", "pipe"],
-					});
-				} catch (err) {
-					outText =
-						err && typeof err === "object" && "stdout" in err
-							? `${String((err as { stdout?: unknown }).stdout ?? "")}${String((err as { stderr?: unknown }).stderr ?? "")}`
-							: String(err);
+					const action = await handleSlashCommand(trimmed);
+					if (action === "quit") break;
+				} catch (error) {
+					print(error instanceof Error ? error.message : String(error));
 				}
-				output.write(`${outText}${outText.endsWith("\n") ? "" : "\n"}\n`);
-				if (share) {
-					session.addSharedShellOutput(shellCmd, outText);
-					output.write("\x1b[2m(shared command output with transcript)\x1b[0m\n\n");
+				refresh();
+				continue;
+			}
+
+			if (nextLine.startsWith("!")) {
+				const share = !trimmed.startsWith("!!");
+				const shellCmd = trimmed.slice(share ? 1 : 2).trim();
+				if (!shellCmd) continue;
+				const controller = new AbortController();
+				userShell = controller;
+				const runShell = async () => {
+					activityText = "Running " + shellCmd.split("\n")[0]!.slice(0, 48);
+					refresh();
+					const result = await runUserShell(shellCmd, session.workdir, session.agent.cfg.tool_output_max_chars,
+						controller.signal, (tail) => { preview = tail; refresh(); });
+					if (controller.signal.aborted) throw new Error("Stopped command.");
+					return result;
+				};
+				try {
+					const result = share ? await session.editSession(async (edit) => {
+						const result = await runShell();
+						edit.addSharedShellOutput(shellCmd, result.output, result.exitCode);
+						return result;
+					}) : await runShell();
+					print(`${result.output.trimEnd()}\n[exit ${result.exitCode}]`);
+					if (share) print("(shared command output with transcript)");
+				} catch (error) {
+					print(error instanceof Error ? error.message : String(error));
+				} finally {
+					userShell = null;
+					activityText = "";
+					preview = "";
+					refresh();
 				}
 				continue;
 			}
 
-			await runUserTurn(trimmed);
+			await runMessage(nextLine);
 		}
 	} finally {
-		stopSlamTimer();
+		finishSlam();
 		process.off("SIGINT", onSigInt);
+		rl.off("SIGINT", onSigInt);
 		rl.close();
 	}
 

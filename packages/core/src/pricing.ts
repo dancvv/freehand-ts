@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { isJsonObject, type ModelPricing, type TokenRate, type UsageDetails } from "./types.js";
+import { isJsonObject, parseModelPricing, type ModelPricing, type TokenRate, type UsageDetails } from "./types.js";
 
 function perMillion(inp: number, cached: number, write: number, out: number): TokenRate {
 	return {
@@ -133,20 +133,9 @@ export function cachedPricing(model: string, homeDir: string = freehandHome()): 
 		const bm = baseModel(model);
 		for (const key of [model, bm, bm.toLowerCase()]) {
 			const entry = models[key];
-			if (isJsonObject(entry) && isJsonObject(entry["pricing"])) {
-				const p = entry["pricing"];
-				if (
-					typeof p["input"] === "number" &&
-					typeof p["cached_input"] === "number" &&
-					typeof p["output"] === "number"
-				) {
-					return {
-						input: p["input"],
-						cached_input: p["cached_input"],
-						output: p["output"],
-						...(typeof p["cache_write"] === "number" ? { cache_write: p["cache_write"] } : {}),
-					};
-				}
+			if (isJsonObject(entry)) {
+				const rate = parseModelPricing(entry["pricing"]);
+				if (rate) return rate;
 			}
 		}
 	} catch {

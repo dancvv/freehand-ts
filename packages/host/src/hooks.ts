@@ -125,7 +125,11 @@ export function attachHooks(
 	sessionDir: string,
 	cwd: string,
 	homeDir?: string,
-): { readonly firePostTurn: (status: string, summary: string) => Promise<void> } {
+	notifySessionStart = true,
+): {
+	readonly notifySessionStart: () => void;
+	readonly firePostTurn: (status: string, summary: string) => Promise<void>;
+} {
 	const sid = basename(sessionDir);
 
 	agent.preBashHook = async (command: string) =>
@@ -145,9 +149,16 @@ export function attachHooks(
 		);
 	};
 
-	void runHookEvent("on_session_start", { session: sid, cwd }, { cwd, blocking: false, homeDir });
+	let notified = false;
+	const notify = () => {
+		if (notified) return;
+		notified = true;
+		void runHookEvent("on_session_start", { session: sid, cwd }, { cwd, blocking: false, homeDir }).catch(() => {});
+	};
+	if (notifySessionStart) notify();
 
 	return {
+		notifySessionStart: notify,
 		firePostTurn: async (status: string, summary: string) => {
 			await runHookEvent(
 				"post_turn",

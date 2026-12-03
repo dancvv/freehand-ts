@@ -12,6 +12,30 @@ export const FORMAT_NAMES: Readonly<Record<ProviderName, string>> = {
 	"openai-chat": "Chat Completions",
 };
 
+export function formatModelJson(
+	value: JsonValue,
+	options?: { readonly ensureAscii?: boolean; readonly sortKeys?: boolean },
+): string {
+	if (Array.isArray(value)) {
+		return `[${value.map((item) => formatModelJson(item, options)).join(", ")}]`;
+	}
+	if (isJsonObject(value)) {
+		const entries = Object.entries(value);
+		if (options?.sortKeys) {
+			entries.sort(([left], [right]) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
+		}
+		const fields = entries.flatMap(([key, child]) =>
+			child === undefined ? [] : [`${formatModelJson(key, options)}: ${formatModelJson(child, options)}`],
+		);
+		return `{${fields.join(", ")}}`;
+	}
+	const encoded = JSON.stringify(value);
+	if (options?.ensureAscii === false) return encoded;
+	return encoded.replace(/[\u007f-\uffff]/g, (char) =>
+		`\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
+}
+
 function sanitizeAnthropicToolId(raw: string, map: Map<string, string>): string {
 	const existing = map.get(raw);
 	if (existing) return existing;
@@ -103,7 +127,7 @@ export function anthropicToResponses(items: readonly JsonObject[]): JsonObject[]
 						type: "function_call",
 						call_id: String(b["id"] ?? "call"),
 						name: String(b["name"] ?? "bash"),
-						arguments: JSON.stringify(b["input"] ?? {}),
+					arguments: formatModelJson(b["input"] ?? {}),
 					});
 				}
 			}

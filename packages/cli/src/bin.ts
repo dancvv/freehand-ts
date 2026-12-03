@@ -1,5 +1,11 @@
 #!/usr/bin/env node
+import { SandboxUnavailableError } from "@freehand/host";
 import { runCli } from "./cli.js";
 
-const code = await runCli(process.argv.slice(2));
-process.exit(code);
+try {
+	process.exitCode = await runCli(process.argv.slice(2));
+} catch (error) {
+	if (!(error instanceof SandboxUnavailableError)) throw error;
+	process.stderr.write(`${error.message}\n`);
+	process.exitCode = 2;
+}

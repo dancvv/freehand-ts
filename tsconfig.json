@@ -5,6 +5,7 @@
 		{ "path": "./packages/host" },
 		{ "path": "./packages/sdk" },
 		{ "path": "./packages/cli" },
+		{ "path": "./packages/desktop" },
 		{ "path": "./tests" }
 	]
 }

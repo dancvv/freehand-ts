@@ -1,3 +1,4 @@
+import { formatModelJson } from "./providers/convert.js";
 import {
 	isJsonObject,
 	type JsonObject,
@@ -98,7 +99,7 @@ export function textSize(value: JsonValue): { readonly chars: number; readonly i
 		return out;
 	}
 
-	return { chars: JSON.stringify(strip(value)).length, images };
+	return { chars: Array.from(formatModelJson(strip(value), { ensureAscii: false })).length, images };
 }
 
 export function estimateTokensAfterEdit(
@@ -238,7 +239,7 @@ export function viewedImages(
 		if (match && tok[0] === match[0] && tok[1] === match[1]) {
 			idx += 1;
 		} else if (tok[0] === "t") {
-			labelChars += tok[1].length;
+			labelChars += Array.from(tok[1]).length;
 		} else if (tok[0] !== "u") {
 			return null;
 		}
@@ -253,9 +254,11 @@ export function truncateMiddle(text: string, limit: number, fullPath: string | n
 	if (limit <= 0 || text.length <= limit) {
 		return text;
 	}
+	const characters = Array.from(text);
+	if (characters.length <= limit) return text;
 	const head = Math.floor(limit / 2);
 	const tail = limit - head;
-	const removed = text.length - head - tail;
+	const removed = characters.length - limit;
 	const where = fullPath ? `; full output: ${fullPath}` : "";
-	return `${text.slice(0, head)}\n...[${removed} chars truncated${where}]...\n${text.slice(text.length - tail)}`;
+	return `${characters.slice(0, head).join("")}\n…[${removed} chars truncated${where}]…\n${characters.slice(-tail).join("")}`;
 }

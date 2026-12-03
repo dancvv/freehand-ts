@@ -1,11 +1,16 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { TurnObservation } from "./observation.js";
 import {
 	Agent,
 	CancelledError,
+	SessionBusyError,
 	freehandHome,
+	getProvider,
 	isJsonObject,
-	type AgentConfig,
+	isProviderName,
+	parseAgentConfig,
 	type JsonObject,
 	type ModelProvider,
 	type ObserverEvent,
@@ -18,7 +23,7 @@ import {
 import {
 	attachHooks,
 	buildContextBlock,
-	contextWindowForModel,
+	modelChanges,
 	createBashExecutor,
 	createSession,
 	exportSessionHtml,
@@ -27,10 +32,14 @@ import {
 	forkSession,
 	gatewayRoute,
 	gatewaySetting,
-	loadSettings,
+	sessionSandboxConfig,
+	readSessionConfig,
+	resumeConfig,
 	Snapshots,
+	writeSessionConfig,
 	type SandboxConfig,
 	type SandboxMode,
+	type SessionSurface,
 	type SnapshotCheckpoint,
 	type SnapshotDiffResult,
 } from "@freehand/host";
@@ -39,6 +48,7 @@ export type SessionEvent =
 	| { readonly type: "text_delta"; readonly delta: string }
 	| { readonly type: "reasoning_delta"; readonly delta: string }
 	| { readonly type: "model_call"; readonly turn: number }
+	| { readonly type: "assistant_part"; readonly text: string }
 	| {
 			readonly type: "tool_start";
 			readonly name: string;
@@ -75,7 +85,7 @@ export type SessionEvent =
 			readonly detail: string;
 	  }
 	| { readonly type: "transport_fallback"; readonly message: string; readonly detail: string }
-	| { readonly type: "delivered"; readonly text: string; readonly steered?: boolean; readonly images?: number }
+	| { readonly type: "delivered"; readonly text: string; readonly id?: string; readonly steered?: boolean; readonly images?: number }
 	| { readonly type: "compaction_start"; readonly tokensBefore: number; readonly reason: "threshold" | "overflow" }
 	| {
 			readonly type: "compaction";
@@ -89,7 +99,10 @@ export type SessionEvent =
 	| { readonly type: "compaction_failed"; readonly error: string }
 	| { readonly type: "turn_result"; readonly result: TurnResult };
 
+export type DiffScope = { readonly kind: "latest" | "session" | "worktree" } | { readonly kind: "turn"; readonly commit: string };
+
 export interface OpenSessionOptions {
+	readonly surface?: SessionSurface;
 	readonly cwd?: string;
 	readonly sessionDir?: string;
 	readonly interactive?: boolean;
@@ -99,7 +112,22 @@ export interface OpenSessionOptions {
 	readonly logToStderr?: boolean;
 	readonly mcpCliCommand?: string;
 	readonly providerFactory?: (name: ProviderName) => ModelProvider;
+	readonly hooks?: boolean;
+	readonly notifySessionStart?: boolean;
 }
+
+type ModelSwitchOptions = { readonly provider?: ProviderName; readonly reasoningEffort?: ReasoningEffort };
+
+export interface SessionEdit {
+	setProjectInstructions(enabled: boolean): void;
+	switchModel(model: string, options?: ModelSwitchOptions): void;
+	setReasoningEffort(effort: ReasoningEffort): void;
+	addSharedShellOutput(command: string, output: string, exitCode?: number): void;
+}
+
+type SessionTurn =
+	| { readonly kind: "submit"; readonly text: string; readonly images: readonly ResponseImagePart[] }
+	| { readonly kind: "retry"; readonly failureId: string };
 
 export interface SessionStatusSnapshot {
 	readonly sessionId: string;
@@ -164,6 +192,8 @@ function mapObserverEvent(ev: ObserverEvent): SessionEvent | null {
 			return null;
 		case "model_call":
 			return { type: "model_call", turn: ev.turn };
+		case "assistant_part":
+			return { type: "assistant_part", text: ev.text };
 		case "tool_start":
 			return { type: "tool_start", name: ev.name, args: ev.args, outputPath: ev.outputPath };
 		case "tool_end":
@@ -199,6 +229,7 @@ function mapObserverEvent(ev: ObserverEvent): SessionEvent | null {
 			return {
 				type: "delivered",
 				text: ev.text,
+				...(ev.id === undefined ? {} : { id: ev.id }),
 				...(ev.steered !== undefined ? { steered: ev.steered } : {}),
 				...(ev.images !== undefined ? { images: ev.images } : {}),
 			};
@@ -228,7 +259,8 @@ export class FreehandSession {
 	public readonly snapshots: Snapshots;
 
 	private readonly mcpCliCommand: string | undefined;
-	private readonly firePostTurn: (status: string, summary: string) => Promise<void>;
+	private readonly hooks: ReturnType<typeof attachHooks> | null;
+	private busy = false;
 
 	private constructor(params: {
 		readonly sessionDir: string;
@@ -238,7 +270,7 @@ export class FreehandSession {
 		readonly agent: Agent;
 		readonly snapshots: Snapshots;
 		readonly mcpCliCommand?: string;
-		readonly firePostTurn: (status: string, summary: string) => Promise<void>;
+		readonly hooks: ReturnType<typeof attachHooks> | null;
 	}) {
 		this.sessionDir = params.sessionDir;
 		this.workdir = params.workdir;
@@ -247,12 +279,13 @@ export class FreehandSession {
 		this.agent = params.agent;
 		this.snapshots = params.snapshots;
 		this.mcpCliCommand = params.mcpCliCommand;
-		this.firePostTurn = params.firePostTurn;
+		this.hooks = params.hooks;
 	}
 
 	public static open(options?: OpenSessionOptions): FreehandSession {
 		const homeDir = options?.homeDir ?? freehandHome();
-		const interactive = options?.interactive ?? true;
+		const surface = options?.surface ?? (options?.interactive === false ? "headless" : "tui");
+		const interactive = surface !== "headless";
 		const cwd = resolve(options?.cwd ?? process.cwd());
 
 		let sessionDir: string;
@@ -263,7 +296,8 @@ export class FreehandSession {
 		} else {
 			const created = createSession({
 				cwd,
-				interactive,
+				surface,
+				sandbox: options?.sandbox,
 				overrides: options?.overrides,
 				homeDir,
 			});
@@ -271,17 +305,11 @@ export class FreehandSession {
 			workdir = created.cwd;
 		}
 
-		const settings = loadSettings(homeDir);
-		const configuredMode =
-			settings["sandbox"] === "host" || settings["sandbox"] === "native" || settings["sandbox"] === "docker"
-				? settings["sandbox"]
-				: "native";
-		const sandboxCfg: SandboxConfig =
-			typeof options?.sandbox === "string"
-				? { mode: options.sandbox, homeDir }
-				: options?.sandbox
-					? { ...options.sandbox, homeDir: options.sandbox.homeDir ?? homeDir }
-					: { mode: configuredMode, homeDir };
+		const saved = sessionSandboxConfig(sessionDir, homeDir);
+		const override = options?.sessionDir ? options.sandbox : undefined;
+		const sandboxCfg: SandboxConfig = !override ? saved : typeof override === "string"
+			? { ...saved, mode: override }
+			: { ...saved, ...override, homeDir: override.homeDir ?? homeDir };
 
 		const executor = createBashExecutor(sandboxCfg);
 		const agent = new Agent({
@@ -296,29 +324,14 @@ export class FreehandSession {
 		if (options?.sessionDir && agent.cfg.workdir) {
 			workdir = resolve(agent.cfg.workdir);
 		}
-		if (options?.overrides) {
-			if (typeof options.overrides["model"] === "string") agent.cfg.model = options.overrides["model"];
-			if (
-				options.overrides["reasoning_effort"] === "none" ||
-				options.overrides["reasoning_effort"] === "off" ||
-				options.overrides["reasoning_effort"] === "low" ||
-				options.overrides["reasoning_effort"] === "medium" ||
-				options.overrides["reasoning_effort"] === "high" ||
-				options.overrides["reasoning_effort"] === "xhigh" ||
-				options.overrides["reasoning_effort"] === "max"
-			) {
-				agent.cfg.reasoning_effort = options.overrides["reasoning_effort"];
-			}
-			if (typeof options.overrides["max_turns"] === "number" || options.overrides["max_turns"] === null) {
-				agent.cfg.max_turns = options.overrides["max_turns"];
-			}
-			if (typeof options.overrides["max_cost_usd"] === "number" || options.overrides["max_cost_usd"] === null) {
-				agent.cfg.max_cost_usd = options.overrides["max_cost_usd"];
-			}
+		if (options?.sessionDir && options.overrides) {
+			agent.cfg = resumeConfig(agent.cfg, options.overrides);
 		}
 
-		const hooks = attachHooks(agent, sessionDir, workdir, homeDir);
-		const snapshots = new Snapshots({ sessionDir, workdir, homeDir });
+		const hooks = options?.hooks === false ? null :
+			attachHooks(agent, sessionDir, workdir, homeDir, options?.notifySessionStart);
+		const snapshotDir = sandboxCfg.mode === "host" ? workdir : sandboxCfg.boundWorkdir ?? workdir;
+		const snapshots = new Snapshots({ sessionDir, workdir: snapshotDir, homeDir });
 
 		return new FreehandSession({
 			sessionDir,
@@ -328,7 +341,7 @@ export class FreehandSession {
 			agent,
 			snapshots,
 			mcpCliCommand: options?.mcpCliCommand,
-			firePostTurn: hooks.firePostTurn,
+			hooks,
 		});
 	}
 
@@ -344,7 +357,9 @@ export class FreehandSession {
 			}
 		}
 		list.push({ time: Date.now() / 1000, text: text.slice(0, 500) });
-		writeFileSync(msgPath, `${JSON.stringify(list, null, 1)}\n`, "utf8");
+		const pending = `${msgPath}.${randomUUID()}.tmp`;
+		writeFileSync(pending, `${JSON.stringify(list, null, 1)}\n`, "utf8");
+		renameSync(pending, msgPath);
 	}
 
 	private prepareUserText(rawText: string): string {
@@ -353,8 +368,8 @@ export class FreehandSession {
 		}
 		let trusted = folderTrust(this.workdir, this.homeDir) === true;
 		try {
-			const diskCfg: unknown = JSON.parse(readFileSync(join(this.sessionDir, "config.json"), "utf8"));
-			if (isJsonObject(diskCfg) && typeof diskCfg["project_instructions"] === "boolean") {
+			const diskCfg = readSessionConfig(this.sessionDir);
+			if (typeof diskCfg["project_instructions"] === "boolean") {
 				trusted = diskCfg["project_instructions"];
 			}
 		} catch {}
@@ -370,58 +385,142 @@ export class FreehandSession {
 		text: string,
 		images: readonly ResponseImagePart[] = [],
 	): AsyncIterable<SessionEvent> {
+		yield* this.streamTurn({ kind: "submit", text, images });
+	}
+
+	public async *retryReplyStream(failureId: string): AsyncIterable<SessionEvent> {
+		yield* this.streamTurn({ kind: "retry", failureId });
+	}
+
+	private async *streamTurn(turn: SessionTurn): AsyncIterable<SessionEvent> {
+		this.requireIdle();
+		this.busy = true;
+		try {
+			yield* this.runTurn(turn);
+		} finally {
+			this.busy = false;
+		}
+	}
+
+	private async *runTurn(turn: SessionTurn): AsyncIterable<SessionEvent> {
 		const queue = new AsyncEventQueue<SessionEvent>();
+		let observation: TurnObservation | undefined;
+		const emit = (event: SessionEvent) => {
+			queue.push(event);
+			observation?.publish(event);
+		};
 		const prevObserver = this.agent.observer;
 		this.agent.observer = (ev: ObserverEvent) => {
 			prevObserver?.(ev);
 			const mapped = mapObserverEvent(ev);
-			if (mapped) queue.push(mapped);
+			if (mapped) emit(mapped);
 		};
 
-		this.recordMessageTimestamp(text);
-		const fullText = this.prepareUserText(text);
-		const cp = this.snapshots.checkpointAsync(text);
-		this.agent.toolsGate = cp.gate;
-
+		let checkpoint: ReturnType<Snapshots["checkpointAsync"]> | null = null;
+		let bashStarted = false;
 		let runErr: unknown = null;
 		const runPromise = (async () => {
 			let result: TurnResult | null = null;
 			try {
-				result = await this.agent.submit(fullText, images);
-				queue.push({ type: "turn_result", result });
+				const hooks = {
+					onAccepted: () => {
+						observation = TurnObservation.start(this.sessionDir, this.homeDir);
+						if (turn.kind === "submit") this.recordMessageTimestamp(turn.text);
+						const before = this.snapshots.checkpointAsync(turn.kind === "submit" ? turn.text : "Retry reply");
+						checkpoint = before;
+						this.agent.toolsGate = before.gate;
+						this.agent.onBashStart = () => { bashStarted = true; };
+					},
+					onSettled: async (result: TurnResult | null) => {
+						try {
+							const commit = await checkpoint?.commitPromise;
+							if (commit) {
+								if (bashStarted || result?.status === "replied" || result?.status === "done") {
+									await this.snapshots.finishTurn(commit, bashStarted);
+								} else {
+									await this.snapshots.discardCheckpoint(commit);
+								}
+							}
+						} catch {
+							// A snapshot failure must not replace the turn result.
+						}
+					},
+				};
+				result = turn.kind === "retry"
+					? await this.agent.retryFailedRequest(turn.failureId, hooks)
+					: await this.agent.submit(turn.text, turn.images, true, {
+						...hooks,
+						prepare: (text) => this.prepareUserText(text),
+					});
+				emit({ type: "turn_result", result });
 			} catch (err) {
 				if (err instanceof CancelledError) {
-					this.agent.interrupted();
 					result = { status: "error", summary: "interrupted by the user" };
-					queue.push({ type: "turn_result", result });
+					emit({ type: "turn_result", result });
 				} else {
 					runErr = err;
 				}
 			} finally {
 				this.agent.toolsGate = null;
+				this.agent.onBashStart = null;
 				this.agent.observer = prevObserver;
+				observation?.close(result === null);
 				try {
-					const commit = await cp.commitPromise;
-					if (commit) {
-						await this.snapshots.finishTurn(commit);
-					}
-				} catch {
-					// Snapshot errors never drop a completed turn.
+					if (result) await this.hooks?.firePostTurn(result.status, result.summary);
+				} catch (error) {
+					runErr = error;
+				} finally {
+					queue.close();
 				}
-				if (result) {
-					await this.firePostTurn(result.status, result.summary);
-				}
-				queue.close();
 			}
 		})();
 
-		for await (const ev of queue.iterate()) {
-			yield ev;
+		try {
+			yield* queue.iterate();
+		} finally {
+			await runPromise;
 		}
-		await runPromise;
 		if (runErr) {
 			throw runErr;
 		}
+	}
+
+	private requireIdle(): void {
+		if (this.busy) throw new SessionBusyError("This session is already running a turn or updating its state.");
+	}
+
+	public notifySessionStart(): void {
+		this.hooks?.notifySessionStart();
+	}
+
+	public async editSession<T>(change: (edit: SessionEdit) => T | Promise<T>): Promise<T> {
+		this.requireIdle();
+		this.busy = true;
+		try {
+			return await this.agent.editSession(() => change({
+				setProjectInstructions: (enabled) => {
+					this.updateConfig({ project_instructions: enabled });
+				},
+				switchModel: (model, options) => this.applyModelSwitch(model, options),
+				setReasoningEffort: (effort) => {
+					this.updateConfig({ reasoning_effort: effort });
+					this.agent.cfg.reasoning_effort = effort;
+				},
+				addSharedShellOutput: (command, output, exitCode = 0) => {
+					this.agent.addUserContext(`I ran this command myself:\n$ ${command}\n${output.trimEnd()}\n[exit ${exitCode}]`);
+				},
+			}));
+		} finally {
+			this.busy = false;
+		}
+	}
+
+	private updateConfig(changes: JsonObject): void {
+		writeSessionConfig(this.sessionDir, { ...readSessionConfig(this.sessionDir), ...changes });
+	}
+
+	public async setProjectInstructions(enabled: boolean): Promise<void> {
+		await this.editSession((edit) => edit.setProjectInstructions(enabled));
 	}
 
 	public async submit(text: string, images: readonly ResponseImagePart[] = []): Promise<TurnResult> {
@@ -438,53 +537,79 @@ export class FreehandSession {
 		this.agent.queueMessage(text);
 	}
 
-	public queueFollowUp(text: string, images: readonly ResponseImagePart[] = []): void {
-		this.agent.queueMessage(text, images);
+	public queueFollowUp(text: string, images: readonly ResponseImagePart[] = [], id?: string): void {
+		this.agent.queueMessage(text, images, id);
 	}
 
 	public cancel(): void {
 		this.agent.cancel();
 	}
 
-	public addSharedShellOutput(command: string, output: string): void {
-		this.agent.addUserContext(`$ ${command}\n${output}`);
+	public async addSharedShellOutput(command: string, output: string, exitCode = 0): Promise<void> {
+		await this.editSession((edit) => edit.addSharedShellOutput(command, output, exitCode));
 	}
 
 	public async undo(): Promise<{
 		readonly checkpoint: SnapshotCheckpoint;
 		readonly changes: ReadonlyArray<readonly [string, string]>;
 	} | null> {
-		return await this.snapshots.undo({ requireEnd: true });
+		return await this.editSession(() => this.snapshots.undo({ requireEnd: true }));
+	}
+
+	public async undoTurn(commit: string) {
+		return await this.editSession(() => this.snapshots.undo({ requireEnd: true, expectedTurn: commit }));
 	}
 
 	public async diff(pathSpec?: string): Promise<SnapshotDiffResult | null> {
-		const entries = this.snapshots.entries();
-		const first = entries[0];
-		if (!first) return null;
-		return await this.snapshots.diff(first.commit, { pathSpec });
+		return await this.diffScope({ kind: "latest" }, pathSpec);
 	}
 
-	public switchModel(
-		model: string,
-		options?: { readonly provider?: ProviderName; readonly reasoningEffort?: ReasoningEffort },
-	): void {
-		const settings = loadSettings(this.homeDir);
-		const gw = options?.provider ? null : gatewaySetting(settings);
-		const routed = gw ? gatewayRoute(model, gw) : null;
-		const nextProvider: ProviderName =
-			options?.provider ??
-			(routed && typeof routed["provider"] === "string"
-				? (routed["provider"] as ProviderName)
-				: this.agent.cfg.provider);
-		const extra: Partial<AgentConfig> = {
-			context_window: contextWindowForModel(model, this.homeDir),
+	public async diffScope(scope: DiffScope, pathSpec?: string): Promise<SnapshotDiffResult | null> {
+		const entries = this.snapshots.entries();
+		if (scope.kind === "worktree") return await this.snapshots.worktreeDiff(pathSpec);
+		if (scope.kind === "turn") {
+			const entry = entries.find(e => e.commit === scope.commit);
+			return entry?.end ? await this.snapshots.diff(entry.commit, { toRef: entry.end, pathSpec }) : null;
+		}
+		const from = scope.kind === "session" ? entries[0] : entries.at(-1);
+		return from ? await this.snapshots.diff(from.commit, { pathSpec }) : null;
+	}
+
+	public async switchModel(model: string, options?: ModelSwitchOptions): Promise<void> {
+		await this.editSession((edit) => edit.switchModel(model, options));
+	}
+
+	private applyModelSwitch(model: string, options?: ModelSwitchOptions): void {
+		const saved = readSessionConfig(this.sessionDir);
+		const gateway = options?.provider ? null : gatewaySetting(saved);
+		const route = gateway ? gatewayRoute(model, gateway) : {};
+		const routedProvider = route["provider"];
+		const nextProvider = options?.provider ??
+			(isProviderName(routedProvider) ? routedProvider : this.agent.cfg.provider);
+		const changingProvider = nextProvider !== this.agent.cfg.provider;
+		const provider = getProvider(nextProvider);
+		const changes: JsonObject = {
+			...(changingProvider ? {
+				api_base: provider.defaultApiBase,
+				api_key_env: provider.defaultApiKeyEnv,
+				auth: "auto",
+				request_extra: null,
+				accounts: null,
+			} : {}),
+			...route,
+			model,
+			provider: nextProvider,
+			...modelChanges(saved, model, this.homeDir),
 			...(options?.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
-			...(routed && typeof routed["api_base"] === "string" ? { api_base: routed["api_base"] } : {}),
-			...(routed && typeof routed["api_key_env"] === "string" ? { api_key_env: routed["api_key_env"] } : {}),
+			...(options?.provider ? { gateway: null } : {}),
 		};
-		this.agent.switchApi(model, nextProvider, extra);
-		const cfgFile = join(this.sessionDir, "config.json");
-		writeFileSync(cfgFile, `${JSON.stringify(this.agent.cfg, null, 1)}\n`, "utf8");
+		const next = parseAgentConfig({ ...this.agent.cfg, ...changes });
+		if (changingProvider && !next.api_base) {
+			throw new Error(`Provide an API base for ${nextProvider} in a new session or use a configured gateway.`);
+		}
+		if (changingProvider) this.agent.switchApi(model, nextProvider, next);
+		else this.agent.cfg = next;
+		writeSessionConfig(this.sessionDir, { ...saved, ...changes });
 	}
 
 	public fork(): string {
