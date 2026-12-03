@@ -1,0 +1,1575 @@
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+	appendFileSync,
+	copyFileSync,
+	cpSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { arch, homedir, platform, release } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+	Agent,
+	AuthStore,
+	baseModel,
+	cachedPricing,
+	DEFAULT_CONFIG,
+	freehandHome,
+	getProvider,
+	isJsonObject,
+	isProviderName,
+	parseCompactionSettings,
+	parseSessionId,
+	PRICING,
+	VERBATIM_PROMPT,
+	withFileLock,
+	type JsonObject,
+	type JsonValue,
+	type MutableJsonObject,
+	type ProviderName,
+	type SessionId,
+} from "@freehand/core";
+import { configuredMcpServers, mcpFirstMessageNote } from "./mcp.js";
+
+export const DEFAULT_SESSION_MODEL = "gpt-6.1-sol";
+export const DEFAULT_CATALOG_URL = "https://models.dev/api.json";
+const MODELS_TTL_S = 24 * 3600;
+
+export const DISPLAY_NOTE =
+	"\n## Displaying images\n\n" +
+	"In the web and desktop interfaces, show a local image in your reply with " +
+	"`![description](path/to/image.png)`.\n" +
+	"Paths can be absolute or relative to the working directory. Images must be in the working directory, " +
+	"session directory,\n" +
+	"or system temporary directory. Adding an image to your transcript lets you inspect it; it does not " +
+	"display it in your\nreply.\n";
+
+export const INTERACTIVE_NOTE =
+	"\nThis is an interactive session with a person. A reply without a tool call ends your turn and is " +
+	"shown to them; their next message continues the session.\n";
+
+const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<ProviderName, string | null>> = {
+	"openai-responses": DEFAULT_SESSION_MODEL,
+	anthropic: "claude-opus-5-5",
+	gemini: "gemini-4-neon",
+	"openai-chat": null,
+};
+
+const USER_SETTINGS_KEYS = new Set([
+	"model",
+	"reasoning_effort",
+	"api_base",
+	"auth",
+	"api_key_env",
+	"bash_timeout_s",
+	"request_extra",
+	"shell_environment_policy",
+	"retry_budget_s",
+	"request_max_retries",
+	"stream_max_retries",
+	"unbounded_connection_retries",
+	"stream_idle_timeout_ms",
+	"compaction",
+	"progress_updates",
+	"next_question",
+	"context_window",
+	"max_output_tokens",
+	"model_options",
+]);
+
+const PROVIDER_SETTINGS_KEYS = new Set([
+	"model",
+	"api_base",
+	"auth",
+	"api_key_env",
+	"request_extra",
+	"context_window",
+	"max_output_tokens",
+	"model_options",
+]);
+
+const PROJECT_INSTRUCTION_FILENAMES = ["AGENTS.md", "CLAUDE.md"] as const;
+
+export interface ServicePreset {
+	readonly label: string;
+	readonly provider: ProviderName;
+	readonly api_key_env: string;
+	readonly api_base?: string;
+	readonly model?: string;
+}
+
+export const SERVICES: Readonly<Record<string, ServicePreset>> = {
+	openai: { label: "OpenAI", provider: "openai-responses", api_key_env: "OPENAI_API_KEY" },
+	anthropic: { label: "Anthropic", provider: "anthropic", api_key_env: "ANTHROPIC_API_KEY" },
+	"gemini-native": {
+		label: "Google Gemini (Native)",
+		provider: "gemini",
+		api_key_env: "GEMINI_API_KEY",
+		api_base: "https://generativelanguage.googleapis.com/v1beta",
+		model: "gemini-4-neon",
+	},
+	openrouter: {
+		label: "OpenRouter",
+		provider: "openai-chat",
+		api_key_env: "OPENROUTER_API_KEY",
+		api_base: "https://openrouter.ai/api/v1",
+		model: "anthropic/claude-opus-5.5",
+	},
+	gemini: {
+		label: "Google Gemini",
+		provider: "openai-chat",
+		api_key_env: "GEMINI_API_KEY",
+		api_base: "https://generativelanguage.googleapis.com/v1beta/openai",
+		model: "gemini-4-neon",
+	},
+	deepseek: {
+		label: "DeepSeek",
+		provider: "openai-chat",
+		api_key_env: "DEEPSEEK_API_KEY",
+		api_base: "https://api.deepseek.com/v1",
+		model: "deepseek-v4-pro",
+	},
+	kimi: {
+		label: "Moonshot Kimi",
+		provider: "openai-chat",
+		api_key_env: "MOONSHOT_API_KEY",
+		api_base: "https://api.moonshot.ai/v1",
+		model: "kimi-k3.1-pro",
+	},
+	"kimi-cn": {
+		label: "Moonshot Kimi (CN)",
+		provider: "openai-chat",
+		api_key_env: "MOONSHOT_API_KEY",
+		api_base: "https://api.moonshot.cn/v1",
+		model: "kimi-k3.1-pro",
+	},
+	qwen: {
+		label: "Alibaba Qwen",
+		provider: "openai-chat",
+		api_key_env: "DASHSCOPE_API_KEY",
+		api_base: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+		model: "qwen3.8-max",
+	},
+	"qwen-cn": {
+		label: "Alibaba Qwen (CN)",
+		provider: "openai-chat",
+		api_key_env: "DASHSCOPE_API_KEY",
+		api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+		model: "qwen3.8-max",
+	},
+	zai: {
+		label: "Z.ai GLM",
+		provider: "openai-chat",
+		api_key_env: "ZAI_API_KEY",
+		api_base: "https://api.z.ai/api/paas/v4",
+		model: "glm-5.3",
+	},
+	zhipu: {
+		label: "Zhipu GLM (CN)",
+		provider: "openai-chat",
+		api_key_env: "ZHIPU_API_KEY",
+		api_base: "https://open.bigmodel.cn/api/paas/v4",
+		model: "glm-5.3",
+	},
+	minimax: {
+		label: "MiniMax",
+		provider: "openai-chat",
+		api_key_env: "MINIMAX_API_KEY",
+		api_base: "https://api.minimax.io/v1",
+		model: "MiniMax-M3",
+	},
+	"minimax-cn": {
+		label: "MiniMax (CN)",
+		provider: "openai-chat",
+		api_key_env: "MINIMAX_API_KEY",
+		api_base: "https://api.minimax.cn/v1",
+		model: "MiniMax-M3",
+	},
+	xai: {
+		label: "xAI",
+		provider: "openai-chat",
+		api_key_env: "XAI_API_KEY",
+		api_base: "https://api.x.ai/v1",
+		model: "grok-4.7",
+	},
+	groq: {
+		label: "Groq",
+		provider: "openai-chat",
+		api_key_env: "GROQ_API_KEY",
+		api_base: "https://api.groq.com/openai/v1",
+		model: "openai/gpt-oss-120b",
+	},
+	mistral: {
+		label: "Mistral",
+		provider: "openai-chat",
+		api_key_env: "MISTRAL_API_KEY",
+		api_base: "https://api.mistral.ai/v1",
+		model: "mistral-large-4",
+	},
+};
+
+export const CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
+	"gpt-6.2-astra": 1_050_000,
+	"gpt-6.2-sol": 1_050_000,
+	"gpt-6.1-terra": 1_050_000,
+	"gpt-6.1-sol": 500_000,
+	"gpt-6-astra": 272_000,
+	"gpt-6-sol": 272_000,
+	"gpt-6-luna": 272_000,
+	"gpt-5.6-sol": 272_000,
+	"gpt-5.6-terra": 272_000,
+	"gpt-5.6-luna": 272_000,
+	"claude-fable-5-2": 1_000_000,
+	"claude-fable-5-1": 1_000_000,
+	"claude-fable-5": 1_000_000,
+	"claude-opus-5-5": 1_000_000,
+	"claude-opus-5": 1_000_000,
+	"claude-opus-4-8": 1_000_000,
+	"claude-opus-4-7": 1_000_000,
+	"claude-opus-4-6": 1_000_000,
+	"claude-sonnet-4-6": 1_000_000,
+	"claude-sonnet-5-5": 1_000_000,
+	"claude-sonnet-5": 1_000_000,
+	"claude-haiku-5-5": 1_000_000,
+	"claude-haiku-4-5": 200_000,
+	"claude-sonnet-4-5": 200_000,
+	"claude-opus-4-5": 200_000,
+	"gemini-4-neon": 1_048_576,
+	"gemini-4-hydrogen": 1_048_576,
+	"gemini-4-carbon": 1_048_576,
+	"gemini-4-argon": 1_048_576,
+	"gemini-3.8-flash": 1_048_576,
+	"gemini-3.1-pro-preview": 1_048_576,
+	"gemini-2.5-pro": 1_048_576,
+	"gemini-2.5-flash": 1_048_576,
+	"deepseek-v4-pro": 1_048_576,
+	"deepseek-v4.1-flash": 1_048_576,
+	"deepseek-v4-flash": 1_048_576,
+	"deepseek-chat": 128_000,
+	"deepseek-reasoner": 128_000,
+	"kimi-k3.1-pro": 1_048_576,
+	"kimi-k3": 1_048_576,
+	"kimi-k2.7-code": 262_144,
+	"kimi-k2.6": 262_144,
+	"qwen4-max": 1_000_000,
+	"qwen3.8-max": 1_000_000,
+	"qwen3.8-flash": 1_000_000,
+	"glm-5.3": 1_048_576,
+	"glm-5.3-flash": 1_048_576,
+	"glm-5": 200_000,
+	"glm-4.7": 200_000,
+	"MiniMax-M3": 1_000_000,
+	"MiniMax-M3.1-Flash": 1_048_576,
+	"minimax-m3": 1_000_000,
+	"minimax-m3.1-flash": 1_048_576,
+	"mistral-large-4": 1_048_576,
+	"mistral-large-4-0": 1_048_576,
+	"devstral-2512": 262_144,
+	"gpt-oss-120b": 131_072,
+	"grok-4.7": 500_000,
+	"grok-4.6": 500_000,
+	"grok-4.5": 500_000,
+	"grok-4": 256_000,
+};
+
+export class SettingsError extends Error {
+	public constructor(message: string) {
+		super(message);
+		this.name = "SettingsError";
+	}
+}
+
+export function sessionsRootDir(homeDir: string = freehandHome()): string {
+	return join(homeDir, "sessions");
+}
+
+export function settingsPath(homeDir: string = freehandHome()): string {
+	return join(homeDir, "config.json");
+}
+
+function atomicWriteJson(filePath: string, data: JsonValue): void {
+	mkdirSync(dirname(filePath), { recursive: true });
+	const tmp = join(dirname(filePath), `.${basename(filePath)}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`);
+	writeFileSync(tmp, `${JSON.stringify(data, null, 1)}\n`, "utf8");
+	renameSync(tmp, filePath);
+}
+
+export function readSettings(homeDir: string = freehandHome()): MutableJsonObject {
+	const file = settingsPath(homeDir);
+	if (!existsSync(file)) {
+		return {};
+	}
+	let rawText: string;
+	try {
+		rawText = readFileSync(file, "utf8");
+	} catch (err) {
+		throw new SettingsError(`${file} cannot be read (${err instanceof Error ? err.message : String(err)}).`);
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawText);
+	} catch (err) {
+		throw new SettingsError(
+			`${file} is not valid JSON (${err instanceof Error ? err.message : String(err)}). Fix it, or move the file away to start from defaults.`,
+		);
+	}
+	if (!isJsonObject(parsed)) {
+		throw new SettingsError(`${file} must hold a JSON object ({...}).`);
+	}
+	try {
+		parseCompactionSettings(parsed["compaction"]);
+	} catch (err) {
+		throw new SettingsError(`${file}: ${err instanceof Error ? err.message : String(err)}`);
+	}
+	return { ...parsed };
+}
+
+export function loadSettings(homeDir: string = freehandHome()): MutableJsonObject {
+	try {
+		return readSettings(homeDir);
+	} catch {
+		return {};
+	}
+}
+
+export async function withSettingsLock<T>(
+	fn: () => Promise<T> | T,
+	homeDir: string = freehandHome(),
+): Promise<T> {
+	mkdirSync(homeDir, { recursive: true });
+	return await withFileLock(join(homeDir, "config.lock"), async () => await fn());
+}
+
+export function writeSettings(data: JsonObject, homeDir: string = freehandHome()): void {
+	atomicWriteJson(settingsPath(homeDir), data);
+}
+
+export async function saveSetting(
+	key: string,
+	value: JsonValue | undefined,
+	homeDir: string = freehandHome(),
+): Promise<void> {
+	await withSettingsLock(() => {
+		const data = readSettings(homeDir);
+		if (value === undefined) {
+			delete data[key];
+		} else {
+			data[key] = value;
+		}
+		writeSettings(data, homeDir);
+	}, homeDir);
+}
+
+export function gatewaySetting(settings: JsonObject): JsonObject | null {
+	const gw = settings["gateway"];
+	return isJsonObject(gw) && typeof gw["api_base"] === "string" && gw["api_base"] ? gw : null;
+}
+
+export function gatewayRoute(model: string, gw: JsonObject): MutableJsonObject {
+	const base = String(gw["api_base"] ?? "").replace(/\/+$/, "");
+	const route: MutableJsonObject = {
+		auth: "api_key",
+		...(typeof gw["api_key_env"] === "string" ? { api_key_env: gw["api_key_env"] } : {}),
+		...(isJsonObject(gw["accounts"]) ? { accounts: gw["accounts"] } : {}),
+	};
+	if (model.includes("claude-")) {
+		const anthropicBase =
+			typeof gw["anthropic_api_base"] === "string" && gw["anthropic_api_base"]
+				? gw["anthropic_api_base"]
+				: base.endsWith("/v1")
+					? base.slice(0, -3)
+					: base;
+		return { provider: "anthropic", api_base: anthropicBase, ...route };
+	}
+	if (model.includes("gemini-")) {
+		return { provider: "openai-chat", api_base: base, ...route };
+	}
+	return { provider: "openai-responses", api_base: base, ...route };
+}
+
+export function readModelsCache(homeDir: string = freehandHome()): JsonObject {
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(join(homeDir, "models.json"), "utf8"));
+		return isJsonObject(parsed) ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+export function modelsCacheStale(homeDir: string = freehandHome()): boolean {
+	const fetched = readModelsCache(homeDir)["fetched"];
+	return Date.now() / 1000 - (typeof fetched === "number" ? fetched : 0) > MODELS_TTL_S;
+}
+
+export function contextWindowForModel(model: string, homeDir: string = freehandHome()): number | null {
+	const models = readModelsCache(homeDir)["models"];
+	if (isJsonObject(models) && isJsonObject(models[model])) {
+		const cw = models[model]["context_window"];
+		if (typeof cw === "number" && cw > 0) return cw;
+	}
+	const bm = baseModel(model);
+	return CONTEXT_WINDOWS[model] ?? CONTEXT_WINDOWS[bm] ?? CONTEXT_WINDOWS[bm.toLowerCase()] ?? null;
+}
+
+async function fetchJsonObject(url: string, token: string | null, timeoutMs: number): Promise<JsonObject> {
+	const headers: Record<string, string> = { Accept: "application/json" };
+	if (token) headers["Authorization"] = `Bearer ${token}`;
+	const resp = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+	if (!resp.ok) {
+		throw new Error(`HTTP ${resp.status} from ${url}`);
+	}
+	const parsed: unknown = await resp.json();
+	return isJsonObject(parsed) ? parsed : {};
+}
+
+export async function listRemoteModels(
+	token: string | null,
+	apiBase: string,
+	timeoutMs: number = 15_000,
+): Promise<Array<{ readonly slug: string; readonly name: string; readonly context_window?: number }>> {
+	const data = await fetchJsonObject(`${apiBase.replace(/\/+$/, "")}/models`, token, timeoutMs);
+	const rawList = Array.isArray(data["models"])
+		? data["models"]
+		: Array.isArray(data["data"])
+			? data["data"]
+			: [];
+	const out: Array<{ slug: string; name: string; context_window?: number }> = [];
+	for (const item of rawList) {
+		if (!isJsonObject(item)) continue;
+		const slug = typeof item["slug"] === "string" ? item["slug"] : typeof item["id"] === "string" ? item["id"] : "";
+		if (!slug) continue;
+		const name =
+			typeof item["display_name"] === "string"
+				? item["display_name"]
+				: typeof item["name"] === "string"
+					? item["name"]
+					: slug;
+		const cw =
+			typeof item["context_window"] === "number"
+				? item["context_window"]
+				: typeof item["context_length"] === "number"
+					? item["context_length"]
+					: typeof item["max_model_len"] === "number"
+						? item["max_model_len"]
+						: typeof item["input_token_limit"] === "number"
+							? item["input_token_limit"]
+							: undefined;
+		out.push({ slug, name, ...(cw !== undefined ? { context_window: cw } : {}) });
+	}
+	return out;
+}
+
+export async function refreshModelsCache(options: {
+	readonly token: string | null;
+	readonly apiBase: string;
+	readonly provider?: ProviderName;
+	readonly homeDir?: string;
+}): Promise<Array<{ readonly slug: string; readonly display_name: string; readonly context_window?: number }>> {
+	const homeDir = options.homeDir ?? freehandHome();
+	const provName = options.provider ?? "openai-responses";
+	let fetchedList: Array<{ slug: string; display_name: string; context_window?: number }> = [];
+
+	if (provName === "anthropic") {
+		const base = options.apiBase.replace(/\/+$/, "");
+		const url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+		const resp = await fetch(url, {
+			headers: {
+				"x-api-key": options.token ?? "",
+				"anthropic-version": "2023-06-01",
+			},
+			signal: AbortSignal.timeout(15_000),
+		});
+		if (!resp.ok) {
+			throw new Error(`HTTP ${resp.status} listing Anthropic models`);
+		}
+		const data: unknown = await resp.json();
+		const arr = isJsonObject(data) && Array.isArray(data["data"]) ? data["data"] : [];
+		for (const m of arr) {
+			if (isJsonObject(m) && typeof m["id"] === "string") {
+				const maxIn = m["max_input_tokens"];
+				fetchedList.push({
+					slug: m["id"],
+					display_name: typeof m["display_name"] === "string" ? m["display_name"] : m["id"],
+					...(typeof maxIn === "number" ? { context_window: maxIn } : {}),
+				});
+			}
+		}
+	} else {
+		const listed = await listRemoteModels(options.token, options.apiBase);
+		fetchedList = listed.map((m) => ({
+			slug: m.slug,
+			display_name: m.name,
+			...(m.context_window !== undefined ? { context_window: m.context_window } : {}),
+		}));
+	}
+
+	await withSettingsLock(() => {
+		const existing = readModelsCache(homeDir);
+		const known: MutableJsonObject = isJsonObject(existing["models"]) ? { ...existing["models"] } : {};
+		for (const item of fetchedList) {
+			const prevVal = known[item.slug];
+			const prev: JsonObject = isJsonObject(prevVal) ? prevVal : {};
+			known[item.slug] = {
+				...prev,
+				display_name: item.display_name,
+				...(item.context_window !== undefined ? { context_window: item.context_window } : {}),
+			};
+		}
+		atomicWriteJson(join(homeDir, "models.json"), {
+			fetched: Date.now() / 1000,
+			models: known,
+		});
+	}, homeDir);
+
+	return fetchedList;
+}
+
+export async function syncModelCatalog(options?: {
+	readonly url?: string | null;
+	readonly timeoutMs?: number;
+	readonly homeDir?: string;
+}): Promise<number> {
+	const homeDir = options?.homeDir ?? freehandHome();
+	const settings = loadSettings(homeDir);
+	const target =
+		options?.url !== undefined
+			? options.url
+			: settings["model_catalog_url"] === null
+				? null
+				: typeof settings["model_catalog_url"] === "string"
+					? settings["model_catalog_url"]
+					: DEFAULT_CATALOG_URL;
+	if (!target) return 0;
+
+	const raw = await fetchJsonObject(target, null, options?.timeoutMs ?? 15_000);
+	const updates: Record<string, JsonObject> = {};
+
+	for (const prov of Object.values(raw)) {
+		if (!isJsonObject(prov) || !isJsonObject(prov["models"])) continue;
+		for (const [slug, info] of Object.entries(prov["models"])) {
+			if (!isJsonObject(info)) continue;
+			const entry: MutableJsonObject = {};
+			if (typeof info["name"] === "string" && info["name"]) {
+				entry["display_name"] = info["name"];
+			}
+			if (isJsonObject(info["limit"]) && typeof info["limit"]["context"] === "number" && info["limit"]["context"] > 0) {
+				entry["context_window"] = Math.trunc(info["limit"]["context"]);
+			}
+			if (
+				isJsonObject(info["cost"]) &&
+				typeof info["cost"]["input"] === "number" &&
+				typeof info["cost"]["output"] === "number"
+			) {
+				const inp = info["cost"]["input"] / 1e6;
+				const out = info["cost"]["output"] / 1e6;
+				const cr = (typeof info["cost"]["cache_read"] === "number" ? info["cost"]["cache_read"] : 0) / 1e6;
+				const cw = typeof info["cost"]["cache_write"] === "number" ? info["cost"]["cache_write"] / 1e6 : inp;
+				entry["pricing"] = { input: inp, cached_input: cr, cache_write: cw, output: out };
+			}
+			if (Object.keys(entry).length > 0) {
+				updates[slug] = entry;
+				const shortSlug = slug.split("/").at(-1);
+				if (shortSlug) updates[shortSlug] = entry;
+			}
+		}
+	}
+
+	const count = Object.keys(updates).length;
+	if (count === 0) return 0;
+
+	await withSettingsLock(() => {
+		const cache = readModelsCache(homeDir);
+		const known: MutableJsonObject = isJsonObject(cache["models"]) ? { ...cache["models"] } : {};
+		for (const [slug, entry] of Object.entries(updates)) {
+			const prevVal = known[slug];
+			const prev: JsonObject = isJsonObject(prevVal) ? prevVal : {};
+			known[slug] = { ...prev, ...entry };
+		}
+		atomicWriteJson(join(homeDir, "models.json"), {
+			fetched: Date.now() / 1000,
+			catalog_synced: Date.now() / 1000,
+			models: known,
+		});
+	}, homeDir);
+
+	return count;
+}
+
+export function credentialsProblem(cfg: JsonObject, homeDir: string = freehandHome()): string | null {
+	const provName: ProviderName = isProviderName(cfg["provider"]) ? cfg["provider"] : "openai-responses";
+	const prov = getProvider(provName);
+	const mode = typeof cfg["auth"] === "string" ? cfg["auth"] : "auto";
+	const envName = typeof cfg["api_key_env"] === "string" && cfg["api_key_env"] ? cfg["api_key_env"] : prov.defaultApiKeyEnv;
+	if (mode === "none" || provName === "openai-chat") {
+		return null;
+	}
+	const base = (typeof cfg["api_base"] === "string" && cfg["api_base"] ? cfg["api_base"] : prov.defaultApiBase).replace(
+		/\/+$/,
+		"",
+	);
+	if (base !== prov.defaultApiBase.replace(/\/+$/, "")) {
+		return null;
+	}
+	const store = new AuthStore(homeDir);
+	if (provName === "openai-responses" && (mode === "auto" || mode === "chatgpt") && store.hasLogin()) {
+		return null;
+	}
+	if ((mode === "auto" || mode === "api_key") && store.resolveApiKey(envName)) {
+		return null;
+	}
+	if (provName === "anthropic") {
+		return (
+			`No Anthropic API key. Save one with \`freehand login anthropic\`, or set ${envName}.\n` +
+			"(Claude subscriptions cannot be used; Claude models need an API key.)"
+		);
+	}
+	if (provName === "gemini") {
+		return `No Gemini API key. Save one with \`freehand login gemini-native\`, or set ${envName}.`;
+	}
+	if (mode === "chatgpt") {
+		return "Not signed in with ChatGPT. Run `freehand login`.";
+	}
+	return (
+		"Not signed in. One of these sets Freehand up:\n" +
+		"  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n" +
+		`  freehand login openai      save an OpenAI API key (or set ${envName})\n` +
+		"  freehand login anthropic   save an Anthropic API key and use Claude models"
+	);
+}
+
+export function gitRoot(cwd: string): string | null {
+	try {
+		const out = execFileSync("git", ["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], {
+			cwd,
+			encoding: "utf8",
+			timeout: 5_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		return out ? resolve(out) : null;
+	} catch {
+		return null;
+	}
+}
+
+export function projectKey(cwd: string): string {
+	const resolved = resolve(cwd);
+	return gitRoot(resolved) ?? resolved;
+}
+
+export function folderTrust(cwd: string, homeDir: string = freehandHome()): boolean | null {
+	const projects = loadSettings(homeDir)["projects"];
+	if (!isJsonObject(projects)) return null;
+	const level = projects[projectKey(cwd)];
+	if (level === "trusted") return true;
+	if (level === "untrusted") return false;
+	return null;
+}
+
+export async function setFolderTrust(
+	cwd: string,
+	trusted: boolean,
+	homeDir: string = freehandHome(),
+): Promise<void> {
+	await withSettingsLock(() => {
+		const data = readSettings(homeDir);
+		const projects: MutableJsonObject = isJsonObject(data["projects"]) ? { ...data["projects"] } : {};
+		projects[projectKey(cwd)] = trusted ? "trusted" : "untrusted";
+		data["projects"] = projects;
+		writeSettings(data, homeDir);
+	}, homeDir);
+}
+
+export function projectInstructionFiles(cwd: string): string[] {
+	const resolved = resolve(cwd);
+	const root = gitRoot(resolved) ?? resolved;
+	const dirs: string[] = [];
+	let cur = resolved;
+	while (true) {
+		dirs.push(cur);
+		if (cur === root) break;
+		const parent = dirname(cur);
+		if (parent === cur) break;
+		cur = parent;
+	}
+	dirs.reverse();
+	const found: string[] = [];
+	for (const d of dirs) {
+		for (const name of PROJECT_INSTRUCTION_FILENAMES) {
+			const candidate = join(d, name);
+			if (existsSync(candidate) && statSync(candidate).isFile()) {
+				found.push(candidate);
+				break;
+			}
+		}
+	}
+	return found;
+}
+
+export function environmentSummary(cwd: string): string {
+	const sys = platform();
+	const osName = sys === "darwin" ? `macOS ${release()}` : `${sys} ${release()}`;
+	const shellName = basename(process.env["SHELL"] || "sh");
+	const today = new Date().toISOString().slice(0, 10);
+	const lines = [
+		`cwd: ${resolve(cwd)}`,
+		`os: ${osName} (${arch()})`,
+		`shell: ${shellName} (commands run in bash -lc)`,
+		`date: ${today}`,
+	];
+	const root = gitRoot(cwd);
+	if (root) {
+		lines.push(`git repository: ${root}`);
+	}
+	return lines.join("\n");
+}
+
+export function parseSkillFrontMatter(text: string): Record<string, string> {
+	const lines = text.split(/\r?\n/);
+	if (lines.length === 0 || lines[0]?.trim() !== "---") {
+		return {};
+	}
+	const out: Record<string, string> = {};
+	let currentKey: string | null = null;
+	for (const line of lines.slice(1)) {
+		if (line.trim() === "---") break;
+		if (currentKey && (line.startsWith(" ") || line.startsWith("\t"))) {
+			out[currentKey] = `${out[currentKey] ?? ""} ${line.trim()}`.trim();
+			continue;
+		}
+		const colonIdx = line.indexOf(":");
+		if (colonIdx <= 0) continue;
+		const key = line.slice(0, colonIdx).trim();
+		if (!key || key.startsWith("#")) continue;
+		const val = line.slice(colonIdx + 1).trim();
+		currentKey = key;
+		out[key] = val === ">" || val === "|" || val === ">-" || val === "|-" ? "" : val.replace(/^['"]|['"]$/g, "");
+	}
+	return out;
+}
+
+export function skillDirs(cwd: string, options?: { readonly project?: boolean; readonly homeDir?: string }): string[] {
+	const homeDir = options?.homeDir ?? freehandHome();
+	const dirs = [join(homeDir, "skills")];
+	if (options?.project ?? true) {
+		const resolved = resolve(cwd);
+		const bases = [...new Set([gitRoot(resolved) ?? resolved, resolved])];
+		for (const base of bases) {
+			dirs.push(join(base, ".agents", "skills"), join(base, ".freehand", "skills"));
+		}
+	}
+	return dirs;
+}
+
+export interface DiscoveredSkill {
+	readonly name: string;
+	readonly description: string;
+	readonly path: string;
+}
+
+export function discoverSkills(
+	cwd: string,
+	options?: { readonly project?: boolean; readonly homeDir?: string },
+): DiscoveredSkill[] {
+	const found = new Map<string, DiscoveredSkill>();
+	for (const root of skillDirs(cwd, options)) {
+		if (!existsSync(root) || !statSync(root).isDirectory()) continue;
+		for (const child of readdirSync(root).sort()) {
+			const skillFile = join(root, child, "SKILL.md");
+			if (!existsSync(skillFile) || !statSync(skillFile).isFile()) continue;
+			try {
+				const raw = readFileSync(skillFile, "utf8").slice(0, 8000);
+				const meta = parseSkillFrontMatter(raw);
+				const name = meta["name"] || child;
+				const description = (meta["description"] ?? "").replace(/\s+/g, " ").trim().slice(0, 500);
+				found.set(name, { name, description, path: skillFile });
+			} catch {
+				continue;
+			}
+		}
+	}
+	return [...found.values()];
+}
+
+export function buildContextBlock(
+	cwd: string,
+	options?: {
+		readonly maxChars?: number;
+		readonly project?: boolean;
+		readonly homeDir?: string;
+		readonly mcpCliCommand?: string;
+	},
+): string {
+	const maxChars = options?.maxChars ?? 40_000;
+	const project = options?.project ?? true;
+	const homeDir = options?.homeDir ?? freehandHome();
+	const parts: string[] = [`<environment>\n${environmentSummary(cwd)}\n</environment>`];
+
+	const userInstructions = join(homeDir, "AGENTS.md");
+	const instructionEntries: Array<readonly [string, "user_instructions" | "project_instructions"]> = [];
+	if (existsSync(userInstructions) && statSync(userInstructions).isFile()) {
+		instructionEntries.push([userInstructions, "user_instructions"]);
+	}
+	if (project) {
+		for (const pf of projectInstructionFiles(cwd)) {
+			instructionEntries.push([pf, "project_instructions"]);
+		}
+	}
+
+	for (const [filePath, tag] of instructionEntries) {
+		let text = readFileSync(filePath, "utf8");
+		if (text.length > maxChars) {
+			text = `${text.slice(0, maxChars)}\n…[truncated; full file: ${filePath}]`;
+		}
+		parts.push(`<${tag} path="${filePath}">\n${text.trim()}\n</${tag}>`);
+	}
+
+	const listedSkills = discoverSkills(cwd, { project, homeDir });
+	if (listedSkills.length > 0) {
+		const rows = listedSkills.map((s) => `- ${s.name}: ${s.description} (${s.path})`).join("\n");
+		parts.push(
+			`<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a file when your task matches its description.\n${rows}\n</skills>`,
+		);
+	}
+
+	const settings = loadSettings(homeDir);
+	const mcpNames = Object.keys(configuredMcpServers(settings));
+	if (mcpNames.length > 0) {
+		parts.push(mcpFirstMessageNote(mcpNames, options?.mcpCliCommand ?? "freehand mcp"));
+	}
+
+	return `<context>\n${parts.join("\n")}\n</context>\n\n`;
+}
+
+export function newSessionConfig(
+	cwd: string,
+	options: {
+		readonly interactive: boolean;
+		readonly overrides?: JsonObject;
+		readonly homeDir?: string;
+	},
+): MutableJsonObject {
+	const homeDir = options.homeDir ?? freehandHome();
+	const settings = loadSettings(homeDir);
+	const overrides = options.overrides ?? {};
+	let gw = overrides["provider"] ? null : gatewaySetting(settings);
+	let route: MutableJsonObject | null = null;
+	if (gw) {
+		const model = String(overrides["model"] ?? settings["model"] ?? DEFAULT_SESSION_MODEL);
+		route = { model, ...gatewayRoute(model, gw) };
+	}
+	const rawProv = route?.["provider"] ?? overrides["provider"] ?? settings["provider"] ?? "openai-responses";
+	const provName: ProviderName = isProviderName(rawProv) ? rawProv : "openai-responses";
+	const prov = getProvider(provName);
+
+	const config: MutableJsonObject = {
+		provider: provName,
+		model: DEFAULT_MODELS_BY_PROVIDER[provName],
+		reasoning_effort: DEFAULT_CONFIG.reasoning_effort,
+		workdir: resolve(cwd),
+		auth: "auto",
+		api_key_env: prov.defaultApiKeyEnv,
+		retry_budget_s: null,
+		...(prov.defaultApiBase ? { api_base: prov.defaultApiBase } : {}),
+	};
+
+	const sameProvider = Boolean(route) || (settings["provider"] ?? "openai-responses") === provName;
+	for (const [k, v] of Object.entries(settings)) {
+		if (v !== undefined && USER_SETTINGS_KEYS.has(k) && (sameProvider || !PROVIDER_SETTINGS_KEYS.has(k))) {
+			config[k] = v;
+		}
+	}
+	if (route) {
+		Object.assign(config, route);
+	}
+	if (options.interactive) {
+		config["max_turns"] = null;
+		config["reasoning_summary"] = "auto";
+		if (config["progress_updates"] === undefined) {
+			config["progress_updates"] = true;
+		}
+	}
+	config["gateway"] = gw;
+	config["connection_id"] =
+		typeof settings["active_connection"] === "string" ? settings["active_connection"] : "current";
+
+	for (const [k, v] of Object.entries(overrides)) {
+		if (v !== undefined) config[k] = v;
+	}
+	if (config["context_window"] === undefined || config["context_window"] === null) {
+		const m = typeof config["model"] === "string" ? config["model"] : "";
+		config["context_window"] = m ? contextWindowForModel(m, homeDir) : null;
+	}
+	return config;
+}
+
+function formatSessionTimestamp(now: Date): string {
+	const pad = (n: number) => String(n).padStart(2, "0");
+	return (
+		`${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+		`${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+	);
+}
+
+export function createSession(options: {
+	readonly cwd: string | null;
+	readonly interactive: boolean;
+	readonly overrides?: JsonObject;
+	readonly project?: boolean;
+	readonly web?: boolean;
+	readonly homeDir?: string;
+}): { readonly id: SessionId; readonly dir: string; readonly cwd: string } {
+	const homeDir = options.homeDir ?? freehandHome();
+	const sid = parseSessionId(`${formatSessionTimestamp(new Date())}-${randomUUID().replaceAll("-", "").slice(0, 6)}`);
+	const dir = join(sessionsRootDir(homeDir), sid);
+	mkdirSync(dir, { recursive: true });
+
+	const isProject = options.cwd !== null && (options.project ?? true);
+	const effectiveCwd =
+		options.cwd !== null ? resolve(options.cwd) : resolve(join(homeDir, "workspaces", sid));
+	mkdirSync(effectiveCwd, { recursive: true });
+
+	const promptText =
+		VERBATIM_PROMPT + (options.web ? DISPLAY_NOTE : "") + (options.interactive ? INTERACTIVE_NOTE : "");
+	writeFileSync(join(dir, "prompt.md"), promptText, "utf8");
+
+	const config = newSessionConfig(effectiveCwd, {
+		interactive: options.interactive,
+		overrides: options.overrides,
+		homeDir,
+	});
+	config["project_instructions"] = isProject ? folderTrust(effectiveCwd, homeDir) === true : false;
+	if (!isProject) {
+		config["workdir"] = effectiveCwd;
+		config["project_instructions"] = false;
+	}
+	writeFileSync(join(dir, "config.json"), `${JSON.stringify(config, null, 1)}\n`, "utf8");
+
+	const info: JsonObject = {
+		id: sid,
+		cwd: effectiveCwd,
+		project: isProject ? effectiveCwd : null,
+		created: new Date().toISOString(),
+		interactive: options.interactive,
+	};
+	writeFileSync(join(dir, "session.json"), `${JSON.stringify(info, null, 1)}\n`, "utf8");
+	return { id: sid, dir, cwd: effectiveCwd };
+}
+
+export interface SessionSummary {
+	readonly id: string;
+	readonly path: string;
+	readonly cwd: string;
+	readonly project: string | null;
+	readonly created: string;
+	readonly interactive: boolean;
+	readonly turns: number;
+	readonly updated: number;
+	readonly asked: number;
+	readonly hasMessages: boolean;
+	readonly title: string;
+	readonly meta: JsonObject;
+}
+
+function clipTitle(line: string, limit: number = 80): string {
+	if (line.length <= limit) return line;
+	let cut = line.slice(0, limit - 1);
+	const space = cut.lastIndexOf(" ");
+	if (space > Math.floor(limit / 2)) {
+		cut = cut.slice(0, space);
+	}
+	return `${cut.replace(/[ ,;:-]+$/, "")}…`;
+}
+
+export function firstUserText(sessionDir: string): string {
+	try {
+		const raw: unknown = JSON.parse(readFileSync(join(sessionDir, "transcript.json"), "utf8"));
+		if (!isJsonObject(raw) || !Array.isArray(raw["items"])) return "";
+		for (const it of raw["items"]) {
+			if (!isJsonObject(it) || it["role"] !== "user") continue;
+			const content = it["content"];
+			let text = "";
+			if (typeof content === "string") {
+				text = content;
+			} else if (Array.isArray(content)) {
+				text = content
+					.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
+					.join("");
+			} else if (Array.isArray(it["parts"])) {
+				text = it["parts"]
+					.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
+					.join("");
+			}
+			if (text.trim()) {
+				const afterCtx = text.includes("</context>") ? (text.split("</context>").at(-1) ?? text) : text;
+				const firstLine = afterCtx.trim().split(/\r?\n/, 1)[0] ?? "";
+				return clipTitle(firstLine);
+			}
+		}
+	} catch {
+		return "";
+	}
+	return "";
+}
+
+export function sessionInfo(sessionDir: string): SessionSummary | null {
+	const sessFile = join(sessionDir, "session.json");
+	if (!existsSync(sessFile)) return null;
+	try {
+		const data: unknown = JSON.parse(readFileSync(sessFile, "utf8"));
+		if (!isJsonObject(data)) return null;
+		const metaFile = join(sessionDir, ".state", "meta.json");
+		let meta: JsonObject = {};
+		let updated = statSync(sessFile).mtimeMs / 1000;
+		if (existsSync(metaFile)) {
+			const rawMeta: unknown = JSON.parse(readFileSync(metaFile, "utf8"));
+			if (isJsonObject(rawMeta)) {
+				meta = rawMeta;
+				updated = statSync(metaFile).mtimeMs / 1000;
+			}
+		}
+		let asked = 0;
+		let hasMessages = false;
+		const msgFile = join(sessionDir, "messages.json");
+		if (existsSync(msgFile)) {
+			try {
+				const records: unknown = JSON.parse(readFileSync(msgFile, "utf8"));
+				if (Array.isArray(records) && records.length > 0) {
+					const last = records.at(-1);
+					if (isJsonObject(last) && typeof last["time"] === "number") {
+						asked = last["time"];
+					}
+					hasMessages = true;
+				}
+			} catch {
+				// Ignore malformed messages.json.
+			}
+		}
+		asked = asked || updated;
+		const turns = typeof meta["turn"] === "number" ? meta["turn"] : 0;
+		const title =
+			typeof data["title"] === "string" && data["title"] ? data["title"] : firstUserText(sessionDir);
+		return {
+			id: typeof data["id"] === "string" ? data["id"] : basename(sessionDir),
+			path: sessionDir,
+			cwd: typeof data["cwd"] === "string" ? data["cwd"] : sessionDir,
+			project: typeof data["project"] === "string" ? data["project"] : null,
+			created: typeof data["created"] === "string" ? data["created"] : "",
+			interactive: Boolean(data["interactive"]),
+			turns,
+			updated,
+			asked,
+			hasMessages,
+			title,
+			meta,
+		};
+	} catch {
+		return null;
+	}
+}
+
+export function allSessions(homeDir: string = freehandHome()): SessionSummary[] {
+	const root = sessionsRootDir(homeDir);
+	if (!existsSync(root) || !statSync(root).isDirectory()) return [];
+	const out: SessionSummary[] = [];
+	for (const name of readdirSync(root)) {
+		const dir = join(root, name);
+		if (!statSync(dir).isDirectory()) continue;
+		const info = sessionInfo(dir);
+		if (info && (info.turns > 0 || info.hasMessages)) {
+			out.push(info);
+		}
+	}
+	return out.sort((a, b) => b.asked - a.asked);
+}
+
+export function sessionsForCwd(
+	cwd: string,
+	options?: { readonly interactiveOnly?: boolean; readonly homeDir?: string },
+): SessionSummary[] {
+	const resolved = resolve(cwd);
+	const interactiveOnly = options?.interactiveOnly ?? true;
+	return allSessions(options?.homeDir).filter(
+		(s) => resolve(s.cwd) === resolved && (s.interactive || !interactiveOnly),
+	);
+}
+
+export function findSession(prefix: string, homeDir: string = freehandHome()): string | null {
+	const root = sessionsRootDir(homeDir);
+	if (!existsSync(root) || !statSync(root).isDirectory()) return null;
+	const matches = readdirSync(root)
+		.filter((name) => name.startsWith(prefix))
+		.map((name) => join(root, name))
+		.filter((p) => statSync(p).isDirectory());
+	return matches.length === 1 ? (matches[0] ?? null) : null;
+}
+
+export function setSessionTitle(sessionDir: string, title: string): void {
+	const file = join(sessionDir, "session.json");
+	const data: unknown = JSON.parse(readFileSync(file, "utf8"));
+	if (!isJsonObject(data)) return;
+	writeFileSync(file, `${JSON.stringify({ ...data, title }, null, 1)}\n`, "utf8");
+}
+
+export function forkSession(
+	sourceDir: string,
+	options?: { readonly items?: readonly JsonObject[]; readonly rewindUsers?: number; readonly homeDir?: string },
+): string {
+	const homeDir = options?.homeDir ?? freehandHome();
+	const src = sessionInfo(sourceDir);
+	const created = createSession({
+		cwd: src?.cwd ?? process.cwd(),
+		interactive: src?.interactive ?? true,
+		project: src?.project !== null,
+		homeDir,
+	});
+	const targetDir = created.dir;
+
+	for (const name of ["config.json", "prompt.md", "snapshots.json", "messages.json"]) {
+		const from = join(sourceDir, name);
+		if (existsSync(from)) copyFileSync(from, join(targetDir, name));
+	}
+	for (const folder of ["images", "snapshots.git"]) {
+		const from = join(sourceDir, folder);
+		if (existsSync(from) && statSync(from).isDirectory()) {
+			cpSync(from, join(targetDir, folder), { recursive: true });
+		}
+	}
+	mkdirSync(join(targetDir, "log"), { recursive: true });
+	const srcJournal = join(sourceDir, "log", "journal.jsonl");
+	if (existsSync(srcJournal)) {
+		copyFileSync(srcJournal, join(targetDir, "log", "journal.jsonl"));
+	}
+
+	const srcMeta = src?.meta ?? {};
+	if (options?.rewindUsers !== undefined) {
+		appendFileSync(
+			join(targetDir, "log", "journal.jsonl"),
+			`${JSON.stringify({
+				ts: Math.round(Date.now()) / 1000,
+				turn: typeof srcMeta["turn"] === "number" ? srcMeta["turn"] : 0,
+				kind: "rewind",
+				users: options.rewindUsers,
+			})}\n`,
+			"utf8",
+		);
+	}
+	mkdirSync(join(targetDir, ".state"), { recursive: true });
+	writeFileSync(
+		join(targetDir, ".state", "meta.json"),
+		`${JSON.stringify({ ...srcMeta, status: "idle", finish_summary: null }, null, 1)}\n`,
+		"utf8",
+	);
+
+	let items: JsonObject[] = [];
+	if (options?.items) {
+		items = [...options.items];
+	} else if (existsSync(join(sourceDir, "transcript.json"))) {
+		try {
+			const parsed: unknown = JSON.parse(readFileSync(join(sourceDir, "transcript.json"), "utf8"));
+			if (isJsonObject(parsed) && Array.isArray(parsed["items"])) {
+				items = parsed["items"].filter(isJsonObject);
+			}
+		} catch {
+			items = [];
+		}
+	}
+
+	const copyAgent = new Agent({ sessionDir: targetDir, homeDir, logToStderr: false });
+	copyAgent.start();
+	copyAgent.items = items;
+	copyAgent.saveTranscript();
+	copyAgent.saveMeta();
+
+	const baseTitle = src?.title || "Untitled";
+	setSessionTitle(targetDir, baseTitle.endsWith("(branch)") ? baseTitle : `${baseTitle} (branch)`);
+	return targetDir;
+}
+
+export async function trashSession(sessionDir: string, homeDir: string = freehandHome()): Promise<string> {
+	const lockFile = join(sessionDir, ".state", "session.lock");
+	if (existsSync(lockFile)) {
+		await withFileLock(
+			lockFile,
+			async () => undefined,
+			{ nonBlocking: true },
+		);
+	}
+	const trashRoot = join(homeDir, "trash");
+	mkdirSync(trashRoot, { recursive: true });
+	const name = basename(sessionDir);
+	let target = join(trashRoot, name);
+	if (existsSync(target)) {
+		target = join(trashRoot, `${name}-${Math.trunc(Date.now() / 1000)}`);
+	}
+	renameSync(sessionDir, target);
+	return target;
+}
+
+function stripContextFromUserText(raw: string): string {
+	return raw.includes("</context>") ? (raw.split("</context>").at(-1) ?? raw).trim() : raw;
+}
+
+export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number = 60): string {
+	const info = sessionInfo(sessionDir);
+	const meta = info?.meta ?? {};
+	let cfg: JsonObject = {};
+	try {
+		const rawCfg: unknown = JSON.parse(readFileSync(join(sessionDir, "config.json"), "utf8"));
+		if (isJsonObject(rawCfg)) cfg = rawCfg;
+	} catch {
+		// Use defaults.
+	}
+
+	const title = info?.title || basename(sessionDir);
+	const out: string[] = [
+		`# ${title}`,
+		"",
+		`Freehand session \`${basename(sessionDir)}\` · ${info?.cwd ?? ""} · ${String(cfg["provider"] ?? "openai-responses")} ${String(cfg["model"] ?? "")} · started ${info?.created ?? ""}`,
+		"",
+	];
+
+	const fence = "````";
+	const journalPath = join(sessionDir, "log", "journal.jsonl");
+	const lines = existsSync(journalPath) ? readFileSync(journalPath, "utf8").split(/\r?\n/) : [];
+
+	for (const raw of lines) {
+		if (!raw.trim()) continue;
+		let ev: unknown;
+		try {
+			ev = JSON.parse(raw);
+		} catch {
+			continue;
+		}
+		if (!isJsonObject(ev)) continue;
+		const kind = ev["kind"];
+		if (kind === "user" && !ev["context_only"]) {
+			const text = stripContextFromUserText(String(ev["text"] ?? ""));
+			out.push(`## You${ev["queued"] ? " (queued while the model worked)" : ""}`, "", text, "");
+		} else if (kind === "user") {
+			out.push("## You (shared)", "", `${fence}text`, String(ev["text"] ?? ""), fence, "");
+		} else if (kind === "assistant" && typeof ev["text"] === "string" && ev["text"]) {
+			out.push("## Model", "", ev["text"], "");
+		} else if (kind === "tool_call") {
+			let args: JsonObject = {};
+			try {
+				const parsed: unknown = JSON.parse(String(ev["args"] ?? "{}"));
+				if (isJsonObject(parsed)) args = parsed;
+			} catch {
+				// Leave empty.
+			}
+			if (ev["tool"] === "bash") {
+				out.push(`${fence}console`, `$ ${String(args["command"] ?? "")}`);
+			} else {
+				out.push(`\`${String(ev["tool"] ?? "")}\` ${JSON.stringify(args)}`, "");
+			}
+		} else if (kind === "tool_result" && ev["tool"] === "bash") {
+			let text = "";
+			if (typeof ev["output"] === "string" && existsSync(ev["output"])) {
+				const full = readFileSync(ev["output"], "utf8");
+				const nl = full.indexOf("\n");
+				text = nl >= 0 ? full.slice(nl + 1) : full;
+			}
+			let body = text.replace(/\n+$/, "").split(/\r?\n/).filter((l, i, arr) => !(arr.length === 1 && l === "" && i === 0));
+			if (body.length > maxOutputLines) {
+				const half = Math.floor(maxOutputLines / 2);
+				body = [
+					...body.slice(0, half),
+					`… ${body.length - maxOutputLines} lines …`,
+					...body.slice(-half),
+				];
+			}
+			const status = ev["killed"] ? "killed (timeout)" : `exit ${String(ev["exit_code"] ?? 0)}`;
+			out.push(...body, `[${status}, ${String(ev["duration_s"] ?? 0)}s]`, fence, "");
+		} else if (kind === "transcript_edit") {
+			const who = ev["when"] === "between turns" ? "You edited" : "The model edited";
+			out.push(`> ↺ ${who} the context (${String(ev["items_before"] ?? 0)} → ${String(ev["items_after"] ?? 0)} items)`, "");
+		} else if (kind === "interrupt") {
+			out.push("> ⏹ interrupted", "");
+		}
+	}
+
+	if (Object.keys(meta).length > 0) {
+		const inTok = typeof meta["input_tokens"] === "number" ? meta["input_tokens"] : 0;
+		const cachedTok = typeof meta["cached_tokens"] === "number" ? meta["cached_tokens"] : 0;
+		const outTok = typeof meta["output_tokens"] === "number" ? meta["output_tokens"] : 0;
+		const cachedPct = inTok > 0 ? Math.round((100 * cachedTok) / inTok) : 0;
+		const costStr =
+			meta["cost_known"] !== false
+				? `$${(typeof meta["cost_usd"] === "number" ? meta["cost_usd"] : 0).toFixed(2)} at API prices`
+				: "cost unknown";
+		out.push(
+			"---",
+			"",
+			`${String(meta["model_calls"] ?? 0)} model calls · ${String(meta["tool_calls"] ?? 0)} tool calls · input ${inTok.toLocaleString("en-US")} tokens (${cachedPct}% cached) · output ${outTok.toLocaleString("en-US")} · ${costStr}`,
+			"",
+		);
+	}
+	return out.join("\n");
+}
+
+function escapeHtml(raw: string): string {
+	return raw
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;");
+}
+
+export function exportSessionHtml(sessionDir: string): string {
+	const md = exportSessionMarkdown(sessionDir);
+	const info = sessionInfo(sessionDir);
+	const title = escapeHtml(info?.title || basename(sessionDir));
+	return [
+		"<!doctype html>",
+		'<html lang="en"><head><meta charset="utf-8">',
+		`<title>${title} — Freehand</title>`,
+		"<style>body{max-width:52rem;margin:2rem auto;padding:0 1rem;font:15px/1.6 system-ui,sans-serif;background:#0f1115;color:#e6e8ee}pre{white-space:pre-wrap;background:#171a21;padding:1rem;border-radius:8px;border:1px solid #262b36}</style>",
+		`</head><body><pre>${escapeHtml(md)}</pre></body></html>\n`,
+	].join("\n");
+}
+
+export interface UsageBucket {
+	sessions: Set<string>;
+	calls: number;
+	input: number;
+	cached: number;
+	written: number;
+	output: number;
+	cost: number;
+	unpriced: number;
+}
+
+function estimateBucketCost(
+	model: string | null,
+	inp: number,
+	cached: number,
+	written: number,
+	out: number,
+	homeDir: string,
+): number | null {
+	const name = model ?? "";
+	const pr = PRICING[name] ?? PRICING[baseModel(name)] ?? cachedPricing(name, homeDir);
+	if (!pr) return null;
+	const plain = Math.max(inp - cached - written, 0);
+	return plain * pr.input + cached * pr.cached_input + written * (pr.cache_write ?? pr.input) + out * pr.output;
+}
+
+function addUsage(
+	buckets: Map<string, UsageBucket>,
+	key: string,
+	sid: string,
+	model: string | null,
+	calls: number,
+	inp: number,
+	cached: number,
+	written: number,
+	out: number,
+	cost: number | null,
+	homeDir: string,
+): void {
+	let b = buckets.get(key);
+	if (!b) {
+		b = { sessions: new Set(), calls: 0, input: 0, cached: 0, written: 0, output: 0, cost: 0, unpriced: 0 };
+		buckets.set(key, b);
+	}
+	b.sessions.add(sid);
+	b.calls += calls;
+	b.input += inp;
+	b.cached += cached;
+	b.written += written;
+	b.output += out;
+	const resolvedCost = cost ?? estimateBucketCost(model, inp, cached, written, out, homeDir);
+	if (resolvedCost === null) {
+		b.unpriced += inp;
+	} else {
+		b.cost += resolvedCost;
+	}
+}
+
+function walkJsonlFiles(dir: string, filterFn: (filePath: string) => boolean): string[] {
+	if (!existsSync(dir) || !statSync(dir).isDirectory()) return [];
+	const out: string[] = [];
+	const stack = [dir];
+	while (stack.length > 0) {
+		const cur = stack.pop()!;
+		let entries: string[];
+		try {
+			entries = readdirSync(cur);
+		} catch {
+			continue;
+		}
+		for (const name of entries) {
+			const full = join(cur, name);
+			try {
+				const st = statSync(full);
+				if (st.isDirectory()) stack.push(full);
+				else if (st.isFile() && filterFn(full)) out.push(full);
+			} catch {
+				continue;
+			}
+		}
+	}
+	return out;
+}
+
+export function collectUsageStats(options?: {
+	readonly days?: number;
+	readonly homeDir?: string;
+	readonly codexSessionsDir?: string;
+	readonly claudeProjectsDir?: string;
+}): Map<string, UsageBucket> {
+	const days = options?.days ?? 7;
+	const homeDir = options?.homeDir ?? freehandHome();
+	const sinceSec = Date.now() / 1000 - days * 86_400;
+	const buckets = new Map<string, UsageBucket>();
+
+	for (const s of allSessions(homeDir)) {
+		if (s.updated < sinceSec) continue;
+		const m = s.meta;
+		let model: string | null = null;
+		try {
+			const cfg: unknown = JSON.parse(readFileSync(join(s.path, "config.json"), "utf8"));
+			if (isJsonObject(cfg) && typeof cfg["model"] === "string") model = cfg["model"];
+		} catch {
+			model = null;
+		}
+		const cost =
+			m["cost_known"] !== false && typeof m["cost_usd"] === "number" ? m["cost_usd"] : null;
+		addUsage(
+			buckets,
+			`Freehand|${model ?? "unknown"}`,
+			s.id,
+			model,
+			typeof m["model_calls"] === "number" ? m["model_calls"] : 0,
+			typeof m["input_tokens"] === "number" ? m["input_tokens"] : 0,
+			typeof m["cached_tokens"] === "number" ? m["cached_tokens"] : 0,
+			typeof m["cache_write_tokens"] === "number" ? m["cache_write_tokens"] : 0,
+			typeof m["output_tokens"] === "number" ? m["output_tokens"] : 0,
+			cost,
+			homeDir,
+		);
+	}
+
+	const codexRoot = options?.codexSessionsDir ?? join(homedir(), ".codex", "sessions");
+	for (const file of walkJsonlFiles(codexRoot, (p) => basename(p).startsWith("rollout-") && p.endsWith(".jsonl"))) {
+		if (statSync(file).mtimeMs / 1000 < sinceSec) continue;
+		let model: string | null = null;
+		let total: JsonObject | null = null;
+		let calls = 0;
+		for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+			if (!line.trim()) continue;
+			try {
+				const ev: unknown = JSON.parse(line);
+				if (!isJsonObject(ev)) continue;
+				const payload = isJsonObject(ev["payload"]) ? ev["payload"] : {};
+				if (ev["type"] === "turn_context" && typeof payload["model"] === "string") {
+					model = payload["model"];
+				} else if (ev["type"] === "event_msg" && payload["type"] === "token_count" && isJsonObject(payload["info"])) {
+					calls += 1;
+					if (isJsonObject(payload["info"]["total_token_usage"])) {
+						total = payload["info"]["total_token_usage"];
+					}
+				}
+			} catch {
+				continue;
+			}
+		}
+		if (total) {
+			addUsage(
+				buckets,
+				`Codex|${model ?? "unknown"}`,
+				basename(file, ".jsonl"),
+				model,
+				calls,
+				typeof total["input_tokens"] === "number" ? total["input_tokens"] : 0,
+				typeof total["cached_input_tokens"] === "number" ? total["cached_input_tokens"] : 0,
+				typeof total["cache_write_input_tokens"] === "number" ? total["cache_write_input_tokens"] : 0,
+				typeof total["output_tokens"] === "number" ? total["output_tokens"] : 0,
+				null,
+				homeDir,
+			);
+		}
+	}
+
+	const claudeRoot = options?.claudeProjectsDir ?? join(homedir(), ".claude", "projects");
+	for (const file of walkJsonlFiles(claudeRoot, (p) => p.endsWith(".jsonl"))) {
+		if (statSync(file).mtimeMs / 1000 < sinceSec) continue;
+		const seen = new Set<string>();
+		for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+			if (!line.trim()) continue;
+			try {
+				const ev: unknown = JSON.parse(line);
+				if (!isJsonObject(ev) || ev["type"] !== "assistant" || !isJsonObject(ev["message"])) continue;
+				const msg = ev["message"];
+				const usage = msg["usage"];
+				if (!isJsonObject(usage)) continue;
+				const dedupKey = `${String(msg["id"] ?? "")}:${String(ev["requestId"] ?? "")}`;
+				if (seen.has(dedupKey)) continue;
+				seen.add(dedupKey);
+				const readTok = typeof usage["cache_read_input_tokens"] === "number" ? usage["cache_read_input_tokens"] : 0;
+				const writeTok =
+					typeof usage["cache_creation_input_tokens"] === "number" ? usage["cache_creation_input_tokens"] : 0;
+				const baseIn = typeof usage["input_tokens"] === "number" ? usage["input_tokens"] : 0;
+				const outTok = typeof usage["output_tokens"] === "number" ? usage["output_tokens"] : 0;
+				const model = typeof msg["model"] === "string" ? msg["model"] : null;
+				addUsage(
+					buckets,
+					`Claude Code|${model ?? "unknown"}`,
+					basename(file, ".jsonl"),
+					model,
+					1,
+					baseIn + readTok + writeTok,
+					readTok,
+					writeTok,
+					outTok,
+					null,
+					homeDir,
+				);
+			} catch {
+				continue;
+			}
+		}
+	}
+
+	return buckets;
+}
+
+export function formatUsageStatsReport(buckets: ReadonlyMap<string, UsageBucket>, byModel: boolean): string[] {
+	const groups = new Map<string, UsageBucket>();
+	for (const [key, b] of buckets.entries()) {
+		const [tool, model] = key.split("|", 2);
+		const name = byModel ? `${tool ?? "Unknown"} · ${model ?? "unknown"}` : (tool ?? "Unknown");
+		let g = groups.get(name);
+		if (!g) {
+			g = { sessions: new Set(), calls: 0, input: 0, cached: 0, written: 0, output: 0, cost: 0, unpriced: 0 };
+			groups.set(name, g);
+		}
+		for (const sid of b.sessions) g.sessions.add(sid);
+		g.calls += b.calls;
+		g.input += b.input;
+		g.cached += b.cached;
+		g.written += b.written;
+		g.output += b.output;
+		g.cost += b.cost;
+		g.unpriced += b.unpriced;
+	}
+	const width = Math.max(8, ...[...groups.keys()].map((n) => n.length));
+	const rows = [`${"".padEnd(width)}  sessions   calls     input  cached    output  est. cost at API prices`];
+	const sorted = [...groups.entries()].sort((a, b) => b[1].input - a[1].input);
+	for (const [name, g] of sorted) {
+		const cachedStr = g.input > 0 ? `${Math.round((100 * g.cached) / g.input)}%` : "-";
+		const costStr = `$${g.cost.toFixed(2)}${g.unpriced > 0 ? " + unpriced" : ""}`;
+		rows.push(
+			`${name.padEnd(width)}  ${String(g.sessions.size).padStart(8)}  ${String(g.calls).padStart(6)}  ` +
+				`${(g.input / 1e6).toFixed(2).padStart(7)}M  ${cachedStr.padStart(6)}  ` +
+				`${(g.output / 1e6).toFixed(3).padStart(7)}M  ${costStr}`,
+		);
+	}
+	return rows;
+}

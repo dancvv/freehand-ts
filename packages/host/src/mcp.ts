@@ -1,0 +1,527 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { freehandHome, isJsonObject, iterSse, type JsonObject, type JsonValue } from "@freehand/core";
+
+export const MCP_PROTOCOL_VERSION = "2025-06-18";
+const DEFAULT_MCP_TIMEOUT_MS = 120_000;
+const DAEMON_IDLE_MS = 300_000;
+const SAFE_EXT_RE = /^[a-z0-9]{1,10}$/;
+
+export class McpError extends Error {
+	public constructor(message: string) {
+		super(message);
+		this.name = "McpError";
+	}
+}
+
+export interface McpServerSpec {
+	readonly command?: string;
+	readonly args?: readonly string[];
+	readonly cwd?: string;
+	readonly env?: Readonly<Record<string, string>>;
+	readonly url?: string;
+	readonly headers?: Readonly<Record<string, string>>;
+	readonly persistent?: boolean;
+}
+
+export function expandEnvPlaceholders(value: string): string {
+	return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, varName: string) => process.env[varName] ?? "");
+}
+
+export function configuredMcpServers(settings: JsonObject): Record<string, McpServerSpec> {
+	const raw = settings["mcp_servers"];
+	if (!isJsonObject(raw)) return {};
+	const out: Record<string, McpServerSpec> = {};
+	for (const [name, val] of Object.entries(raw)) {
+		if (isJsonObject(val) && (typeof val["command"] === "string" || typeof val["url"] === "string")) {
+			out[name] = val as unknown as McpServerSpec;
+		}
+	}
+	return out;
+}
+
+export function mcpFirstMessageNote(serverNames: readonly string[], cliCommand: string): string {
+	return (
+		`<mcp_servers>\nMCP servers the person has set up, reached from bash: ` +
+		`\`${cliCommand} tools <server>\` lists a server's tools, ` +
+		`\`${cliCommand} tools <server> <tool>\` shows one with its input schema, and ` +
+		`\`${cliCommand} call <server> <tool> '<JSON arguments>'\` calls it.\n` +
+		serverNames.map((n) => `- ${n}`).join("\n") +
+		`\n</mcp_servers>`
+	);
+}
+
+interface McpTransport {
+	send(msg: JsonObject): Promise<void>;
+	receive(timeoutMs: number): Promise<JsonObject>;
+	close(): Promise<void>;
+}
+
+class StdioMcpTransport implements McpTransport {
+	private readonly proc: ChildProcessWithoutNullStreams;
+	private readonly queue: Array<JsonObject | null> = [];
+	private readonly waiters: Array<(item: JsonObject | null) => void> = [];
+	private readonly stderrTail: string[] = [];
+
+	public constructor(spec: McpServerSpec) {
+		const env: Record<string, string> = {};
+		for (const [k, v] of Object.entries(process.env)) {
+			if (v !== undefined) env[k] = v;
+		}
+		if (spec.env) {
+			for (const [k, v] of Object.entries(spec.env)) {
+				env[k] = expandEnvPlaceholders(v);
+			}
+		}
+		const cmd = spec.command ?? "";
+		const args = [...(spec.args ?? [])];
+		this.proc = spawn(cmd, args, {
+			cwd: spec.cwd,
+			env,
+			stdio: ["pipe", "pipe", "pipe"],
+			windowsHide: true,
+		});
+
+		const rlOut = createInterface({ input: this.proc.stdout });
+		rlOut.on("line", (line) => {
+			const trimmed = line.trim();
+			if (!trimmed) return;
+			try {
+				const parsed: unknown = JSON.parse(trimmed);
+				if (isJsonObject(parsed)) {
+					this.enqueue(parsed);
+				} else {
+					this.pushError(trimmed);
+				}
+			} catch {
+				this.pushError(trimmed);
+			}
+		});
+		rlOut.on("close", () => this.enqueue(null));
+
+		const rlErr = createInterface({ input: this.proc.stderr });
+		rlErr.on("line", (line) => this.pushError(line));
+	}
+
+	private pushError(line: string): void {
+		this.stderrTail.push(line);
+		if (this.stderrTail.length > 40) this.stderrTail.shift();
+	}
+
+	private enqueue(item: JsonObject | null): void {
+		const waiter = this.waiters.shift();
+		if (waiter) waiter(item);
+		else this.queue.push(item);
+	}
+
+	private saidSuffix(): string {
+		const tail = this.stderrTail.join("\n").trim();
+		return tail ? `; it said:\n${tail.slice(-2000)}` : "";
+	}
+
+	public async send(msg: JsonObject): Promise<void> {
+		await new Promise<void>((resolve, reject) => {
+			this.proc.stdin.write(`${JSON.stringify(msg)}\n`, "utf8", (err) => {
+				if (err) reject(new McpError(`the server stopped${this.saidSuffix()}`));
+				else resolve();
+			});
+		});
+	}
+
+	public async receive(timeoutMs: number): Promise<JsonObject> {
+		const next =
+			this.queue.length > 0
+				? this.queue.shift()!
+				: await new Promise<JsonObject | null>((resolve, reject) => {
+						const timer = setTimeout(() => {
+							reject(new McpError(`no answer from the server in ${timeoutMs / 1000}s${this.saidSuffix()}`));
+						}, timeoutMs);
+						this.waiters.push((val) => {
+							clearTimeout(timer);
+							resolve(val);
+						});
+					});
+		if (next === null) {
+			throw new McpError(
+				`the server stopped (exit status ${this.proc.exitCode ?? "unknown"})${this.saidSuffix()}`,
+			);
+		}
+		return next;
+	}
+
+	public async close(): Promise<void> {
+		try {
+			this.proc.stdin.end();
+		} catch {
+			// Ignore close errors.
+		}
+		await new Promise<void>((resolve) => {
+			const timer = setTimeout(() => {
+				try {
+					this.proc.kill("SIGKILL");
+				} catch {
+					// Already dead.
+				}
+				resolve();
+			}, 2000);
+			this.proc.once("close", () => {
+				clearTimeout(timer);
+				resolve();
+			});
+		});
+	}
+}
+
+class HttpMcpTransport implements McpTransport {
+	private readonly url: string;
+	private readonly baseHeaders: Record<string, string>;
+	private sessionId: string | null = null;
+	public protocolVersion: string | null = null;
+	private readonly inbox: JsonObject[] = [];
+	private readonly timeoutMs: number;
+
+	public constructor(spec: McpServerSpec, timeoutMs: number) {
+		this.url = spec.url ?? "";
+		this.timeoutMs = timeoutMs;
+		this.baseHeaders = {};
+		if (spec.headers) {
+			for (const [k, v] of Object.entries(spec.headers)) {
+				this.baseHeaders[k] = expandEnvPlaceholders(v);
+			}
+		}
+	}
+
+	public async send(msg: JsonObject): Promise<void> {
+		const headers: Record<string, string> = {
+			"Content-Type": "application/json",
+			Accept: "application/json, text/event-stream",
+			"User-Agent": "freehand-ts/0.1.0",
+			...this.baseHeaders,
+		};
+		if (this.sessionId) headers["Mcp-Session-Id"] = this.sessionId;
+		if (this.protocolVersion) headers["MCP-Protocol-Version"] = this.protocolVersion;
+
+		const resp = await fetch(this.url, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(msg),
+			signal: AbortSignal.timeout(this.timeoutMs),
+		});
+		if (!resp.ok) {
+			const detail = (await resp.text()).slice(0, 500).trim();
+			throw new McpError(`the server answered HTTP ${resp.status}${detail ? `: ${detail}` : ""}`);
+		}
+		this.sessionId = resp.headers.get("mcp-session-id") ?? this.sessionId;
+		const ctype = (resp.headers.get("content-type") ?? "").split(";", 1)[0]?.trim();
+		if (ctype === "text/event-stream" && resp.body) {
+			for await (const { data } of iterSse(resp.body, new AbortController().signal, this.timeoutMs)) {
+				this.ingestJsonText(data);
+			}
+		} else {
+			const text = await resp.text();
+			if (text.trim()) this.ingestJsonText(text);
+		}
+	}
+
+	private ingestJsonText(text: string): void {
+		try {
+			const parsed: unknown = JSON.parse(text);
+			const list = Array.isArray(parsed) ? parsed : [parsed];
+			for (const item of list) {
+				if (isJsonObject(item)) this.inbox.push(item);
+			}
+		} catch {
+			// Skip non-JSON payloads.
+		}
+	}
+
+	public async receive(_timeoutMs: number): Promise<JsonObject> {
+		const msg = this.inbox.shift();
+		if (!msg) {
+			throw new McpError("the server's answer did not hold the reply that was asked for");
+		}
+		return msg;
+	}
+
+	public async close(): Promise<void> {}
+}
+
+export class McpClient {
+	private readonly transport: McpTransport;
+	private readonly timeoutMs: number;
+	private seq = 0;
+
+	public constructor(spec: McpServerSpec, timeoutMs: number = DEFAULT_MCP_TIMEOUT_MS) {
+		this.timeoutMs = timeoutMs;
+		this.transport = spec.url ? new HttpMcpTransport(spec, timeoutMs) : new StdioMcpTransport(spec);
+	}
+
+	public async connect(): Promise<void> {
+		try {
+			const hello = await this.request("initialize", {
+				protocolVersion: MCP_PROTOCOL_VERSION,
+				capabilities: {},
+				clientInfo: { name: "freehand-ts", version: "0.1.0" },
+			});
+			if (this.transport instanceof HttpMcpTransport) {
+				this.transport.protocolVersion =
+					typeof hello["protocolVersion"] === "string" ? hello["protocolVersion"] : MCP_PROTOCOL_VERSION;
+			}
+			await this.transport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+		} catch (err) {
+			await this.close();
+			throw err;
+		}
+	}
+
+	public async request(method: string, params?: JsonObject): Promise<JsonObject> {
+		this.seq += 1;
+		const id = this.seq;
+		await this.transport.send({
+			jsonrpc: "2.0",
+			id,
+			method,
+			...(params ? { params } : {}),
+		});
+		while (true) {
+			const msg = await this.transport.receive(this.timeoutMs);
+			if ("method" in msg) {
+				if ("id" in msg && msg["id"] !== undefined) {
+					const reply =
+						msg["method"] === "ping"
+							? { result: {} }
+							: { error: { code: -32601, message: "not supported by this client" } };
+					await this.transport.send({ jsonrpc: "2.0", id: msg["id"] as JsonValue, ...reply });
+				}
+				continue;
+			}
+			if (msg["id"] !== id) continue;
+			if (msg["error"]) {
+				const err = msg["error"];
+				throw new McpError(isJsonObject(err) ? String(err["message"] ?? "MCP error") : String(err));
+			}
+			return isJsonObject(msg["result"]) ? msg["result"] : {};
+		}
+	}
+
+	public async listTools(): Promise<JsonObject[]> {
+		const found: JsonObject[] = [];
+		let cursor: string | null = null;
+		for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
+			const page = await this.request("tools/list", cursor ? { cursor } : undefined);
+			if (Array.isArray(page["tools"])) {
+				for (const t of page["tools"]) {
+					if (isJsonObject(t) && typeof t["name"] === "string") {
+						found.push(t);
+					}
+				}
+			}
+			cursor = typeof page["nextCursor"] === "string" && page["nextCursor"] ? page["nextCursor"] : null;
+			if (!cursor) break;
+		}
+		return found;
+	}
+
+	public async callTool(name: string, args: JsonObject): Promise<JsonObject> {
+		return await this.request("tools/call", { name, arguments: args });
+	}
+
+	public async close(): Promise<void> {
+		await this.transport.close();
+	}
+}
+
+export function mcpEndpointAddress(name: string, spec: McpServerSpec, homeDir: string = freehandHome()): string {
+	const expandedEnv = Object.fromEntries(
+		Object.entries(spec.env ?? {})
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([k, v]) => [k, expandEnvPlaceholders(v)]),
+	);
+	const sig = createHash("sha256")
+		.update(
+			JSON.stringify({
+				command: spec.command ?? null,
+				args: spec.args ?? [],
+				cwd: spec.cwd ?? null,
+				env: expandedEnv,
+			}),
+		)
+		.digest("hex")
+		.slice(0, 12);
+
+	const shortName = name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 20);
+	if (process.platform === "win32") {
+		return `\\\\.\\pipe\\freehand-mcp-${shortName}-${sig}`;
+	}
+	const root = join(homeDir, "mcp");
+	mkdirSync(root, { recursive: true, mode: 0o700 });
+	const sockPath = join(root, `${shortName}-${sig}.sock`);
+	if (sockPath.length > 96) {
+		return join(tmpdir(), `fh-mcp-${process.getuid?.() ?? 0}-${sig}.sock`);
+	}
+	return sockPath;
+}
+
+export async function callMcpProxyEndpoint(
+	endpoint: string,
+	payload: JsonObject,
+	timeoutMs: number = DEFAULT_MCP_TIMEOUT_MS,
+): Promise<JsonObject> {
+	return await new Promise<JsonObject>((resolve, reject) => {
+		const sock = createConnection(endpoint);
+		let raw = "";
+		const timer = setTimeout(() => {
+			sock.destroy();
+			reject(new McpError("MCP proxy timed out"));
+		}, timeoutMs);
+
+		sock.on("connect", () => {
+			sock.write(`${JSON.stringify(payload)}\n`, "utf8");
+		});
+		sock.on("data", (chunk: Buffer) => {
+			raw += chunk.toString("utf8");
+		});
+		sock.on("error", (err) => {
+			clearTimeout(timer);
+			reject(err);
+		});
+		sock.on("close", () => {
+			clearTimeout(timer);
+			if (!raw.trim()) {
+				reject(new McpError("the persistent MCP proxy closed without answering"));
+				return;
+			}
+			try {
+				const parsed: unknown = JSON.parse(raw.trim());
+				if (!isJsonObject(parsed)) {
+					reject(new McpError("invalid MCP proxy response"));
+					return;
+				}
+				if (parsed["error"]) {
+					reject(new McpError(String(parsed["error"])));
+					return;
+				}
+				resolve(parsed);
+			} catch (err) {
+				reject(err);
+			}
+		});
+	});
+}
+
+export async function servePersistentMcpDaemon(
+	name: string,
+	spec: McpServerSpec,
+	options?: { readonly homeDir?: string; readonly idleMs?: number },
+): Promise<void> {
+	const endpoint = mcpEndpointAddress(name, spec, options?.homeDir);
+	if (process.platform !== "win32") {
+		rmSync(endpoint, { force: true });
+	}
+	const client = new McpClient({ ...spec, persistent: false });
+	await client.connect();
+
+	let lastActive = Date.now();
+	const idleMs = options?.idleMs ?? DAEMON_IDLE_MS;
+	let serialChain = Promise.resolve();
+
+	await new Promise<void>((resolveDone) => {
+		const srv = createServer({ allowHalfOpen: true }, (conn) => {
+			lastActive = Date.now();
+			let buf = "";
+			conn.on("data", (chunk: Buffer) => {
+				buf += chunk.toString("utf8");
+				if (buf.includes("\n")) {
+					const line = buf.split("\n", 1)[0] ?? "{}";
+					buf = "";
+					serialChain = serialChain.then(async () => {
+						lastActive = Date.now();
+						let reply: JsonObject;
+						try {
+							const req: unknown = JSON.parse(line);
+							const op = isJsonObject(req) ? req["op"] : null;
+							if (op === "ping") {
+								reply = { ok: true };
+							} else if (op === "tools") {
+								reply = { tools: await client.listTools() };
+							} else if (op === "call" && isJsonObject(req)) {
+								const toolName = String(req["tool"] ?? "");
+								const toolArgs = isJsonObject(req["arguments"]) ? req["arguments"] : {};
+								reply = { result: await client.callTool(toolName, toolArgs) };
+							} else if (op === "stop") {
+								conn.end('{"ok":true}\n');
+								clearInterval(idleTimer);
+								srv.close(() => resolveDone());
+								return;
+							} else {
+								reply = { error: `unknown op ${String(op)}` };
+							}
+						} catch (err) {
+							reply = { error: err instanceof Error ? err.message : String(err) };
+						}
+						conn.end(`${JSON.stringify(reply)}\n`, "utf8");
+					});
+				}
+			});
+		});
+
+		const idleTimer = setInterval(() => {
+			if (Date.now() - lastActive >= idleMs) {
+				clearInterval(idleTimer);
+				srv.close(() => resolveDone());
+			}
+		}, Math.min(5_000, Math.max(200, Math.floor(idleMs / 4))));
+
+		srv.listen(endpoint, () => {
+			if (process.platform !== "win32") {
+				try {
+					chmodSync(endpoint, 0o600);
+				} catch {
+					// Ignore chmod failures.
+				}
+			}
+		});
+	});
+
+	await client.close();
+	if (process.platform !== "win32") {
+		rmSync(endpoint, { force: true });
+	}
+}
+
+export function formatMcpToolResultText(result: JsonObject, saveDir?: string): string {
+	const out: string[] = [];
+	const parts = Array.isArray(result["content"]) ? result["content"] : [];
+	for (const part of parts) {
+		if (!isJsonObject(part)) continue;
+		const kind = part["type"];
+		if (kind === "text") {
+			out.push(String(part["text"] ?? ""));
+		} else if ((kind === "image" || kind === "audio") && typeof part["data"] === "string") {
+			const mime = typeof part["mimeType"] === "string" ? part["mimeType"] : "application/octet-stream";
+			const subtype = mime.includes("/") ? (mime.split("/", 2)[1] ?? "bin") : mime;
+			const rawExt = (subtype.split("+", 1)[0] ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
+			const ext = SAFE_EXT_RE.test(rawExt) ? rawExt : "bin";
+			const folder = saveDir ?? mkdtempSync(join(tmpdir(), "freehand-mcp-"));
+			const filePath = join(folder, `${kind}-${out.length + 1}.${ext}`);
+			writeFileSync(filePath, Buffer.from(part["data"], "base64"));
+			out.push(`[${kind} (${mime}) saved to ${filePath}]`);
+		} else if (kind === "resource" && isJsonObject(part["resource"])) {
+			const res = part["resource"];
+			out.push(typeof res["text"] === "string" ? res["text"] : `[resource ${String(res["uri"] ?? "")}]`);
+		} else if (kind === "resource_link") {
+			out.push(`[resource ${String(part["uri"] ?? "")}]`);
+		} else {
+			out.push(JSON.stringify(part));
+		}
+	}
+	if (out.length === 0 && result["structuredContent"] !== undefined) {
+		out.push(JSON.stringify(result["structuredContent"], null, 1));
+	}
+	return out.join("\n");
+}
