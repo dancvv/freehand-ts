@@ -10,6 +10,7 @@ import {
 	rmSync,
 	statSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -235,7 +236,10 @@ export class Snapshots {
 		const mainIdx = join(this.gitDir, "index");
 		try {
 			if (existsSync(mainIdx)) {
+				const st = statSync(mainIdx);
 				copyFileSync(mainIdx, tmpIdx);
+				// Preserve mainIdx mtime so Git's read-cache.c racy-git check (istate->timestamp) re-hashes same-second edits.
+				utimesSync(tmpIdx, st.atime, st.mtime);
 			}
 			this.runGit(["add", "-A"], { GIT_INDEX_FILE: tmpIdx });
 			return this.runGit(["write-tree"], { GIT_INDEX_FILE: tmpIdx }).trim();

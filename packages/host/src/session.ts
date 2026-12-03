@@ -1046,9 +1046,7 @@ export function sessionInfo(sessionDir: string): SessionSummary | null {
 					}
 					hasMessages = true;
 				}
-			} catch {
-				// Ignore malformed messages.json.
-			}
+			} catch {}
 		}
 		asked = asked || updated;
 		const turns = typeof meta["turn"] === "number" ? meta["turn"] : 0;
@@ -1222,9 +1220,7 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 	try {
 		const rawCfg: unknown = JSON.parse(readFileSync(join(sessionDir, "config.json"), "utf8"));
 		if (isJsonObject(rawCfg)) cfg = rawCfg;
-	} catch {
-		// Use defaults.
-	}
+	} catch {}
 
 	const title = info?.title || basename(sessionDir);
 	const out: string[] = [
@@ -1260,9 +1256,7 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 			try {
 				const parsed: unknown = JSON.parse(String(ev["args"] ?? "{}"));
 				if (isJsonObject(parsed)) args = parsed;
-			} catch {
-				// Leave empty.
-			}
+			} catch {}
 			if (ev["tool"] === "bash") {
 				out.push(`${fence}console`, `$ ${String(args["command"] ?? "")}`);
 			} else {

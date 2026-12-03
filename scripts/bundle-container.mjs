@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 const ROOT = new URL("..", import.meta.url).pathname;
@@ -19,3 +19,7 @@ await build({
 });
 
 chmodSync(outfile, 0o755);
+const cliBin = join(ROOT, "packages/cli/dist/bin.js");
+if (existsSync(cliBin)) {
+	chmodSync(cliBin, 0o755);
+}

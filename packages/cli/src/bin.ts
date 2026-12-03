@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-import { CLI_PACKAGE_VERSION } from "./index.js";
+import { runCli } from "./cli.js";
 
-if (process.argv.includes("--version")) {
-	process.stdout.write(`${CLI_PACKAGE_VERSION}\n`);
-}
+const code = await runCli(process.argv.slice(2));
+process.exit(code);

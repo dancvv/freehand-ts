@@ -1,0 +1,1429 @@
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import {
+	Agent,
+	AuthError,
+	AuthStore,
+	CORE_VERSION,
+	DEFAULT_OAUTH_PORT,
+	freehandHome,
+	getProvider,
+	isJsonObject,
+	isProviderName,
+	loginWithChatGpt,
+	TraceReader,
+	traceDir,
+	USAGE_URL,
+	type JsonObject,
+	type ModelProvider,
+	type MutableJsonObject,
+	type ObserverEvent,
+	type ProviderName,
+	type ReasoningEffort,
+} from "@freehand/core";
+import {
+	allSessions,
+	attachHooks,
+	buildContextBlock,
+	callMcpProxyEndpoint,
+	collectUsageStats,
+	configuredMcpServers,
+	createBashExecutor,
+	createSession,
+	credentialsProblem,
+	discoverSkills,
+	exportSessionHtml,
+	exportSessionMarkdown,
+	findSession,
+	folderTrust,
+	forkSession,
+	formatMcpToolResultText,
+	formatUsageStatsReport,
+	gatewaySetting,
+	listRemoteModels,
+	loadSettings,
+	McpClient,
+	McpError,
+	mcpEndpointAddress,
+	newSessionConfig,
+	readSettings,
+	refreshModelsCache,
+	SERVICES,
+	saveSetting,
+	servePersistentMcpDaemon,
+	SettingsError,
+	sessionsForCwd,
+	sessionsRootDir,
+	skillDirs,
+	syncModelCatalog,
+	type McpServerSpec,
+	type SandboxMode,
+} from "@freehand/host";
+import { FreehandSession, runJsonlRpcServer } from "@freehand/sdk";
+import { runInteractiveTui } from "./tui.js";
+
+export const JSON_EVENT_SCHEMA = 1;
+
+const UNTRUSTED_HEADLESS_NOTE =
+	"This folder is not trusted, so its AGENTS.md and project skills are left out. " +
+	"To load them, run `freehand` here once and trust the folder.";
+
+export interface CliIo {
+	readonly stdin?: Readable;
+	readonly stdout?: Writable;
+	readonly stderr?: Writable;
+	readonly cwd?: string;
+	readonly homeDir?: string;
+	readonly providerFactory?: (name: ProviderName) => ModelProvider;
+	readonly cliEntryPath?: string;
+}
+
+const SUBCOMMANDS = new Set([
+	"login",
+	"logout",
+	"status",
+	"models",
+	"sessions",
+	"trace",
+	"skills",
+	"mcp",
+	"stats",
+	"doctor",
+	"gc",
+]);
+
+function readAllStream(stream: Readable): Promise<string> {
+	return new Promise((resolvePromise, rejectPromise) => {
+		const chunks: Buffer[] = [];
+		stream.on("data", (chunk: Buffer | string) => {
+			chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+		});
+		stream.on("end", () => resolvePromise(Buffer.concat(chunks).toString("utf8")));
+		stream.on("error", rejectPromise);
+	});
+}
+
+function readOneLine(stream: Readable, promptText: string, errOut: Writable): Promise<string> {
+	const isTty = Boolean((stream as { isTTY?: boolean }).isTTY);
+	if (isTty) {
+		errOut.write(promptText);
+	}
+	const rl = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
+	return new Promise((resolvePromise) => {
+		rl.once("line", (line) => {
+			rl.close();
+			resolvePromise(line.trim());
+		});
+		rl.once("close", () => resolvePromise(""));
+	});
+}
+
+function whichBinary(name: string): string | null {
+	const pathEnv = process.env["PATH"] ?? "";
+	const sep = process.platform === "win32" ? ";" : ":";
+	const exts = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
+	for (const dir of pathEnv.split(sep)) {
+		if (!dir) continue;
+		for (const ext of exts) {
+			const candidate = join(dir, `${name}${ext}`);
+			try {
+				if (existsSync(candidate) && statSync(candidate).isFile()) {
+					return candidate;
+				}
+			} catch {
+				continue;
+			}
+		}
+	}
+	return null;
+}
+
+function dirBytes(targetPath: string): number {
+	if (!existsSync(targetPath)) return 0;
+	try {
+		const st = statSync(targetPath);
+		if (st.isFile()) return st.size;
+		if (!st.isDirectory()) return 0;
+	} catch {
+		return 0;
+	}
+	let total = 0;
+	const stack = [targetPath];
+	while (stack.length > 0) {
+		const cur = stack.pop()!;
+		let children: string[];
+		try {
+			children = readdirSync(cur);
+		} catch {
+			continue;
+		}
+		for (const c of children) {
+			const full = join(cur, c);
+			try {
+				const st = statSync(full);
+				if (st.isDirectory()) stack.push(full);
+				else if (st.isFile()) total += st.size;
+			} catch {
+				continue;
+			}
+		}
+	}
+	return total;
+}
+
+function formatBytes(bytes: number): string {
+	let n = bytes;
+	for (const unit of ["B", "KB", "MB", "GB"] as const) {
+		if (n < 1024 || unit === "GB") {
+			return unit === "B" ? `${Math.round(n)} B` : `${n.toFixed(1)} ${unit}`;
+		}
+		n /= 1024;
+	}
+	return `${bytes} B`;
+}
+
+function describeMcpSpec(spec: McpServerSpec): string {
+	if (spec.url) return spec.url;
+	return [spec.command ?? "", ...(spec.args ?? [])].filter(Boolean).join(" ");
+}
+
+function printHelp(out: Writable): void {
+	out.write(
+		[
+			`freehand ${CORE_VERSION}`,
+			"",
+			"Usage:",
+			"  freehand [options] [initial-message]",
+			"  freehand -p <task | -> [--json] [options]",
+			"  freehand --rpc [options]",
+			"  freehand <command> [args]",
+			"",
+			"Options:",
+			"  -p, --print <TASK>       Run TASK headlessly (stderr logs, stdout summary; '-' reads stdin)",
+			"  --json                   With -p: stream schema v1 NDJSON events on stdout",
+			"  --rpc                    Run newline-delimited JSON RPC server over stdin/stdout",
+			"  -c, --continue           Continue the most recent session in this directory",
+			"  --resume [ID]            Resume session matching ID prefix (or latest in directory)",
+			"  --fork                   Fork the resumed session into a new branch session",
+			"  --sandbox <MODE>         Bash isolation mode: native (default), host, or docker",
+			"  --model <SLUG>           Model slug for this session",
+			"  --effort <LEVEL>         Reasoning effort: low, medium, high, xhigh, max",
+			"  --provider <NAME>        Provider: openai-responses, anthropic, gemini, openai-chat",
+			"  --api-base <URL>         Override API base URL",
+			"  --api-key-env <VAR>      Environment variable holding the API key",
+			"  --max-turns <N>          Per-run turn budget",
+			"  --max-cost-usd <USD>     Per-run USD cost budget",
+			"  -v, --version            Show version",
+			"  -h, --help               Show this help",
+			"",
+			"Commands:",
+			"  login [service]          Sign in with ChatGPT or save an API key (openai, anthropic, gemini-native, ...)",
+			"  logout [service]         Remove saved credentials",
+			"  status                   Show configured sign-in and API keys",
+			"  models [--sync]          List available models or sync pricing/windows from catalog",
+			"  sessions [list|export|rm] Manage saved sessions",
+			"  trace [id] [--verify]    Inspect or verify content-addressed CallTrace requests",
+			"  skills                   List skills visible in this folder",
+			"  mcp [list|add|remove|tools|call] Manage or invoke MCP servers",
+			"  stats [--days N]         Compare token usage across Freehand, Codex, and Claude Code",
+			"  doctor                   Offline environment and sandbox security self-check",
+			"  gc [--days N] [--dry-run] Reclaim disk space under ~/.freehand",
+			"",
+		].join("\n"),
+	);
+}
+
+interface ParsedRootFlags {
+	help: boolean;
+	version: boolean;
+	rpc: boolean;
+	asJson: boolean;
+	cont: boolean;
+	fork: boolean;
+	resume: string | null;
+	task: string | null;
+	sandbox: SandboxMode | undefined;
+	overrides: MutableJsonObject;
+	subcommand: string | null;
+	subArgs: string[];
+	firstMessage: string | null;
+}
+
+function parseRootArgs(argv: readonly string[]): ParsedRootFlags {
+	const out: ParsedRootFlags = {
+		help: false,
+		version: false,
+		rpc: false,
+		asJson: false,
+		cont: false,
+		fork: false,
+		resume: null,
+		task: null,
+		sandbox: undefined,
+		overrides: {},
+		subcommand: null,
+		subArgs: [],
+		firstMessage: null,
+	};
+
+	let i = 0;
+	while (i < argv.length) {
+		const arg = argv[i]!;
+		if (arg === "-h" || arg === "--help") {
+			out.help = true;
+			i += 1;
+			continue;
+		}
+		if (arg === "-v" || arg === "--version") {
+			out.version = true;
+			i += 1;
+			continue;
+		}
+		if (arg === "--rpc") {
+			out.rpc = true;
+			i += 1;
+			continue;
+		}
+		if (arg === "--json") {
+			out.asJson = true;
+			i += 1;
+			continue;
+		}
+		if (arg === "-c" || arg === "--continue") {
+			out.cont = true;
+			i += 1;
+			continue;
+		}
+		if (arg === "--fork" || arg === "--fork-session") {
+			out.fork = true;
+			i += 1;
+			continue;
+		}
+		if (arg === "--resume") {
+			const next = argv[i + 1];
+			if (next && !next.startsWith("-") && !SUBCOMMANDS.has(next)) {
+				out.resume = next;
+				i += 2;
+			} else {
+				out.resume = "";
+				i += 1;
+			}
+			continue;
+		}
+		if (arg === "-p" || arg === "--print") {
+			const next = argv[i + 1];
+			if (next === undefined) {
+				throw new Error("-p / --print requires a TASK argument (or '-' for stdin)");
+			}
+			out.task = next;
+			i += 2;
+			continue;
+		}
+		if (arg === "--sandbox") {
+			const next = argv[i + 1];
+			if (next !== "native" && next !== "host" && next !== "docker") {
+				throw new Error("--sandbox must be one of: native, host, docker");
+			}
+			out.sandbox = next;
+			i += 2;
+			continue;
+		}
+		if (arg === "--model") {
+			const next = argv[i + 1];
+			if (!next) throw new Error("--model requires a model slug");
+			out.overrides["model"] = next;
+			i += 2;
+			continue;
+		}
+		if (arg === "--effort") {
+			const next = argv[i + 1];
+			const allowed: readonly ReasoningEffort[] = ["none", "off", "low", "medium", "high", "xhigh", "max"];
+			if (!next || !allowed.includes(next as ReasoningEffort)) {
+				throw new Error(`--effort must be one of: ${allowed.join(", ")}`);
+			}
+			out.overrides["reasoning_effort"] = next;
+			i += 2;
+			continue;
+		}
+		if (arg === "--provider") {
+			const next = argv[i + 1];
+			if (!next || !isProviderName(next)) {
+				throw new Error("--provider must be openai-responses, anthropic, gemini, or openai-chat");
+			}
+			out.overrides["provider"] = next;
+			i += 2;
+			continue;
+		}
+		if (arg === "--api-base") {
+			const next = argv[i + 1];
+			if (!next) throw new Error("--api-base requires a URL");
+			out.overrides["api_base"] = next;
+			i += 2;
+			continue;
+		}
+		if (arg === "--api-key-env") {
+			const next = argv[i + 1];
+			if (!next) throw new Error("--api-key-env requires a variable name");
+			out.overrides["api_key_env"] = next;
+			i += 2;
+			continue;
+		}
+		if (arg === "--max-turns") {
+			const next = Number(argv[i + 1]);
+			if (!Number.isSafeInteger(next) || next < 1) throw new Error("--max-turns must be a positive integer");
+			out.overrides["max_turns"] = next;
+			i += 2;
+			continue;
+		}
+		if (arg === "--max-cost-usd") {
+			const next = Number(argv[i + 1]);
+			if (!Number.isFinite(next) || next <= 0) throw new Error("--max-cost-usd must be a positive number");
+			out.overrides["max_cost_usd"] = next;
+			i += 2;
+			continue;
+		}
+		if (arg.startsWith("-")) {
+			throw new Error(`Unknown option: ${arg}`);
+		}
+		if (SUBCOMMANDS.has(arg) && out.firstMessage === null) {
+			out.subcommand = arg;
+			out.subArgs = argv.slice(i + 1);
+			break;
+		}
+		if (out.firstMessage === null) {
+			out.firstMessage = arg;
+			i += 1;
+			continue;
+		}
+		throw new Error(`Unexpected argument: ${arg}`);
+	}
+	return out;
+}
+
+async function runHeadlessCli(options: {
+	readonly rawTask: string;
+	readonly asJson: boolean;
+	readonly cont: boolean;
+	readonly resume: string | null;
+	readonly fork: boolean;
+	readonly sandbox: SandboxMode | undefined;
+	readonly overrides: JsonObject;
+	readonly io: Required<Pick<CliIo, "stdin" | "stdout" | "stderr" | "cwd" | "homeDir">> &
+		Pick<CliIo, "providerFactory" | "cliEntryPath">;
+}): Promise<number> {
+	const { io } = options;
+	let task = options.rawTask;
+	if (task.trim() === "-") {
+		task = await readAllStream(io.stdin);
+	}
+	if (!task.trim()) {
+		io.stderr.write("No task: pass it after -p, or use `-p -` and pipe it on standard input.\n");
+		return 2;
+	}
+
+	let sessionDir: string | null = null;
+	if (options.resume) {
+		sessionDir = findSession(options.resume, io.homeDir);
+		if (!sessionDir) {
+			io.stderr.write(`No single session matches ${JSON.stringify(options.resume)} (see \`freehand sessions --all\`).\n`);
+			return 2;
+		}
+	} else if (options.cont || options.resume === "") {
+		const found = sessionsForCwd(io.cwd, { interactiveOnly: false, homeDir: io.homeDir });
+		if (found[0]) {
+			sessionDir = found[0].path;
+		} else {
+			io.stderr.write("No earlier session in this directory; starting a new one.\n");
+		}
+	}
+
+	if (sessionDir && options.fork) {
+		sessionDir = forkSession(sessionDir, { homeDir: io.homeDir });
+	}
+
+	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand mcp";
+	const settings = loadSettings(io.homeDir);
+	const sandboxMode: SandboxMode =
+		options.sandbox ??
+		(settings["sandbox"] === "host" || settings["sandbox"] === "native" || settings["sandbox"] === "docker"
+			? settings["sandbox"]
+			: "native");
+
+	const emitJson = (obj: JsonObject) => {
+		io.stdout.write(`${JSON.stringify(obj)}\n`);
+	};
+
+	const isResumed = sessionDir !== null;
+	let activeDir: string;
+	if (!sessionDir) {
+		const trusted = folderTrust(io.cwd, io.homeDir) === true;
+		if (!trusted) {
+			const hasRepoSkills =
+				discoverSkills(io.cwd, { project: true, homeDir: io.homeDir }).length >
+				discoverSkills(io.cwd, { project: false, homeDir: io.homeDir }).length;
+			if (existsSync(join(io.cwd, "AGENTS.md")) || existsSync(join(io.cwd, "CLAUDE.md")) || hasRepoSkills) {
+				io.stderr.write(`${UNTRUSTED_HEADLESS_NOTE}\n`);
+			}
+		}
+		const created = createSession({
+			cwd: io.cwd,
+			interactive: false,
+			overrides: options.overrides,
+			homeDir: io.homeDir,
+		});
+		activeDir = created.dir;
+		const cfgProbe: unknown = JSON.parse(readFileSync(join(activeDir, "config.json"), "utf8"));
+		if (!io.providerFactory && isJsonObject(cfgProbe)) {
+			const prob = credentialsProblem(cfgProbe, io.homeDir);
+			if (prob) {
+				rmSync(activeDir, { recursive: true, force: true });
+				rmSync(traceDir(activeDir), { recursive: true, force: true });
+				io.stderr.write(`${prob}\n`);
+				if (options.asJson) {
+					emitJson({ type: "result", status: "error", summary: prob });
+				}
+				return 2;
+			}
+		}
+		const ctx = buildContextBlock(io.cwd, {
+			project: trusted,
+			homeDir: io.homeDir,
+			mcpCliCommand: mcpCmd,
+		});
+		writeFileSync(join(activeDir, "task.md"), `${ctx}${task.trim()}\n`, "utf8");
+	} else {
+		activeDir = sessionDir;
+	}
+
+	const executor = createBashExecutor({ mode: sandboxMode, homeDir: io.homeDir });
+	const agent = new Agent({
+		sessionDir: activeDir,
+		homeDir: io.homeDir,
+		bashExecutor: executor,
+		logToStderr: !options.asJson,
+		steerable: false,
+		...(io.providerFactory ? { providerFactory: io.providerFactory } : {}),
+	});
+	const hooks = attachHooks(agent, activeDir, io.cwd, io.homeDir);
+
+	if (options.asJson) {
+		emitJson({
+			type: "session",
+			schema: JSON_EVENT_SCHEMA,
+			id: basename(activeDir),
+			path: activeDir,
+			version: CORE_VERSION,
+			resumed: isResumed,
+		});
+		agent.observer = (ev: ObserverEvent) => {
+			if (ev.kind === "stream") {
+				if (ev.event.kind === "response.output_text.delta") {
+					emitJson({ type: "text", delta: ev.event.delta });
+				} else if (ev.event.kind === "response.reasoning_summary_text.delta") {
+					emitJson({ type: "reasoning", delta: ev.event.delta });
+				}
+			} else if (ev.kind === "model_call") {
+				emitJson({ type: "model_call", turn: ev.turn });
+			} else if (ev.kind === "tool_start") {
+				emitJson({ type: "tool_start", name: ev.name, args: ev.args });
+			} else if (ev.kind === "tool_end") {
+				emitJson({ type: "tool_end", name: ev.name, result: ev.result });
+			} else if (ev.kind === "transcript_edit") {
+				emitJson({
+					type: "context_edit",
+					when: ev.when,
+					before: ev.before,
+					after: ev.after,
+					bytes_before: ev.bytesBefore,
+					bytes_after: ev.bytesAfter,
+					tokens_before: ev.tokensBefore,
+					tokens_after_est: ev.tokensAfterEst,
+					images_before: ev.imagesBefore,
+					images_after: ev.imagesAfter,
+				});
+			} else if (
+				ev.kind === "retry" ||
+				ev.kind === "transport_fallback" ||
+				ev.kind === "compaction_start" ||
+				ev.kind === "compaction" ||
+				ev.kind === "compaction_failed"
+			) {
+				emitJson({ type: ev.kind });
+			}
+		};
+	}
+
+	let rc: number;
+	let status: string;
+	let summary: string;
+	if (!isResumed) {
+		rc = await agent.runHeadless();
+		status = agent.meta.status;
+		summary = agent.meta.finish_summary ?? "";
+	} else {
+		agent.start();
+		if (typeof options.overrides["model"] === "string") agent.cfg.model = options.overrides["model"];
+		if (typeof options.overrides["max_turns"] === "number") agent.cfg.max_turns = options.overrides["max_turns"];
+		const res = await agent.submit(task.trim());
+		status = res.status;
+		summary = res.summary;
+		rc = status === "error" || status === "stopped_usage_limit" ? 1 : 0;
+	}
+
+	await hooks.firePostTurn(status, summary);
+
+	if (options.asJson) {
+		const m = agent.meta;
+		emitJson({
+			type: "result",
+			status,
+			summary,
+			session: activeDir,
+			model: agent.cfg.model,
+			usage: {
+				model_calls: m.model_calls,
+				tool_calls: m.tool_calls,
+				input_tokens: m.input_tokens,
+				cached_tokens: m.cached_tokens,
+				cache_write_tokens: m.cache_write_tokens,
+				output_tokens: m.output_tokens,
+				cost_usd: m.cost_usd,
+			},
+		});
+		return rc;
+	}
+
+	if (summary) {
+		if (rc === 0) io.stdout.write(`${summary}\n`);
+		else io.stderr.write(`${summary}\n`);
+	}
+	return rc;
+}
+
+async function handleLoginCommand(
+	args: readonly string[],
+	io: Required<Pick<CliIo, "stdin" | "stdout" | "stderr" | "homeDir">>,
+): Promise<number> {
+	let service = "chatgpt";
+	let keyEnv: string | null = null;
+	let makeDefault = false;
+	let newAccount = false;
+	let noBrowser = false;
+	let port = DEFAULT_OAUTH_PORT;
+
+	for (let i = 0; i < args.length; i += 1) {
+		const a = args[i]!;
+		if (a === "--default") makeDefault = true;
+		else if (a === "--new-account") newAccount = true;
+		else if (a === "--no-browser") noBrowser = true;
+		else if (a === "--key-env" && args[i + 1]) {
+			keyEnv = args[i + 1]!;
+			i += 1;
+		} else if (a === "--port" && args[i + 1]) {
+			port = Number(args[i + 1]);
+			i += 1;
+		} else if (!a.startsWith("-")) {
+			service = a;
+		}
+	}
+
+	const store = new AuthStore(io.homeDir);
+	if (keyEnv || service !== "chatgpt") {
+		const preset = SERVICES[service];
+		if (!keyEnv && !preset) {
+			io.stderr.write(`Unknown service ${JSON.stringify(service)}. Known: chatgpt, ${Object.keys(SERVICES).join(", ")}.\n`);
+			return 2;
+		}
+		const targetEnv = keyEnv ?? preset!.api_key_env;
+		const label = keyEnv ?? preset!.label;
+		const key = await readOneLine(io.stdin, `${label} API key: `, io.stderr);
+		if (!key) {
+			io.stderr.write("No key given; nothing was saved.\n");
+			return 1;
+		}
+		await store.setApiKey(targetEnv, key);
+		io.stdout.write(`Saved ${targetEnv} in ${store.path} (mode 0600).\n`);
+		if (preset && (makeDefault || Object.keys(loadSettings(io.homeDir)).length === 0)) {
+			await saveSetting("provider", preset.provider, io.homeDir);
+			await saveSetting("api_key_env", preset.api_key_env, io.homeDir);
+			if (preset.api_base) await saveSetting("api_base", preset.api_base, io.homeDir);
+			if (preset.model) await saveSetting("model", preset.model, io.homeDir);
+			io.stdout.write(`New sessions now default to ${preset.label}.\n`);
+		}
+		return 0;
+	}
+
+	try {
+		const { account } = await loginWithChatGpt(store, {
+			newAccount,
+			port,
+			notify: (m) => io.stderr.write(`${m}\n`),
+			openBrowser: noBrowser
+				? undefined
+				: (url) => {
+						const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
+						spawn(opener, [url], { stdio: "ignore", detached: true }).unref();
+					},
+		});
+		io.stdout.write(`Signed in with ChatGPT as ${account.email ?? account.subject}.\n`);
+		io.stdout.write(`Using ChatGPT plan · Manage usage: ${USAGE_URL}\n`);
+		return 0;
+	} catch (err) {
+		io.stderr.write(`Sign-in failed: ${err instanceof AuthError ? err.message : String(err)}\n`);
+		return 1;
+	}
+}
+
+async function handleLogoutCommand(
+	args: readonly string[],
+	io: Required<Pick<CliIo, "stdout" | "stderr" | "homeDir">>,
+): Promise<number> {
+	const store = new AuthStore(io.homeDir);
+	const service = args.find((a) => !a.startsWith("-")) ?? "chatgpt";
+	const keyEnvIdx = args.indexOf("--key-env");
+	const keyEnv = keyEnvIdx >= 0 ? args[keyEnvIdx + 1] : undefined;
+
+	if (keyEnv || service !== "chatgpt") {
+		const preset = SERVICES[service];
+		const targetEnv = keyEnv ?? preset?.api_key_env;
+		if (!targetEnv) {
+			io.stderr.write(`Unknown service ${JSON.stringify(service)}.\n`);
+			return 2;
+		}
+		const removed = await store.setApiKey(targetEnv, null);
+		io.stdout.write(removed ? `Removed saved ${targetEnv}.\n` : `No saved key for ${targetEnv}.\n`);
+		return 0;
+	}
+	const data = store.load();
+	if (!data.active || !data.accounts[data.active]?.refresh_token) {
+		io.stdout.write("Not signed in.\n");
+		return 0;
+	}
+	delete data.accounts[data.active];
+	data.active = Object.keys(data.accounts)[0] ?? null;
+	store.save(data);
+	io.stdout.write("Signed out locally.\n");
+	return 0;
+}
+
+function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir">>): number {
+	const store = new AuthStore(io.homeDir);
+	const acct = store.activeAccount();
+	const signedIn = Boolean(acct?.refresh_token);
+	if (signedIn && acct) {
+		io.stdout.write(`Signed in with ChatGPT as ${acct.email ?? acct.subject}\n`);
+		const leftMin = Math.floor(((acct.expires_at ?? 0) - Date.now() / 1000) / 60);
+		io.stdout.write(`Access token: ${leftMin > 0 ? `valid for ${leftMin} min` : "expired"} (auto-refreshed)\n`);
+	} else {
+		io.stdout.write("Not signed in with ChatGPT (`freehand login`).\n");
+	}
+	const saved = store.apiKeys();
+	const allEnvNames = new Set<string>([
+		...Object.values(SERVICES).map((s) => s.api_key_env),
+		...Object.keys(saved),
+	]);
+	const found: Array<readonly [string, string]> = [];
+	for (const envName of [...allEnvNames].sort()) {
+		if (process.env[envName]) found.push([envName, "environment"]);
+		else if (saved[envName]) found.push([envName, "saved"]);
+	}
+	for (const [name, source] of found) {
+		io.stdout.write(`API key ${name}: ${source}\n`);
+	}
+	if (found.length === 0) {
+		io.stdout.write("No API keys configured.\n");
+	}
+	const settings = loadSettings(io.homeDir);
+	const prov = typeof settings["provider"] === "string" ? settings["provider"] : "openai-responses";
+	io.stdout.write(`Default provider: ${prov}${gatewaySetting(settings) ? " (via gateway)" : ""}\n`);
+	io.stdout.write(`Credentials path: ${store.path}\n`);
+	return signedIn || found.length > 0 ? 0 : 1;
+}
+
+async function handleModelsCommand(
+	args: readonly string[],
+	io: Required<Pick<CliIo, "stdout" | "stderr" | "homeDir">>,
+): Promise<number> {
+	if (args.includes("--sync")) {
+		const urlIdx = args.indexOf("--catalog-url");
+		const catalogUrl = urlIdx >= 0 ? args[urlIdx + 1] : undefined;
+		try {
+			const count = await syncModelCatalog({ url: catalogUrl, homeDir: io.homeDir });
+			io.stdout.write(
+				count > 0
+					? `Synced ${count} model entries into ${join(io.homeDir, "models.json")}.\n`
+					: "Catalog sync disabled or returned 0 entries.\n",
+			);
+			return 0;
+		} catch (err) {
+			io.stderr.write(`Could not sync model catalog: ${err instanceof Error ? err.message : String(err)}\n`);
+			return 1;
+		}
+	}
+	const provIdx = args.indexOf("--provider");
+	const explicitProv = provIdx >= 0 ? args[provIdx + 1] : undefined;
+	const settings = loadSettings(io.homeDir);
+	const rawName = explicitProv ?? settings["provider"] ?? "openai-responses";
+	const provName: ProviderName = isProviderName(rawName) ? rawName : "openai-responses";
+	const prov = getProvider(provName);
+	const base =
+		typeof settings["api_base"] === "string" && settings["api_base"] ? settings["api_base"] : prov.defaultApiBase;
+	const envName =
+		typeof settings["api_key_env"] === "string" && settings["api_key_env"]
+			? settings["api_key_env"]
+			: prov.defaultApiKeyEnv;
+	const store = new AuthStore(io.homeDir);
+	try {
+		if (provName === "openai-responses" && store.hasLogin()) {
+			const token = await store.accessToken();
+			const models = await listRemoteModels(token, base);
+			await refreshModelsCache({ token, apiBase: base, provider: provName, homeDir: io.homeDir });
+			for (const m of models) {
+				io.stdout.write(`${m.slug === m.name ? m.slug : `${m.slug}  (${m.name})`}\n`);
+			}
+			return 0;
+		}
+		const key = store.resolveApiKey(envName);
+		if (provName === "anthropic") {
+			const models = await refreshModelsCache({ token: key, apiBase: base, provider: provName, homeDir: io.homeDir });
+			for (const m of models) {
+				io.stdout.write(`${m.slug === m.display_name ? m.slug : `${m.slug}  (${m.display_name})`}\n`);
+			}
+			return 0;
+		}
+		const models = await listRemoteModels(key, base);
+		for (const m of models) {
+			io.stdout.write(`${m.slug === m.name ? m.slug : `${m.slug}  (${m.name})`}\n`);
+		}
+		return 0;
+	} catch (err) {
+		io.stderr.write(`Could not list models: ${err instanceof Error ? err.message : String(err)}\n`);
+		return 1;
+	}
+}
+
+function handleSessionsCommand(
+	args: readonly string[],
+	io: Required<Pick<CliIo, "stdout" | "stderr" | "cwd" | "homeDir">>,
+): number {
+	const action = args[0] && !args[0].startsWith("-") ? args[0] : "list";
+	if (action === "export" || action === "rm") {
+		const idPrefix = args[1];
+		if (!idPrefix) {
+			io.stderr.write(`Usage: freehand sessions ${action} <session-id-prefix>\n`);
+			return 2;
+		}
+		const found = findSession(idPrefix, io.homeDir);
+		if (!found) {
+			io.stderr.write(`No single session matches ${JSON.stringify(idPrefix)}.\n`);
+			return 1;
+		}
+		if (action === "export") {
+			const outIdx = args.findIndex((a) => a === "-o" || a === "--output");
+			const outPath = outIdx >= 0 ? args[outIdx + 1] : undefined;
+			const html = args.includes("--html") || Boolean(outPath && /\.html?$/i.test(outPath));
+			const text = html ? exportSessionHtml(found) : exportSessionMarkdown(found);
+			if (outPath) {
+				writeFileSync(outPath, text, "utf8");
+				io.stdout.write(`Exported to ${outPath}\n`);
+			} else {
+				io.stdout.write(`${text}\n`);
+			}
+			return 0;
+		}
+		rmSync(found, { recursive: true, force: true });
+		rmSync(traceDir(found), { recursive: true, force: true });
+		io.stdout.write(`Deleted ${basename(found)}\n`);
+		return 0;
+	}
+
+	const showAll = args.includes("--all");
+	const rows = allSessions(io.homeDir).filter((r) => showAll || resolve(r.cwd) === resolve(io.cwd));
+	if (rows.length === 0) {
+		io.stdout.write(showAll ? "No sessions yet.\n" : "No sessions here yet.\n");
+		return 0;
+	}
+	for (const r of rows.slice(0, 30)) {
+		const m = r.meta;
+		const when = new Date(r.updated * 1000).toISOString().slice(0, 16).replace("T", " ");
+		const calls = typeof m["model_calls"] === "number" ? m["model_calls"] : 0;
+		const inM = ((typeof m["input_tokens"] === "number" ? m["input_tokens"] : 0) / 1e6).toFixed(2);
+		const where = showAll ? `  ${r.cwd}` : "";
+		io.stdout.write(`${r.id}  ${when}  ${String(calls).padStart(4)} calls  ${inM.padStart(6)}M in  ${(r.title || "(untitled)").slice(0, 60)}${where}\n`);
+	}
+	return 0;
+}
+
+function handleTraceCommand(
+	args: readonly string[],
+	io: Required<Pick<CliIo, "stdout" | "stderr" | "cwd" | "homeDir">>,
+): number {
+	const idArg = args.find((a) => !a.startsWith("-") && a !== args[args.indexOf("--request") + 1] && a !== args[args.indexOf("-o") + 1] && a !== args[args.indexOf("--output") + 1]);
+	let dir: string | null = null;
+	if (idArg) {
+		dir = findSession(idArg, io.homeDir);
+	} else {
+		const here = sessionsForCwd(io.cwd, { interactiveOnly: false, homeDir: io.homeDir });
+		dir = here[0]?.path ?? null;
+	}
+	if (!dir) {
+		io.stderr.write("No matching session found.\n");
+		return 1;
+	}
+	const tDir = traceDir(dir);
+	const reader = new TraceReader(tDir);
+	if (reader.requests.size === 0) {
+		io.stderr.write(`${basename(dir)} has no call trace.\n`);
+		return 1;
+	}
+	const reqIdx = args.indexOf("--request");
+	if (reqIdx >= 0 && args[reqIdx + 1]) {
+		const reqNum = Number(args[reqIdx + 1]);
+		if (!reader.requests.has(reqNum)) {
+			io.stderr.write(`No request ${reqNum} in trace.\n`);
+			return 1;
+		}
+		const text = `${JSON.stringify(reader.body(reqNum), null, 1)}\n`;
+		const outIdx = args.findIndex((a) => a === "-o" || a === "--output");
+		const outPath = outIdx >= 0 ? args[outIdx + 1] : undefined;
+		if (outPath) {
+			writeFileSync(outPath, text, "utf8");
+			io.stdout.write(`Request ${reqNum} written to ${outPath}\n`);
+		} else {
+			io.stdout.write(text);
+		}
+		return 0;
+	}
+	if (args.includes("--verify")) {
+		const bad: number[] = [];
+		for (const n of reader.requests.keys()) {
+			if (!reader.verify(n)) bad.push(n);
+		}
+		io.stdout.write(
+			`${reader.requests.size - bad.length} of ${reader.requests.size} requests rebuild byte-for-byte${bad.length > 0 ? `; mismatches: ${bad.join(", ")}` : ""}\n`,
+		);
+		return bad.length > 0 ? 1 : 0;
+	}
+	io.stdout.write(`${basename(dir)} · ${reader.requests.size} requests · ${reader.edits.length} context edits\n`);
+	for (const [n, rec] of reader.requests.entries()) {
+		const resList = reader.responses.get(n) ?? [];
+		const last = resList.at(-1);
+		const ok = last && last["ok"] === true;
+		io.stdout.write(`  #${n}  turn ${rec.turn}  items ${rec.itemHashes.length}  ${ok ? "ok" : "failed"}\n`);
+	}
+	return 0;
+}
+
+async function ensurePersistentMcpRunning(
+	name: string,
+	spec: McpServerSpec,
+	homeDir: string,
+	cliEntryPath?: string,
+): Promise<string> {
+	const endpoint = mcpEndpointAddress(name, spec, homeDir);
+	try {
+		const pong = await callMcpProxyEndpoint(endpoint, { op: "ping" }, 1_500);
+		if (pong["ok"] === true) return endpoint;
+	} catch {}
+	const entry = cliEntryPath ?? process.argv[1];
+	if (!entry) {
+		throw new McpError("cannot locate freehand CLI entrypoint for persistent MCP daemon");
+	}
+	const child = spawn(process.execPath, [entry, "mcp", "_daemon", name], {
+		env: { ...process.env, FREEHAND_HOME: homeDir },
+		stdio: "ignore",
+		detached: true,
+	});
+	child.unref();
+	for (let i = 0; i < 60; i += 1) {
+		await new Promise((r) => setTimeout(r, 50));
+		try {
+			const pong = await callMcpProxyEndpoint(endpoint, { op: "ping" }, 1_000);
+			if (pong["ok"] === true) return endpoint;
+		} catch {
+			continue;
+		}
+	}
+	throw new McpError(`persistent MCP daemon for ${name} did not become ready`);
+}
+
+async function handleMcpCommand(
+	args: readonly string[],
+	io: Required<Pick<CliIo, "stdin" | "stdout" | "stderr" | "homeDir">> & Pick<CliIo, "cliEntryPath">,
+): Promise<number> {
+	const settings = readSettings(io.homeDir);
+	const rawServers: JsonObject = isJsonObject(settings["mcp_servers"]) ? settings["mcp_servers"] : {};
+	const known = configuredMcpServers(settings);
+	const action = args[0] ?? "list";
+
+	if (action === "list") {
+		const entries = Object.entries(known);
+		if (entries.length === 0) {
+			io.stdout.write("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or `--url URL`.\n");
+			return 0;
+		}
+		for (const [name, spec] of entries) {
+			io.stdout.write(`${name}  ${describeMcpSpec(spec)}${spec.persistent ? " (persistent)" : ""}\n`);
+		}
+		return 0;
+	}
+
+	if (action === "add") {
+		const serverName = args[1];
+		if (!serverName || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(serverName)) {
+			io.stderr.write("Server name must start with alphanumeric and contain only letters, digits, _, ., -.\n");
+			return 2;
+		}
+		const dashDash = args.indexOf("--");
+		const flagSlice = dashDash >= 0 ? args.slice(2, dashDash) : args.slice(2);
+		const cmdSlice = dashDash >= 0 ? args.slice(dashDash + 1) : [];
+
+		let url: string | undefined;
+		let persistent = false;
+		const envMap: Record<string, string> = {};
+		const headerMap: Record<string, string> = {};
+
+		for (let i = 0; i < flagSlice.length; i += 1) {
+			const f = flagSlice[i]!;
+			if (f === "--persistent") persistent = true;
+			else if (f === "--url" && flagSlice[i + 1]) {
+				url = flagSlice[i + 1]!;
+				i += 1;
+			} else if (f === "--env" && flagSlice[i + 1]) {
+				const eq = flagSlice[i + 1]!.indexOf("=");
+				if (eq <= 0) {
+					io.stderr.write(`Invalid --env ${flagSlice[i + 1]} (expected NAME=VALUE)\n`);
+					return 2;
+				}
+				envMap[flagSlice[i + 1]!.slice(0, eq)] = flagSlice[i + 1]!.slice(eq + 1);
+				i += 1;
+			} else if (f === "--header" && flagSlice[i + 1]) {
+				const eq = flagSlice[i + 1]!.indexOf("=");
+				if (eq <= 0) {
+					io.stderr.write(`Invalid --header ${flagSlice[i + 1]} (expected NAME=VALUE)\n`);
+					return 2;
+				}
+				headerMap[flagSlice[i + 1]!.slice(0, eq)] = flagSlice[i + 1]!.slice(eq + 1);
+				i += 1;
+			}
+		}
+
+		if (Boolean(url) === (cmdSlice.length > 0)) {
+			io.stderr.write("Provide either `--url URL` or `-- COMMAND [ARGS...]`.\n");
+			return 2;
+		}
+		const spec: JsonObject = url
+			? { url, ...(Object.keys(headerMap).length > 0 ? { headers: headerMap } : {}) }
+			: {
+					command: cmdSlice[0]!,
+					args: cmdSlice.slice(1),
+					...(Object.keys(envMap).length > 0 ? { env: envMap } : {}),
+					...(persistent ? { persistent: true } : {}),
+				};
+		await saveSetting("mcp_servers", { ...rawServers, [serverName]: spec }, io.homeDir);
+		io.stdout.write(`Added ${serverName}: ${describeMcpSpec(spec as unknown as McpServerSpec)}\n`);
+		return 0;
+	}
+
+	if (action === "remove") {
+		const serverName = args[1];
+		if (!serverName || !(serverName in rawServers)) {
+			io.stderr.write(`No MCP server named ${JSON.stringify(serverName ?? "")}.\n`);
+			return 1;
+		}
+		const copy: MutableJsonObject = { ...rawServers };
+		delete copy[serverName];
+		await saveSetting("mcp_servers", copy, io.homeDir);
+		io.stdout.write(`Removed ${serverName}.\n`);
+		return 0;
+	}
+
+	const serverName = args[1];
+	const spec = serverName ? known[serverName] : undefined;
+	if (!serverName || !spec) {
+		io.stderr.write(`No MCP server named ${JSON.stringify(serverName ?? "")}.\n`);
+		return 2;
+	}
+
+	if (action === "_daemon") {
+		await servePersistentMcpDaemon(serverName, spec, { homeDir: io.homeDir });
+		return 0;
+	}
+
+	const timeoutIdx = args.indexOf("--timeout");
+	const timeoutMs = timeoutIdx >= 0 && args[timeoutIdx + 1] ? Number(args[timeoutIdx + 1]) * 1000 : 120_000;
+
+	try {
+		if (action === "tools") {
+			const asJson = args.includes("--json");
+			const toolFilter = args[2] && !args[2].startsWith("-") ? args[2] : undefined;
+			let tools: JsonObject[];
+			if (spec.persistent && !spec.url) {
+				const endpoint = await ensurePersistentMcpRunning(serverName, spec, io.homeDir, io.cliEntryPath);
+				const reply = await callMcpProxyEndpoint(endpoint, { op: "tools" }, timeoutMs);
+				tools = Array.isArray(reply["tools"]) ? reply["tools"].filter(isJsonObject) : [];
+			} else {
+				const client = new McpClient(spec, timeoutMs);
+				await client.connect();
+				try {
+					tools = await client.listTools();
+				} finally {
+					await client.close();
+				}
+			}
+			if (asJson) {
+				io.stdout.write(`${JSON.stringify(tools, null, 1)}\n`);
+				return 0;
+			}
+			if (toolFilter) {
+				const found = tools.find((t) => t["name"] === toolFilter);
+				if (!found) {
+					io.stderr.write(`${serverName} has no tool ${JSON.stringify(toolFilter)}.\n`);
+					return 1;
+				}
+				io.stdout.write(
+					`${String(found["name"])}\n${String(found["description"] ?? "").trim()}\n\nInput schema:\n${JSON.stringify(found["inputSchema"] ?? {}, null, 1)}\n`,
+				);
+				return 0;
+			}
+			if (tools.length === 0) {
+				io.stdout.write(`${serverName} offers no tools.\n`);
+				return 0;
+			}
+			for (const t of tools) {
+				const firstLine = (String(t["description"] ?? "").trim().split(/\r?\n/, 1)[0] ?? "").slice(0, 160);
+				io.stdout.write(`${String(t["name"])}  ${firstLine}\n`);
+			}
+			return 0;
+		}
+
+		if (action === "call") {
+			const toolName = args[2];
+			if (!toolName) {
+				io.stderr.write("Usage: freehand mcp call <server> <tool> ['{\"k\":\"v\"}']\n");
+				return 2;
+			}
+			const rawJsonArg = args[3] && !args[3].startsWith("--") ? args[3] : "{}";
+			const jsonText = rawJsonArg === "-" ? await readAllStream(io.stdin) : rawJsonArg;
+			let parsedArgs: unknown;
+			try {
+				parsedArgs = JSON.parse(jsonText || "{}");
+			} catch (err) {
+				io.stderr.write(`Arguments are not valid JSON (${err instanceof Error ? err.message : String(err)}).\n`);
+				return 2;
+			}
+			if (!isJsonObject(parsedArgs)) {
+				io.stderr.write("Arguments must be a JSON object.\n");
+				return 2;
+			}
+
+			let result: JsonObject;
+			if (spec.persistent && !spec.url) {
+				const endpoint = await ensurePersistentMcpRunning(serverName, spec, io.homeDir, io.cliEntryPath);
+				const reply = await callMcpProxyEndpoint(
+					endpoint,
+					{ op: "call", tool: toolName, arguments: parsedArgs },
+					timeoutMs,
+				);
+				result = isJsonObject(reply["result"]) ? reply["result"] : {};
+			} else {
+				const client = new McpClient(spec, timeoutMs);
+				await client.connect();
+				try {
+					result = await client.callTool(toolName, parsedArgs);
+				} finally {
+					await client.close();
+				}
+			}
+			io.stdout.write(`${formatMcpToolResultText(result)}\n`);
+			return result["isError"] === true ? 1 : 0;
+		}
+	} catch (err) {
+		io.stderr.write(`${serverName}: ${err instanceof McpError || err instanceof Error ? err.message : String(err)}\n`);
+		return 1;
+	}
+
+	io.stderr.write(`Unknown mcp subcommand: ${action}\n`);
+	return 2;
+}
+
+function handleDoctorCommand(io: Required<Pick<CliIo, "stdout" | "cwd" | "homeDir">>): number {
+	let ok = true;
+	const row = (passed: boolean | null, label: string, detail: string) => {
+		if (passed === false) ok = false;
+		const mark = passed === true ? "✓" : passed === null ? "!" : "✗";
+		io.stdout.write(`  ${mark} ${label.padEnd(16)} ${detail}\n`);
+	};
+
+	io.stdout.write(`freehand-ts ${CORE_VERSION} doctor (${process.platform}, Node ${process.version})\n`);
+
+	const gitBin = whichBinary("git");
+	if (gitBin) {
+		const ver = execFileSync(gitBin, ["--version"], { encoding: "utf8", timeout: 5_000 }).trim();
+		row(true, "git", ver);
+	} else {
+		row(null, "git", "not found (/undo snapshots disabled)");
+	}
+
+	const shellBin = whichBinary("bash") ?? whichBinary("sh");
+	row(Boolean(shellBin), "shell", shellBin ?? "neither bash nor sh found on PATH");
+
+	if (process.platform === "darwin") {
+		row(existsSync("/usr/bin/sandbox-exec"), "sandbox", existsSync("/usr/bin/sandbox-exec") ? "macOS Seatbelt (/usr/bin/sandbox-exec)" : "host fallback");
+	} else if (process.platform === "linux") {
+		const bwrap = whichBinary("bwrap");
+		row(Boolean(bwrap), "sandbox", bwrap ? `Bubblewrap (${bwrap})` : "bwrap not installed (falling back to host)");
+	} else {
+		row(null, "sandbox", "host process isolation");
+	}
+
+	const cfg = newSessionConfig(io.cwd, { interactive: true, homeDir: io.homeDir });
+	const prob = credentialsProblem(cfg, io.homeDir);
+	row(prob === null, "credentials", prob === null ? "configured" : "not configured (run `freehand login` or set API key)");
+
+	for (const fname of ["auth.json", "web.json"]) {
+		const fp = join(io.homeDir, fname);
+		if (existsSync(fp) && process.platform !== "win32") {
+			const mode = statSync(fp).mode & 0o777;
+			const safe = (mode & 0o077) === 0;
+			row(safe, fname, `mode 0o${mode.toString(8)}${safe ? "" : ` (too open; run chmod 600 ${fp})`}`);
+		}
+	}
+
+	const sizes: Record<string, number> = {
+		sessions: dirBytes(join(io.homeDir, "sessions")),
+		trace: dirBytes(join(io.homeDir, "trace")),
+		snapshots: dirBytes(join(io.homeDir, "snapshots")),
+		trash: dirBytes(join(io.homeDir, "trash")),
+	};
+	const total = Object.values(sizes).reduce((a, b) => a + b, 0);
+	const nonZero = Object.entries(sizes)
+		.filter(([, v]) => v > 0)
+		.map(([k, v]) => `${k} ${formatBytes(v)}`)
+		.join(", ");
+	row(total > 1_000_000_000 ? null : true, "disk", nonZero ? `${formatBytes(total)} (${nonZero})` : "0 B (empty)");
+	return ok ? 0 : 1;
+}
+
+function handleGcCommand(
+	args: readonly string[],
+	io: Required<Pick<CliIo, "stdout" | "homeDir">>,
+): number {
+	const dry = args.includes("--dry-run");
+	const daysIdx = args.indexOf("--days");
+	const days = daysIdx >= 0 && args[daysIdx + 1] ? Number(args[daysIdx + 1]) : 30;
+	const cutoffMs = Date.now() - Math.max(0, days) * 86_400_000;
+	let freed = 0;
+	const actions: string[] = [];
+
+	const removePath = (p: string, label: string) => {
+		const size = dirBytes(p);
+		freed += size;
+		actions.push(`  ${dry ? "would remove" : "removed"} ${label} (${formatBytes(size)})`);
+		if (!dry) {
+			rmSync(p, { recursive: true, force: true });
+		}
+	};
+
+	const trashDir = join(io.homeDir, "trash");
+	if (existsSync(trashDir) && statSync(trashDir).isDirectory()) {
+		for (const name of readdirSync(trashDir).sort()) {
+			const full = join(trashDir, name);
+			try {
+				if (statSync(full).mtimeMs < cutoffMs) removePath(full, `trash/${name}`);
+			} catch {
+				continue;
+			}
+		}
+	}
+
+	const sRoot = sessionsRootDir(io.homeDir);
+	const knownIds = new Set<string>(
+		existsSync(sRoot) && statSync(sRoot).isDirectory() ? readdirSync(sRoot) : [],
+	);
+	const traceRoot = join(io.homeDir, "trace");
+	if (existsSync(traceRoot) && statSync(traceRoot).isDirectory()) {
+		for (const name of readdirSync(traceRoot).sort()) {
+			const full = join(traceRoot, name);
+			if (statSync(full).isDirectory() && !knownIds.has(name)) {
+				removePath(full, `trace/${name} (orphaned)`);
+			}
+		}
+	}
+
+	if (actions.length > 0) {
+		io.stdout.write(`${actions.join("\n")}\n${dry ? "Would free" : "Freed"} ${formatBytes(freed)}.\n`);
+	} else {
+		io.stdout.write(`Nothing to clean (threshold: ${days} days).\n`);
+	}
+	return 0;
+}
+
+export async function runCli(argv: readonly string[], customIo?: CliIo): Promise<number> {
+	const io = {
+		stdin: customIo?.stdin ?? process.stdin,
+		stdout: customIo?.stdout ?? process.stdout,
+		stderr: customIo?.stderr ?? process.stderr,
+		cwd: resolve(customIo?.cwd ?? process.cwd()),
+		homeDir: resolve(customIo?.homeDir ?? freehandHome()),
+		providerFactory: customIo?.providerFactory,
+		cliEntryPath: customIo?.cliEntryPath ?? process.argv[1],
+	};
+
+	let parsed: ParsedRootFlags;
+	try {
+		parsed = parseRootArgs(argv);
+	} catch (err) {
+		io.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+		return 2;
+	}
+
+	if (parsed.help) {
+		printHelp(io.stdout);
+		return 0;
+	}
+	if (parsed.version) {
+		io.stdout.write(`freehand ${CORE_VERSION}\n`);
+		return 0;
+	}
+
+	try {
+		readSettings(io.homeDir);
+	} catch (err) {
+		if (err instanceof SettingsError) {
+			io.stderr.write(`${err.message}\n`);
+			return 2;
+		}
+		throw err;
+	}
+
+	if (parsed.subcommand) {
+		switch (parsed.subcommand) {
+			case "login":
+				return await handleLoginCommand(parsed.subArgs, io);
+			case "logout":
+				return await handleLogoutCommand(parsed.subArgs, io);
+			case "status":
+				return handleStatusCommand(io);
+			case "models":
+				return await handleModelsCommand(parsed.subArgs, io);
+			case "sessions":
+				return handleSessionsCommand(parsed.subArgs, io);
+			case "trace":
+				return handleTraceCommand(parsed.subArgs, io);
+			case "skills": {
+				const trusted = folderTrust(io.cwd, io.homeDir) === true;
+				const found = discoverSkills(io.cwd, { project: trusted, homeDir: io.homeDir });
+				for (const sk of found) {
+					io.stdout.write(`${sk.name}  ${sk.description.slice(0, 100)}\n    ${sk.path}\n`);
+				}
+				if (found.length === 0) {
+					io.stdout.write("No skills discovered. Checked:\n");
+					for (const d of skillDirs(io.cwd, { project: trusted, homeDir: io.homeDir })) {
+						io.stdout.write(`  ${d}\n`);
+					}
+				}
+				return 0;
+			}
+			case "mcp":
+				return await handleMcpCommand(parsed.subArgs, io);
+			case "stats": {
+				const daysIdx = parsed.subArgs.indexOf("--days");
+				const days = daysIdx >= 0 && parsed.subArgs[daysIdx + 1] ? Number(parsed.subArgs[daysIdx + 1]) : 7;
+				const byModel = parsed.subArgs.includes("--by-model");
+				const buckets = collectUsageStats({ days, homeDir: io.homeDir });
+				io.stdout.write(`Token use in the last ${days} days (Freehand, Codex, and Claude Code)\n`);
+				if (buckets.size === 0) {
+					io.stdout.write("Nothing recorded in this period.\n");
+				} else {
+					for (const line of formatUsageStatsReport(buckets, byModel)) {
+						io.stdout.write(`${line}\n`);
+					}
+				}
+				return 0;
+			}
+			case "doctor":
+				return handleDoctorCommand(io);
+			case "gc":
+				return handleGcCommand(parsed.subArgs, io);
+		}
+	}
+
+	if (parsed.rpc) {
+		const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand mcp";
+		await runJsonlRpcServer(io.stdin, io.stdout, {
+			cwd: io.cwd,
+			interactive: true,
+			overrides: parsed.overrides,
+			sandbox: parsed.sandbox,
+			homeDir: io.homeDir,
+			mcpCliCommand: mcpCmd,
+			providerFactory: io.providerFactory,
+		});
+		return 0;
+	}
+
+	if (parsed.task !== null) {
+		return await runHeadlessCli({
+			rawTask: parsed.task,
+			asJson: parsed.asJson,
+			cont: parsed.cont,
+			resume: parsed.resume,
+			fork: parsed.fork,
+			sandbox: parsed.sandbox,
+			overrides: parsed.overrides,
+			io,
+		});
+	}
+
+	let resumeDir: string | undefined;
+	if (parsed.resume) {
+		const found = findSession(parsed.resume, io.homeDir);
+		if (!found) {
+			io.stderr.write(`No single session matches ${JSON.stringify(parsed.resume)}.\n`);
+			return 2;
+		}
+		resumeDir = parsed.fork ? forkSession(found, { homeDir: io.homeDir }) : found;
+	} else if (parsed.cont || parsed.resume === "") {
+		const here = sessionsForCwd(io.cwd, { homeDir: io.homeDir });
+		if (here[0]) {
+			resumeDir = parsed.fork ? forkSession(here[0].path, { homeDir: io.homeDir }) : here[0].path;
+		}
+	}
+
+	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand mcp";
+	const openNew = () =>
+		FreehandSession.open({
+			cwd: io.cwd,
+			interactive: true,
+			overrides: parsed.overrides,
+			sandbox: parsed.sandbox,
+			homeDir: io.homeDir,
+			mcpCliCommand: mcpCmd,
+			providerFactory: io.providerFactory,
+		});
+
+	const session = resumeDir
+		? FreehandSession.open({
+				cwd: io.cwd,
+				sessionDir: resumeDir,
+				interactive: true,
+				overrides: parsed.overrides,
+				sandbox: parsed.sandbox,
+				homeDir: io.homeDir,
+				mcpCliCommand: mcpCmd,
+				providerFactory: io.providerFactory,
+			})
+		: openNew();
+
+	return await runInteractiveTui({
+		session,
+		initialMessage: parsed.firstMessage ?? undefined,
+		input: io.stdin,
+		output: io.stdout,
+		onNewSession: openNew,
+	});
+}

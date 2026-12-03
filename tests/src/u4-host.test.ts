@@ -123,6 +123,7 @@ test("Snapshots borrows git objects, diffs without extra commits, undoes safely,
 		writeFileSync(join(repoDir, "app.ts"), "export const x = 2;\n", "utf8");
 		mkdirSync(join(repoDir, "src"), { recursive: true });
 		writeFileSync(join(repoDir, "src", "added.ts"), "export const y = 3;\n", "utf8");
+		await new Promise((r) => setTimeout(r, 1020 - (Date.now() % 1000)));
 
 		const d = await snaps.diff(cp1);
 		assert.equal(d.files.length, 2);
