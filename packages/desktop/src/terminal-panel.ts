@@ -177,7 +177,7 @@ export class TerminalPanel {
 		if (this.terminal) return this.terminal;
 		const terminal = new TerminalCtor({
 			fontFamily: '"MesloLGS NF", "JetBrainsMono Nerd Font", "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-			fontSize: 12.5,
+			fontSize: 12,
 			scrollback: 4_000,
 			cursorBlink: true,
 			allowProposedApi: false,

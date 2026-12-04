@@ -387,8 +387,8 @@ function renderAttentionUi(): void {
 		if (st === "blocked" || st === "done") btn.dataset.attention = st;
 		else delete btn.dataset.attention;
 	}
-	const baseTitle = view.session?.title?.trim() || "FreeHand TS";
-	document.title = `${attention.windowTitlePrefix()}${baseTitle === "FreeHand TS" ? baseTitle : `${baseTitle} — FreeHand TS`}`;
+	const baseTitle = view.session?.title?.trim() || "Freehand TS";
+	document.title = `${attention.windowTitlePrefix()}${baseTitle === "Freehand TS" ? baseTitle : `${baseTitle} — Freehand TS`}`;
 }
 layout.keymapSelect.value = keymapScheme;
 layout.keymapSelect.addEventListener("change", () => {
