@@ -1,4 +1,10 @@
+import {
+	formatFilesForModel,
+	IMAGE_FILE_MAX_BYTES,
+	type ComposerFileAttachment,
+} from "./composer-files-format.js";
 import type { ReviewComment } from "./workbench-protocol.js";
+export type { ComposerFileAttachment } from "./composer-files-format.js";
 export type { ReviewComment } from "./workbench-protocol.js";
 
 export interface ImageReference {
@@ -10,6 +16,7 @@ export interface ComposerContent {
 	readonly text: string;
 	readonly images: readonly ImageReference[];
 	readonly comments: readonly ReviewComment[];
+	readonly files?: readonly ComposerFileAttachment[];
 }
 
 export interface ComposerDraft extends ComposerContent {
@@ -17,13 +24,14 @@ export interface ComposerDraft extends ComposerContent {
 }
 
 export const maxImages = 8;
-export const maxImageBytes = 8 * 1024 * 1024;
+export const maxImageBytes = IMAGE_FILE_MAX_BYTES;
 export const emptyContent: ComposerContent = { text: "", images: [], comments: [] };
 export type DraftSaved = { readonly kind: "saved"; readonly version: number } |
 	{ readonly kind: "conflict"; readonly current: ComposerDraft };
 
 export function messageFor(content: ComposerContent): string {
-	return [content.text, ...content.comments.map((comment) =>
+	const withFiles = formatFilesForModel(content.text, content.files ?? []);
+	return [withFiles, ...content.comments.map((comment) =>
 		`${comment.path}:${comment.startLine}-${comment.endLine} (${comment.side})\n${comment.text}`)]
 		.filter(Boolean).join("\n\n");
 }

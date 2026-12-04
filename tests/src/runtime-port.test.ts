@@ -39,12 +39,14 @@ test("fresh installations use host across surfaces and old profiles retain their
 		assert.equal(configuredSandboxMode(homeDir), "docker");
 		assert.equal(sessionSandboxConfig(fresh.sessionDir, homeDir).mode, "host");
 	}
-	const old = join(root, "old");
-	writeSettings({ model: "fixture" }, old);
-	assert.equal(configuredSandboxMode(old), "native");
-	const onlySessions = join(root, "only-sessions");
-	mkdirSync(join(onlySessions, "sessions", "legacy"), { recursive: true });
-	assert.equal(configuredSandboxMode(onlySessions), "native");
+	const upstream = join(root, "upstream");
+	writeSettings({ model: "fixture" }, upstream);
+	mkdirSync(join(upstream, "sessions", "legacy"), { recursive: true });
+	assert.equal(configuredSandboxMode(upstream), "host");
+	const legacyTs = join(root, "legacy-ts");
+	mkdirSync(join(legacyTs, "sandbox-policies"), { recursive: true });
+	writeFileSync(join(legacyTs, "sandbox-policies", "legacy.json"), JSON.stringify({ mode: "native" }));
+	assert.equal(configuredSandboxMode(legacyTs), "native");
 });
 
 test("session sandbox selection and its restrictions survive handoff, branch and writable metadata edits", (t) => {

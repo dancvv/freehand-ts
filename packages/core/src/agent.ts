@@ -1,3 +1,6 @@
+// Portions of the agent loop and model notices are adapted from Microsoft FreeHand (runtime/agent.py).
+// Copyright (c) Microsoft Corporation. SPDX-License-Identifier: MIT
+
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
@@ -33,7 +36,9 @@ import { PROGRESS_PROMPT, ProgressReminder } from "./progress.js";
 import { renderPrompt, toolSpecs, VERBATIM_PROMPT, type ToolSpec } from "./prompt.js";
 import {
 	CancelledError,
+	CORE_VERSION,
 	convertTranscript,
+	extractErrorCode,
 	FORMAT_NAMES,
 	formatModelJson,
 	getProvider,
@@ -43,6 +48,7 @@ import {
 	StreamFailure,
 	StreamInterrupted,
 	TimeoutError,
+	USER_AGENT,
 	type ModelProvider,
 	type ProviderSendContext,
 } from "./providers/index.js";
@@ -65,7 +71,7 @@ import {
 	type TurnResult,
 } from "./types.js";
 
-export const CORE_VERSION = "0.1.0";
+export { CORE_VERSION, USER_AGENT };
 const RETRY_DELAY_S = 0.2;
 const CONNECTION_RETRY_DELAY_S = 5.0;
 const LOCAL_REFUSED_TRIES = 3;
@@ -163,6 +169,22 @@ function isImageInputError(body: string): boolean {
 	);
 }
 
+export function rejectsTranscriptEdit(error: ModelError): boolean {
+	if (error.status === 400) return true;
+	if (error.status === 422) {
+		const message = extractErrorDetail(error.body);
+		return (
+			/\b(?:messages|input)(?:\[\d+\]|\.\d+)\.content\b/i.test(message) &&
+			/\b(?:missing field|invalid type|unknown variant|unknown field)\b/i.test(message)
+		);
+	}
+	if (error.status !== 200 || (error.code !== "validation_error" && error.code !== "invalid_request_error")) {
+		return false;
+	}
+	const message = extractErrorDetail(error.body);
+	return message.toLowerCase().includes("no tool call found for function call output") || UNPAIRED_TOOL_RE.test(message);
+}
+
 function rejectedModelInput(error: ModelError): boolean {
 	if (error.status === 400 || error.status === 422) return true;
 	if (error.status !== 200) return false;
@@ -170,20 +192,59 @@ function rejectedModelInput(error: ModelError): boolean {
 		((error.code === null || error.code.startsWith("invalid_image")) && isImageInputError(error.body));
 }
 
-function extractErrorDetail(body: string): string {
+function extractInnermostDetail(message: string): string {
+	const start = message.indexOf("{");
+	if (start >= 0) {
+		let depth = 0;
+		let inString = false;
+		let escaped = false;
+		for (let i = start; i < message.length; i += 1) {
+			const ch = message[i]!;
+			if (inString) {
+				if (escaped) escaped = false;
+				else if (ch === "\\") escaped = true;
+				else if (ch === "\"") inString = false;
+				continue;
+			}
+			if (ch === "\"") inString = true;
+			else if (ch === "{") depth += 1;
+			else if (ch === "}") {
+				depth -= 1;
+				if (depth === 0) {
+					try {
+						const inner: unknown = JSON.parse(message.slice(start, i + 1));
+						if (isJsonObject(inner) || Array.isArray(inner)) {
+							const deeper = extractErrorDetail(JSON.stringify(inner));
+							if (deeper !== "no details" && !deeper.startsWith("{")) {
+								return deeper;
+							}
+						}
+					} catch {}
+					break;
+				}
+			}
+		}
+	}
+	return message.replace(/\s+/g, " ").trim().slice(0, 400);
+}
+
+export function extractErrorDetail(body: string): string {
 	const text = body.trim();
 	try {
 		let data: unknown = JSON.parse(text);
 		if (Array.isArray(data) && data.length > 0) data = data[0];
 		if (isJsonObject(data)) {
-			const inner = data["error"] ?? data;
-			if (typeof inner === "string") return inner.slice(0, 400);
+			const inner = data["error"] !== undefined ? data["error"] : data;
+			if (typeof inner === "string") return extractInnermostDetail(inner);
 			if (isJsonObject(inner)) {
 				for (const key of ["message", "detail", "error_description"]) {
 					if (typeof inner[key] === "string" && inner[key].trim()) {
-						return inner[key].trim().slice(0, 400);
+						return extractInnermostDetail(inner[key]);
 					}
 				}
+			}
+			if (typeof data["detail"] === "string" && data["detail"].trim()) {
+				return extractInnermostDetail(data["detail"]);
 			}
 		}
 	} catch {
@@ -197,9 +258,162 @@ function extractErrorDetail(body: string): string {
 	return stripped.slice(0, 400) || "no details";
 }
 
+const DNS_ERROR_CODES = new Set([
+	"ENOTFOUND",
+	"EAI_AGAIN",
+	"EAI_FAIL",
+	"EAI_NODATA",
+	"EAI_NONAME",
+	"EAI_ADDRFAMILY",
+	"EAI_MEMORY",
+	"EAI_SERVICE",
+	"EAI_SOCKTYPE",
+	"EAI_SYSTEM",
+]);
+
+// Upstream runtime/agent.py:662-665: ConnectionError, socket.gaierror, ENETDOWN/ENETUNREACH/EHOSTUNREACH.
+const CONNECTION_FAILURE_CODES = new Set([
+	"ECONNREFUSED",
+	"ECONNRESET",
+	"ECONNABORTED",
+	"EPIPE",
+	"ESHUTDOWN",
+	"ENETDOWN",
+	"ENETUNREACH",
+	"EHOSTUNREACH",
+	"UND_ERR_SOCKET",
+	...DNS_ERROR_CODES,
+]);
+
+const TIMEOUT_ERROR_CODES = new Set([
+	"ETIMEDOUT",
+	"UND_ERR_CONNECT_TIMEOUT",
+	"UND_ERR_HEADERS_TIMEOUT",
+	"UND_ERR_BODY_TIMEOUT",
+]);
+
+const OTHER_NETWORK_ERROR_CODES = new Set([
+	...TIMEOUT_ERROR_CODES,
+	"EHOSTDOWN",
+	"ENOTCONN",
+	"ENOBUFS",
+	"EPROTO",
+	"UND_ERR_CLOSED",
+	"UND_ERR_DESTROYED",
+	"UND_ERR_ABORTED",
+	"UND_ERR_RESPONSE_STATUS_CODE",
+	"UND_ERR_CONTENT_LENGTH_MISMATCH",
+	"UND_ERR_INVALID_RETURN_VALUE",
+	"UND_ERR_DATA_RECEIVED_AFTER_END",
+	"UND_ERR_RES_EXCEEDED_MAX_SIZE",
+]);
+
+const SSL_CERT_CODE_RE =
+	/^(?:CERT_|UNABLE_TO_VERIFY_|UNABLE_TO_GET_ISSUER_CERT|UNABLE_TO_DECRYPT_CERT_|UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|ERR_TLS_CERT_|ERR_SSL_CERTIFICATE_VERIFY_FAILED|HOSTNAME_MISMATCH|INVALID_CA|PATH_LENGTH_EXCEEDED|INVALID_PURPOSE|CRL_|ERROR_IN_CERT_|ERROR_IN_CRL_)/;
+
+const SSL_CERT_MSG_RE =
+	/certificate verify failed|self[- ]signed certificate|unable to verify the first certificate|unable to get local issuer certificate|certificate has expired|certificate is not yet valid|hostname\/ip does not match certificate/i;
+
+const NETWORK_CODE_PREFIX_RE = /^(?:UND_ERR_|ERR_SSL_|ERR_TLS_|ERR_SOCKET_|HPE_)/;
+
+function errorChain(err: unknown): Error[] {
+	const out: Error[] = [];
+	const seen = new Set<unknown>();
+	const stack: unknown[] = [err];
+	while (stack.length > 0) {
+		const cur = stack.pop();
+		if (!(cur instanceof Error) || seen.has(cur)) continue;
+		seen.add(cur);
+		out.push(cur);
+		const details = cur as Error & { readonly cause?: unknown; readonly errors?: unknown };
+		if (Array.isArray(details.errors)) {
+			for (let i = details.errors.length - 1; i >= 0; i -= 1) {
+				stack.push(details.errors[i]);
+			}
+		}
+		if (details.cause !== undefined) {
+			stack.push(details.cause);
+		}
+	}
+	return out;
+}
+
+function errorCode(err: Error): string | null {
+	const code = (err as Error & { readonly code?: unknown }).code;
+	return typeof code === "string" && code ? code : null;
+}
+
+function isJsonDecodeError(err: unknown): err is SyntaxError {
+	return err instanceof SyntaxError;
+}
+
+function isTimeoutError(err: unknown): boolean {
+	if (err instanceof TimeoutError) return true;
+	return errorChain(err).some((item) => {
+		const code = errorCode(item);
+		return item.name === "TimeoutError" || (code !== null && TIMEOUT_ERROR_CODES.has(code));
+	});
+}
+
+function isSslCertVerificationError(err: unknown): boolean {
+	return errorChain(err).some((item) => {
+		const code = errorCode(item);
+		return (code !== null && SSL_CERT_CODE_RE.test(code)) || SSL_CERT_MSG_RE.test(item.message);
+	});
+}
+
+function isConnectionFailure(err: unknown): boolean {
+	if (isSslCertVerificationError(err) || isTimeoutError(err)) return false;
+	return errorChain(err).some((item) => {
+		const code = errorCode(item);
+		return code !== null && CONNECTION_FAILURE_CODES.has(code);
+	});
+}
+
+function isNetworkError(err: unknown): boolean {
+	if (isTimeoutError(err) || isSslCertVerificationError(err) || isConnectionFailure(err)) {
+		return true;
+	}
+	if (err instanceof TypeError && (err.message === "fetch failed" || err.message === "terminated")) {
+		return true;
+	}
+	return errorChain(err).some((item) => {
+		const code = errorCode(item);
+		return code !== null && (OTHER_NETWORK_ERROR_CODES.has(code) || NETWORK_CODE_PREFIX_RE.test(code));
+	});
+}
+
+// Upstream runtime/agent.py:581-598
+function connectionProblem(err: unknown): string {
+	if (err instanceof StreamInterrupted) {
+		return "the connection was cut before the reply was finished";
+	}
+	if (isTimeoutError(err)) {
+		return "the service did not answer in time";
+	}
+	const chain = errorChain(err);
+	const codes = chain.map(errorCode).filter((code): code is string => code !== null);
+	if (codes.includes("ECONNREFUSED") || chain.some((item) => /ECONNREFUSED|connection refused/i.test(item.message))) {
+		return "the connection was refused (is the service running at that address?)";
+	}
+	if (codes.some((code) => DNS_ERROR_CODES.has(code))) {
+		return "the service's address could not be found (DNS); check the network or api_base";
+	}
+	const root = chain.length > 1 ? (chain.findLast((item) => item.message.length > 0) ?? chain[0]!) : chain[0];
+	if (err instanceof TypeError && err.message === "fetch failed" && root && root !== err) {
+		return `could not reach the service: ${root.message}`;
+	}
+	if (root) {
+		return root.message || root.name || "the connection failed";
+	}
+	return err ? String(err) : "no answer";
+}
+
 function isLocalRefusedError(err: unknown, apiBase: string): boolean {
-	const msg = err instanceof Error ? `${err.message} ${String((err as { cause?: unknown }).cause ?? "")}` : String(err);
-	const refused = /ECONNREFUSED|connection refused|errno 61|errno 111/i.test(msg);
+	const refused = errorChain(err).some((item) =>
+		errorCode(item) === "ECONNREFUSED" ||
+		/ECONNREFUSED|connection refused|errno 61|errno 111/i.test(item.message),
+	);
 	if (!refused) return false;
 	try {
 		const host = new URL(apiBase).hostname.toLowerCase();
@@ -293,9 +507,10 @@ export class Agent {
 		| null = null;
 	public onBashStart: (() => void) | null = null;
 	public toolsGate: (() => Promise<void>) | null = null;
+	public interruptedReply: (() => { readonly text: string; readonly item: JsonObject } | null) | null = null;
 	public logToStderr: boolean;
 	public steerable: boolean;
-	public loginHint = "`freehand login`";
+	public loginHint = "`freehand-ts login`";
 
 	private readonly bashExecutor: BashExecutor;
 	private readonly providerFactory: (name: ProviderName) => ModelProvider;
@@ -303,6 +518,8 @@ export class Agent {
 	private abortController = new AbortController();
 	private steerFn: ((text: string) => boolean) | null = null;
 	private wsDisabled = false;
+	private responseStarted = false;
+	private lastTransport: "http" | "websocket" = "http";
 	private noStreamOptions = false;
 	private inbox: PendingMessage[] = [];
 	private activeReqNum: number | null = null;
@@ -801,12 +1018,21 @@ export class Agent {
 		this.observe({ kind: "stream", event });
 	}
 
+	private fallbackHttp(detail: string): void {
+		this.wsDisabled = true;
+		const message = "Falling back from WebSockets to HTTPS transport.";
+		this.log(`${message} ${detail}`);
+		this.observe({ kind: "transport_fallback", message, detail: detail.slice(0, 2000) });
+	}
+
 	private async sendOnce(token: string | null, kind: "chatgpt" | "api_key" | "none"): Promise<NormalizedModelResponse> {
 		const startedAt = performance.now();
 		let attemptStartedAt = startedAt;
 		this.activeReqNum = null;
 		this.summaryAcc = "";
 		this.pendingSummaries = [];
+		this.responseStarted = false;
+		this.lastTransport = "http";
 		const summary = this.summaryOverride;
 		const request = summary ?? this;
 		const attemptLatency = () => Math.round(performance.now() - attemptStartedAt) / 1000;
@@ -848,11 +1074,15 @@ export class Agent {
 			registerSteer: (fn) => {
 				this.steerFn = fn;
 			},
-			fallbackHttp: (detail: string) => {
-				this.wsDisabled = true;
-				const message = "Falling back from WebSockets to HTTPS transport.";
-				this.log(`${message} ${detail}`);
-				this.observe({ kind: "transport_fallback", message, detail: detail.slice(0, 2000) });
+			fallbackHttp: (detail: string) => this.fallbackHttp(detail),
+			setTransport: (transport) => {
+				this.lastTransport = transport;
+			},
+			markResponseStarted: () => {
+				this.responseStarted = true;
+			},
+			resetResponseStarted: () => {
+				this.responseStarted = false;
 			},
 			recordSending: (body, key, cachePoints) => {
 				const { reqNum } = this.trace.request(body, key, this.meta.turn, cachePoints);
@@ -864,7 +1094,10 @@ export class Agent {
 				this.accountUsage(intermediate);
 				this.saveMeta();
 			},
-			onStream: (ev) => this.onStreamEvent(ev),
+			onStream: (ev) => {
+				this.responseStarted = true;
+				this.onStreamEvent(ev);
+			},
 		};
 
 		try {
@@ -927,12 +1160,108 @@ export class Agent {
 		return true;
 	}
 
+	// Upstream runtime/agent.py:1153-1184: request layer retries only 5xx and network errors.
+	private async sendRequest(
+		token: string | null,
+		kind: "chatgpt" | "api_key" | "none",
+	): Promise<NormalizedModelResponse> {
+		const reqLimit = Math.min(100, Math.max(0, this.cfg.request_max_retries));
+		for (let reqAttempt = 0; reqAttempt <= reqLimit; reqAttempt += 1) {
+			this.checkCancel();
+			try {
+				return await this.sendOnce(token, kind);
+			} catch (innerErr) {
+				this.checkCancel();
+				if (innerErr instanceof CancelledError) throw innerErr;
+				if (innerErr instanceof HTTPStatusError) {
+					const me = new ModelError(innerErr.status, innerErr.body);
+					if (innerErr.status < 500 || (me.code && NON_RETRYABLE_CODES.has(me.code)) || reqAttempt === reqLimit) {
+						throw innerErr;
+					}
+					const wait = innerErr.retryAfterSec ?? retryDelaySec(reqAttempt);
+					if (
+						!(await this.backoff(
+							wait,
+							`HTTP ${innerErr.status}`,
+							reqAttempt,
+							innerErr.status,
+							extractErrorDetail(innerErr.body),
+							"request",
+							reqLimit,
+						))
+					) {
+						throw this.gaveUp(me);
+					}
+					continue;
+				}
+				if (!isNetworkError(innerErr)) {
+					throw innerErr;
+				}
+				if (isSslCertVerificationError(innerErr)) {
+					throw new ModelError(0, connectionProblem(innerErr));
+				}
+				if (this.responseStarted) {
+					throw new StreamInterrupted(connectionProblem(innerErr));
+				}
+				const local = isLocalRefusedError(innerErr, this.cfg.api_base);
+				if (local && reqAttempt >= LOCAL_REFUSED_TRIES - 1) {
+					throw this.gaveUp(innerErr, true);
+				}
+				if (reqAttempt === reqLimit) {
+					throw innerErr;
+				}
+				if (
+					!(await this.backoff(
+						retryDelaySec(reqAttempt),
+						connectionProblem(innerErr),
+						reqAttempt,
+						null,
+						"",
+						"request",
+						local ? Math.min(reqLimit, 2) : reqLimit,
+					))
+				) {
+					throw this.gaveUp(innerErr);
+				}
+			}
+		}
+		throw new Error("request retry loop exhausted");
+	}
+
+	// Upstream runtime/agent.py:1186-1201
+	private gaveUp(last: unknown, local = false): ModelError {
+		let err: ModelError;
+		if (last instanceof ModelError) {
+			err = new ModelError(last.status, last.body, last.code);
+		} else if (local) {
+			let where = this.cfg.api_base;
+			try {
+				const u = new URL(this.cfg.api_base);
+				where = u.host || u.pathname || this.cfg.api_base;
+			} catch {
+				// Keep raw api_base.
+			}
+			err = new ModelError(
+				0,
+				`nothing is listening at ${where} (the connection was refused). ` +
+					"That address is on this machine: start the server there (a gateway such as LiteLLM, " +
+					"or Ollama), or point api_base at the right port. Not retried for longer, because " +
+					"waiting does not start a server",
+			);
+		} else {
+			err = new ModelError(0, connectionProblem(last));
+		}
+		err.retriedSec = this.retryWaitedSec;
+		this.log(`model call failed after retrying for ${Math.round(this.retryWaitedSec)}s: ${err.message}`);
+		return err;
+	}
+
 	public async callModel(): Promise<NormalizedModelResponse> {
 		let forceRefresh = false;
 		let refreshed = false;
+		let unreadable = 0;
 		let retries = 0;
 		let connectionRetries = 0;
-		const reqLimit = Math.min(100, Math.max(0, this.cfg.request_max_retries));
 		const streamLimit = Math.min(100, Math.max(0, this.cfg.stream_max_retries));
 		this.retryWaitedSec = 0;
 		let lastErr: unknown = null;
@@ -961,7 +1290,7 @@ export class Agent {
 							streamLimit,
 						))
 					) {
-						throw new ModelError(0, err.message);
+						throw this.gaveUp(err);
 					}
 					retries += 1;
 					continue;
@@ -977,69 +1306,23 @@ export class Agent {
 			let detail = "";
 
 			try {
-				for (let reqAttempt = 0; reqAttempt <= reqLimit; reqAttempt += 1) {
-					this.checkCancel();
-					try {
-						return await this.sendOnce(token, kind);
-					} catch (innerErr) {
-						this.checkCancel();
-						if (innerErr instanceof CancelledError) throw innerErr;
-						if (innerErr instanceof HTTPStatusError) {
-							const me = new ModelError(innerErr.status, innerErr.body);
-							if (innerErr.status < 500 || (me.code && NON_RETRYABLE_CODES.has(me.code)) || reqAttempt === reqLimit) {
-								throw innerErr;
-							}
-							const wait = innerErr.retryAfterSec ?? retryDelaySec(reqAttempt);
-							if (
-								!(await this.backoff(
-									wait,
-									`HTTP ${innerErr.status}`,
-									reqAttempt,
-									innerErr.status,
-									extractErrorDetail(innerErr.body),
-									"request",
-									reqLimit,
-								))
-							) {
-								me.retriedSec = this.retryWaitedSec;
-								throw me;
-							}
-							continue;
-						}
-						if (innerErr instanceof StreamFailure || innerErr instanceof StreamInterrupted) {
-							throw innerErr;
-						}
-						if (isLocalRefusedError(innerErr, this.cfg.api_base) && reqAttempt >= LOCAL_REFUSED_TRIES - 1) {
-							const me = new ModelError(0, `nothing is listening at ${this.cfg.api_base} (connection refused)`);
-							me.retriedSec = this.retryWaitedSec;
-							throw me;
-						}
-						if (reqAttempt === reqLimit) {
-							throw innerErr;
-						}
-						if (
-							!(await this.backoff(
-								retryDelaySec(reqAttempt),
-								innerErr instanceof Error ? innerErr.message : "network error",
-								reqAttempt,
-								null,
-								"",
-								"request",
-								reqLimit,
-							))
-						) {
-							const me = new ModelError(0, innerErr instanceof Error ? innerErr.message : String(innerErr));
-							me.retriedSec = this.retryWaitedSec;
-							throw me;
-						}
-					}
-				}
+				return await this.sendRequest(token, kind);
 			} catch (err) {
 				this.checkCancel();
 				if (err instanceof CancelledError || err instanceof ModelError) {
 					throw err;
 				}
-				if (err instanceof HTTPStatusError) {
+				if (isJsonDecodeError(err)) {
+					// Upstream runtime/agent.py:1264-1270
+					unreadable += 1;
+					const me = new ModelError(200, `the API returned a response that could not be parsed (${err.message})`);
+					lastErr = me;
+					if (unreadable > 1) {
+						throw me;
+					}
+					reason = "the response could not be read";
+					status = 200;
+				} else if (err instanceof HTTPStatusError) {
 					const me = new ModelError(err.status, err.body);
 					lastErr = me;
 					if (err.status === 401 && kind === "chatgpt" && !refreshed) {
@@ -1053,17 +1336,14 @@ export class Agent {
 					const isRateLimit =
 						me.code === "rate_limit_exceeded" ||
 						me.code === "rate_limit_error" ||
-						me.code === "RESOURCE_EXHAUSTED" ||
-						err.status === 429;
+						me.code === "RESOURCE_EXHAUSTED";
 					const canRetry =
 						err.status === 408 ||
 						err.status === 409 ||
-						err.status === 503 ||
 						(err.status === 429 && isRateLimit) ||
 						((err.status === 429 || err.status >= 500) && err.retryAfterSec !== null);
 					if (!canRetry) {
-						me.retriedSec = this.retryWaitedSec;
-						throw me;
+						throw this.gaveUp(me);
 					}
 					retryAfter = err.retryAfterSec;
 					status = err.status;
@@ -1071,33 +1351,42 @@ export class Agent {
 					detail = extractErrorDetail(err.body);
 				} else if (err instanceof StreamFailure) {
 					const mappedStatus = err.code === USAGE_LIMIT_CODE ? 429 : 200;
-					const me = new ModelError(mappedStatus, err.body, err.code ?? undefined);
+					const me = new ModelError(mappedStatus, err.body, err.code ?? extractErrorCode(err.body));
 					lastErr = me;
-					if ((me.code && NON_RETRYABLE_CODES.has(me.code)) || rejectedModelInput(me)) {
+					if (
+						(me.code && NON_RETRYABLE_CODES.has(me.code)) ||
+						isImageInputError(err.body) ||
+						(this.editedPending && rejectsTranscriptEdit(me))
+					) {
 						throw me;
 					}
 					retryAfter = err.retryAfterSec;
+					if ((err.code === "server_overloaded" || err.code === "policy_capacity_unavailable") && retryAfter === null) {
+						throw me;
+					}
 					status = mappedStatus;
 					reason = `the stream failed (${err.code ?? "error"})`;
 					detail = extractErrorDetail(err.body);
-				} else if (err instanceof StreamInterrupted || err instanceof TimeoutError) {
+				} else if (err instanceof StreamInterrupted) {
 					lastErr = err;
-					reason = err.message;
+					reason = connectionProblem(err);
 					detail = err.message;
-				} else {
+				} else if (isNetworkError(err)) {
+					// Upstream runtime/agent.py:1302-1315
 					lastErr = err;
+					reason = connectionProblem(err);
 					if (isLocalRefusedError(err, this.cfg.api_base)) {
-						throw new ModelError(0, `nothing is listening at ${this.cfg.api_base} (connection refused)`);
+						throw this.gaveUp(err, true);
 					}
-					if (this.cfg.unbounded_connection_retries) {
+					if (isConnectionFailure(err) && this.cfg.unbounded_connection_retries) {
 						const wait = Math.min(CONNECTION_RETRY_DELAY_S * Math.pow(2, Math.min(connectionRetries, 4)), 60);
 						if (
 							!(await this.backoff(
 								wait,
-								err instanceof Error ? err.message : "connection error",
+								reason,
 								connectionRetries,
 								null,
-								"",
+								reason,
 								"connection",
 								null,
 							))
@@ -1107,11 +1396,25 @@ export class Agent {
 						connectionRetries += 1;
 						continue;
 					}
-					reason = err instanceof Error ? err.message : String(err);
+				} else {
+					// Upstream runtime/agent.py:1316-1318
+					throw err;
 				}
 			}
 
+			this.checkCancel();
 			if (retries >= streamLimit) {
+				// Upstream runtime/agent.py:1320-1327: fall back from WebSocket to HTTP after stream retries run out.
+				if (this.lastTransport === "websocket" && !this.wsDisabled) {
+					if (retryAfter !== null) {
+						if (!(await this.backoff(retryAfter, reason, retries, status, detail, "stream", streamLimit))) {
+							break;
+						}
+					}
+					this.fallbackHttp(detail || reason);
+					retries = 0;
+					continue;
+				}
 				break;
 			}
 			const wait = retryAfter ?? retryDelaySec(retries);
@@ -1121,16 +1424,7 @@ export class Agent {
 			retries += 1;
 		}
 
-		if (lastErr instanceof ModelError) {
-			lastErr.retriedSec = this.retryWaitedSec;
-			throw lastErr;
-		}
-		const fallback = new ModelError(
-			0,
-			lastErr instanceof Error ? lastErr.message : String(lastErr ?? "model call failed"),
-		);
-		fallback.retriedSec = this.retryWaitedSec;
-		throw fallback;
+		throw this.gaveUp(lastErr);
 	}
 
 	public accountUsage(resp: NormalizedModelResponse): void {
@@ -1465,14 +1759,24 @@ export class Agent {
 		if (exc.status === 429) {
 			return `${host} is limiting requests from this account (HTTP 429)${retried}: ${detail}`;
 		}
+		if (exc.status === 200) {
+			return `${host} sent a reply that could not be read${retried}: ${detail}`;
+		}
 		return `${host} answered HTTP ${exc.status}${retried}: ${detail}`;
 	}
 
 	public interrupted(): void {
+		const kept = this.interruptedReply?.() ?? null;
+		if (kept) {
+			this.journal("assistant", { text: kept.text });
+		}
 		this.loadTranscriptIfEdited("mid-turn");
 		this.provider.pairCalls(this.items, "[interrupted by the user before this finished]");
 		this.notes.push("[harness] the user interrupted your previous turn.");
 		this.journal("interrupt");
+		if (kept) {
+			this.items.push(kept.item);
+		}
 		this.meta.status = "idle";
 		this.abortController = new AbortController();
 		this.saveTranscript();
@@ -1568,7 +1872,6 @@ export class Agent {
 				}
 				this.failedRequestHistory = fingerprintJson(this.items);
 				const rejectedInput = rejectedModelInput(err);
-				const rejectionSource = err.status === 200 ? "stream error" : `HTTP ${err.status}`;
 				if (rejectedInput && /\beffort\b|\breasoning_effort\b/i.test(err.body)) {
 					return { status: "error", summary: this.failureText(err) };
 				}
@@ -1585,12 +1888,13 @@ export class Agent {
 						summary: `the context no longer fits the model's window${win} tokens (last request: ${this.meta.last_context_tokens.toLocaleString("en-US")} tokens before this turn)`,
 					};
 				}
-				if (rejectedInput && this.editedPending) {
+				if (this.editedPending && rejectsTranscriptEdit(err)) {
 					const good = this.readLastGood();
 					if (good) {
 						this.items = good;
+						const reason = err.status === 400 || err.status === 422 ? `HTTP ${err.status}` : "stream validation";
 						this.appendNote(
-							`[harness] the API rejected your edited transcript (${rejectionSource}); the last accepted transcript was restored. Error: ${err.body.slice(0, 1500)}`,
+							`[harness] the API rejected your edited transcript (${reason}); the last accepted transcript was restored. Error: ${err.body.slice(0, 1500)}`,
 						);
 						this.journal("transcript_revert", { error: err.body.slice(0, 1500) });
 						this.editedPending = false;
@@ -1604,12 +1908,16 @@ export class Agent {
 					continue;
 				}
 				if (
-					rejectedInput && (err.status === 200 ? isImageInputError(err.body) : /image|vision|multimodal|inlineData/i.test(err.body)) &&
+					((err.status === 400 || err.status === 422)
+						? /image|vision|multimodal|inlineData/i.test(err.body)
+						: err.status === 200 && isImageInputError(err.body)) &&
 					this.provider.stripImages(this.items) > 0
 				) {
-					this.appendNote(
-						`[harness] the API rejected an attached image (${rejectionSource}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: ${err.body.slice(0, 1000)}`,
-					);
+					if (err.status === 400 || err.status === 422) {
+						this.appendNote(
+							`[harness] the API rejected an attached image (HTTP ${err.status}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: ${err.body.slice(0, 1000)}`,
+						);
+					}
 					this.journal("image_strip", { error: err.body.slice(0, 1000) });
 					this.saveTranscript();
 					this.saveMeta();

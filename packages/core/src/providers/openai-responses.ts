@@ -8,7 +8,7 @@ import {
 	sessionUuid,
 	StreamFailure,
 	StreamInterrupted,
-	TimeoutError,
+	withDefaultUserAgent,
 	type DigestResult,
 	type ModelProvider,
 	type ProviderSendContext,
@@ -36,6 +36,13 @@ function extractOutputText(parts: JsonValue | undefined): string {
 }
 
 const UNSENT_ID_TYPES = new Set(["message", "reasoning", "function_call"]);
+
+class WebSocketConnectError extends Error {
+	public constructor(message: string) {
+		super(message);
+		this.name = "WebSocketConnectError";
+	}
+}
 
 function sendableItems(items: readonly JsonObject[]): JsonObject[] {
 	const out: JsonObject[] = [];
@@ -131,15 +138,6 @@ function terminalEventResponse(
 		throw new StreamInterrupted("the stream ended without a final response object");
 	}
 	return normalizeFinalResponse(event["response"], items, fallbackId);
-}
-
-function runnableCallId(item: JsonObject): string | null {
-	const callId = item["call_id"];
-	if (item["type"] !== "function_call" || typeof callId !== "string" || !callId ||
-		item["status"] === "incomplete" || item["status"] === "in_progress") {
-		return null;
-	}
-	return callId;
 }
 
 export class OpenAIResponsesProvider implements ModelProvider {
@@ -245,17 +243,16 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				});
 				text += extractOutputText(it["content"]);
 			} else if (typ === "function_call") {
-				const callId = runnableCallId(it);
-				if (callId === null) continue;
+				// Upstream runtime/providers.py:258-263 keeps every function_call in kept and calls.
 				const picked: Record<string, JsonValue> = {};
 				for (const k of ["type", "id", "call_id", "name", "arguments"]) {
 					if (it[k] !== undefined) picked[k] = it[k] as JsonValue;
 				}
 				kept.push(picked);
 				calls.push({
-					call_id: callId,
+					call_id: typeof it["call_id"] === "string" ? it["call_id"] : "",
 					name: typeof it["name"] === "string" ? it["name"] : "",
-					arguments: typeof it["arguments"] === "string" ? it["arguments"] : "{}",
+					arguments: typeof it["arguments"] === "string" && it["arguments"] ? it["arguments"] : "{}",
 				});
 			} else {
 				kept.push(it);
@@ -308,6 +305,9 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			include: ["reasoning.encrypted_content"],
 			stream: cfg.stream || isPlan,
 		};
+		if (cfg.service_tier != null) {
+			body["service_tier"] = cfg.service_tier;
+		}
 		if (cfg.prompt_cache_key) {
 			body["prompt_cache_key"] = ctx.sessionId;
 		}
@@ -346,34 +346,47 @@ export class OpenAIResponsesProvider implements ModelProvider {
 		const baseUrl = (ctx.cfg.api_base || this.defaultApiBase).replace(/\/+$/, "");
 		const url = `${baseUrl}/responses`;
 
+		const requestHeaders = withDefaultUserAgent(headers);
 		if (this.isSteerable(ctx)) {
+			ctx.setTransport?.("websocket");
 			const { stream: _stream, background: _background, ...payload } = body;
 			const wsBody: JsonObject = { type: "response.create", ...payload };
 			ctx.recordSending(wsBody, "input");
 			try {
-				return await this.sendWebSocket(ctx, url, headers, wsBody);
+				return await this.sendWebSocket(ctx, url, requestHeaders, wsBody);
 			} catch (err) {
-				if (ctx.signal.aborted || err instanceof CancelledError || err instanceof StreamFailure) {
+				if (ctx.signal.aborted || err instanceof CancelledError) {
 					throw err;
 				}
-				if (err instanceof HTTPStatusError && (err.status === 401 || err.status === 429 || err.status >= 500)) {
+				// Upstream runtime/providers.py:342-349: fall back immediately only on handshake refusal or connect failure.
+				if (err instanceof HTTPStatusError) {
+					if (err.status === 401 || err.status === 429 || err.status >= 500) {
+						throw err;
+					}
+					ctx.recordAttemptFailure(err);
+					ctx.fallbackHttp(`WebSocket mode refused (HTTP ${err.status}).`);
+				} else if (err instanceof WebSocketConnectError) {
+					ctx.recordAttemptFailure(err);
+					ctx.fallbackHttp(`WebSocket connection failed (${err.message}).`);
+				} else {
 					throw err;
 				}
-				ctx.recordAttemptFailure(err);
-				ctx.fallbackHttp(`WebSocket connection failed (${err instanceof Error ? err.message : String(err)}).`);
 			}
 		}
 
+		ctx.setTransport?.("http");
+		ctx.resetResponseStarted?.();
 		ctx.recordSending(body, "input");
 		const resp = await fetch(url, {
 			method: "POST",
-			headers,
+			headers: requestHeaders,
 			body: JSON.stringify(body),
 			signal: ctx.signal,
 		});
 		if (!resp.ok) {
 			throw new HTTPStatusError(resp.status, await resp.text(), parseRetryAfter(resp.headers));
 		}
+		ctx.markResponseStarted?.();
 		const ctype = resp.headers.get("content-type") ?? "";
 		if ((ctype.includes("event-stream") || (body["stream"] === true && !ctype.includes("json"))) && resp.body) {
 			return await this.readSseResponse(resp.body, resp.headers, ctx);
@@ -421,15 +434,25 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			} else if (kind === "response.failed") {
 				const respObj = isJsonObject(parsed["response"]) ? parsed["response"] : {};
 				const errObj = isJsonObject(respObj["error"]) ? respObj["error"] : {};
+				const errCode = typeof errObj["code"] === "string"
+					? errObj["code"]
+					: typeof errObj["type"] === "string"
+						? errObj["type"]
+						: null;
 				throw new StreamFailure(
-					typeof errObj["code"] === "string" ? errObj["code"] : null,
+					errCode,
 					JSON.stringify({ error: errObj }),
 					parseRetryAfter(headers),
 				);
 			} else if (kind === "error") {
 				const errObj = isJsonObject(parsed["error"]) ? parsed["error"] : parsed;
+				const errCode = typeof errObj["code"] === "string"
+					? errObj["code"]
+					: typeof errObj["type"] === "string" && errObj !== parsed
+						? errObj["type"]
+						: null;
 				throw new StreamFailure(
-					typeof errObj["code"] === "string" ? errObj["code"] : null,
+					errCode,
 					data,
 					parseRetryAfter(headers),
 				);
@@ -469,6 +492,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 		return await new Promise<NormalizedModelResponse>((resolve, reject) => {
 			let settled = false;
 			let open = true;
+			let connected = false;
 			let currentRespId: string | null = null;
 			const pendingSteer: string[] = [];
 			const acceptedSteer: string[] = [];
@@ -511,8 +535,19 @@ export class OpenAIResponsesProvider implements ModelProvider {
 
 			const resetIdleTimer = () => {
 				clearTimeout(idleTimer);
-				const timeoutMs = Math.max(10, ctx.cfg.stream_idle_timeout_ms);
-				idleTimer = setTimeout(() => fail(new TimeoutError(`WebSocket idle for ${timeoutMs}ms`)), timeoutMs);
+				const configuredMs = Math.max(10, ctx.cfg.stream_idle_timeout_ms);
+				const timeoutMs = connected ? configuredMs : Math.min(configuredMs, 15_000);
+				idleTimer = setTimeout(
+					() =>
+						fail(
+							connected
+								? new StreamInterrupted(
+										`the WebSocket closed before the response finished (WebSocket idle for ${timeoutMs}ms)`,
+									)
+								: new WebSocketConnectError(`WebSocket idle for ${timeoutMs}ms`),
+						),
+					timeoutMs,
+				);
 			};
 
 			const onAbort = () => {
@@ -551,17 +586,35 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			});
 
 			ws.addEventListener("open", () => {
+				connected = true;
+				ctx.markResponseStarted?.();
 				resetIdleTimer();
-				ws.send(JSON.stringify(body));
+				try {
+					ws.send(JSON.stringify(body));
+				} catch (err) {
+					fail(
+						new StreamInterrupted(
+							`the WebSocket closed before the response finished (${err instanceof Error ? err.message : String(err)})`,
+						),
+					);
+				}
 			});
 
 			ws.addEventListener("error", () => {
-				fail(new Error("WebSocket transport error"));
+				fail(
+					connected
+						? new StreamInterrupted("the WebSocket closed before the response finished (WebSocket transport error)")
+						: new WebSocketConnectError("WebSocket transport error"),
+				);
 			});
 
 			ws.addEventListener("close", () => {
 				if (!settled) {
-					fail(new StreamInterrupted("the WebSocket closed before the response finished"));
+					fail(
+						connected
+							? new StreamInterrupted("the WebSocket closed before the response finished")
+							: new WebSocketConnectError("the WebSocket closed before opening"),
+					);
 				}
 			});
 
@@ -650,7 +703,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 
 				if (!streaming && lastFinal && (ended || kind.startsWith("response.steer."))) {
 					const lastOut = Array.isArray(lastFinal.output) ? lastFinal.output : [];
-					const hasCalls = lastOut.some((it) => runnableCallId(it) !== null);
+					const hasCalls = lastOut.some((it) => it["type"] === "function_call");
 					if (lastFinal.refusal || hasCalls || (pendingSteer.length === 0 && acceptedSteer.length === 0)) {
 						settled = true;
 						cleanup();

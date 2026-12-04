@@ -104,8 +104,8 @@ jobs:
           deb=("$PWD"/dist/desktop/*-linux-x64.deb)
           sudo apt-get update
           sudo apt-get install -y xvfb xauth "${deb[0]}"
-          xvfb-run -a node packages/desktop/test/package-smoke.mjs /usr/bin/freehand-ts x64
-          xvfb-run -a node packages/desktop/test/workbench-package-smoke.mjs /usr/bin/freehand-ts
+          xvfb-run -a node packages/desktop/test/package-smoke.mjs /usr/bin/freehand-ts-desktop x64
+          xvfb-run -a node packages/desktop/test/workbench-package-smoke.mjs /usr/bin/freehand-ts-desktop
       - name: Check turn snapshots and live replay on this platform
         if: ${{ !cancelled() && steps.build_package.outcome == 'success' }}
         run: node --test packages/desktop/test/workbench-features.test.mjs packages/desktop/test/external-turn.test.mjs

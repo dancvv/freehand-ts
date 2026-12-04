@@ -9,6 +9,81 @@ export interface PromptMessage {
 	readonly images: readonly ResponseImagePart[];
 }
 
+export interface PlainRefSpan {
+	readonly start: number;
+	readonly end: number;
+	readonly text: string;
+}
+
+export interface DraftInput {
+	readonly text: string;
+	readonly plainRefs: readonly PlainRefSpan[];
+}
+
+export function plainDraft(text: string, plainRefs: readonly PlainRefSpan[] = []): DraftInput {
+	return { text, plainRefs };
+}
+
+export function sliceDraft(draft: DraftInput, offset: number): DraftInput {
+	if (offset <= 0) return draft;
+	const text = draft.text.slice(offset);
+	if (draft.plainRefs.length === 0) return { text, plainRefs: [] };
+	const plainRefs: PlainRefSpan[] = [];
+	for (const span of draft.plainRefs) {
+		const start = span.start - offset;
+		const end = span.end - offset;
+		if (start >= 0 && end <= text.length && end > start && text.slice(start, end) === span.text) {
+			plainRefs.push({ start, end, text: span.text });
+		}
+	}
+	return { text, plainRefs };
+}
+
+export function hasPlainRef(draft: DraftInput): boolean {
+	if (draft.plainRefs.length === 0) return false;
+	return draft.plainRefs.some(
+		(span) =>
+			span.start >= 0 &&
+			span.end <= draft.text.length &&
+			span.end > span.start &&
+			draft.text.slice(span.start, span.end) === span.text,
+	);
+}
+
+export function startsWithPlainRef(draft: DraftInput): boolean {
+	if (draft.plainRefs.length === 0) return false;
+	const first = draft.text.search(/\S/);
+	if (first < 0) return false;
+	return draft.plainRefs.some(
+		(span) => span.start <= first && first < span.end && draft.text.slice(span.start, span.end) === span.text,
+	);
+}
+
+function maskPlainRefs(text: string, plainRefs?: readonly PlainRefSpan[]): string {
+	if (!plainRefs || plainRefs.length === 0) return text;
+	const valid = plainRefs
+		.filter(
+			(span) =>
+				span.start >= 0 &&
+				span.end <= text.length &&
+				span.end > span.start &&
+				text.slice(span.start, span.end) === span.text,
+		)
+		.sort((a, b) => a.start - b.start);
+	if (valid.length === 0) return text;
+	let masked = "";
+	let cursor = 0;
+	for (const span of valid) {
+		if (span.end <= cursor) continue;
+		const start = Math.max(cursor, span.start);
+		if (start > cursor) masked += text.slice(cursor, start);
+		masked += "\n".repeat(span.end - start);
+		cursor = span.end;
+	}
+	if (cursor < text.length) masked += text.slice(cursor);
+	return masked;
+}
+
 const imageNames = /'([^'\n]+?\.(?:png|jpe?g|gif|webp))'|"([^"\n]+?\.(?:png|jpe?g|gif|webp))"|((?:[^\s'"\\]|[\u00a0\u202f]|\\.)+\.(?:png|jpe?g|gif|webp))(?=$|[\s,.;:)!?])/gi;
 
 function imageFile(cwd: string, name: string): string | null {
@@ -91,15 +166,22 @@ export class TerminalImages {
 		return this.remember(image);
 	}
 
-	public message(text: string, cwd: string, limit: number, warn: (note: string) => void): PromptMessage {
+	public message(
+		text: string,
+		cwd: string,
+		limit: number,
+		warn: (note: string) => void,
+		plainRefs?: readonly PlainRefSpan[],
+	): PromptMessage {
+		const scanText = maskPlainRefs(text, plainRefs);
 		const images: ResponseImagePart[] = [];
-		const ids = new Set(Array.from(text.matchAll(/\[Image #(\d+)\]/g), (token) => Number(token[1])));
+		const ids = new Set(Array.from(scanText.matchAll(/\[Image #(\d+)\]/g), (token) => Number(token[1])));
 		for (const id of ids) {
 			const part = this.clipboard.get(id);
 			if (part) images.push(part);
 		}
 		const paths = new Set<string>();
-		for (const match of text.matchAll(imageNames)) {
+		for (const match of scanText.matchAll(imageNames)) {
 			try {
 				const path = imageFile(cwd, match[1] ?? match[2] ?? match[3]!);
 				if (path && !paths.has(path)) {

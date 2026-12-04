@@ -1,8 +1,34 @@
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, statSync, writeSync } from "node:fs";
+import {
+	accessSync,
+	closeSync,
+	constants as fsConstants,
+	existsSync,
+	mkdirSync,
+	openSync,
+	statSync,
+	writeSync,
+} from "node:fs";
 import { constants as osConstants } from "node:os";
-import { dirname } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import type { BashExecutionRequest, BashExecutionResult, BashExecutor } from "./types.js";
+
+// Upstream runtime/agent.py:1509: shutil.which("bash") or shutil.which("sh") or "bash"
+function whichPosix(command: string, pathEnv: string | undefined): string | null {
+	const rawPath = pathEnv === undefined ? "/bin:/usr/bin" : pathEnv;
+	if (!rawPath) return null;
+	for (const dir of rawPath.split(delimiter)) {
+		const candidate = dir ? join(dir, command) : command;
+		try {
+			if (!statSync(candidate).isFile()) continue;
+			accessSync(candidate, fsConstants.X_OK);
+			return candidate;
+		} catch {
+			// Not found or not executable; keep searching PATH.
+		}
+	}
+	return null;
+}
 
 export function resolveShellBinary(): { readonly bin: string; readonly argsPrefix: readonly string[] } {
 	if (process.platform === "win32") {
@@ -18,12 +44,9 @@ export function resolveShellBinary(): { readonly bin: string; readonly argsPrefi
 		}
 		return { bin: "bash.exe", argsPrefix: ["-lc"] };
 	}
-	for (const candidate of ["/bin/bash", "/usr/bin/bash", "/bin/sh"]) {
-		if (existsSync(candidate)) {
-			return { bin: candidate, argsPrefix: ["-lc"] };
-		}
-	}
-	return { bin: "bash", argsPrefix: ["-lc"] };
+	const pathEnv = process.env["PATH"];
+	const bin = whichPosix("bash", pathEnv) ?? whichPosix("sh", pathEnv) ?? "bash";
+	return { bin, argsPrefix: ["-lc"] };
 }
 
 export function killProcessTree(pid: number | undefined): void {

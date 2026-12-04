@@ -8,17 +8,21 @@ import test, { type TestContext } from "node:test";
 import {
 	Agent,
 	AnthropicProvider,
+	CORE_VERSION,
 	DEFAULT_CONFIG,
 	GeminiProvider,
 	HTTPStatusError,
+	IMAGE_REMOVED_NOTE,
 	OpenAIChatProvider,
 	OpenAIResponsesProvider,
 	StreamInterrupted,
 	TimeoutError,
 	TraceReader,
+	USER_AGENT,
 	isJsonObject,
 	iterSse,
 	toolSpecs,
+	withDefaultUserAgent,
 	type AgentConfig,
 	type JsonObject,
 	type ProviderSendContext,
@@ -73,7 +77,7 @@ function functionCall(id: string, status: string): JsonObject {
 	};
 }
 
-test("Responses sends the native context and replays only finished calls after truncation", async (t) => {
+test("Responses sends the native context and keeps every function_call after truncation", async (t) => {
 	const reasoning = { type: "reasoning", id: "rs_previous", encrypted_content: "opaque", summary: [] };
 	const provider = new OpenAIResponsesProvider();
 	const previousCall = functionCall("previous", "completed");
@@ -127,11 +131,22 @@ test("Responses sends the native context and replays only finished calls after t
 		arguments: '{"command":"printf hello"}',
 	});
 	assert.deepEqual(digest.items[2], {
+		type: "function_call", id: "fc_unfinished", call_id: "unfinished", name: "bash",
+		arguments: '{"command":"printf hello"}',
+	});
+	assert.deepEqual(digest.items[3], {
 		type: "message", id: null, role: "assistant",
 		content: [{ type: "output_text", text: "Starting the test." }],
 	});
-	assert.deepEqual(digest.calls.map((call) => call.call_id), ["finished"]);
-	assert.deepEqual(provider.openCalls([...digest.items, provider.toolResult("finished", "hello")]), []);
+	assert.deepEqual(digest.calls.map((call) => call.call_id), ["finished", "unfinished"]);
+	assert.deepEqual(
+		provider.openCalls([
+			...digest.items,
+			provider.toolResult("finished", "hello"),
+			provider.toolResult("unfinished", "hello"),
+		]),
+		[],
+	);
 });
 
 test("Responses retries a missing terminal response", async (t) => {
@@ -556,7 +571,7 @@ const wsScenarios = [
 for (const scenario of wsScenarios) {
 	test("Responses preserves reported steering charges when " + scenario.name, async (t) => {
 		const agent = retryAgent(t, {
-			model: "fixture-responses", mid_turn_steering: true, stream_max_retries: 1, max_turns: 2,
+			model: "fixture-responses", mid_turn_steering: true, stream_max_retries: scenario.fallback ? 0 : 1, max_turns: 2,
 		}, true);
 		const wire: JsonObject[] = [];
 		let sockets = 0;
@@ -674,4 +689,150 @@ test("Anthropic materializes path images at send time, including nested tool res
 	await new AnthropicProvider().send({ ...context({ workdir: root, stream: false }, items),
 		allowLocalImage: path => !path.endsWith("private.gif") });
 	assert.equal(JSON.stringify(items), before);
+});
+
+test("Chat Completions normalizes malformed image shapes on the wire, preserves original transcript, and strips all image shapes", async (t) => {
+	const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=";
+	const url = `data:image/png;base64,${data}`;
+	const native = { type: "image_url", image_url: { url } };
+	const unavailable = "[harness] image not sent: missing or invalid image URL or source.";
+	const forms: JsonObject[] = [
+		native,
+		{ type: "image_url", image_url: native },
+		{ type: "image_url", image_url: { image_url: native } },
+		{ type: "image_url", image_url: url },
+		{ type: "input_image", image_url: url },
+		{ type: "image", source: { type: "base64", media_type: "image/png", data } },
+		{ type: "image", source: { type: "url", url } },
+	];
+
+	let capturedMessages: unknown;
+	t.mock.method(globalThis, "fetch", async (_url: string, req: RequestInit) => {
+		const body: unknown = JSON.parse(String(req.body));
+		assert.ok(isJsonObject(body));
+		capturedMessages = body["messages"];
+		return Response.json({ model: "fake", choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }] });
+	});
+
+	const provider = new OpenAIChatProvider();
+	for (const block of forms) {
+		const items: JsonObject[] = [{ role: "user", content: [{ type: "text", text: "Keep the investigation." }, structuredClone(block)] }];
+		const snapshot = JSON.stringify(items);
+		await provider.send(context({ provider: "openai-chat", api_base: "https://example.invalid/v1", model: "deepseek-v4-pro", stream: false }, items));
+		assert.deepEqual(capturedMessages, [
+			{ role: "system", content: "Use bash and return an answer." },
+			{ role: "user", content: [{ type: "text", text: "Keep the investigation." }, native] },
+		]);
+		assert.equal(JSON.stringify(items), snapshot);
+	}
+
+	const repaired: JsonObject[] = [
+		{ type: "input_image", image_url: url, detail: "high" },
+		{ type: "image_url", image_url: url, detail: "high" },
+		{ type: "image_url", image_url: { type: "image_url", image_url: { url, detail: "high" } } },
+	];
+	for (const block of repaired) {
+		const items: JsonObject[] = [{ role: "user", content: [{ ...structuredClone(block), cache_control: { type: "ephemeral" } }] }];
+		const snapshot = JSON.stringify(items);
+		await provider.send(context({ provider: "openai-chat", api_base: "https://example.invalid/v1", model: "deepseek-v4-pro", stream: false }, items));
+		assert.deepEqual(capturedMessages, [
+			{ role: "system", content: "Use bash and return an answer." },
+			{ role: "user", content: [{ type: "image_url", image_url: { url, detail: "high" }, cache_control: { type: "ephemeral" } }] },
+		]);
+		assert.equal(JSON.stringify(items), snapshot);
+	}
+
+	const unusable: JsonObject[] = [
+		{ type: "image_url" },
+		{ type: "image_url", image_url: null },
+		{ type: "image_url", image_url: "" },
+		{ type: "image_url", image_url: [] },
+		{ type: "image_url", image_url: { url: 42 } },
+		{ type: "image_url", image_url: { url: "" } },
+		{ type: "image_url", image_url: { image_url: { image_url: [] } } },
+		{ type: "input_image", image_url: {} },
+		{ type: "image", source: null },
+		{ type: "image", source: [] },
+		{ type: "image", source: { type: "base64", media_type: "image/png", data: "" } },
+		{ type: "image", source: { type: "base64", media_type: "image/svg+xml", data: "AAAA" } },
+		{ type: "image", source: { type: "url", url: 42 } },
+	];
+	for (const block of unusable) {
+		const items: JsonObject[] = [{ role: "user", content: [{ ...structuredClone(block), cache_control: { type: "ephemeral" } }] }];
+		const snapshot = JSON.stringify(items);
+		await provider.send(context({ provider: "openai-chat", api_base: "https://example.invalid/v1", model: "deepseek-v4-pro", stream: false }, items));
+		assert.deepEqual(capturedMessages, [
+			{ role: "system", content: "Use bash and return an answer." },
+			{ role: "user", content: [{ type: "text", text: unavailable, cache_control: { type: "ephemeral" } }] },
+		]);
+		assert.equal(JSON.stringify(items), snapshot);
+	}
+
+	const openRouterItems: JsonObject[] = [{ role: "user", content: [{ type: "image_url", image_url: url }] }];
+	const openRouterSnap = JSON.stringify(openRouterItems);
+	await provider.send(context({
+		provider: "openai-chat",
+		api_base: "https://openrouter.ai/api/v1",
+		model: "anthropic/claude-opus-5-5",
+		stream: false,
+	}, openRouterItems));
+	assert.deepEqual((capturedMessages as JsonObject[])[1], {
+		role: "user",
+		content: [{ ...native, cache_control: { type: "ephemeral" } }],
+	});
+	assert.equal(JSON.stringify(openRouterItems), openRouterSnap);
+
+	const stripTarget: JsonObject[] = [{
+		role: "user",
+		content: [
+			{ type: "text", text: "keep" },
+			native,
+			{ type: "input_image", image_url: url },
+			{ type: "image", source: { type: "url", url } },
+		],
+	}];
+	assert.equal(provider.stripImages(stripTarget), 3);
+	assert.deepEqual(stripTarget, [{
+		role: "user",
+		content: [
+			{ type: "text", text: "keep" },
+			{ type: "text", text: IMAGE_REMOVED_NOTE },
+			{ type: "text", text: IMAGE_REMOVED_NOTE },
+			{ type: "text", text: IMAGE_REMOVED_NOTE },
+		],
+	}]);
+});
+
+test("Providers send freehand/<version> User-Agent by default while preserving explicit case-insensitive User-Agent headers", async (t) => {
+	assert.equal(USER_AGENT, `freehand/${CORE_VERSION}`);
+	for (const headerName of [null, "User-Agent", "user-agent", "USER-AGENT", "uSeR-aGeNt"] as const) {
+		const input: Record<string, string> = { "Content-Type": "application/json", "X-Test-Header": "unchanged" };
+		if (headerName) input[headerName] = "custom-client/1.0";
+		const copy = { ...input };
+		const applied = withDefaultUserAgent(input);
+		assert.deepEqual(input, copy);
+		assert.equal(new Headers(applied).get("user-agent"), headerName ? "custom-client/1.0" : USER_AGENT);
+		assert.equal(applied["X-Test-Header"], "unchanged");
+	}
+
+	const seenAgents: string[] = [];
+	t.mock.method(globalThis, "fetch", async (url: string, req: RequestInit) => {
+		seenAgents.push(new Headers(req.headers).get("user-agent") ?? "");
+		if (url.includes("/chat/completions")) {
+			return Response.json({ model: "fake", choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }] });
+		}
+		if (url.includes("/messages")) {
+			return Response.json({ stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] });
+		}
+		if (url.includes(":generateContent")) {
+			return Response.json({ candidates: [{ finishReason: "STOP", content: { role: "model", parts: [{ text: "ok" }] } }] });
+		}
+		return Response.json({ status: "completed", output: [] });
+	});
+
+	await new OpenAIResponsesProvider().send(context({ api_base: "https://example.invalid/v1", stream: false }));
+	await new OpenAIChatProvider().send(context({ provider: "openai-chat", api_base: "https://example.invalid/v1", stream: false }));
+	await new AnthropicProvider().send(context({ provider: "anthropic", api_base: "https://example.invalid/v1", stream: false }));
+	await new GeminiProvider().send(context({ provider: "gemini", api_base: "https://example.invalid/v1beta", model: "gemini-4-neon", stream: false }));
+	assert.deepEqual(seenAgents, [USER_AGENT, USER_AGENT, USER_AGENT, USER_AGENT]);
 });

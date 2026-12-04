@@ -1,10 +1,11 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, realpathSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { homedir, machine } from "node:os";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { linkedWorktree, writableGitMetadata, worktreeRefFiles, type LinkedWorktree } from "./linked-worktree.js";
-import { folderTrust } from "./session.js";
+import { configuredMcpServers } from "./mcp.js";
+import { folderTrust, loadSettings } from "./session.js";
 import { promisify } from "node:util";
 import {
 	HostBashExecutor,
@@ -120,8 +121,32 @@ export function buildSeatbeltProfile(options: {
 	return lines.join("\n");
 }
 
+export function nativeSandboxAccessPaths(
+	homeDir: string | undefined,
+	explicitDeniedReadPaths: readonly string[] = [],
+): { readonly deniedReadPaths: string[]; readonly mcpWritableDir: string | null } {
+	const effectiveHome = homeDir ?? freehandHome();
+	const mcpConfigured = Object.keys(configuredMcpServers(loadSettings(effectiveHome))).length > 0;
+	const configPath = join(effectiveHome, "config.json");
+	// When MCP servers are configured, `<cli> mcp` reads FREEHAND_HOME/config.json and stores
+	// persistent daemon sockets in FREEHAND_HOME/mcp (upstream mcp.py:259); auth files stay denied.
+	const defaultDenied = defaultDeniedReadPaths(effectiveHome).filter(
+		(path) => !(mcpConfigured && path === configPath),
+	);
+	let mcpWritableDir: string | null = null;
+	if (mcpConfigured) {
+		mcpWritableDir = join(effectiveHome, "mcp");
+		mkdirSync(mcpWritableDir, { recursive: true, mode: 0o700 });
+	}
+	return {
+		deniedReadPaths: [...defaultDenied, ...explicitDeniedReadPaths],
+		mcpWritableDir,
+	};
+}
+
 export class SeatbeltBashExecutor implements BashExecutor {
 	private readonly writableRoots: readonly string[];
+	private readonly explicitDeniedReadPaths: readonly string[];
 	private readonly deniedReadPaths: readonly string[];
 	private readonly allowNetwork: boolean;
 	private readonly homeDir?: string;
@@ -129,9 +154,10 @@ export class SeatbeltBashExecutor implements BashExecutor {
 	public constructor(config: SandboxConfig) {
 		this.homeDir = config.homeDir;
 		this.writableRoots = config.writableRoots ?? [];
+		this.explicitDeniedReadPaths = config.deniedReadPaths ?? [];
 		this.deniedReadPaths = [
 			...defaultDeniedReadPaths(config.homeDir),
-			...(config.deniedReadPaths ?? []),
+			...this.explicitDeniedReadPaths,
 		];
 		this.allowNetwork = config.allowNetwork ?? true;
 	}
@@ -148,17 +174,19 @@ export class SeatbeltBashExecutor implements BashExecutor {
 		const sandboxTmp = join(sessionEnv ?? req.cwd, ".tmp");
 		mkdirSync(sandboxTmp, { recursive: true });
 		const worktree = trustedLinkedWorktree(req.cwd, this.homeDir);
+		const { deniedReadPaths, mcpWritableDir } = nativeSandboxAccessPaths(this.homeDir, this.explicitDeniedReadPaths);
 		const writableRoots = [
 			...(worktree ? writableGitMetadata(worktree, false) : []),
 			req.cwd,
 			sandboxTmp,
 			...(sessionEnv ? [sessionEnv] : []),
+			...(mcpWritableDir ? [mcpWritableDir] : []),
 			...this.writableRoots,
 		];
 		const profile = buildSeatbeltProfile({
 			writableFiles: worktree ? worktreeRefFiles(worktree) : [],
 			writableRoots,
-			deniedReadPaths: this.deniedReadPaths,
+			deniedReadPaths,
 			allowNetwork: this.allowNetwork,
 		});
 
@@ -213,6 +241,7 @@ export class SeatbeltBashExecutor implements BashExecutor {
 
 export class BubblewrapBashExecutor implements BashExecutor {
 	private readonly writableRoots: readonly string[];
+	private readonly explicitDeniedReadPaths: readonly string[];
 	private readonly deniedReadPaths: readonly string[];
 	private readonly allowNetwork: boolean;
 	private readonly homeDir?: string;
@@ -220,9 +249,10 @@ export class BubblewrapBashExecutor implements BashExecutor {
 	public constructor(config: SandboxConfig) {
 		this.homeDir = config.homeDir;
 		this.writableRoots = config.writableRoots ?? [];
+		this.explicitDeniedReadPaths = config.deniedReadPaths ?? [];
 		this.deniedReadPaths = [
 			...defaultDeniedReadPaths(config.homeDir),
-			...(config.deniedReadPaths ?? []),
+			...this.explicitDeniedReadPaths,
 		];
 		this.allowNetwork = config.allowNetwork ?? true;
 	}
@@ -238,11 +268,13 @@ export class BubblewrapBashExecutor implements BashExecutor {
 		const sandboxTmp = join(sessionEnv ?? req.cwd, ".tmp");
 		mkdirSync(sandboxTmp, { recursive: true });
 		const worktree = trustedLinkedWorktree(req.cwd, this.homeDir);
+		const { deniedReadPaths, mcpWritableDir } = nativeSandboxAccessPaths(this.homeDir, this.explicitDeniedReadPaths);
 		const writable = new Set<string>([
 			...(worktree ? writableGitMetadata(worktree) : []),
 			safeRealpath(req.cwd),
 			safeRealpath(sandboxTmp),
 			...(sessionEnv ? [safeRealpath(sessionEnv)] : []),
+			...(mcpWritableDir ? [safeRealpath(mcpWritableDir)] : []),
 			...this.writableRoots.map(safeRealpath),
 		]);
 
@@ -262,7 +294,7 @@ export class BubblewrapBashExecutor implements BashExecutor {
 				args.push("--bind", root, root);
 			}
 		}
-		for (const denied of this.deniedReadPaths) {
+		for (const denied of deniedReadPaths) {
 			const real = safeRealpath(denied);
 			if (existsSync(real)) {
 				try {
@@ -321,6 +353,8 @@ export class BubblewrapBashExecutor implements BashExecutor {
 	}
 }
 
+export const DEFAULT_DOCKER_IMAGE = "ubuntu:24.04";
+
 export class DockerBashExecutor implements BashExecutor {
 	private readonly image: string;
 	private readonly allowNetwork: boolean;
@@ -330,7 +364,7 @@ export class DockerBashExecutor implements BashExecutor {
 
 	public constructor(config: SandboxConfig) {
 		this.homeDir = config.homeDir;
-		this.image = config.dockerImage ?? "ubuntu:24.04";
+		this.image = config.dockerImage ?? DEFAULT_DOCKER_IMAGE;
 		this.deniedReadPaths = [...defaultDeniedReadPaths(config.homeDir), ...(config.deniedReadPaths ?? [])];
 		this.allowNetwork = config.allowNetwork ?? true;
 	}
@@ -459,6 +493,130 @@ function dockerContainerMissing(error: unknown): boolean {
 	return error instanceof Error && /no such container/i.test(error.message);
 }
 
+// Container-intrinsic or host-bound variables that must not be copied from host env into Docker.
+const CONTAINER_INTRINSIC_ENV = new Set([
+	"PATH",
+	"HOME",
+	"SHELL",
+	"USER",
+	"USERNAME",
+	"LOGNAME",
+	"HOSTNAME",
+	"PWD",
+	"OLDPWD",
+	"SHLVL",
+	"_",
+	"TMPDIR",
+	"TEMP",
+	"TMP",
+	"USERPROFILE",
+	"SYSTEMROOT",
+	"COMSPEC",
+	"FREEHAND_HOME",
+	"FREEHAND_SESSION",
+	"SSH_AUTH_SOCK",
+	"DOCKER_HOST",
+	"DOCKER_CONTEXT",
+	"XDG_CONFIG_HOME",
+	"XDG_CACHE_HOME",
+	"XDG_DATA_HOME",
+	"XDG_RUNTIME_DIR",
+]);
+
+export function resolveDockerShellEnvironment(
+	containerEnv: Readonly<Record<string, string>>,
+	req: Pick<BashExecutionRequest, "env" | "shellEnvironmentPolicy">,
+	sessionDir: string | null,
+): Record<string, string> {
+	let env: Record<string, string>;
+	if (req.shellEnvironmentPolicy === undefined) {
+		const passthrough: Record<string, string> = {};
+		for (const [key, value] of Object.entries(req.env)) {
+			if (!CONTAINER_INTRINSIC_ENV.has(key) && !(key in containerEnv)) {
+				passthrough[key] = value;
+			}
+		}
+		// Match upstream runtime/shellenv.py:16-21: unset policy passes non-intrinsic variables through.
+		env = { ...passthrough, ...containerEnv };
+	} else {
+		env = filterEnv(containerEnv, req.shellEnvironmentPolicy);
+	}
+	if (sessionDir === null) delete env["FREEHAND_SESSION"];
+	else env["FREEHAND_SESSION"] = sessionDir;
+	return env;
+}
+
+export interface DockerImageEnvironment {
+	readonly os: string;
+	readonly arch: string;
+	readonly shell: string;
+}
+
+function normalizeContainerArch(arch: string): string {
+	switch (arch.trim().toLowerCase()) {
+		case "arm64":
+			return "aarch64";
+		case "amd64":
+		case "x64":
+			return "x86_64";
+		case "386":
+		case "ia32":
+			return "i686";
+		default:
+			return arch.trim() || "x86_64";
+	}
+}
+
+function normalizeContainerOs(os: string): string {
+	const lower = os.trim().toLowerCase();
+	if (!lower || lower === "linux") return "Linux";
+	if (lower === "windows") return "Windows";
+	return lower.slice(0, 1).toUpperCase() + lower.slice(1);
+}
+
+export function parseDockerImageMetadata(
+	raw: string,
+	image: string,
+	fallbackArch: string = machine(),
+): DockerImageEnvironment {
+	const [rawOs = "", rawArch = "", rawEnvJson = ""] = raw.trim().split("\t");
+	let shell = "bash";
+	if (rawEnvJson) {
+		try {
+			const parsed: unknown = JSON.parse(rawEnvJson);
+			if (Array.isArray(parsed)) {
+				const shellEntry = parsed.find(
+					(entry): entry is string => typeof entry === "string" && entry.startsWith("SHELL="),
+				);
+				if (shellEntry) {
+					const name = posix.basename(shellEntry.slice("SHELL=".length).trim());
+					if (name) shell = name;
+				}
+			}
+		} catch {
+			// Keep default bash when image Config.Env is null or unparseable.
+		}
+	}
+	return {
+		os: `${normalizeContainerOs(rawOs)} ${image}`,
+		arch: normalizeContainerArch(rawArch || fallbackArch),
+		shell,
+	};
+}
+
+export function dockerImageEnvironment(image: string = DEFAULT_DOCKER_IMAGE): DockerImageEnvironment {
+	try {
+		const raw = execFileSync(
+			"docker",
+			["image", "inspect", "--format", "{{.Os}}\t{{.Architecture}}\t{{json .Config.Env}}", image],
+			{ encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] },
+		);
+		return parseDockerImageMetadata(raw, image);
+	} catch {
+		return parseDockerImageMetadata("", image);
+	}
+}
+
 async function dockerShellEnvironment(
 	name: string,
 	req: BashExecutionRequest,
@@ -471,12 +629,7 @@ async function dockerShellEnvironment(
 		const separator = entry.indexOf("=");
 		if (separator > 0) containerEnv[entry.slice(0, separator)] = entry.slice(separator + 1);
 	}
-	const env = req.shellEnvironmentPolicy === undefined
-		? { ...containerEnv, ...req.env }
-		: filterEnv(containerEnv, req.shellEnvironmentPolicy);
-	if (sessionDir === null) delete env["FREEHAND_SESSION"];
-	else env["FREEHAND_SESSION"] = sessionDir;
-	return env;
+	return resolveDockerShellEnvironment(containerEnv, req, sessionDir);
 }
 
 // The stop marker covers cancellation racing with docker exec startup. Each command has its own process group.
@@ -499,6 +652,20 @@ const STOP_DOCKER_BASH = [
 	'fi',
 ].join("\n");
 
+export function dockerBashExecArgs(
+	name: string,
+	marker: string,
+	env: Readonly<Record<string, string>>,
+	command: string,
+): string[] {
+	const variables = Object.entries(env).map(([key, value]) => `${key}=${value}`);
+	return [
+		"exec", name, "bash", "-c", DOCKER_BASH, "freehand", marker,
+		// Match upstream runtime/agent.py:303,1513 ("bash -lc").
+		"/usr/bin/env", "-i", "--", ...variables, "/bin/bash", "-lc", command,
+	];
+}
+
 async function runDockerBash(
 	name: string,
 	marker: string,
@@ -510,11 +677,7 @@ async function runDockerBash(
 	const fd = openSync(req.outputFilePath, "w", 0o600);
 	try {
 		writeSync(fd, Buffer.from(`$ ${req.command}\n`, "utf8"));
-		const variables = Object.entries(env).map(([key, value]) => `${key}=${value}`);
-		const child = spawn("docker", [
-			"exec", name, "bash", "-c", DOCKER_BASH, "freehand", marker,
-			"/usr/bin/env", "-i", "--", ...variables, "/bin/bash", "-c", req.command,
-		], {
+		const child = spawn("docker", dockerBashExecArgs(name, marker, env, req.command), {
 			cwd,
 			stdio: ["ignore", fd, fd],
 			detached: process.platform !== "win32",

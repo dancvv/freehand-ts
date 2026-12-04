@@ -6,21 +6,26 @@ export function bindWorkbench(options: {
 	readonly bridge: WorkbenchBridge;
 	readonly terminal: HTMLElement;
 	readonly review: HTMLElement;
-	readonly insertText: (text: string) => void;
+	readonly insertText: (text: string, sessionId: string) => void;
 	readonly addComment: (comment: ReviewComment) => void;
+	readonly shouldPassTerminalKey?: (event: KeyboardEvent) => boolean;
 }) {
-	for (const href of ["xterm.css", "workbench-feature.css"]) {
+	for (const href of ["workbench-feature.css"]) {
 		const link = document.createElement("link");
 		link.rel = "stylesheet";
 		link.href = href;
 		document.head.append(link);
 	}
-	const terminal = new TerminalPanel(options.terminal, options.bridge, options.insertText);
+	const terminal = new TerminalPanel(options.terminal, options.bridge, options.insertText, options.shouldPassTerminalKey);
 	const review = new ReviewPanel(options.review, options.bridge, options.addComment);
 	return {
 		setContext(sessionId: string | null, running: boolean): void {
 			terminal.setSession(sessionId);
 			review.setContext(sessionId, running);
+		},
+		showReview(visible: boolean): void { review.setVisible(visible); },
+		activateTerminal(autoStart = false): void {
+			terminal.activate(autoStart);
 		},
 		selectTurn(commit: string | null): void { review.selectTurn(commit); },
 		dispose(): void {

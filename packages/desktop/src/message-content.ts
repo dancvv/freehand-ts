@@ -1,10 +1,13 @@
 import { Marked, type MarkedToken, type Token } from "marked";
-import { markdownProjectFile } from "./project-file-path.js";
-import type { DesktopBridge, Entry } from "./protocol.js";
+import { markdownArtifactPath } from "./project-file-path.js";
+import type { ArtifactImage, DesktopBridge, Entry, Reply } from "./protocol.js";
 
 export interface MessageActions {
 	readonly copy: DesktopBridge["copyCode"];
 	readonly preview: DesktopBridge["projectPreview"];
+	readonly loadImage?: (sessionId: string, path: string) => Promise<Reply<ArtifactImage>>;
+	readonly openDocument?: (sessionId: string, path: string, label: string) => void;
+	readonly isCurrentSession?: (sessionId: string) => boolean;
 	readonly session: string | undefined;
 }
 
@@ -25,6 +28,18 @@ export function hasTextSelection(element: HTMLElement): boolean {
 	return !!selection && !selection.isCollapsed &&
 		Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i))
 			.some((range) => range.intersectsNode(element));
+}
+
+export function renderSafeMarkdown(element: HTMLElement, source: string, actions: MessageActions): void {
+	const fragment = document.createDocumentFragment();
+	try {
+		appendTokens(fragment, markdown.lexer(source), actions);
+		element.classList.add("markdown");
+	} catch {
+		fragment.replaceChildren(document.createTextNode(source));
+		element.classList.remove("markdown");
+	}
+	element.replaceChildren(fragment);
 }
 
 export function assistantContent(
@@ -55,15 +70,7 @@ export function assistantContent(
 		owner.addEventListener("selectionchange", afterSelection);
 		return;
 	}
-	const fragment = document.createDocumentFragment();
-	try {
-		appendTokens(fragment, markdown.lexer(source), actions);
-		element.classList.add("markdown");
-	} catch {
-		fragment.replaceChildren(document.createTextNode(source));
-		element.classList.remove("markdown");
-	}
-	element.replaceChildren(fragment);
+	renderSafeMarkdown(element, source, actions);
 	rendered.set(element, source);
 }
 
@@ -76,7 +83,16 @@ export function renderMessageTimeline(options: {
 	readonly renderEntry: (entry: Entry, streaming: boolean) => HTMLElement;
 }): HTMLElement[] {
 	const { timeline, entries, activeIndex, changedSession, actions, renderEntry } = options;
-	if (changedSession) timeline.replaceChildren();
+	if (changedSession) {
+		const fragment = timeline.ownerDocument.createDocumentFragment();
+		const rows = entries.map((entry, index) => {
+			const row = renderEntry(entry, activeIndex === index);
+			fragment.append(row);
+			return row;
+		});
+		timeline.replaceChildren(fragment);
+		return rows;
+	}
 	const rows = entries.map((entry, index) => {
 		const previous = timeline.children[index];
 		const streaming = activeIndex === index;
@@ -161,16 +177,28 @@ function renderToken(token: Token, actions: MessageActions): Node | string | nul
 			scroll.append(table);
 			return scroll;
 		}
-		case "link":
-		case "image": {
-			const path = markdownProjectFile(token.href);
+		case "link": {
+			const path = markdownArtifactPath(token.href);
 			if (!path || !actions.session) return token.text || token.href;
 			const label = token.text || path;
-			const control = button(token.type === "image" ? "Preview image: " + label : label, "markdown-file");
-			control.title = "Preview " + path;
+			const control = button(label, "markdown-file");
+			control.dataset.artifactPath = path;
+			control.title = `Preview ${path}`;
 			const session = actions.session;
-			control.addEventListener("click", () => openPreview(actions, session, path, label));
+			control.addEventListener("click", () => {
+				if (actions.openDocument) {
+					actions.openDocument(session, path, label);
+				} else {
+					openFallbackPreview(actions, session, path, label);
+				}
+			});
 			return control;
+		}
+		case "image": {
+			const path = markdownArtifactPath(token.href);
+			if (!path || !actions.session) return token.text || token.href;
+			const label = token.text || path;
+			return inlineImage(actions, actions.session, path, label);
 		}
 		case "list_item":
 			return contentElement("li", token.tokens, actions);
@@ -197,18 +225,36 @@ function codeBlock(source: string, language: string | undefined, actions: Messag
 	const toolbar = document.createElement("figcaption");
 	const title = document.createElement("span");
 	title.textContent = language?.trim().split(/\s+/, 1)[0] || "Code";
+	const controls = document.createElement("div");
+	controls.className = "markdown-code-actions";
+	const wrap = button("Wrap", "markdown-wrap");
+	wrap.setAttribute("aria-pressed", "false");
+	wrap.title = "Toggle line wrapping";
+	wrap.addEventListener("click", () => {
+		const wrapped = block.classList.toggle("wrapped");
+		wrap.setAttribute("aria-pressed", String(wrapped));
+		wrap.textContent = wrapped ? "Unwrap" : "Wrap";
+	});
 	const copy = button("Copy code", "markdown-copy");
+	let copyTimer: ReturnType<typeof setTimeout> | null = null;
 	copy.addEventListener("click", async () => {
 		try {
 			const result = await actions.copy(source);
+			if (!copy.isConnected) return;
 			if (!result.ok) throw new Error(result.error);
 			copy.textContent = "Copied";
+			if (copyTimer) clearTimeout(copyTimer);
+			copyTimer = setTimeout(() => {
+				if (copy.isConnected) copy.textContent = "Copy code";
+			}, 1800);
 		} catch (error) {
+			if (!copy.isConnected) return;
 			copy.textContent = "Copy failed";
 			copy.title = error instanceof Error ? error.message : "The clipboard is unavailable.";
 		}
 	});
-	toolbar.append(title, copy);
+	controls.append(wrap, copy);
+	toolbar.append(title, controls);
 	const pre = document.createElement("pre");
 	const code = document.createElement("code");
 	code.textContent = source;
@@ -217,7 +263,161 @@ function codeBlock(source: string, language: string | undefined, actions: Messag
 	return block;
 }
 
-function openPreview(actions: MessageActions, session: string, path: string, label: string): void {
+function inlineImage(actions: MessageActions, session: string, path: string, label: string): HTMLElement {
+	const figure = document.createElement("figure");
+	figure.className = "markdown-image-figure";
+	figure.dataset.artifactPath = path;
+
+	const trigger = document.createElement("button");
+	trigger.type = "button";
+	trigger.className = "markdown-image-trigger";
+	trigger.dataset.artifactPath = path;
+	trigger.setAttribute("aria-label", `Open image: ${label}`);
+	trigger.title = `Open image: ${path}`;
+
+	const placeholder = document.createElement("span");
+	placeholder.className = "markdown-image-status";
+	placeholder.textContent = `Loading image: ${label}…`;
+	trigger.append(placeholder);
+	figure.append(trigger);
+
+	let loaded: { readonly dataUrl: string; readonly displayPath: string } | null = null;
+	trigger.addEventListener("click", () => {
+		if (!loaded) return;
+		openImageLightbox({
+			dataUrl: loaded.dataUrl,
+			label,
+			displayPath: loaded.displayPath,
+			returnFocusTo: trigger,
+		});
+	});
+
+	const load = async (): Promise<{ readonly dataUrl: string; readonly displayPath: string }> => {
+		if (actions.loadImage) {
+			const reply = await actions.loadImage(session, path);
+			if (!reply.ok) throw new Error(reply.error);
+			return { dataUrl: reply.data.dataUrl, displayPath: reply.data.displayPath };
+		}
+		const reply = await actions.preview(session, path);
+		if (!reply.ok) throw new Error(reply.error);
+		if (reply.data.kind !== "image") throw new Error("That file is not a supported raster image.");
+		return { dataUrl: reply.data.dataUrl, displayPath: path };
+	};
+
+	void load().then((result) => {
+		if (!figure.isConnected) return;
+		if (actions.isCurrentSession && !actions.isCurrentSession(session)) return;
+		loaded = result;
+		const img = document.createElement("img");
+		img.className = "markdown-inline-image";
+		img.alt = label;
+		img.src = result.dataUrl;
+		img.decoding = "async";
+		trigger.replaceChildren(img);
+	}).catch((error: unknown) => {
+		if (!figure.isConnected) return;
+		if (actions.isCurrentSession && !actions.isCurrentSession(session)) return;
+		const reason = error instanceof Error ? error.message : "Image unavailable.";
+		const fallback = document.createElement("span");
+		fallback.className = "markdown-image-error";
+		fallback.textContent = `Image unavailable: ${label}`;
+		fallback.title = reason;
+		figure.replaceChildren(fallback);
+	});
+
+	return figure;
+}
+
+export function openImageLightbox(options: {
+	readonly dataUrl: string;
+	readonly label: string;
+	readonly displayPath: string;
+	readonly returnFocusTo: HTMLElement | null;
+}): void {
+	const existing = document.getElementById("image-lightbox");
+	if (existing instanceof HTMLDialogElement) existing.close();
+
+	const dialog = document.createElement("dialog");
+	dialog.id = "image-lightbox";
+	dialog.className = "image-lightbox";
+	dialog.setAttribute("aria-label", "Image preview");
+
+	let scale = 1;
+	const img = document.createElement("img");
+	img.className = "image-lightbox-img";
+	img.alt = options.label;
+	img.src = options.dataUrl;
+
+	const zoomLevel = document.createElement("span");
+	zoomLevel.className = "image-lightbox-zoom";
+	const applyZoom = (next: number) => {
+		scale = Math.min(4, Math.max(0.5, Number(next.toFixed(2))));
+		img.style.transform = scale === 1 ? "" : `scale(${scale})`;
+		zoomLevel.textContent = `${Math.round(scale * 100)}%`;
+	};
+
+	const header = document.createElement("header");
+	header.className = "image-lightbox-header";
+	const titleWrap = document.createElement("div");
+	titleWrap.className = "image-lightbox-title";
+	const title = document.createElement("strong");
+	title.textContent = options.label;
+	const subtitle = document.createElement("code");
+	subtitle.textContent = options.displayPath;
+	titleWrap.append(title, subtitle);
+
+	const controls = document.createElement("div");
+	controls.className = "image-lightbox-controls";
+	const zoomOut = button("−", "markdown-copy");
+	zoomOut.setAttribute("aria-label", "Zoom out");
+	zoomOut.addEventListener("click", () => applyZoom(scale - 0.25));
+	const zoomReset = button("Reset", "markdown-copy");
+	zoomReset.setAttribute("aria-label", "Reset zoom");
+	zoomReset.addEventListener("click", () => applyZoom(1));
+	const zoomIn = button("+", "markdown-copy");
+	zoomIn.setAttribute("aria-label", "Zoom in");
+	zoomIn.addEventListener("click", () => applyZoom(scale + 0.25));
+	const close = button("Close preview", "markdown-copy");
+	close.addEventListener("click", () => dialog.close());
+	controls.append(zoomOut, zoomLevel, zoomIn, zoomReset, close);
+	header.append(titleWrap, controls);
+
+	const stage = document.createElement("div");
+	stage.className = "image-lightbox-stage";
+	stage.append(img);
+
+	dialog.append(header, stage);
+	dialog.addEventListener("click", (event) => {
+		if (event.target === dialog || event.target === stage) dialog.close();
+	});
+	dialog.addEventListener("keydown", (event) => {
+		if (event.key === "Escape") {
+			event.stopPropagation();
+		} else if (event.key === "+" || event.key === "=") {
+			event.preventDefault();
+			applyZoom(scale + 0.25);
+		} else if (event.key === "-") {
+			event.preventDefault();
+			applyZoom(scale - 0.25);
+		} else if (event.key === "0") {
+			event.preventDefault();
+			applyZoom(1);
+		}
+	});
+	dialog.addEventListener("close", () => {
+		dialog.remove();
+		if (options.returnFocusTo?.isConnected) {
+			options.returnFocusTo.focus({ preventScroll: true });
+		}
+	}, { once: true });
+
+	applyZoom(1);
+	document.body.append(dialog);
+	dialog.showModal();
+	close.focus({ preventScroll: true });
+}
+
+function openFallbackPreview(actions: MessageActions, session: string, path: string, label: string): void {
 	const dialog = document.createElement("dialog");
 	dialog.className = "markdown-preview";
 	dialog.setAttribute("aria-label", "File preview");

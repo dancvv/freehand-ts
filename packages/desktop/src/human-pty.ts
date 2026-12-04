@@ -1,13 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { IPty } from "@lydell/node-pty";
 import type { SessionId } from "@freehand/core";
-import type { TerminalAttachment, TerminalEvent, TerminalSize } from "./workbench-protocol.js";
+import { isSegmentContained } from "./workspace-project-group.js";
+import type { TerminalAttachment, TerminalEvent, TerminalSize, TerminalSummary } from "./workbench-protocol.js";
 
 const scrollbackLimit = 512_000;
+const maxTerminals = 12;
 
 type TerminalProcess = {
 	readonly id: string;
+	readonly sessionId: SessionId;
+	readonly title: string;
 	readonly workdir: string;
 	readonly pty: IPty;
 	output: string;
@@ -16,50 +20,141 @@ type TerminalProcess = {
 };
 
 export class HumanTerminals {
-	private readonly processes = new Map<SessionId, TerminalProcess>();
+	private readonly sessions = new Map<SessionId, Map<string, TerminalProcess>>();
+	private readonly counters = new Map<SessionId, number>();
+	private ptyModule: Promise<typeof import("@lydell/node-pty")> | null = null;
 	private disposed = false;
 
 	public constructor(private readonly send: (event: TerminalEvent) => void) {}
+
+	public list(sessionId: SessionId, workdir: string): TerminalSummary[] {
+		const map = this.sessionMap(sessionId, workdir);
+		if (!map) return [];
+		return [...map.values()].map(toSummary);
+	}
 
 	public async attach(options: {
 		readonly sessionId: SessionId;
 		readonly resolveWorkdir: () => string;
 		readonly size: TerminalSize;
 		readonly start: boolean;
+		readonly id?: string;
+		readonly create?: boolean;
+		readonly title?: string;
 	}): Promise<TerminalAttachment | null> {
-		const { sessionId, resolveWorkdir, size, start } = options;
+		const { sessionId, resolveWorkdir, size, start, id, create = false, title } = options;
+		if (create && !start) throw new Error("Invalid terminal request.");
+		if (create && id !== undefined) throw new Error("Invalid terminal request.");
 		const currentWorkdir = resolveWorkdir();
-		let terminal = this.current(sessionId, currentWorkdir);
-		if ((!terminal || terminal.exitCode !== null) && start) {
-			const { spawn } = await import("@lydell/node-pty");
-			if (this.disposed) throw new Error("The workbench is closing.");
-			const workdir = resolveWorkdir();
-			terminal = this.current(sessionId, workdir);
-			if (!terminal || terminal.exitCode !== null) {
-				const windows = process.platform === "win32";
-				const shell = windows ? process.env["ComSpec"] : process.env["SHELL"];
-				const fallback = windows ? join(process.env["SystemRoot"] || "C:\\Windows", "System32", "cmd.exe") : "/bin/sh";
-				const pty = spawn(shell && isAbsolute(shell) ? shell : fallback, windows ? [] : ["-i"], {
-					name: "xterm-256color", ...size, cwd: workdir, env: { ...process.env, TERM: "xterm-256color" },
-				});
-				terminal = { id: randomUUID(), workdir, pty, output: "", sequence: 0, exitCode: null };
-				const started = terminal;
-				this.processes.set(sessionId, started);
-				pty.onData((data) => {
-					if (this.processes.get(sessionId) !== started) return;
-					started.output = (started.output + data).slice(-scrollbackLimit);
-					this.send({ kind: "data", sessionId, id: started.id, sequence: ++started.sequence, data });
-				});
-				pty.onExit(({ exitCode }) => {
-					if (this.processes.get(sessionId) !== started) return;
-					started.exitCode = exitCode;
-					this.send({ kind: "exit", sessionId, id: started.id, sequence: ++started.sequence, exitCode });
-				});
+		const existingMap = this.sessionMap(sessionId, currentWorkdir);
+
+		if (!create) {
+			if (id !== undefined) {
+				const found = existingMap?.get(id);
+				if (!found) {
+					if (!start) return null;
+					throw new Error("The terminal was not found in this session.");
+				}
+				if (!start || found.exitCode === null) return toAttachment(found);
+			} else if (!start) {
+				const first = existingMap?.values().next().value;
+				return first ? toAttachment(first) : null;
+			} else {
+				const running = existingMap ? [...existingMap.values()].find((item) => item.exitCode === null) : undefined;
+				if (running) return toAttachment(running);
 			}
 		}
-		if (!terminal) return null;
-		const { id, workdir, output, sequence, exitCode } = terminal;
-		return { id, workdir, output, sequence, exitCode };
+
+		const { spawn } = await this.loadPty();
+		if (this.disposed) throw new Error("The workbench is closing.");
+		const workdir = resolveWorkdir();
+		const mapAfter = this.sessionMap(sessionId, workdir);
+
+		let replaceTarget: TerminalProcess | undefined;
+		if (!create) {
+			if (id !== undefined) {
+				const found = mapAfter?.get(id);
+				if (!found) throw new Error("The terminal was not found in this session.");
+				if (found.exitCode === null) return toAttachment(found);
+				replaceTarget = found;
+			} else {
+				const running = mapAfter ? [...mapAfter.values()].find((item) => item.exitCode === null) : undefined;
+				if (running) return toAttachment(running);
+			}
+		}
+
+		const netIncrease = replaceTarget ? 0 : 1;
+		if (this.count() + netIncrease > maxTerminals) {
+			throw new Error(`Close a terminal before opening another (maximum ${maxTerminals}).`);
+		}
+
+		const windows = process.platform === "win32";
+		const shell = windows ? process.env["ComSpec"] : process.env["SHELL"];
+		const fallback = windows ? join(process.env["SystemRoot"] || "C:\\Windows", "System32", "cmd.exe") : "/bin/sh";
+		const pty = spawn(shell && isAbsolute(shell) ? shell : fallback, windows ? [] : ["-i"], {
+			name: "xterm-256color",
+			...size,
+			cwd: workdir,
+			env: { ...process.env, TERM: "xterm-256color" },
+		});
+
+		const nextTitle = title ?? replaceTarget?.title ?? this.nextTitle(sessionId);
+		const started: TerminalProcess = {
+			id: randomUUID(),
+			sessionId,
+			title: nextTitle,
+			workdir,
+			pty,
+			output: "",
+			sequence: 0,
+			exitCode: null,
+		};
+
+		if (replaceTarget && mapAfter) {
+			const rebuilt = new Map<string, TerminalProcess>();
+			for (const [entryId, entry] of mapAfter.entries()) {
+				if (entryId === replaceTarget.id) rebuilt.set(started.id, started);
+				else rebuilt.set(entryId, entry);
+			}
+			this.sessions.set(sessionId, rebuilt);
+			this.send({ kind: "closed", sessionId, id: replaceTarget.id });
+		} else {
+			let map = mapAfter;
+			if (!map) {
+				map = new Map<string, TerminalProcess>();
+				this.sessions.set(sessionId, map);
+			}
+			map.set(started.id, started);
+		}
+
+		this.send({ kind: "started", sessionId, terminal: toSummary(started) });
+
+		pty.onData((data) => {
+			if (this.sessions.get(sessionId)?.get(started.id) !== started) return;
+			started.output = (started.output + data).slice(-scrollbackLimit);
+			this.send({ kind: "data", sessionId, id: started.id, sequence: ++started.sequence, data });
+		});
+		pty.onExit(({ exitCode, signal }) => {
+			if (this.sessions.get(sessionId)?.get(started.id) !== started) return;
+			const code = signal && exitCode === 0 ? 128 + signal : exitCode;
+			started.exitCode = code;
+			this.send({ kind: "exit", sessionId, id: started.id, sequence: ++started.sequence, exitCode: code });
+		});
+
+		return toAttachment(started);
+	}
+
+	public close(sessionId: SessionId, workdir: string, id: string): void {
+		const map = this.sessionMap(sessionId, workdir);
+		const terminal = map?.get(id);
+		if (!map || !terminal) throw new Error("The terminal was not found in this session.");
+		map.delete(id);
+		if (map.size === 0) {
+			this.sessions.delete(sessionId);
+			this.counters.delete(sessionId);
+		}
+		this.kill(terminal);
+		this.send({ kind: "closed", sessionId, id });
 	}
 
 	public input(sessionId: SessionId, workdir: string, id: string, data: string): void {
@@ -70,26 +165,68 @@ export class HumanTerminals {
 		this.running(sessionId, workdir, id).resize(size.cols, size.rows);
 	}
 
+	public hasRunningInDir(dir: string): boolean {
+		const target = resolve(dir);
+		for (const map of this.sessions.values()) {
+			for (const terminal of map.values()) {
+				if (terminal.exitCode !== null) continue;
+				const workdir = resolve(terminal.workdir);
+				if (isSegmentContained(workdir, target) || isSegmentContained(target, workdir)) return true;
+			}
+		}
+		return false;
+	}
+
 	public dispose(): void {
 		this.disposed = true;
-		const processes = [...this.processes.values()];
-		this.processes.clear();
+		const processes: TerminalProcess[] = [];
+		for (const map of this.sessions.values()) {
+			for (const terminal of map.values()) processes.push(terminal);
+		}
+		this.sessions.clear();
+		this.counters.clear();
 		for (const terminal of processes) this.kill(terminal);
 	}
 
-	private current(sessionId: SessionId, workdir: string): TerminalProcess | undefined {
-		const terminal = this.processes.get(sessionId);
-		if (terminal && terminal.workdir !== workdir) {
-			this.processes.delete(sessionId);
-			this.kill(terminal);
+	private loadPty(): Promise<typeof import("@lydell/node-pty")> {
+		if (!this.ptyModule) this.ptyModule = import("@lydell/node-pty");
+		return this.ptyModule;
+	}
+
+	private count(): number {
+		let total = 0;
+		for (const map of this.sessions.values()) total += map.size;
+		return total;
+	}
+
+	private nextTitle(sessionId: SessionId): string {
+		const next = (this.counters.get(sessionId) ?? 0) + 1;
+		this.counters.set(sessionId, next);
+		return `Terminal ${next}`;
+	}
+
+	private sessionMap(sessionId: SessionId, workdir: string): Map<string, TerminalProcess> | undefined {
+		const map = this.sessions.get(sessionId);
+		if (!map) return undefined;
+		for (const [id, terminal] of [...map.entries()]) {
+			if (terminal.workdir !== workdir) {
+				map.delete(id);
+				this.kill(terminal);
+				this.send({ kind: "closed", sessionId, id });
+			}
+		}
+		if (map.size === 0) {
+			this.sessions.delete(sessionId);
+			this.counters.delete(sessionId);
 			return undefined;
 		}
-		return terminal;
+		return map;
 	}
 
 	private running(sessionId: SessionId, workdir: string, id: string): IPty {
-		const terminal = this.current(sessionId, workdir);
-		if (!terminal || terminal.id !== id || terminal.exitCode !== null) throw new Error("The terminal has closed.");
+		const terminal = this.sessionMap(sessionId, workdir)?.get(id);
+		if (!terminal) throw new Error("The terminal was not found in this session.");
+		if (terminal.exitCode !== null) throw new Error("The terminal has closed.");
 		return terminal.pty;
 	}
 
@@ -101,4 +238,21 @@ export class HumanTerminals {
 			if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
 		}
 	}
+}
+
+function toSummary(terminal: TerminalProcess): TerminalSummary {
+	return {
+		id: terminal.id,
+		title: terminal.title,
+		workdir: terminal.workdir,
+		exitCode: terminal.exitCode,
+	};
+}
+
+function toAttachment(terminal: TerminalProcess): TerminalAttachment {
+	return {
+		...toSummary(terminal),
+		output: terminal.output,
+		sequence: terminal.sequence,
+	};
 }

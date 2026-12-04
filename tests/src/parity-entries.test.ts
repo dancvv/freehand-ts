@@ -121,7 +121,7 @@ test("headless CLI cancellation waits for the Bash process group and records int
 	await wait(1_050);
 	assert.equal(existsSync(join(root.cwd, "finished")), false);
 	const rows = events(result.stdout);
-	assert.equal(rows.at(-1)?.["status"], "interrupted");
+	assert.ok(rows.every((row) => row["type"] !== "result"));
 	const log = readFileSync(join(String(rows[0]?.["path"]), "log", "journal.jsonl"), "utf8");
 	assert.match(log, /"kind":"interrupt"/);
 });

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron as electron } from "playwright-core";
+import { verifyInstalledNotices } from "./installed-notices.mjs";
+import { verifyInstalledIcon } from "./installed-icon.mjs";
 
 const [executable, arch = process.arch] = process.argv.slice(2);
 assert.ok(executable, "Pass the installed executable path and expected architecture.");
@@ -104,13 +106,35 @@ async function checkTerminal(app, page, executable, id) {
 	const env = { ...process.env, PATH: windows ? system : "/usr/bin:/bin" };
 	delete env.FREEHAND_HOME;
 	const directory = dirname(executable);
-	const cli = (args) => windows
-		? terminal(join(system, "cmd.exe"), ["/d", "/s", "/c", `freehand.cmd ${args.join(" ")}`], {
-			cwd: directory, env: { ...env, FREEHAND_HOME: home }, windowsVerbatimArguments: true,
+	let commandDirectory = directory;
+	if (process.platform === "darwin") {
+		commandDirectory = join(root, "user bin");
+		await mkdir(commandDirectory);
+		await symlink(join(directory, "freehand-ts"), join(commandDirectory, "freehand-ts"));
+		await symlink(join(directory, "fht"), join(commandDirectory, "fht"));
+	} else if (process.platform === "linux") {
+		commandDirectory = "/usr/bin";
+		const entry = await readFile("/usr/share/applications/freehand-ts.desktop", "utf8");
+		assert.match(entry, /^Exec=\/usr\/bin\/freehand-ts-desktop$/m);
+		assert.equal(await realpath("/usr/bin/freehand-ts-desktop"), await realpath(executable));
+		const inventory = await terminal("dpkg-query", ["--listfiles", "freehand-ts"], { cwd, env });
+		assert.doesNotMatch(inventory, /^\/usr\/bin\/(?:freehand|fh|fhts)$/m);
+	}
+	const contents = await readdir(directory);
+	for (const unowned of ["freehand", "fh", "fhts"]) assert.ok(!contents.includes(unowned + (windows ? ".cmd" : "")));
+	const cliEnv = { ...env, PATH: commandDirectory + delimiter + env.PATH, FREEHAND_HOME: home };
+	const cli = (name, args) => windows
+		? terminal(join(system, "cmd.exe"), ["/d", "/s", "/c", `${name}.cmd ${args.join(" ")}`], {
+			cwd, env: cliEnv, windowsVerbatimArguments: true,
 		})
-		: terminal(join(directory, "freehand"), args, { cwd, env: { ...env, FREEHAND_HOME: home } });
-	assert.match(await cli(["--help"]), /--resume/);
-	assert.ok((await cli(["sessions", "list", "--all"])).includes(id));
+		: terminal(name, args, { cwd, env: cliEnv });
+	for (const name of ["freehand-ts", "fht"]) {
+		const help = await cli(name, ["--help"]);
+		assert.match(help, /^freehand-ts \d/m);
+		assert.match(help, /--resume/);
+		assert.ok((await cli(name, ["sessions", "list", "--all"])).includes(id), name);
+	}
+	if (process.platform === "linux") assert.equal(await realpath("/usr/bin/freehand-ts-cli"), await realpath("/usr/bin/freehand-ts"));
 
 	await app.evaluate(({ clipboard }) => {
 		const original = clipboard.writeText;
@@ -162,12 +186,31 @@ try {
 	assert.equal(runtime.packaged, true);
 	assert.equal(runtime.cwd, cwd);
 	assert.equal(runtime.arch, arch);
+	await verifyInstalledIcon(process.platform, runtime.executable);
+	await verifyInstalledNotices(runtime.appPath, process.platform, arch);
 	assert.equal(runtime.sandbox, true);
 	assert.match(runtime.appPath, /[\\/]resources[\\/]app$/i);
 	for (const file of ["index.html", "style.css", "message-content.css", "renderer.bundle.js", "marked-LICENSE.txt", "preload.cjs"]) {
 		assert.ok((await readFile(join(runtime.appPath, "dist", file))).length, file);
 	}
 	assert.equal(await realpath(fileURLToPath(page.url())), await realpath(join(runtime.appPath, "dist", "index.html")));
+	const aboutButton = page.getByRole("button", { name: "About FreeHand TS" });
+	await aboutButton.click();
+	const about = page.getByRole("dialog", { name: "About FreeHand TS" });
+	assert.match(await about.innerText(), /unofficial, community-maintained TypeScript port of Microsoft FreeHand/);
+	const manifest = JSON.parse(await readFile(join(runtime.appPath, "package.json"), "utf8"));
+	assert.ok((await about.innerText()).includes(`Version ${manifest.version}`));
+	for (const [label, name] of [["Project license · MIT", "LICENSE"], ["Third-party notices", "THIRD_PARTY_NOTICES.md"]]) {
+		const details = about.locator("details").filter({ has: page.getByText(label, { exact: true }) });
+		await details.locator("summary").click();
+		const legal = details.locator("pre");
+		assert.ok(await legal.isVisible());
+		assert.equal(await legal.textContent(), (await readFile(join(runtime.appPath, name), "utf8")).replaceAll("\r\n", "\n"));
+		await details.locator("summary").click();
+	}
+	await page.keyboard.press("Escape");
+	assert.ok(await about.isHidden());
+	assert.ok(await aboutButton.evaluate((button) => document.activeElement === button));
 	const initial = await page.evaluate(() => window.freehand.view());
 	assert.ok(initial.ok, JSON.stringify(initial));
 	if (process.platform === "win32") {

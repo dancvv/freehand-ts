@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cheng Zhao <zcbenz@gmail.com>
+Date: Tue, 2 Aug 2022 11:53:00 +0900
+Subject: fix: link with @loader_path/libffmpeg.dylib
+
+Submitted to https://chromium-review.googlesource.com/c/chromium/third_party/ffmpeg/+/3803946.
+
+When building with `is_component_build=false is_component_ffmpeg=true`,
+we must manually instruct executables to link with the ffmpeg.dylib,
+which is generated at the @loader_path, where for most targets is the
+out/{Release,Debug} dir.
+
+Using @rpath is wrong because the @rpath of most targets does not
+include the out dir, and the linker won't be able to find ffmpeg.dylib
+because of so.
+
+diff --git a/BUILD.gn b/BUILD.gn
+index 4e2e57ad83be5de10fb7322fbb5ec28fadcb17d8..c5f163fe5091625b061f124690b9e4a1d8465548 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -487,7 +487,7 @@ if (is_component_ffmpeg) {
+ 
+     if (!is_component_build) {
+       if (is_mac) {
+-        ldflags += [ "-Wl,-install_name,@rpath/libffmpeg.dylib" ]
++        ldflags += [ "-Wl,-install_name,@loader_path/libffmpeg.dylib" ]
+       } else if (is_linux) {
+         all_dependent_configs =
+             [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frank Liberato <liberato@chromium.org>
+Date: Mon, 5 Oct 2026 21:11:34 +0000
+Subject: avformat/mov: zero uninitialized tts_data realloc slack
+
+When an edit list triggers mov_fix_index() on a track whose stts/ctts
+sample total is smaller than stsz sample_count, add_tts_entry() grows
+tts_data via av_fast_realloc() without zeroing the realloc slack beyond
+tts_count. If a subsequent moof/trun fragment is parsed for the same
+track, mov_read_trun() previously only zeroed bytes above
+old_allocated_size before setting tts_count = sti->nb_index_entries,
+promoting the uninitialized realloc slack between the old tts_count and
+old_allocated_size into live time-to-sample entries.
+
+Fix this by:
+1. Zeroing newly allocated slack in add_tts_entry() when av_fast_realloc
+   grows the buffer.
+2. Zeroing from sc->tts_count * sizeof(*sc->tts_data) to
+   sc->tts_allocated_size in mov_read_trun() before updating tts_count.
+
+Bug: 568986882
+Change-Id: I6fdd3dffded9d57c062c4f9b4c086585881baf55
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/third_party/ffmpeg/+/8515641
+Reviewed-by: Syed AbuTalib <lowkey@google.com>
+Reviewed-by: Eugene Zemtsov <ezemtsov@google.com>
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index ee70800a7142a8820ff01d56dad2eb1effdd9abb..f8571559229ad0176c60ac671badaf607e81ff22 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -4391,6 +4391,7 @@ static int add_tts_entry(MOVTimeToSample **tts_data, unsigned int *tts_count, un
+ {
+     MOVTimeToSample *tts_buf_new;
+     const size_t min_size_needed = (*tts_count + 1) * sizeof(MOVTimeToSample);
++    const size_t old_allocated_size = *allocated_size;
+     const size_t requested_size =
+         min_size_needed > *allocated_size ?
+         FFMAX(min_size_needed, 2 * (*allocated_size)) :
+@@ -4405,6 +4406,10 @@ static int add_tts_entry(MOVTimeToSample **tts_data, unsigned int *tts_count, un
+         return -1;
+ 
+     *tts_data = tts_buf_new;
++    if (*allocated_size > old_allocated_size) {
++        memset((uint8_t*)tts_buf_new + old_allocated_size, 0,
++               *allocated_size - old_allocated_size);
++    }
+ 
+     tts_buf_new[*tts_count].count = count;
+     tts_buf_new[*tts_count].offset = offset;
+@@ -6375,7 +6380,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     sti->index_entries= new_entries;
+ 
+     requested_size = (sti->nb_index_entries + entries) * sizeof(*sc->tts_data);
+-    old_allocated_size = sc->tts_allocated_size;
++    old_allocated_size = sc->tts_count * sizeof(*sc->tts_data);
+     tts_data = av_fast_realloc(sc->tts_data, &sc->tts_allocated_size,
+                                 requested_size);
+     if (!tts_data)
+@@ -6385,8 +6390,10 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     // In case there were samples without time to sample entries, ensure they get
+     // zero valued entries. This ensures clips which mix boxes with and
+     // without time to sample entries don't pickup uninitialized data.
+-    memset((uint8_t*)(sc->tts_data) + old_allocated_size, 0,
+-           sc->tts_allocated_size - old_allocated_size);
++    if (sc->tts_allocated_size > old_allocated_size) {
++        memset((uint8_t*)(sc->tts_data) + old_allocated_size, 0,
++               sc->tts_allocated_size - old_allocated_size);
++    }
+ 
+     if (index_entry_pos < sti->nb_index_entries) {
+         // Make hole in index_entries and tts_data for new samples
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frank Liberato <liberato@chromium.org>
+Date: Mon, 5 Oct 2026 22:01:09 +0000
+Subject: avcodec/h264_slice: reset next_output_pic
+
+Ensure next_output_pic is cleared when updating thread context and when
+starting or selecting output for a field.
+
+Bug: 567936265
+Change-Id: I479b6161e286a2c110a18646db0a1691ca24d8f8
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/third_party/ffmpeg/+/8517542
+Reviewed-by: Eugene Zemtsov <ezemtsov@google.com>
+Reviewed-by: Eugene Zemtsov <eugene@chromium.org>
+Reviewed-by: Syed AbuTalib <lowkey@google.com>
+
+Electron adaptation notes (45-x-y): the h264_field_start() hunk was
+applied by hand because the ffmpeg revision on 45-x-y predates the
+ff_h264_set_erpic() reset block that upstream used as context. The added
+`h->next_output_pic = NULL;` statement is unchanged and sits in the same
+second-field branch; the other two hunks applied verbatim.
+
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+index 83b8a410ae39f76a15cab34e6b28680931f156ec..f29a98462a200a418708090b47b2562185d76447 100644
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -427,7 +427,7 @@ int ff_h264_update_thread_context(AVCodecContext *dst,
+     memcpy(h->delayed_pic, h1->delayed_pic, sizeof(h->delayed_pic));
+     memcpy(h->last_pocs,   h1->last_pocs,   sizeof(h->last_pocs));
+ 
+-    h->next_output_pic   = h1->next_output_pic;
++    h->next_output_pic   = NULL;
+     h->next_outputed_poc = h1->next_outputed_poc;
+     h->poc_offset        = h1->poc_offset;
+ 
+@@ -1402,6 +1402,7 @@ static int h264_select_output_frame(H264Context *h)
+             }
+         }
+     } else {
++        h->next_output_pic = NULL;
+         av_log(h->avctx, AV_LOG_DEBUG, "no picture %s\n", out_of_order ? "ooo" : "");
+     }
+ 
+@@ -1638,6 +1639,7 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
+         int field = h->picture_structure == PICT_BOTTOM_FIELD;
+         release_unused_pictures(h, 0);
+         h->cur_pic_ptr->tf.owner[field] = h->avctx;
++        h->next_output_pic = NULL;
+     }
+     /* Some macroblocks can be accessed before they're available in case
+     * of lost slices, MBAFF or threading. */
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frank Liberato <liberato@chromium.org>
+Date: Tue, 6 Oct 2026 17:14:50 +0000
+Subject: avformat/mov: keep frag_index.current on its fragment in
+ update_frag_index()
+
+Bug: 566251701
+Change-Id: I1f5da04b71eb3785e3e224bbd27837970a1f5d4b
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/third_party/ffmpeg/+/8523942
+Reviewed-by: Syed AbuTalib <lowkey@google.com>
+Reviewed-by: Eugene Zemtsov <ezemtsov@google.com>
+Reviewed-by: Eugene Zemtsov <eugene@chromium.org>
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index f8571559229ad0176c60ac671badaf607e81ff22..a2b16b9d3821d0a67ab618887a7cf704837ed86a 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -1916,6 +1916,9 @@ static int update_frag_index(MOVContext *c, int64_t offset)
+     if (index < c->frag_index.nb_items)
+         memmove(c->frag_index.item + index + 1, c->frag_index.item + index,
+                 (c->frag_index.nb_items - index) * sizeof(*c->frag_index.item));
++    if (index <= c->frag_index.current) {
++        c->frag_index.current++;
++    }
+ 
+     item = &c->frag_index.item[index];
+     item->headers_read = 0;
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frank Liberato <liberato@chromium.org>
+Date: Tue, 13 Oct 2026 20:53:22 +0000
+Subject: avformat/mov: clamp tts_count to index entry count in mov_read_trun
+
+When an MP4 track header declares more time-to-sample (stts) entries
+than actual index entries constructed for the stream, sc->tts_count
+exceeds sti->nb_index_entries.
+
+In mov_read_trun(), requested_size for sc->tts_data is computed using
+sti->nb_index_entries + entries, but memmove() was shifting
+sc->tts_count - index_entry_pos entries to index_entry_pos + entries.
+When sc->tts_count > sti->nb_index_entries, this shifted phantom
+entries past the newly allocated buffer size, causing a heap buffer
+overflow write.
+
+Fix this by:
+1. Clamping sc->tts_count to sti->nb_index_entries before checking
+   size limits and allocating for fragment entries in mov_read_trun().
+2. Bounding the memmove count to at most
+   FFMIN(sc->tts_count, sti->nb_index_entries) - index_entry_pos.
+
+Bug: 573128234
+Change-Id: Ie0bf5f806a3fab55ac3d898cb8dd551ffe29c500
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/third_party/ffmpeg/+/8568103
+Reviewed-by: Eugene Zemtsov <ezemtsov@google.com>
+Reviewed-by: Syed AbuTalib <lowkey@google.com>
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index a2b16b9d3821d0a67ab618887a7cf704837ed86a..d2824a385a03b08b9a44d3bb6508e3e4c35bd69d 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -6284,6 +6284,11 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     entries = avio_rb32(pb);
+     av_log(c->fc, AV_LOG_TRACE, "flags 0x%x entries %u\n", flags, entries);
+ 
++    // A malformed file can declare more tts entries in the track header than
++    // sample index entries were built. Clamp tts_count so we don't move past
++    // the allocated tts_data buffer when making room for fragment entries.
++    sc->tts_count = FFMIN(sc->tts_count, sti->nb_index_entries);
++
+     if ((uint64_t)entries+sc->tts_count >= UINT_MAX/sizeof(*sc->tts_data))
+         return AVERROR_INVALIDDATA;
+     if (flags & MOV_TRUN_DATA_OFFSET)        data_offset        = avio_rb32(pb);
+@@ -6405,9 +6410,10 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+                 sizeof(*sti->index_entries) *
+                 (sti->nb_index_entries - index_entry_pos));
+         if (sc->tts_count >= index_entry_pos) {
++            unsigned int tts_to_move = FFMIN(sc->tts_count, sti->nb_index_entries) - index_entry_pos;
+             memmove(sc->tts_data + index_entry_pos + entries,
+                     sc->tts_data + index_entry_pos,
+-                    sizeof(*sc->tts_data) * (sc->tts_count - index_entry_pos));
++                    sizeof(*sc->tts_data) * tts_to_move);
+         }
+         if (index_entry_pos < sc->current_sample) {
+             sc->current_sample += entries;

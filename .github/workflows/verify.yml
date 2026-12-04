@@ -24,10 +24,12 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm run test:desktop
+      - name: Verify licenses in workspace tarballs and the standalone runtime
+        run: node scripts/check-packed-licenses.mjs
       - uses: actions/checkout@v4
         with:
           repository: microsoft/FreeHand
-          ref: bce1caca2b0344693f3335288b000fea919edae6
+          ref: 6d09ca72f4cf954d5481a33acbbbbed53ac6b76e
           path: .reference
           persist-credentials: false
       - name: Compare model requests with the upstream runtime

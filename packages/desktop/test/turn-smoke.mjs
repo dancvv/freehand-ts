@@ -194,9 +194,12 @@ try {
 	await page.locator("#new-session").click();
 	await send(page, "Run a short command.");
 	await expect(page.locator("#phase")).toHaveText("Running Bash");
+	const liveId = await page.evaluate(async () => (await window.freehand.view()).data.session.meter.sessionId);
 	await page.locator(".session-item").filter({ hasText: "Save a reference reply." }).click();
-	await expect(page.getByRole("dialog", { name: "Save a reference reply." })).toContainText("This is the reference history.");
-	await page.getByRole("button", { name: "Close history" }).click();
+	await expect(page.locator("#timeline")).toContainText("This is the reference history.");
+	await expect(page.locator("#phase")).toHaveText("Ready");
+	await page.locator(`.tab-unit[data-tab-session-id="${liveId}"] [role="tab"]`).click();
+	await expect(page.locator("#phase")).toHaveText("Running Bash");
 	await expect(page.locator("#prompt")).toBeEditable();
 	const badTarget = await page.evaluate(() => window.freehand.steer({ sessionId: "another-session", text: "Misroute this." }));
 	assert.equal(badTarget.ok, false);
@@ -239,7 +242,7 @@ try {
 	({ app, page } = await launch());
 	await expect(page.locator(".turn-failure")).toContainText("Provider failed after Bash.");
 	await page.locator("#prompt").fill("Keep this separate draft.");
-	await page.getByRole("button", { name: "Try again" }).click();
+	await page.getByRole("button", { name: "Continue failed request" }).click();
 	await expect.poll(() => held.has("retry")).toBe(true);
 	const sessionId = failedSession.meter.sessionId;
 	const competing = await retryElsewhere(sessionId, failedSession.retryFailureId);
@@ -265,6 +268,7 @@ try {
 	await expect(page.locator("#phase")).toHaveText("Ready");
 	assert.equal(streamAttempts, 2);
 
+	await page.getByRole("button", { name: "Session details", exact: true }).click();
 	await page.locator("#copy-resume").click();
 	const id = (await app.evaluate(({ clipboard }) => clipboard.readText())).split(" ").at(-1);
 	terminal = spawn(process.execPath, [cli, "--resume", id, "Hold the CLI session lock."], { cwd: project, env, stdio: ["pipe", "ignore", "ignore"] });
@@ -282,13 +286,16 @@ try {
 
 	await send(page, "Keep running in the background.");
 	await expect(page.locator("#timeline")).toContainText("Running while hidden.");
-	const closed = page.waitForEvent("close");
-	await app.evaluate(({ app: electronApp }) => electronApp.quit());
+	const closed = page.waitForEvent("close", { timeout: 15_000 });
+	await app.evaluate(({ app: electronApp, dialog }) => {
+		dialog.showMessageBox = async () => ({ response: 0 });
+		electronApp.quit();
+	});
 	await closed;
 	if (process.platform === "darwin") {
-		assert.deepEqual(await app.evaluate(({ app: electronApp }) => ({
+		await expect.poll(() => app.evaluate(({ app: electronApp }) => ({
 			visible: electronApp.dock.isVisible(), badge: electronApp.dock.getBadge(),
-		})), { visible: true, badge: "•" });
+		}))).toEqual({ visible: true, badge: "•" });
 	}
 	const reattached = app.waitForEvent("window");
 	await app.evaluate(({ app: electronApp }) => electronApp.emit("activate"));
@@ -305,7 +312,7 @@ try {
 	await expect(page.locator("#timeline")).toContainText("Finished in the background.");
 	await send(page, "Fail before the history changes.");
 	await expect(page.locator(".turn-failure").last()).toContainText("The model request failed before a disk edit.");
-	await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+	await expect(page.getByRole("button", { name: "Continue failed request" })).toBeVisible();
 	const transcriptPath = join(home, "sessions", sessionId, "transcript.json");
 	const transcript = JSON.parse(await readFile(transcriptPath, "utf8"));
 	transcript.items.push({ type: "message", role: "user", content: [{ type: "input_text", text: "An external edit." }] });
@@ -313,9 +320,9 @@ try {
 	await writeFile(transcriptPath, edited);
 	const requestsBeforeStaleRetry = requests.length;
 	await page.locator("#prompt").fill("Keep this draft after the edit.");
-	await page.getByRole("button", { name: "Try again" }).click();
+	await page.getByRole("button", { name: "Continue failed request" }).click();
 	await expect(page.locator(".turn-failure").last()).toContainText("This failed request can no longer be resumed");
-	await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+	await expect(page.getByRole("button", { name: "Continue failed request" })).toHaveCount(0);
 	await expect(page.locator("#prompt")).toHaveValue("Keep this draft after the edit.");
 	assert.equal(requests.length, requestsBeforeStaleRetry);
 	assert.equal(await readFile(transcriptPath, "utf8"), edited);

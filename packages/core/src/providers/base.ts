@@ -31,8 +31,37 @@ export function ensureEnvProxy(): void {
 
 ensureEnvProxy();
 
+export const CORE_VERSION = "0.1.1";
+export const USER_AGENT = `freehand/${CORE_VERSION}`;
+
 export const IMAGE_REMOVED_NOTE =
 	"[harness] an attached image was removed because the API rejected it as invalid image data]";
+
+export function withDefaultUserAgent(headers: Readonly<Record<string, string>>): Record<string, string> {
+	if (Object.keys(headers).some((key) => key.toLowerCase() === "user-agent")) {
+		return { ...headers };
+	}
+	return { ...headers, "User-Agent": USER_AGENT };
+}
+
+export function isValidAnthropicImageSource(
+	source: unknown,
+): source is
+	| { readonly type: "url"; readonly url: string }
+	| { readonly type: "base64"; readonly media_type: string; readonly data: string } {
+	if (!isJsonObject(source)) return false;
+	if (source["type"] === "url") {
+		return typeof source["url"] === "string" && source["url"].length > 0;
+	}
+	if (source["type"] === "base64") {
+		return (
+			["image/png", "image/jpeg", "image/gif", "image/webp"].includes(String(source["media_type"])) &&
+			typeof source["data"] === "string" &&
+			source["data"].length > 0
+		);
+	}
+	return false;
+}
 
 export class HTTPStatusError extends Error {
 	public readonly status: number;
@@ -311,6 +340,9 @@ export interface ProviderSendContext {
 	updateRequestEnds(messageCount: number): void;
 	registerSteer(fn: ((text: string) => boolean) | null): void;
 	fallbackHttp(detail: string): void;
+	setTransport?(transport: "http" | "websocket"): void;
+	markResponseStarted?(): void;
+	resetResponseStarted?(): void;
 	recordSending(body: JsonObject, key: string, cachePoints?: readonly number[]): void;
 	recordAttemptFailure(error: unknown): void;
 	accountIntermediate(resp: NormalizedModelResponse): void;

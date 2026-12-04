@@ -50,12 +50,12 @@ const server = createServer(async (req, res) => {
 	} else finish("Next answer complete.");
 });
 const apps = new Set();
-async function launch(profile) {
+async function launch(profile, expectedPhase = "Ready") {
 	const app = await electron.launch({ executablePath: electronPath, args: [appDir, "--user-data-dir=" + join(temp, profile)], env: { ...process.env, FREEHAND_HOME: home } });
 	apps.add(app);
 	const page = await app.firstWindow();
 	page.on("pageerror", (err) => errors.push(err.message));
-	await expect(page.locator("#phase")).toHaveText("Ready");
+	await expect(page.locator("#phase")).toHaveText(expectedPhase);
 	return { app, page };
 }
 const session = (page) => page.evaluate(async () => (await window.freehand.view()).data.session);
@@ -77,6 +77,12 @@ try {
 	await expect(page.locator("#prompt")).toBeVisible();
 	const id = (await session(page)).meter.sessionId;
 	const peer = await launch("peer");
+	await peer.app.evaluate(({ dialog }, dir) => {
+		dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+		dialog.showMessageBox = async () => ({ response: 0 });
+	}, project);
+	await peer.page.locator("#pick-project").click();
+	await expect(peer.page.locator("#project-name")).toHaveText("project");
 	await peer.page.locator('[data-session-id="' + id + '"]').click();
 	await expect(peer.page.locator("#prompt")).toBeVisible();
 	await page.locator("#prompt").focus();
@@ -152,7 +158,7 @@ try {
 	interrupted.kill("SIGKILL");
 	await stopped; apps.delete(app);
 	await writeFile(join(project, "release"), "");
-	({ app, page } = await launch("first"));
+	({ app, page } = await launch("first", "Turn interrupted"));
 	await expect(page.locator("#timeline")).toContainText("The journal records a result. Check the worktree before repeating: printf x >> first-write");
 	await expect(page.locator("#timeline")).toContainText("The command outcome is unknown. Check the worktree before repeating: touch second-start");
 	assert.equal(await readFile(join(project, "first-write"), "utf8"), "x");

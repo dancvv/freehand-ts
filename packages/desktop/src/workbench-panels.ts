@@ -5,7 +5,9 @@ export class WorkbenchPanels {
 	private readonly overlay = matchMedia("(max-width: 1030px)");
 	private sidebarOpen: boolean | undefined;
 	private detailsOpen: boolean | undefined;
-	private hasSession = false;
+	private drawerOpen = false;
+	private onCloseDrawer: (() => void) | null = null;
+	private onBeforeEscape: (() => boolean) | null = null;
 
 	public constructor(
 		private readonly sidebar: Panel,
@@ -15,12 +17,20 @@ export class WorkbenchPanels {
 	) {
 		sidebar.toggle.addEventListener("click", () => {
 			this.sidebarOpen = sidebar.body.hidden;
-			if (this.compact.matches && this.sidebarOpen) this.detailsOpen = false;
+			if (this.compact.matches && this.sidebarOpen) {
+				this.detailsOpen = false;
+				if (this.drawerOpen) this.onCloseDrawer?.();
+			}
 			this.render();
 			if (this.compact.matches && this.sidebarOpen) this.focus(sidebar);
 		});
 		details.toggle.addEventListener("click", () => {
-			this.detailsOpen = details.body.hidden;
+			if (this.drawerOpen) {
+				this.onCloseDrawer?.();
+				this.detailsOpen = true;
+			} else {
+				this.detailsOpen = details.body.hidden;
+			}
 			if (this.compact.matches && this.detailsOpen) this.sidebarOpen = false;
 			this.render();
 			if (this.overlay.matches && this.detailsOpen) this.focus(details);
@@ -35,7 +45,7 @@ export class WorkbenchPanels {
 		});
 		scrim.addEventListener("click", () => this.closeOverlay());
 		window.addEventListener("keydown", (event) => {
-			if (event.key === "Escape" && !document.querySelector("dialog[open]") && this.closeOverlay()) {
+			if (event.key === "Escape" && !document.querySelector("dialog[open]") && (this.onBeforeEscape?.() || this.closeOverlay())) {
 				event.preventDefault();
 				event.stopImmediatePropagation();
 			}
@@ -44,7 +54,26 @@ export class WorkbenchPanels {
 	}
 
 	public showSession(hasSession: boolean): void {
-		this.hasSession = hasSession;
+		if (!hasSession) this.closeDetails();
+	}
+
+	public setDrawerHandler(handler: () => void, beforeEscape?: () => boolean): void {
+		this.onCloseDrawer = handler;
+		this.onBeforeEscape = beforeEscape ?? null;
+	}
+
+	public setDrawerOpen(open: boolean): void {
+		if (this.drawerOpen === open) return;
+		this.drawerOpen = open;
+		if (open && this.compact.matches && !this.sidebar.body.hidden) {
+			this.sidebarOpen = false;
+		}
+		this.render();
+	}
+
+	public closeDetails(): void {
+		if (this.details.body.hidden) return;
+		this.detailsOpen = false;
 		this.render();
 	}
 
@@ -55,6 +84,10 @@ export class WorkbenchPanels {
 	}
 
 	private closeOverlay(): boolean {
+		if (this.drawerOpen) {
+			this.onCloseDrawer?.();
+			return true;
+		}
 		if (this.compact.matches && !this.sidebar.body.hidden) {
 			this.leaveSidebar();
 			return true;
@@ -69,9 +102,10 @@ export class WorkbenchPanels {
 
 	private render(): void {
 		this.setOpen(this.sidebar, this.sidebarOpen ?? !this.compact.matches);
-		this.setOpen(this.details, this.detailsOpen ?? (this.hasSession && !this.overlay.matches));
+		const wantDetails = !this.drawerOpen && this.detailsOpen === true;
+		this.setOpen(this.details, wantDetails);
 		const covered = (this.compact.matches && !this.sidebar.body.hidden) ||
-			(this.overlay.matches && !this.details.body.hidden);
+			(this.overlay.matches && (!this.details.body.hidden || this.drawerOpen));
 		this.scrim.hidden = !covered;
 		this.workbench.inert = covered;
 	}
@@ -88,13 +122,24 @@ export class WorkbenchPanels {
 	}
 }
 
-export function bindAppearance(mode: HTMLSelectElement): void {
+export function bindAppearance(
+	mode: HTMLSelectElement,
+	onSave?: (theme: "dark" | "light" | "system") => void,
+): (theme: "dark" | "light" | "system") => void {
 	const key = "freehand.appearance";
+	const apply = (value: "dark" | "light" | "system") => {
+		mode.value = value;
+		document.documentElement.dataset.theme = value;
+		localStorage.setItem(key, value);
+	};
 	const saved = localStorage.getItem(key);
-	mode.value = saved === "light" || saved === "dark" ? saved : "system";
-	document.documentElement.dataset.theme = mode.value;
+	const initial = saved === "light" || saved === "system" ? saved : "dark";
+	mode.value = initial;
+	document.documentElement.dataset.theme = initial;
 	mode.addEventListener("change", () => {
-		document.documentElement.dataset.theme = mode.value;
-		localStorage.setItem(key, mode.value);
+		const next = mode.value === "light" || mode.value === "system" ? mode.value : "dark";
+		apply(next);
+		onSave?.(next);
 	});
+	return apply;
 }

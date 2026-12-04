@@ -119,15 +119,24 @@ export class ExternalPanel {
 			const event = frame.event;
 			switch (event["type"]) {
 				case "text_delta":
-				case "reasoning_delta":
 					if (typeof event["delta"] === "string") this.partial = (this.partial + event["delta"]).slice(-64000);
+					break;
+				case "reasoning_delta":
+					// Official FreeHand web/app.js keeps reasoning off the desktop conversation UI.
 					break;
 				case "assistant_part":
 					if (typeof event["text"] === "string") { this.buffer += "\n" + event["text"] + "\n"; this.partial = ""; }
 					break;
 				case "tool_start": {
 					const args = event["args"];
-					if (args && typeof args === "object" && "command" in args && typeof args["command"] === "string") this.buffer += "\n$ " + args["command"] + "\n";
+					if (args && typeof args === "object") {
+						const description = "description" in args && typeof args["description"] === "string"
+							? args["description"].replace(/\s+/g, " ").trim().slice(0, 120)
+							: "";
+						const command = "command" in args && typeof args["command"] === "string" ? args["command"] : "";
+						if (description && command) this.buffer += `\n# ${description}\n$ ${command}\n`;
+						else if (command) this.buffer += `\n$ ${command}\n`;
+					}
 					break;
 				}
 				case "tool_end":

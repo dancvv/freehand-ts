@@ -78,6 +78,13 @@ try {
 	await page.getByRole("button", { name: "Review changes", exact: true }).click();
 	const turns = page.getByRole("combobox", { name: "Turn to review" });
 	await expectCheckpoints(page, first, 2);
+	await expect(page.locator(".review-file[open] .review-line").first()).toBeVisible();
+	if (await page.evaluate(() => matchMedia("(min-width: 1050px)").matches)) {
+		const chat = await page.locator("#scroll").boundingBox();
+		const diff = await page.locator("#turn-review").boundingBox();
+		assert.ok(chat && diff && chat.x + chat.width <= diff.x + 1, "the conversation and current turn diff share the window");
+		await expect(page.locator("#prompt")).toBeVisible();
+	}
 	await turns.selectOption({ index: 1 });
 	const undo = page.getByRole("button", { name: "Undo this turn’s file changes" });
 	const confirmUndo = page.getByRole("button", { name: "Confirm undo" });
@@ -238,7 +245,7 @@ async function expectCheckpoints(page, id, optionCount) {
 
 async function addComment(page, path, line, comment, end) {
 	const file = page.locator(".review-file").filter({ hasText: path });
-	await file.locator("summary").click();
+	if (!await file.evaluate(details => details.open)) await file.locator("summary").click();
 	await file.getByRole("button", { name: new RegExp(`1 \\+ ${line}$`) }).click();
 	if (end) await file.getByRole("button", { name: new RegExp(`2 \\+ ${end}$`) }).click({ modifiers: ["Shift"] });
 	await page.getByRole("textbox", { name: "Inline review comment" }).fill(comment);

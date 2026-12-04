@@ -17,14 +17,34 @@ export function registerWorkbench({ handle, resolveSession, send }: {
 	readonly handle: <T>(channel: string, action: (value: unknown) => T | Promise<T>) => void;
 	readonly resolveSession: (id: SessionId) => SelectedSession;
 	readonly send: (channel: string, event: TerminalEvent) => void;
-}): { dispose(): void } {
+}): { dispose(): void; hasRunningTerminal(id: SessionId): boolean; hasRunningTerminalInDir(dir: string): boolean } {
 	const terminals = new HumanTerminals((event) => send(channels.terminalEvent, event));
 	const resolveWorkdir = (id: SessionId) => projectPath(resolveSession(id).workdir);
+	handle(channels.terminals, (value) => {
+		const id = desktopSessionId(request(value)["sessionId"]);
+		return terminals.list(id, resolveWorkdir(id));
+	});
 	handle(channels.attach, (value) => {
 		const input = request(value);
 		if (typeof input["start"] !== "boolean") throw new Error("Invalid terminal request.");
+		const sessionId = desktopSessionId(input["sessionId"]);
+		const id = optionalTerminalId(input);
+		const create = optionalBoolean(input, "create");
+		const title = optionalTitle(input);
+		return terminals.attach({
+			sessionId,
+			resolveWorkdir: () => resolveWorkdir(sessionId),
+			size: size(input),
+			start: input["start"],
+			...(id !== undefined ? { id } : {}),
+			...(create !== undefined ? { create } : {}),
+			...(title !== undefined ? { title } : {}),
+		});
+	});
+	handle(channels.close, (value) => {
+		const input = request(value);
 		const id = desktopSessionId(input["sessionId"]);
-		return terminals.attach({ sessionId: id, resolveWorkdir: () => resolveWorkdir(id), size: size(input), start: input["start"] });
+		terminals.close(id, resolveWorkdir(id), terminalId(input));
 	});
 	handle(channels.input, (value) => {
 		const input = request(value);
@@ -55,7 +75,8 @@ export function registerWorkbench({ handle, resolveSession, send }: {
 		if (turn.state !== "ready") return { kind: "unavailable", turn };
 		const diff = await session.diffScope({ kind: "turn", commit });
 		if (!diff) throw new Error("The selected turn’s snapshots are unavailable.");
-		return { kind: "ready", turn, diff };
+		const overlapReason = session.snapshots.overlapReason([entry]);
+		return { kind: "ready", turn, diff, overlapReason };
 	});
 	handle(channels.undo, async (value) => {
 		const { sessionId, commit } = turnRequest(value);
@@ -63,7 +84,17 @@ export function registerWorkbench({ handle, resolveSession, send }: {
 		if (target.busy) throw new Error("Wait for the current operation to finish before undoing a turn.");
 		await target.undoTurn(commit);
 	});
-	return { dispose: () => terminals.dispose() };
+	return {
+		dispose: () => terminals.dispose(),
+		hasRunningTerminal: (id: SessionId) => {
+			try {
+				return terminals.list(id, resolveWorkdir(id)).some((item) => item.exitCode === null);
+			} catch {
+				return false;
+			}
+		},
+		hasRunningTerminalInDir: (dir: string) => terminals.hasRunningInDir(dir),
+	};
 }
 
 function request(value: unknown) {
@@ -75,6 +106,27 @@ function terminalId(input: ReturnType<typeof request>): string {
 	const id = input["id"];
 	if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) throw new Error("Invalid terminal ID.");
 	return id;
+}
+
+function optionalTerminalId(input: ReturnType<typeof request>): string | undefined {
+	if (input["id"] === undefined) return undefined;
+	return terminalId(input);
+}
+
+function optionalBoolean(input: ReturnType<typeof request>, key: string): boolean | undefined {
+	const value = input[key];
+	if (value === undefined) return undefined;
+	if (typeof value !== "boolean") throw new Error("Invalid terminal request.");
+	return value;
+}
+
+function optionalTitle(input: ReturnType<typeof request>): string | undefined {
+	const value = input["title"];
+	if (value === undefined) return undefined;
+	if (typeof value !== "string") throw new Error("Invalid terminal title.");
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > 60) throw new Error("Invalid terminal title.");
+	return trimmed;
 }
 
 function size(input: ReturnType<typeof request>): TerminalSize {

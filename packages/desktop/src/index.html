@@ -3,25 +3,52 @@
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
-	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-src blob: http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*">
 	<title>Freehand TS</title>
 	<link rel="stylesheet" href="style.css">
 	<link rel="stylesheet" href="message-content.css">
+	<link rel="stylesheet" href="session-library.css">
+	<link rel="stylesheet" href="conversation-find.css">
 	<script type="module" src="renderer.bundle.js"></script>
 </head>
 <body>
 	<header class="windowbar">
-		<button type="button" id="toggle-sidebar" class="quiet icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Sessions sidebar" title="Sessions sidebar">
-			<span class="panel-icon" aria-hidden="true"></span>
-		</button>
-		<span class="product"><span class="product-mark" aria-hidden="true">F</span> Freehand</span>
-		<div class="conversation-heading">
-			<h1 id="conversation-title">Sessions</h1>
-			<p id="conversation-folder">All local sessions</p>
+		<div class="workspace-brand">
+			<button type="button" id="toggle-sidebar" class="quiet icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Sessions sidebar" title="Sessions sidebar">
+				<span class="panel-icon" aria-hidden="true"></span>
+			</button>
+			<button type="button" class="product" commandfor="about-dialog" command="show-modal" aria-label="About FreeHand TS" title="About FreeHand TS">
+				<span class="product-mark" aria-hidden="true"></span><span class="product-name">FreeHand TS</span>
+			</button>
+		</div>
+		<div class="tabbar" id="tabbar" hidden>
+			<div id="tabs" class="tabs" role="tablist" aria-label="Open task tabs"></div>
+			<button type="button" id="new-tab" class="quiet tab-add" aria-label="New task tab" title="New task tab">
+				<span class="tab-add-plus" aria-hidden="true">+</span>
+				<span id="new-tab-target" class="tab-add-target"></span>
+			</button>
 		</div>
 		<div class="window-actions">
+			<button type="button" class="running-pill" id="running-tasks" aria-label="Running tasks" title="View running tasks" hidden>
+				<span class="run-dot" aria-hidden="true"></span><span id="running-tasks-label"></span>
+			</button>
 			<span id="phase" role="status" class="phase">Loading workspace</span>
 			<button type="button" class="quiet" id="follow-external" hidden>Watch external turn</button>
+			<div class="session-menu-wrap" id="session-menu-wrap" hidden>
+				<button type="button" id="session-menu-button" class="outline session-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-controls="session-menu" aria-label="Session actions" title="Session actions">
+					<span>Session</span><span class="menu-caret" aria-hidden="true">▾</span>
+				</button>
+				<div id="session-menu" class="session-menu" role="menu" aria-label="Session actions" hidden>
+					<div id="session-menu-summary" class="session-menu-summary" hidden></div>
+					<div id="session-menu-status" class="session-menu-status" hidden></div>
+					<button type="button" id="menu-open-context" class="session-menu-item" role="menuitem"><span>Look inside the model's context</span></button>
+					<button type="button" id="menu-find-conversation" class="session-menu-item" role="menuitem"><span>Find in conversation</span><kbd id="menu-find-kbd">⌘F</kbd></button>
+					<button type="button" id="menu-copy-resume" class="session-menu-item" role="menuitem"><span>Copy resume command</span></button>
+					<div class="session-menu-sep" role="separator"></div>
+					<div id="session-menu-library-items" class="session-menu-group" role="none"></div>
+				</div>
+			</div>
+			<button type="button" id="new-window" class="quiet" aria-label="New window" title="New window (Ctrl/⌘+Shift+N)">New window</button>
 			<button type="button" id="toggle-meter" class="quiet icon-button" aria-controls="inspector" aria-expanded="false" aria-label="Session details" title="Session details">
 				<span class="panel-icon panel-right" aria-hidden="true"></span>
 			</button>
@@ -30,24 +57,52 @@
 	</header>
 	<div class="layout">
 		<aside id="sidebar" class="sidebar" aria-label="Workspace" tabindex="-1">
-			<div class="project">
-				<div class="section-label">Project</div>
-				<button type="button" class="folder" id="pick-project" title="Open project folder (Ctrl/⌘+O)">
-					<span class="folder-icon" aria-hidden="true"></span>
-					<span id="project-name">Choose a folder</span>
-					<span class="ellipsis" aria-hidden="true">…</span>
-				</button>
-				<div class="project-tools">
-					<button type="button" id="clear-project" class="quiet" hidden>Show all sessions</button>
-					<button type="button" id="project-trust" class="quiet" aria-label="Project trust" hidden></button>
+			<div class="rail-header">
+				<div class="rail-top-actions">
+					<button type="button" id="jump-palette" class="rail-jump" title="Quick jump (Ctrl/⌘+K)" aria-label="Quick jump">
+						<span class="rail-jump-label">Jump</span>
+						<kbd id="jump-kbd">⌘K</kbd>
+					</button>
+					<button type="button" id="pick-project" class="rail-add-folder" title="Open project folder (Ctrl/⌘+O)" aria-label="Add project folder">
+						<span class="rail-add-plus" aria-hidden="true">+</span>
+						<span class="rail-add-label">Add folder</span>
+					</button>
+					<button type="button" id="open-add-project" class="quiet icon-button rail-add-more" title="Add folder by path or clone Git URL" aria-label="Add folder by path or clone">⋯</button>
+				</div>
+				<div class="rail-filter-wrap">
+					<input id="sidebar-filter" type="search" placeholder="Filter folders, paths, or tasks…" aria-label="Filter folders, paths, or tasks" autocomplete="off">
+				</div>
+				<div id="activity-strip" class="activity-strip" hidden>
+					<button type="button" id="activity-toggle" class="activity-toggle" aria-expanded="false" aria-controls="activity-inbox">
+						<span id="activity-summary" class="activity-summary"></span>
+						<span class="activity-caret" aria-hidden="true">▾</span>
+					</button>
+					<div id="activity-inbox" class="activity-inbox" role="region" aria-label="Sessions needing attention" hidden></div>
 				</div>
 			</div>
-			<button type="button" id="new-session" class="new-session" title="New session (Ctrl/⌘+N)"><span aria-hidden="true">+</span> New session</button>
-			<div class="session-heading">
-				<h2 class="section-label">Sessions</h2>
-				<button type="button" class="quiet icon-button" id="refresh" title="Refresh sessions" aria-label="Refresh sessions">↻</button>
-			</div>
-			<nav id="sessions" class="sessions" aria-label="Saved sessions"></nav>
+			<h2 id="sidebar-list-heading" class="sr-only">Projects</h2>
+			<nav id="sessions" class="sessions rail-tree" aria-labelledby="sidebar-list-heading"></nav>
+			<footer class="rail-footer">
+				<div class="rail-scope" id="project-tools" hidden>
+					<div class="rail-scope-head">
+						<span id="sidebar-scope-label" class="sr-only">Current folder</span>
+						<span class="folder-icon" aria-hidden="true"></span>
+						<span id="project-name" class="rail-scope-name">Choose a folder</span>
+						<p id="project-path" class="sr-only" hidden></p>
+					</div>
+					<div class="rail-scope-controls">
+						<button type="button" id="project-trust" class="trust-pill" aria-label="Project trust" hidden></button>
+						<button type="button" id="clear-project" class="quiet folder-action" title="Open sessions without a project folder" hidden>No project</button>
+					</div>
+				</div>
+				<div class="rail-foot-row">
+					<button type="button" id="new-session" class="rail-new-session" title="New session (Ctrl/⌘+N)">
+						<span class="new-session-main"><span class="new-session-plus" aria-hidden="true">+</span><span class="new-session-label">New session</span></span>
+						<span id="new-session-target" class="new-session-target">No project</span>
+					</button>
+					<button type="button" class="quiet icon-button rail-refresh" id="refresh" title="Refresh sessions" aria-label="Refresh sessions">↻</button>
+				</div>
+			</footer>
 		</aside>
 		<main id="workbench" class="workbench">
 			<div class="notice" id="notice" hidden role="alert">
@@ -55,49 +110,132 @@
 				<button class="outline" type="button" id="notice-settings" hidden>Open settings</button>
 				<button class="quiet icon-button" type="button" id="dismiss" aria-label="Dismiss error">×</button>
 			</div>
-			<nav class="workbench-views" id="workbench-views" aria-label="Session views" hidden>
-				<button type="button" class="quiet" aria-controls="scroll" aria-pressed="true">Conversation</button>
-				<button type="button" class="quiet" aria-controls="turn-review" aria-pressed="false">Review changes</button>
-				<button type="button" class="quiet" aria-controls="human-terminal-panel" aria-pressed="false">Terminal</button>
+			<nav class="workbench-views" id="workbench-views" aria-label="Workspace views" hidden>
+				<div class="conversation-heading">
+					<h1 id="conversation-title">Sessions</h1>
+					<p id="conversation-folder">No project</p>
+				</div>
+				<div class="workbench-views-tabs">
+					<button type="button" class="quiet" aria-controls="scroll" aria-pressed="true" aria-label="Conversation" title="Conversation"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v10H9l-4 3v-3H3z"/></svg><span>Conversation</span></button>
+					<button type="button" class="quiet" id="view-files" aria-controls="project-files-panel" aria-pressed="false" aria-label="Files" title="Files"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h5l2 2h7v9H3z"/></svg><span>Files</span></button>
+					<button type="button" class="quiet" id="view-instructions" aria-controls="project-instructions-panel" aria-pressed="false" aria-label="Instructions" title="Instructions"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M5 3h10v14H5z M7 7h6 M7 10h5"/></svg><span>Instructions</span></button>
+					<button type="button" class="quiet" id="view-git" aria-controls="git-workbench-panel" aria-pressed="false" aria-label="Git" title="Git"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M6 5v9 M7 12c5 0 7-2 7-6 M6 3a1.5 1.5 0 1 0 .1 0 M6 14a1.5 1.5 0 1 0 .1 0 M14 3a1.5 1.5 0 1 0 .1 0"/></svg><span>Git</span></button>
+					<button type="button" class="quiet" id="view-review" aria-controls="turn-review" aria-pressed="false" aria-label="Review changes" title="Review changes"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v12H3z M9 4v12"/></svg><span>Changes</span></button>
+					<button type="button" class="quiet" id="view-terminal" aria-controls="human-terminal-panel" aria-pressed="false" aria-label="Terminal" title="Terminal"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5l5 5-5 5 M10 15h7"/></svg><span>Terminal</span></button>
+					<button type="button" class="quiet" id="view-web-preview" aria-controls="web-preview-panel" aria-pressed="false" aria-label="Web preview" title="Web preview"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h16v12H2z M2 8h16"/></svg><span>Web preview</span></button>
+					<button type="button" class="quiet split-toggle-btn" id="toggle-split-pane" aria-pressed="true" aria-label="Split side panel" title="Dock workspace panel beside conversation (Ctrl/⌘+\)"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v12H3z M11 4v12"/></svg><span>Split</span></button>
+				</div>
+				<div class="workbench-views-actions" id="workbench-views-actions" data-slot="context-action"></div>
 			</nav>
-			<section id="turn-review" class="session-panel" aria-label="Turn changes" hidden></section>
+			<div id="workbench-resizer" class="workbench-resizer" role="separator" aria-orientation="vertical" aria-label="Resize side panel" tabindex="0" hidden></div>
+			<section id="project-files-panel" class="session-panel" aria-label="Project files" hidden></section>
+			<section id="project-instructions-panel" class="session-panel" aria-label="Project instructions" hidden></section>
+			<section id="git-workbench-panel" class="session-panel" aria-label="Git workbench" hidden></section>
+			<section id="turn-review" class="session-panel" aria-label="Turn changes" hidden>
+				<header class="review-heading"><h2>Change review</h2><button id="review-back" class="quiet" type="button" aria-label="Back to chat" title="Back to chat">Back to chat <span aria-hidden="true">×</span></button></header>
+			</section>
 			<section id="human-terminal-panel" class="session-panel" aria-label="Worktree terminal" hidden></section>
+			<section id="web-preview-panel" class="session-panel" aria-label="Web preview" hidden></section>
 			<div class="scroll" id="scroll" tabindex="0" aria-label="Conversation">
 				<div class="empty" id="empty">
-					<span class="empty-mark" aria-hidden="true"><span></span></span>
+					<div class="empty-brand">
+						<span class="empty-mark" aria-hidden="true">
+							<svg viewBox="0 0 64 64" fill="none">
+								<defs>
+									<linearGradient id="fh-spectrum" x1="6" y1="54" x2="58" y2="10" gradientUnits="userSpaceOnUse">
+										<stop offset="0%" stop-color="#ffc42e"/>
+										<stop offset="22%" stop-color="#ff4a4a"/>
+										<stop offset="48%" stop-color="#ff4d8d"/>
+										<stop offset="74%" stop-color="#7a4dff"/>
+										<stop offset="100%" stop-color="#22c3f3"/>
+									</linearGradient>
+								</defs>
+								<path d="M12 38c9-4 18-6 27-5 7 .6 13-1.5 17-5M22 50c3-14 7-28 11-35 2.5-4.3 6.2-6 9-4.5 2.6 1.4 2.2 5.4-1 8.5-3.4 3.2-9.5 4.8-16.5 4.2M18 52c3.2 2.4 8.2 1.2 10.6-3.2" stroke="url(#fh-spectrum)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+							</svg>
+						</span>
+						<span class="empty-brand-name">FreeHand TS</span>
+						<span class="empty-tagline">Give the model a freehand!</span>
+					</div>
 					<h2 id="empty-title">Choose a working folder</h2>
-					<p id="empty-copy">Start a session in a local folder, or pick a saved session from the sidebar.</p>
-					<button type="button" class="primary" id="empty-action">Open project folder</button>
+					<p id="empty-copy">Start typing below to open a conversation immediately, or pick a folder from the sidebar.</p>
+					<form id="start-composer" class="start-composer" autocomplete="off">
+						<label class="sr-only" for="start-prompt">Start a conversation</label>
+						<textarea id="start-prompt" rows="3" maxlength="1000000" placeholder="Ask anything to start a conversation immediately…"></textarea>
+						<div class="start-composer-bar">
+							<button type="button" id="start-env" class="compose-env-chip" title="Add or switch working folder">No project</button>
+							<span class="compose-spacer" aria-hidden="true"></span>
+							<span class="start-hint"><kbd>Enter</kbd> to start</span>
+							<button type="submit" class="primary icon-button" id="start-send" aria-label="Start conversation" title="Start conversation (Enter)" disabled><span aria-hidden="true">↑</span></button>
+						</div>
+					</form>
+					<div class="empty-actions">
+						<button type="button" class="outline" id="empty-action">Open project folder</button>
+						<button type="button" class="outline" id="empty-add-project">Path or clone…</button>
+						<button type="button" class="outline" id="empty-files" hidden>Project files</button>
+						<button type="button" class="outline" id="empty-instructions" hidden>Project instructions</button>
+						<button type="button" class="outline" id="empty-git" hidden>Git &amp; worktrees</button>
+					</div>
 				</div>
 				<div id="timeline" class="timeline" aria-label="Transcript"></div>
+				<div id="user-shell-feed" class="user-shell-feed" aria-label="Shell commands" hidden></div>
+				<div id="selection-quote-bar" class="selection-quote-bar" role="toolbar" aria-label="Quote selection" hidden>
+					<button type="button" id="selection-quote-btn" class="outline quote-selection-btn">Quote selection to draft</button>
+				</div>
 			</div>
 			<form id="composer" class="composer" hidden>
 				<div id="draft-warning" hidden>
 					<p id="draft-warning-text" role="alert"></p>
 					<button type="button" class="outline" id="recover-draft">Archive unreadable draft and reopen</button>
 				</div>
-				<label class="sr-only" for="prompt">Message</label>
-				<div class="composer-chips" id="composer-chips" aria-label="Attachments and comments" hidden></div>
-				<div class="prompt-box">
-					<textarea id="prompt" rows="2" maxlength="1000000" placeholder="Message Freehand…" aria-describedby="compose-shortcuts"></textarea>
-					<div class="compose-tools">
-						<span id="compose-shortcuts" class="key-guide"><kbd>Enter</kbd> to send <span aria-hidden="true">·</span> <kbd>Shift Enter</kbd> for a new line</span>
-						<button type="button" id="attach-image" class="quiet" title="Attach an image">Attach</button>
-						<input type="file" id="image-picker" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-						<button type="button" id="queue-next" class="quiet" title="Queue next turn (Ctrl/⌘+Enter)" hidden>Queue next</button>
-						<span id="compose-model" class="compose-model"></span>
-						<button type="submit" class="primary icon-button" id="send" aria-label="Send message" title="Send message (Enter)"><span aria-hidden="true">↑</span></button>
-						<button type="button" class="stop icon-button" id="stop" aria-label="Stop" title="Stop turn (Esc)" hidden><span aria-hidden="true"></span></button>
+				<div id="composer-held-send" class="composer-banner composer-held-send" role="status" hidden>
+					<span id="held-send-text">Waiting for attachments to finish reading…</span>
+					<button type="button" class="quiet" id="held-send-cancel">Cancel</button>
+				</div>
+				<div id="composer-edit-banner" class="composer-banner composer-edit-banner" role="status" hidden>
+					<span id="edit-queue-text">Editing queued message (your current draft is safely stashed)</span>
+					<div class="composer-banner-actions">
+						<button type="button" class="quiet" id="edit-queue-cancel">Cancel</button>
+						<button type="button" class="primary" id="edit-queue-save">Update queued</button>
 					</div>
 				</div>
-				<div class="compose-meter" aria-label="Session usage and Bash mode">
-					<span id="compose-context"></span>
-					<span id="compose-cost"></span>
-					<span id="compose-bash"></span>
+				<label class="sr-only" for="prompt">Message</label>
+				<div class="composer-quotes" id="composer-quotes" aria-label="Quoted excerpts" hidden></div>
+				<div class="composer-chips" id="composer-chips" aria-label="Attachments and comments" hidden></div>
+				<div class="composer-popup" id="composer-popup" role="listbox" aria-label="File and command suggestions" hidden></div>
+				<div class="prompt-box">
+					<textarea id="prompt" rows="2" maxlength="1000000" placeholder="Message FreeHand TS…" aria-describedby="compose-shortcuts"></textarea>
+					<div id="next-question" class="next-question" tabindex="-1" hidden>
+						<span id="next-question-text" class="next-question-text"></span>
+						<span class="next-question-hint" aria-hidden="true"><kbd>Tab</kbd> to fill draft</span>
+					</div>
+					<div class="compose-tools">
+						<button type="button" id="attach-image" class="quiet compose-attach-btn" title="Attach images or files"><span aria-hidden="true">+</span> Attach</button>
+						<input type="file" id="image-picker" multiple hidden>
+						<button type="button" id="compose-env" class="quiet compose-env-chip" title="Current workspace &amp; Git branch / worktrees" hidden></button>
+						<span class="compose-spacer" aria-hidden="true"></span>
+						<div class="compose-model-wrap">
+							<button type="button" id="compose-model" class="compose-model compose-model-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-picker-popover"></button>
+							<div id="model-picker-popover" class="model-picker-popover" role="dialog" aria-label="Switch model and reasoning effort" hidden></div>
+						</div>
+						<div class="compose-actions">
+							<button type="button" id="queue-next" class="outline compose-target" title="Queue next turn (Ctrl/⌘+Enter)" hidden>Queue next</button>
+							<button type="submit" class="primary icon-button" id="send" aria-label="Send message" title="Send message (Enter)"><span aria-hidden="true">↑</span></button>
+							<button type="button" class="stop icon-button" id="stop" aria-label="Stop" title="Stop turn (Esc)" hidden><span aria-hidden="true"></span></button>
+						</div>
+					</div>
+				</div>
+				<div class="compose-foot">
+					<div class="compose-meter" aria-label="Session usage and Bash mode">
+						<span id="compose-context"></span>
+						<span id="compose-cost"></span>
+						<span id="compose-bash"></span>
+					</div>
+					<span id="compose-shortcuts" class="key-guide"><kbd>Enter</kbd> to send <span aria-hidden="true">·</span> <kbd>Shift Enter</kbd> for a new line</span>
 				</div>
 			</form>
 		</main>
 		<div id="panel-scrim" class="panel-scrim" aria-hidden="true" hidden></div>
+		<aside id="preview-inspector" class="preview-inspector" aria-label="Document preview" hidden></aside>
 		<aside id="inspector" class="inspector" aria-label="Session details" tabindex="-1" hidden>
 			<section>
 				<h2 class="section-label">Usage</h2>
@@ -105,6 +243,9 @@
 				<div id="meter-data" hidden>
 					<div class="context-caption"><span>Context</span><strong id="context">—</strong></div>
 					<progress id="context-bar" value="0" max="1" aria-label="Context window" hidden></progress>
+					<div class="inspector-actions">
+						<button type="button" id="inspect-context" class="outline">Look inside the model's context</button>
+					</div>
 					<dl id="usage" class="readings"></dl>
 				</div>
 			</section>
@@ -118,14 +259,141 @@
 				<button type="button" id="copy-resume" class="outline">Copy resume command</button>
 			</section>
 		</aside>
+		<aside id="context-drawer" class="context-drawer" aria-labelledby="context-drawer-title" tabindex="-1" hidden>
+			<header class="context-drawer-header">
+				<h2 id="context-drawer-title">The model's context</h2>
+				<div class="context-drawer-tools">
+					<button type="button" id="context-copy-path" class="outline" hidden>Copy the file's path</button>
+					<button type="button" id="context-refresh" class="quiet icon-button" aria-label="Refresh model context" title="Refresh">↻</button>
+					<button type="button" id="context-close" class="quiet icon-button" aria-label="Close model context" title="Close">×</button>
+				</div>
+			</header>
+			<div id="context-drawer-body" class="context-drawer-body"></div>
+		</aside>
 	</div>
+	<dialog id="about-dialog" class="settings-dialog about-dialog" aria-labelledby="about-title">
+		<header class="settings-header">
+			<h2 id="about-title">About FreeHand TS</h2>
+			<button type="button" class="quiet icon-button" commandfor="about-dialog" command="close" aria-label="Close about">×</button>
+		</header>
+		<div class="about-body">
+			<div class="about-product">
+				<span class="product-mark" aria-hidden="true"></span>
+				<div><strong>FreeHand TS</strong><p>Version {{VERSION}}</p></div>
+			</div>
+			<p>An unofficial, community-maintained TypeScript port of Microsoft FreeHand. Microsoft maintains the original Python project and does not sponsor or endorse this port.</p>
+			<p>The agent design comes from <cite>Freehand: The Bitter Lesson Comes to Agent Harnesses</cite> by Zezi Zeng and coauthors (2026). This port targets upstream commit <code>6d09ca7</code>.</p>
+			<details><summary>Project license · MIT</summary><pre tabindex="0">{{LICENSE}}</pre></details>
+			<details><summary>Third-party notices</summary>
+				<p>Electron includes FFmpeg under the GNU LGPL v2.1 or later. Sources, patches and license files are in <code>licenses/ffmpeg/</code> inside the packaged app.</p>
+				<pre tabindex="0">{{NOTICES}}</pre>
+			</details>
+		</div>
+	</dialog>
 	<dialog class="settings-dialog" id="external-dialog" aria-labelledby="external-title">
 		<form method="dialog">
 			<header class="settings-header"><h2 id="external-title">External turn · Read only</h2><button type="submit" class="outline">Close observer</button></header>
 		</form>
 		<div class="settings-fields"><p role="status" id="external-status"></p><pre id="external-log" tabindex="0" aria-label="External activity"></pre></div>
 	</dialog>
-	<dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
+	<dialog class="settings-dialog tool-log-dialog" id="tool-log-dialog" aria-labelledby="tool-log-title">
+		<header class="settings-header">
+			<h2 id="tool-log-title">Full Bash log</h2>
+			<button type="button" class="quiet icon-button" id="tool-log-close" aria-label="Close full log">×</button>
+		</header>
+		<div class="settings-fields">
+			<div class="tool-log-meta">
+				<span id="tool-log-origin" class="tool-log-origin"></span>
+				<span id="tool-log-status" role="status"></span>
+			</div>
+			<pre id="tool-log-content" class="tool-log-content" tabindex="0" aria-label="Full Bash output log"></pre>
+		</div>
+		<footer class="settings-actions">
+			<button type="button" class="outline" id="tool-log-copy">Copy log</button>
+			<button type="button" class="primary" id="tool-log-done">Close</button>
+		</footer>
+	</dialog>
+	<dialog class="settings-dialog palette-dialog" id="jump-dialog" aria-labelledby="jump-title">
+		<header class="settings-header">
+			<h2 id="jump-title">Quick jump</h2>
+			<button type="button" class="quiet icon-button" id="jump-close" aria-label="Close quick jump">×</button>
+		</header>
+		<div class="settings-fields palette-body">
+			<input id="jump-input" class="palette-input" type="search" placeholder="Search tasks, open tabs, or projects…" aria-label="Search tasks, open tabs, or projects" role="combobox" aria-controls="jump-list" aria-expanded="true" autocomplete="off">
+			<div id="jump-list" class="palette-list" role="listbox" aria-label="Quick jump results"></div>
+		</div>
+	</dialog>
+	<dialog class="settings-dialog" id="runs-dialog" aria-labelledby="runs-title">
+		<header class="settings-header">
+			<h2 id="runs-title">Running tasks</h2>
+			<button type="button" class="quiet icon-button" id="runs-close" aria-label="Close running tasks">×</button>
+		</header>
+		<div class="settings-fields" id="runs-body"></div>
+	</dialog>
+	<dialog class="settings-dialog" id="close-tab-dialog" aria-labelledby="close-tab-title">
+		<header class="settings-header">
+			<h2 id="close-tab-title">Close running task tab</h2>
+			<button type="button" class="quiet icon-button" id="close-tab-x" aria-label="Cancel">×</button>
+		</header>
+		<div class="settings-fields">
+			<p id="close-tab-copy" class="aside-copy"></p>
+		</div>
+		<footer class="settings-actions">
+			<button type="button" class="quiet" id="close-tab-cancel">Cancel</button>
+			<button type="button" class="outline" id="close-tab-stop">Stop and close</button>
+			<button type="button" class="primary" id="close-tab-keep">Keep running in background</button>
+		</footer>
+	</dialog>
+	<dialog class="settings-dialog add-project-dialog" id="add-project-dialog" aria-labelledby="add-project-title">
+		<header class="settings-header">
+			<h2 id="add-project-title">Add project</h2>
+			<button type="button" class="quiet icon-button" id="add-project-close" aria-label="Close add project">×</button>
+		</header>
+		<div class="add-project-tabs" role="tablist" aria-label="Add project mode">
+			<button type="button" class="outline is-active" id="add-project-tab-local" role="tab" aria-selected="true">Local path</button>
+			<button type="button" class="quiet" id="add-project-tab-clone" role="tab" aria-selected="false">Clone Git URL</button>
+		</div>
+		<p id="add-project-error" class="settings-error" role="alert" hidden></p>
+		<form id="add-project-local-form" class="settings-fields">
+			<label for="add-project-path-input">Folder path (supports <code>~/</code>)</label>
+			<div class="add-project-path-row">
+				<input id="add-project-path-input" type="text" spellcheck="false" placeholder="~/Projects/my-app" autocomplete="off">
+				<button type="button" class="outline" id="add-project-browse">Browse…</button>
+			</div>
+			<p class="field-hint">Adds the folder to your sidebar without automatically trusting project instructions.</p>
+			<footer class="settings-actions">
+				<button type="button" class="quiet" id="add-project-local-cancel">Cancel</button>
+				<button type="submit" class="primary" id="add-project-local-submit">Add folder</button>
+			</footer>
+		</form>
+		<form id="add-project-clone-form" class="settings-fields" hidden>
+			<label for="add-project-url-input">Repository URL</label>
+			<input id="add-project-url-input" type="text" spellcheck="false" placeholder="https://github.com/org/repo.git" autocomplete="off">
+			<div class="settings-grid">
+				<label>Destination parent<input id="add-project-parent-input" type="text" spellcheck="false" placeholder="~/Projects" autocomplete="off"></label>
+				<label>Folder name (optional)<input id="add-project-name-input" type="text" spellcheck="false" placeholder="Derived from URL" autocomplete="off"></label>
+			</div>
+			<footer class="settings-actions">
+				<button type="button" class="quiet" id="add-project-clone-cancel">Cancel</button>
+				<button type="submit" class="primary" id="add-project-clone-submit">Clone &amp; open</button>
+			</footer>
+		</form>
+	</dialog>
+	<dialog class="settings-dialog chip-preview-dialog" id="chip-preview-dialog" aria-labelledby="chip-preview-title">
+		<header class="settings-header">
+			<h2 id="chip-preview-title">Attachment preview</h2>
+			<button type="button" class="quiet icon-button" id="chip-preview-close" aria-label="Close preview">×</button>
+		</header>
+		<div class="settings-fields">
+			<p id="chip-preview-meta" class="field-hint"></p>
+			<img id="chip-preview-image" class="chip-preview-image" alt="" hidden>
+			<pre id="chip-preview-text" class="tool-log-content" tabindex="0" hidden></pre>
+		</div>
+		<footer class="settings-actions">
+			<button type="button" class="primary" id="chip-preview-done">Close</button>
+		</footer>
+	</dialog>
+	<dialog id="settings-dialog" class="settings-dialog settings-dialog-wide" aria-labelledby="settings-title">
 		<form id="settings-form">
 			<header class="settings-header">
 				<div>
@@ -133,16 +401,43 @@
 				</div>
 				<button type="button" class="quiet icon-button" id="settings-close" aria-label="Close settings">×</button>
 			</header>
-			<div class="settings-fields">
-				<p id="settings-error" class="settings-error" role="alert" hidden></p>
-				<div class="appearance">
-					<label for="theme">Appearance</label>
-					<select id="theme">
-						<option value="system">System</option>
-						<option value="light">Light</option>
-						<option value="dark">Dark</option>
-					</select>
-				</div>
+			<div class="settings-shell">
+				<nav class="settings-nav" id="settings-nav" aria-label="Settings sections">
+					<button type="button" class="settings-nav-item is-active" data-settings-section="settings-sec-general">General</button>
+					<button type="button" class="settings-nav-item" data-settings-section="settings-controls">Models</button>
+					<button type="button" class="settings-nav-item" data-settings-section="settings-compaction">Context</button>
+					<button type="button" class="settings-nav-item" data-settings-section="settings-skills">Tools</button>
+					<button type="button" class="settings-nav-item" data-settings-section="settings-workspace-data">Data &amp; Health</button>
+				</nav>
+				<div class="settings-fields" id="settings-scroll-body">
+					<p id="settings-error" class="settings-error" role="alert" hidden></p>
+					<section id="settings-sec-general" class="settings-card">
+						<h3 class="section-label">General &amp; appearance</h3>
+						<div class="appearance">
+							<label for="theme">Appearance</label>
+							<select id="theme">
+								<option value="system">System</option>
+								<option value="light">Light</option>
+								<option value="dark">Dark</option>
+							</select>
+						</div>
+						<div class="appearance">
+							<label for="keymap-scheme">Running Enter key</label>
+							<select id="keymap-scheme" aria-label="Running Enter key">
+								<option value="freehand">FreeHand default (Enter steers · ⌘/Ctrl+Enter queues)</option>
+								<option value="orca">Alternate (Enter queues · ⌘/Ctrl+Enter steers)</option>
+							</select>
+						</div>
+						<div class="appearance">
+							<label for="tool-visibility">Tool calls in chat</label>
+							<select id="tool-visibility" aria-label="Tool calls in chat">
+								<option value="show_all">Show all</option>
+								<option value="hide_successful">Hide successful</option>
+								<option value="hide_all">Hide all</option>
+								<option value="zen">Zen (final replies only)</option>
+							</select>
+						</div>
+					</section>
 				<fieldset id="settings-controls" disabled>
 					<h3 class="section-label">Model connection</h3>
 					<label for="settings-scope">Apply to</label>
@@ -151,6 +446,21 @@
 						<option value="session" id="settings-current">Current session</option>
 					</select>
 					<p id="settings-scope-hint" class="field-hint"></p>
+					<div id="settings-profiles" class="settings-profiles">
+						<label for="settings-profile">Saved connection</label>
+						<div class="settings-profile-bar">
+							<select id="settings-profile" aria-label="Saved connection"></select>
+							<button type="button" class="outline" id="settings-profile-new">New</button>
+							<button type="button" class="outline" id="settings-profile-activate">Make default</button>
+							<button type="button" class="quiet" id="settings-profile-delete">Delete</button>
+						</div>
+						<div class="settings-grid settings-profile-meta">
+							<label>Connection name<input id="settings-profile-name" maxlength="80" spellcheck="false" placeholder="e.g. OpenAI Priority"></label>
+							<label id="settings-profile-default-wrap" class="settings-checkbox" hidden>
+								<input type="checkbox" id="settings-profile-default"> Use for new sessions
+							</label>
+						</div>
+					</div>
 					<div class="settings-grid">
 						<label>Model ID<input id="settings-model" maxlength="300" spellcheck="false" required></label>
 						<label>API protocol
@@ -179,6 +489,19 @@
 					<label for="settings-key">API key</label>
 					<input id="settings-key" type="password" autocomplete="new-password" maxlength="8192" placeholder="Paste a new key" aria-describedby="settings-key-hint">
 					<p id="settings-key-hint" class="field-hint"></p>
+					<div id="settings-tier-wrap" class="settings-tier">
+						<label for="settings-service-tier">Processing tier</label>
+						<select id="settings-service-tier" aria-label="Processing tier" aria-describedby="settings-service-tier-hint"></select>
+						<p id="settings-service-tier-hint" class="field-hint">Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to new conversations only.</p>
+					</div>
+					<div id="settings-model-tiers-wrap" class="settings-model-tiers">
+						<div class="settings-model-tiers-head">
+							<span class="settings-sublabel">Per-model tier overrides</span>
+							<button type="button" class="outline" id="settings-add-model-tier">Add model override</button>
+						</div>
+						<p class="field-hint">Override the connection tier for an exact model ID. Inherit connection uses the connection tier.</p>
+						<div id="settings-model-tiers" class="settings-model-tiers-list"></div>
+					</div>
 					<div id="settings-bash" class="settings-bash">
 						<label for="settings-sandbox">Bash mode</label>
 						<select id="settings-sandbox" aria-describedby="settings-sandbox-hint">
@@ -188,7 +511,73 @@
 						</select>
 						<p id="settings-sandbox-hint" class="field-hint"></p>
 					</div>
+					<div id="settings-compaction" class="settings-section">
+						<div class="settings-section-head">
+							<h3 class="section-label">Context compaction</h3>
+							<button type="button" class="outline" id="settings-compaction-save">Save context</button>
+						</div>
+						<label class="settings-checkbox">
+							<input type="checkbox" id="settings-compaction-enabled" aria-label="Summarize automatically">
+							Summarize automatically
+						</label>
+						<p class="field-hint">Off: the model manages its own context (no summary requests). On: older messages are summarized once the context fills up, and the original is archived.</p>
+						<div id="settings-compaction-tuning" class="settings-compaction-grid" hidden>
+							<label>Start at (tokens)<input id="settings-compaction-threshold" type="number" min="1" step="1" placeholder="Auto" aria-label="Start at (tokens)"></label>
+							<label>Headroom (tokens)<input id="settings-compaction-reserve" type="number" min="0" step="1" aria-label="Headroom (tokens)"></label>
+							<label>Keep recent (tokens)<input id="settings-compaction-recent" type="number" min="0" step="1" aria-label="Keep recent (tokens)"></label>
+						</div>
+					</div>
+					<div id="settings-suggestions" class="settings-section">
+						<div class="settings-section-head">
+							<h3 class="section-label">Next-question suggestions</h3>
+							<button type="button" id="settings-next-question" class="outline settings-switch" role="switch" aria-checked="false" aria-label="Suggest next question">Off</button>
+						</div>
+						<p class="field-hint">Off by default. Sends a separate background request after a completed turn; usage is not counted in the main session, and accepting only fills the draft.</p>
+						<div id="settings-next-question-consent" class="settings-consent" hidden>
+							<p>Enabling next-question suggestions sends a separate request after each completed reply and may increase your costs. Usage is excluded from the main session.</p>
+							<div class="settings-inline-actions">
+								<button type="button" class="quiet" id="settings-next-question-cancel">Cancel</button>
+								<button type="button" class="primary" id="settings-next-question-confirm">Enable suggestions</button>
+							</div>
+						</div>
+					</div>
+					<div id="settings-skills" class="settings-section">
+						<div class="settings-section-head">
+							<h3 class="section-label">User skills</h3>
+							<button type="button" class="outline" id="settings-skill-new">New skill</button>
+						</div>
+						<p class="field-hint">Stored under ~/.freehand/skills/&lt;name&gt;/SKILL.md. Never runs project scripts automatically.</p>
+						<div id="settings-skills-list" class="settings-item-list"></div>
+						<div id="settings-skill-editor" class="settings-subform" hidden>
+							<label>Skill name<input id="settings-skill-name" maxlength="81" spellcheck="false" placeholder="release-notes" aria-label="Skill name"></label>
+							<label>SKILL.md<textarea id="settings-skill-text" rows="5" spellcheck="false" placeholder="---&#10;name: release-notes&#10;description: Write release notes from git log&#10;---&#10;" aria-label="Skill content"></textarea></label>
+							<div class="settings-inline-actions">
+								<button type="button" class="quiet" id="settings-skill-cancel">Cancel</button>
+								<button type="button" class="primary" id="settings-skill-save">Save skill</button>
+							</div>
+						</div>
+					</div>
+					<div id="settings-mcp" class="settings-section">
+						<div class="settings-section-head">
+							<h3 class="section-label">MCP servers</h3>
+							<button type="button" class="outline" id="settings-mcp-new">Add server</button>
+						</div>
+						<p class="field-hint">Saved in ~/.freehand/config.json (mcp_servers) and reached from Bash via freehand-ts mcp. Configuring here does not launch servers or run project scripts.</p>
+						<div id="settings-mcp-list" class="settings-item-list"></div>
+						<div id="settings-mcp-editor" class="settings-subform" hidden>
+							<label>Server name<input id="settings-mcp-name" maxlength="81" spellcheck="false" placeholder="files" aria-label="MCP server name"></label>
+							<label>Command (stdio)<input id="settings-mcp-command" maxlength="2000" spellcheck="false" placeholder="npx -y @modelcontextprotocol/server-filesystem ." aria-label="MCP command"></label>
+							<label>HTTP(S) URL (optional, overrides command)<input id="settings-mcp-url" type="url" maxlength="2048" spellcheck="false" placeholder="https://example.com/mcp" aria-label="MCP URL"></label>
+							<label>Environment / headers (NAME=VALUE ...)<input id="settings-mcp-pairs" maxlength="2000" spellcheck="false" placeholder="API_TOKEN=..." aria-label="MCP env or headers"></label>
+							<div class="settings-inline-actions">
+								<button type="button" class="quiet" id="settings-mcp-cancel">Cancel</button>
+								<button type="button" class="primary" id="settings-mcp-save">Save server</button>
+							</div>
+						</div>
+					</div>
 				</fieldset>
+				<section id="settings-workspace-data" class="settings-section" aria-label="Workspaces, data and service health"></section>
+				</div>
 			</div>
 			<footer class="settings-actions">
 				<button type="button" class="quiet" id="settings-cancel">Cancel</button>

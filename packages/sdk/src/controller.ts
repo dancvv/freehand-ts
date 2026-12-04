@@ -1,7 +1,51 @@
-import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import {
+	appendAcceptedMessageRecord,
+	appendPendingHarnessNote,
+	askedMessages,
+	consumePendingHarnessNotes,
+	executeBranchSession,
+	executeRewindSession,
+	formatFileListing,
+	previewRewindSession,
+	storeSessionImageParts,
+	TryAgainSendError,
+	updateRecordedMessageCommit,
+	type AskedMessage,
+	type BranchResult,
+	type HistorySelectionOptions,
+	type RecordedMessageHandle,
+	type RewindMode,
+	type RewindPreview,
+	type RewindResult,
+} from "./history-actions.js";
 import { TurnObservation } from "./observation.js";
+export {
+	askedMessages,
+	computeCutPoint,
+	extractInlineImagesFromUserItem,
+	HistoryActionError,
+	isRewindMode,
+	listStoredImages,
+	normalizeUserSelectionText,
+	readMessageRecords,
+	readStoredPicture,
+	readStoredPictures,
+	readTranscriptSha,
+	stripLeadingContext,
+	TryAgainSendError,
+	userItemText,
+	type AskedMessage,
+	type BranchResult,
+	type HistoryActionErrorCode,
+	type HistorySelectionOptions,
+	type MessageRecord,
+	type RewindMode,
+	type RewindPreview,
+	type RewindResult,
+	type StoredPicture,
+} from "./history-actions.js";
 import {
 	Agent,
 	CancelledError,
@@ -12,6 +56,7 @@ import {
 	isProviderName,
 	parseAgentConfig,
 	type JsonObject,
+	type JsonValue,
 	type ModelProvider,
 	type ObserverEvent,
 	type ProviderName,
@@ -28,7 +73,6 @@ import {
 	createSession,
 	exportSessionHtml,
 	exportSessionMarkdown,
-	folderTrust,
 	forkSession,
 	gatewayRoute,
 	gatewaySetting,
@@ -122,11 +166,11 @@ export interface SessionEdit {
 	setProjectInstructions(enabled: boolean): void;
 	switchModel(model: string, options?: ModelSwitchOptions): void;
 	setReasoningEffort(effort: ReasoningEffort): void;
-	addSharedShellOutput(command: string, output: string, exitCode?: number): void;
+	addSharedShellOutput(command: string, output: string, exitCode?: number, options?: { readonly stopped?: boolean }): void;
 }
 
 type SessionTurn =
-	| { readonly kind: "submit"; readonly text: string; readonly images: readonly ResponseImagePart[] }
+	| { readonly kind: "submit"; readonly text: string; readonly images: readonly ResponseImagePart[]; readonly onAccepted?: () => void }
 	| { readonly kind: "retry"; readonly failureId: string };
 
 export interface SessionStatusSnapshot {
@@ -174,6 +218,40 @@ class AsyncEventQueue<T> {
 						});
 			if (next === null) break;
 			yield next;
+		}
+	}
+}
+
+/** Upstream control.py:519: image-only messages send "(see the image)". */
+function normalizeImageOnlyText(text: string, images: readonly ResponseImagePart[]): string {
+	return !text.trim() && images.length > 0 ? "(see the image)" : text;
+}
+
+/** Upstream control.py:817-820: share user shell output, appending "\n[stopped]" when interrupted. */
+export function formatSharedShellOutput(
+	command: string,
+	output: string,
+	exitCode = 0,
+	options?: { readonly stopped?: boolean },
+): string {
+	const body = options?.stopped || exitCode < 0 ? `${output}\n[stopped]` : output;
+	return `I ran this command myself:\n$ ${command}\n${body.trimEnd()}\n[exit ${exitCode}]`;
+}
+
+/** Upstream ui.py:1175-1184 (`said_item`), plus native Gemini contents format. */
+export function saidItem(provider: ProviderName, text: string): JsonObject | null {
+	switch (provider) {
+		case "openai-responses":
+			return { type: "message", role: "assistant", content: [{ type: "output_text", text }] };
+		case "openai-chat":
+			return { role: "assistant", content: text };
+		case "anthropic":
+			return { role: "assistant", content: [{ type: "text", text }] };
+		case "gemini":
+			return { role: "model", parts: [{ text }] };
+		default: {
+			const _exhaustive: never = provider;
+			return _exhaustive;
 		}
 	}
 }
@@ -261,6 +339,8 @@ export class FreehandSession {
 	private readonly mcpCliCommand: string | undefined;
 	private readonly hooks: ReturnType<typeof attachHooks> | null;
 	private busy = false;
+	private turnRunning = false;
+	private pendingBoundaryWrite: Promise<void> = Promise.resolve();
 
 	private constructor(params: {
 		readonly sessionDir: string;
@@ -320,7 +400,11 @@ export class FreehandSession {
 			steerable: interactive,
 			...(options?.providerFactory ? { providerFactory: options.providerFactory } : {}),
 		});
-		agent.start();
+		const resumed = agent.start();
+		// Upstream control.py:205 fallback for pre-existing sessions without meta.context_sent.
+		if (typeof agent.meta.context_sent !== "boolean") {
+			agent.meta.context_sent = resumed && agent.items.length > 0;
+		}
 		if (options?.sessionDir && agent.cfg.workdir) {
 			workdir = resolve(agent.cfg.workdir);
 		}
@@ -345,47 +429,43 @@ export class FreehandSession {
 		});
 	}
 
-	private recordMessageTimestamp(text: string): void {
-		const msgPath = join(this.sessionDir, "messages.json");
-		let list: JsonObject[] = [];
-		if (existsSync(msgPath)) {
-			try {
-				const raw: unknown = JSON.parse(readFileSync(msgPath, "utf8"));
-				if (Array.isArray(raw)) list = raw.filter(isJsonObject);
-			} catch {
-				list = [];
-			}
-		}
-		list.push({ time: Date.now() / 1000, text: text.slice(0, 500) });
-		const pending = `${msgPath}.${randomUUID()}.tmp`;
-		writeFileSync(pending, `${JSON.stringify(list, null, 1)}\n`, "utf8");
-		renameSync(pending, msgPath);
+	public isFresh(): boolean {
+		return this.agent.meta.context_sent !== true;
 	}
 
-	private prepareUserText(rawText: string): string {
-		if (this.agent.items.length > 0) {
-			return rawText;
+	private prepareUserText(rawText: string): { readonly text: string; readonly sentContext: boolean } {
+		if (this.agent.meta.context_sent === true) {
+			return { text: rawText, sentContext: false };
 		}
-		let trusted = folderTrust(this.workdir, this.homeDir) === true;
+		// Upstream control.py:676-679: missing project_instructions defaults to trusted (is not False).
+		let trusted = true;
 		try {
 			const diskCfg = readSessionConfig(this.sessionDir);
-			if (typeof diskCfg["project_instructions"] === "boolean") {
-				trusted = diskCfg["project_instructions"];
-			}
+			trusted = diskCfg["project_instructions"] !== false;
 		} catch {}
 		const ctx = buildContextBlock(this.workdir, {
 			project: trusted,
 			homeDir: this.homeDir,
 			mcpCliCommand: this.mcpCliCommand,
+			sandbox: { ...sessionSandboxConfig(this.sessionDir, this.homeDir), mode: this.sandboxMode },
 		});
-		return `${ctx}${rawText}`;
+		this.agent.meta.context_sent = true;
+		this.agent.meta.context_item = this.agent.items.length + (this.agent.notes.length > 0 ? 1 : 0);
+		this.agent.saveMeta();
+		return { text: `${ctx}${rawText}`, sentContext: true };
 	}
 
 	public async *submitStream(
 		text: string,
 		images: readonly ResponseImagePart[] = [],
+		options?: { readonly onAccepted?: () => void },
 	): AsyncIterable<SessionEvent> {
-		yield* this.streamTurn({ kind: "submit", text, images });
+		yield* this.streamTurn({
+			kind: "submit",
+			text: normalizeImageOnlyText(text, images),
+			images,
+			...(options?.onAccepted ? { onAccepted: options.onAccepted } : {}),
+		});
 	}
 
 	public async *retryReplyStream(failureId: string): AsyncIterable<SessionEvent> {
@@ -395,9 +475,11 @@ export class FreehandSession {
 	private async *streamTurn(turn: SessionTurn): AsyncIterable<SessionEvent> {
 		this.requireIdle();
 		this.busy = true;
+		this.turnRunning = true;
 		try {
 			yield* this.runTurn(turn);
 		} finally {
+			this.turnRunning = false;
 			this.busy = false;
 		}
 	}
@@ -409,8 +491,19 @@ export class FreehandSession {
 			queue.push(event);
 			observation?.publish(event);
 		};
+		// Upstream control.py:420-465,683-694: track streamed reply text for the current call.
+		let said = "";
+		let saidAt = -1;
 		const prevObserver = this.agent.observer;
 		this.agent.observer = (ev: ObserverEvent) => {
+			if (ev.kind === "model_call") {
+				said = "";
+				saidAt = this.agent.items.length;
+			} else if (ev.kind === "stream" && ev.event.kind === "response.output_text.delta") {
+				said += ev.event.delta;
+			} else if (ev.kind === "retry" || ev.kind === "transport_fallback") {
+				said = "";
+			}
 			prevObserver?.(ev);
 			const mapped = mapObserverEvent(ev);
 			if (mapped) emit(mapped);
@@ -418,27 +511,67 @@ export class FreehandSession {
 
 		let checkpoint: ReturnType<Snapshots["checkpointAsync"]> | null = null;
 		let bashStarted = false;
+		let sentContextThisTurn = false;
 		let runErr: unknown = null;
+		let acceptedItemsBefore = 0;
+		let acceptedTime = 0;
+		let recordedHandle: RecordedMessageHandle | null = null;
 		const runPromise = (async () => {
 			let result: TurnResult | null = null;
 			try {
+				await this.pendingBoundaryWrite;
 				const hooks = {
 					onAccepted: () => {
 						observation = TurnObservation.start(this.sessionDir, this.homeDir);
-						if (turn.kind === "submit") this.recordMessageTimestamp(turn.text);
+						if (turn.kind === "submit") {
+							if (sentContextThisTurn) {
+								const actualIndex = this.agent.items.length - 1;
+								if (this.agent.meta.context_item !== actualIndex) {
+									this.agent.meta.context_item = actualIndex;
+									this.agent.saveMeta();
+								}
+							}
+							const pictures = storeSessionImageParts(this.sessionDir, turn.images);
+							recordedHandle = appendAcceptedMessageRecord(this.sessionDir, {
+								items: acceptedItemsBefore,
+								commit: null,
+								text: turn.text,
+								time: acceptedTime || Date.now() / 1000,
+								pictures,
+							});
+						}
 						const before = this.snapshots.checkpointAsync(turn.kind === "submit" ? turn.text : "Retry reply");
 						checkpoint = before;
+						if (recordedHandle) {
+							const handle = recordedHandle;
+							this.pendingBoundaryWrite = this.pendingBoundaryWrite
+								.then(async () => {
+									const commit = await before.commitPromise;
+									if (commit) updateRecordedMessageCommit(this.sessionDir, handle, commit);
+								})
+								.catch(() => {});
+						}
 						this.agent.toolsGate = before.gate;
 						this.agent.onBashStart = () => { bashStarted = true; };
+						this.agent.interruptedReply = () => {
+							const cut = this.agent.items.length === saidAt ? said.trim() : "";
+							said = "";
+							const item = cut ? saidItem(this.agent.cfg.provider, cut) : null;
+							return item ? { text: cut, item } : null;
+						};
+						if (turn.kind === "submit") turn.onAccepted?.();
 					},
 					onSettled: async (result: TurnResult | null) => {
 						try {
 							const commit = await checkpoint?.commitPromise;
+							await this.pendingBoundaryWrite;
 							if (commit) {
 								if (bashStarted || result?.status === "replied" || result?.status === "done") {
 									await this.snapshots.finishTurn(commit, bashStarted);
+									if (recordedHandle) updateRecordedMessageCommit(this.sessionDir, recordedHandle, commit);
 								} else {
 									await this.snapshots.discardCheckpoint(commit);
+									if (recordedHandle) updateRecordedMessageCommit(this.sessionDir, recordedHandle, null);
 								}
 							}
 						} catch {
@@ -450,7 +583,14 @@ export class FreehandSession {
 					? await this.agent.retryFailedRequest(turn.failureId, hooks)
 					: await this.agent.submit(turn.text, turn.images, true, {
 						...hooks,
-						prepare: (text) => this.prepareUserText(text),
+						prepare: (text) => {
+							acceptedItemsBefore = this.agent.items.length;
+							acceptedTime = Date.now() / 1000;
+							consumePendingHarnessNotes(this.sessionDir, this.agent.notes);
+							const prepared = this.prepareUserText(text);
+							sentContextThisTurn = prepared.sentContext;
+							return prepared.text;
+						},
 					});
 				emit({ type: "turn_result", result });
 			} catch (err) {
@@ -463,6 +603,7 @@ export class FreehandSession {
 			} finally {
 				this.agent.toolsGate = null;
 				this.agent.onBashStart = null;
+				this.agent.interruptedReply = null;
 				this.agent.observer = prevObserver;
 				observation?.close(result === null);
 				try {
@@ -506,8 +647,8 @@ export class FreehandSession {
 					this.updateConfig({ reasoning_effort: effort });
 					this.agent.cfg.reasoning_effort = effort;
 				},
-				addSharedShellOutput: (command, output, exitCode = 0) => {
-					this.agent.addUserContext(`I ran this command myself:\n$ ${command}\n${output.trimEnd()}\n[exit ${exitCode}]`);
+				addSharedShellOutput: (command, output, exitCode = 0, options) => {
+					this.agent.addUserContext(formatSharedShellOutput(command, output, exitCode, options));
 				},
 			}));
 		} finally {
@@ -538,26 +679,54 @@ export class FreehandSession {
 	}
 
 	public queueFollowUp(text: string, images: readonly ResponseImagePart[] = [], id?: string): void {
-		this.agent.queueMessage(text, images, id);
+		this.agent.queueMessage(normalizeImageOnlyText(text, images), images, id);
 	}
 
 	public cancel(): void {
 		this.agent.cancel();
 	}
 
-	public async addSharedShellOutput(command: string, output: string, exitCode = 0): Promise<void> {
-		await this.editSession((edit) => edit.addSharedShellOutput(command, output, exitCode));
+	public async addSharedShellOutput(
+		command: string,
+		output: string,
+		exitCode = 0,
+		options?: { readonly stopped?: boolean },
+	): Promise<void> {
+		// Upstream control.py:821-825: deliver via queueMessage while a turn is running.
+		if (this.turnRunning) {
+			this.agent.queueMessage(formatSharedShellOutput(command, output, exitCode, options));
+			return;
+		}
+		await this.editSession((edit) => edit.addSharedShellOutput(command, output, exitCode, options));
+	}
+
+	private async runUndo(options: { readonly requireEnd?: boolean; readonly expectedTurn?: string }): Promise<{
+		readonly checkpoint: SnapshotCheckpoint;
+		readonly changes: ReadonlyArray<readonly [string, string]>;
+	} | null> {
+		return await this.editSession(async () => {
+			const undone = await this.snapshots.undo(options);
+			if (undone && undone.changes.length > 0) {
+				// Upstream control.py:864-867 (undo) and 886-889 (revert_files).
+				const note =
+					`[harness] the user undid the file changes made since their message ` +
+					`“${undone.checkpoint.label}”; these files are back to their earlier state: ${formatFileListing(undone.changes)}.`;
+				this.agent.notes.push(note);
+				appendPendingHarnessNote(this.sessionDir, note);
+			}
+			return undone;
+		});
 	}
 
 	public async undo(): Promise<{
 		readonly checkpoint: SnapshotCheckpoint;
 		readonly changes: ReadonlyArray<readonly [string, string]>;
 	} | null> {
-		return await this.editSession(() => this.snapshots.undo({ requireEnd: true }));
+		return await this.runUndo({ requireEnd: true });
 	}
 
 	public async undoTurn(commit: string) {
-		return await this.editSession(() => this.snapshots.undo({ requireEnd: true, expectedTurn: commit }));
+		return await this.runUndo({ requireEnd: true, expectedTurn: commit });
 	}
 
 	public async diff(pathSpec?: string): Promise<SnapshotDiffResult | null> {
@@ -588,18 +757,34 @@ export class FreehandSession {
 			(isProviderName(routedProvider) ? routedProvider : this.agent.cfg.provider);
 		const changingProvider = nextProvider !== this.agent.cfg.provider;
 		const provider = getProvider(nextProvider);
+		const explicitProviderSwitch = Boolean(options?.provider) && changingProvider;
+		const modelPatch = explicitProviderSwitch
+			? modelChanges({}, model, this.homeDir)
+			: modelChanges(saved, model, this.homeDir);
 		const changes: JsonObject = {
 			...(changingProvider ? {
 				api_base: provider.defaultApiBase,
 				api_key_env: provider.defaultApiKeyEnv,
 				auth: "auto",
 				request_extra: null,
+				service_tier: null,
 				accounts: null,
 			} : {}),
 			...route,
 			model,
 			provider: nextProvider,
-			...modelChanges(saved, model, this.homeDir),
+			...modelPatch,
+			...(changingProvider && nextProvider !== "openai-responses" ? { service_tier: null } : {}),
+			...(explicitProviderSwitch ? {
+				model_options: null,
+				model_defaults: {
+					reasoning_effort: options?.reasoningEffort ?? this.agent.cfg.reasoning_effort,
+					context_window: null,
+					max_output_tokens: null,
+					request_extra: null,
+					service_tier: null,
+				},
+			} : {}),
 			...(options?.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
 			...(options?.provider ? { gateway: null } : {}),
 		};
@@ -609,11 +794,103 @@ export class FreehandSession {
 		}
 		if (changingProvider) this.agent.switchApi(model, nextProvider, next);
 		else this.agent.cfg = next;
-		writeSessionConfig(this.sessionDir, { ...saved, ...changes });
+		const persisted: Record<string, JsonValue | undefined> = { ...saved, ...changes };
+		if (explicitProviderSwitch) {
+			delete persisted["model_options"];
+			if (nextProvider !== "openai-responses") delete persisted["service_tier"];
+		}
+		writeSessionConfig(this.sessionDir, persisted);
 	}
 
 	public fork(): string {
 		return forkSession(this.sessionDir, { homeDir: this.homeDir });
+	}
+
+	public askedMessages(): readonly AskedMessage[] {
+		return askedMessages(this.sessionDir);
+	}
+
+	public async rewindPreview(n: number, options?: HistorySelectionOptions): Promise<RewindPreview> {
+		await this.pendingBoundaryWrite;
+		return await this.editSession(async () =>
+			await previewRewindSession({
+				sessionDir: this.sessionDir,
+				agent: this.agent,
+				snapshots: this.snapshots,
+				n,
+				options,
+			}),
+		);
+	}
+
+	public async rewind(n: number, what: RewindMode, options?: HistorySelectionOptions): Promise<RewindResult> {
+		await this.pendingBoundaryWrite;
+		return await this.editSession(async () =>
+			await executeRewindSession({
+				sessionDir: this.sessionDir,
+				agent: this.agent,
+				snapshots: this.snapshots,
+				n,
+				what,
+				options,
+			}),
+		);
+	}
+
+	public async branch(n: number, options?: HistorySelectionOptions): Promise<BranchResult> {
+		await this.pendingBoundaryWrite;
+		return await this.editSession(() =>
+			executeBranchSession({
+				sessionDir: this.sessionDir,
+				homeDir: this.homeDir,
+				agent: this.agent,
+				n,
+				options,
+			}),
+		);
+	}
+
+	public async rewindForTryAgain(n?: number, options?: HistorySelectionOptions): Promise<RewindResult> {
+		await this.pendingBoundaryWrite;
+		return await this.editSession(async () => {
+			const targetN = n ?? askedMessages(this.sessionDir).length - 1;
+			return await executeRewindSession({
+				sessionDir: this.sessionDir,
+				agent: this.agent,
+				snapshots: this.snapshots,
+				n: targetN,
+				what: "conversation",
+				options,
+				verifyPicturesBeforeMutating: true,
+			});
+		});
+	}
+
+	public async *tryAgainStream(
+		n?: number,
+		options?: HistorySelectionOptions,
+	): AsyncIterable<SessionEvent> {
+		const rewound = await this.rewindForTryAgain(n, options);
+		const imageParts = rewound.pictures.map((pic) => pic.part);
+		try {
+			yield* this.submitStream(rewound.text, imageParts);
+		} catch (error) {
+			throw new TryAgainSendError(rewound, error);
+		}
+	}
+
+	public async tryAgain(
+		n?: number,
+		options?: HistorySelectionOptions,
+	): Promise<{ readonly rewound: RewindResult; readonly result: TurnResult }> {
+		const rewound = await this.rewindForTryAgain(n, options);
+		const imageParts = rewound.pictures.map((pic) => pic.part);
+		try {
+			const result = await this.submit(rewound.text, imageParts);
+			return { rewound, result };
+		} catch (error) {
+			throw new TryAgainSendError(rewound, error);
+		}
 	}
 
 	public exportMarkdown(): string {

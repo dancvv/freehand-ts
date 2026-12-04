@@ -4,7 +4,12 @@ import { killProcessTree, resolveShellBinary } from "@freehand/core";
 
 /** Run the user's shell and keep a bounded head and tail, including stderr. */
 export function runUserShell(
-	command: string, cwd: string, maxChars: number, signal: AbortSignal, onOutput: (tail: string) => void,
+	command: string,
+	cwd: string,
+	maxChars: number,
+	signal: AbortSignal,
+	onOutput: (tail: string) => void,
+	env?: NodeJS.ProcessEnv,
 ): Promise<{ output: string; exitCode: number }> {
 	const shell = resolveShellBinary();
 	const limit = maxChars > 0 ? maxChars : 40000;
@@ -12,7 +17,11 @@ export function runUserShell(
 	const tailSize = limit - headSize;
 	return new Promise((resolve, reject) => {
 		const child = spawn(shell.bin, [...shell.argsPrefix, "exec 2>&1\n" + command], {
-			cwd, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+			cwd,
+			detached: process.platform !== "win32",
+			stdio: ["ignore", "pipe", "pipe"],
+			windowsHide: true,
+			...(env ? { env } : {}),
 		});
 		const stop = () => killProcessTree(child.pid);
 		if (signal.aborted) stop();

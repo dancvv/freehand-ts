@@ -1,3 +1,6 @@
+// Portions of the session prompts, model presets and settings are adapted from Microsoft FreeHand (session.py).
+// Copyright (c) Microsoft Corporation. SPDX-License-Identifier: MIT
+
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -13,6 +16,7 @@ import {
 	renameSync,
 	rmSync,
 	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir, machine, release, type as osType } from "node:os";
@@ -34,6 +38,7 @@ import {
 	parseSessionId,
 	PRICING,
 	VERBATIM_PROMPT,
+	withDefaultUserAgent,
 	withFileLock,
 	type AgentConfig,
 	type JsonObject,
@@ -44,10 +49,18 @@ import {
 } from "@freehand/core";
 import { linkedWorktree } from "./linked-worktree.js";
 import { configuredMcpServers, mcpFirstMessageNote } from "./mcp.js";
-import { defaultDeniedReadPaths, removeDockerSession, type SandboxConfig, type SandboxMode } from "./sandbox.js";
+import {
+	defaultDeniedReadPaths,
+	dockerBindMounts,
+	dockerImageEnvironment,
+	removeDockerSession,
+	type SandboxConfig,
+	type SandboxMode,
+} from "./sandbox.js";
 
 export const DEFAULT_SESSION_MODEL = "gpt-6.1-sol";
 export const DEFAULT_CATALOG_URL = "https://models.dev/api.json";
+export const TRASHED_AT = ".trashed-at";
 const MODELS_TTL_S = 24 * 3600;
 
 export { DISPLAY_NOTE, INTERACTIVE_NOTE };
@@ -83,6 +96,7 @@ const USER_SETTINGS_KEYS = new Set([
 	"max_cost_usd",
 	"max_session_cost_usd",
 	"model_options",
+	"service_tier",
 ]);
 
 const PROVIDER_SETTINGS_KEYS = new Set([
@@ -94,6 +108,14 @@ const PROVIDER_SETTINGS_KEYS = new Set([
 	"context_window",
 	"max_output_tokens",
 	"model_options",
+	"service_tier",
+]);
+
+const CONNECTION_SETTINGS_KEYS = new Set([
+	"provider",
+	"gateway",
+	"reasoning_effort",
+	...PROVIDER_SETTINGS_KEYS,
 ]);
 
 const PROJECT_INSTRUCTION_FILENAMES = ["AGENTS.md", "CLAUDE.md"] as const;
@@ -383,6 +405,23 @@ export function writeSettings(data: JsonObject, homeDir: string = freehandHome()
 	atomicWriteJson(settingsPath(homeDir), data);
 }
 
+export function syncConnection(data: MutableJsonObject): void {
+	const cid = data["active_connection"];
+	const profiles = data["connections"];
+	if (typeof cid === "string" && cid && isJsonObject(profiles) && isJsonObject(profiles[cid])) {
+		const config: MutableJsonObject = {};
+		for (const key of CONNECTION_SETTINGS_KEYS) {
+			if (Object.hasOwn(data, key) && data[key] !== undefined) {
+				config[key] = data[key];
+			}
+		}
+		data["connections"] = {
+			...profiles,
+			[cid]: { ...profiles[cid], config },
+		};
+	}
+}
+
 export async function saveSetting(
 	key: string,
 	value: JsonValue | undefined,
@@ -395,6 +434,7 @@ export async function saveSetting(
 		} else {
 			data[key] = value;
 		}
+		syncConnection(data);
 		writeSettings(data, homeDir);
 	}, homeDir);
 }
@@ -461,7 +501,7 @@ async function fetchJsonObject(
 		if (useGoogApiKey) headers["x-goog-api-key"] = token;
 		else headers["Authorization"] = `Bearer ${token}`;
 	}
-	const resp = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+	const resp = await fetch(url, { headers: withDefaultUserAgent(headers), signal: AbortSignal.timeout(timeoutMs) });
 	if (!resp.ok) {
 		throw new Error(`HTTP ${resp.status} from ${url}`);
 	}
@@ -525,20 +565,22 @@ export async function refreshModelsCache(options: {
 	readonly apiBase: string;
 	readonly provider?: ProviderName;
 	readonly homeDir?: string;
+	readonly timeoutMs?: number;
 }): Promise<Array<{ readonly slug: string; readonly display_name: string; readonly context_window?: number }>> {
 	const homeDir = options.homeDir ?? freehandHome();
 	const provName = options.provider ?? "openai-responses";
+	const timeoutMs = options.timeoutMs ?? 15_000;
 	let fetchedList: Array<{ slug: string; display_name: string; context_window?: number }> = [];
 
 	if (provName === "anthropic") {
 		const base = options.apiBase.replace(/\/+$/, "");
 		const url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
 		const resp = await fetch(url, {
-			headers: {
+			headers: withDefaultUserAgent({
 				"x-api-key": options.token ?? "",
 				"anthropic-version": "2023-06-01",
-			},
-			signal: AbortSignal.timeout(15_000),
+			}),
+			signal: AbortSignal.timeout(timeoutMs),
 		});
 		if (!resp.ok) {
 			throw new Error(`HTTP ${resp.status} listing Anthropic models`);
@@ -556,7 +598,7 @@ export async function refreshModelsCache(options: {
 			}
 		}
 	} else {
-		const listed = await listRemoteModels(options.token, options.apiBase);
+		const listed = await listRemoteModels(options.token, options.apiBase, timeoutMs);
 		fetchedList = listed.map((m) => ({
 			slug: m.slug,
 			display_name: m.name,
@@ -680,21 +722,21 @@ export function credentialsProblem(cfg: JsonObject, homeDir: string = freehandHo
 	}
 	if (provName === "anthropic") {
 		return (
-			`No Anthropic API key. Save one with \`freehand login anthropic\`, or set ${envName}.\n` +
+			`No Anthropic API key. Save one with \`freehand-ts login anthropic\`, or set ${envName}.\n` +
 			"(Claude subscriptions cannot be used; Claude models need an API key.)"
 		);
 	}
 	if (provName === "gemini") {
-		return `No Gemini API key. Save one with \`freehand login gemini-native\`, or set ${envName}.`;
+		return `No Gemini API key. Save one with \`freehand-ts login gemini-native\`, or set ${envName}.`;
 	}
 	if (mode === "chatgpt") {
-		return "Not signed in with ChatGPT. Run `freehand login`.";
+		return "Not signed in with ChatGPT. Run `freehand-ts login`.";
 	}
 	return (
-		"Not signed in. One of these sets Freehand up:\n" +
-		"  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n" +
-		`  freehand login openai      save an OpenAI API key (or set ${envName})\n` +
-		"  freehand login anthropic   save an Anthropic API key and use Claude models"
+		"Not signed in. Set up FreeHand TS with one of these commands:\n" +
+		"  freehand-ts login             sign in with ChatGPT (uses your Plus or Pro plan)\n" +
+		`  freehand-ts login openai      save an OpenAI API key (or set ${envName})\n` +
+		"  freehand-ts login anthropic   save an Anthropic API key and use Claude models"
 	);
 }
 
@@ -769,7 +811,33 @@ export function projectInstructionFiles(cwd: string): string[] {
 	return found;
 }
 
-export function environmentSummary(cwd: string): string {
+export function environmentSummary(
+	cwd: string,
+	options?: { readonly sandbox?: SandboxMode | SandboxConfig },
+): string {
+	const today = new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+	const sandbox = options?.sandbox;
+	const mode: SandboxMode = typeof sandbox === "string" ? sandbox : (sandbox?.mode ?? "host");
+	if (mode === "docker") {
+		const resolved = resolve(cwd);
+		const mounts = dockerBindMounts(resolved, null);
+		const image = typeof sandbox === "object" ? sandbox.dockerImage : undefined;
+		const container = dockerImageEnvironment(image);
+		const lines = [
+			`cwd: ${mounts.workdir}`,
+			`os: ${container.os} (${container.arch})`,
+			`shell: ${container.shell} (commands run in bash -lc)`,
+			`date: ${today}`,
+		];
+		const root = gitRoot(cwd);
+		if (root) {
+			const containerRoot = process.platform === "win32" ? (root === resolved ? mounts.workdir : null) : root;
+			if (containerRoot) {
+				lines.push(`git repository: ${containerRoot}`);
+			}
+		}
+		return lines.join("\n");
+	}
 	const sys = osType();
 	let osName = `${sys} ${release()}`;
 	if (sys === "Darwin") {
@@ -780,7 +848,6 @@ export function environmentSummary(cwd: string): string {
 		}
 	}
 	const shellName = basename(process.env["SHELL"] || "sh");
-	const today = new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 	const lines = [
 		`cwd: ${resolve(cwd)}`,
 		`os: ${osName} (${machine()})`,
@@ -868,12 +935,18 @@ export function buildContextBlock(
 		readonly project?: boolean;
 		readonly homeDir?: string;
 		readonly mcpCliCommand?: string;
+		readonly sandbox?: SandboxMode | SandboxConfig;
 	},
 ): string {
 	const maxChars = options?.maxChars ?? 40_000;
 	const project = options?.project ?? true;
 	const homeDir = options?.homeDir ?? freehandHome();
-	const parts: string[] = [`<environment>\n${environmentSummary(cwd)}\n</environment>`];
+	const sandboxMode: SandboxMode = typeof options?.sandbox === "string"
+		? options.sandbox
+		: (options?.sandbox?.mode ?? "host");
+	const parts: string[] = [
+		`<environment>\n${environmentSummary(cwd, options?.sandbox ? { sandbox: options.sandbox } : undefined)}\n</environment>`,
+	];
 
 	const userInstructions = join(homeDir, "AGENTS.md");
 	const instructionEntries: Array<readonly [string, "user_instructions" | "project_instructions"]> = [];
@@ -904,8 +977,8 @@ export function buildContextBlock(
 
 	const settings = loadSettings(homeDir);
 	const mcpNames = Object.keys(configuredMcpServers(settings));
-	if (mcpNames.length > 0) {
-		parts.push(mcpFirstMessageNote(mcpNames, options?.mcpCliCommand ?? "freehand mcp"));
+	if (mcpNames.length > 0 && sandboxMode !== "docker") {
+		parts.push(mcpFirstMessageNote(mcpNames, options?.mcpCliCommand ?? "freehand-ts mcp"));
 	}
 
 	return `<context>\n${parts.join("\n")}\n</context>\n\n`;
@@ -921,6 +994,7 @@ export function modelChanges(config: JsonObject, model: string, homeDir: string)
 		context_window: defaults["context_window"] ?? null,
 		max_output_tokens: defaults["max_output_tokens"] ?? null,
 		request_extra: defaults["request_extra"] ?? null,
+		service_tier: defaults["service_tier"] ?? null,
 		reasoning_effort: defaults["reasoning_effort"] ?? DEFAULT_CONFIG.reasoning_effort,
 	};
 	const overrides = options[model];
@@ -984,8 +1058,8 @@ export function newSessionConfig(
 		typeof settings["active_connection"] === "string" ? settings["active_connection"] : "current";
 
 	const defaults: MutableJsonObject = {};
-	for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra"]) {
-		defaults[key] = Object.hasOwn(overrides, key) ? overrides[key] ?? null : config[key] ?? null;
+	for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"]) {
+		defaults[key] = overrides[key] !== undefined ? overrides[key] : (config[key] ?? null);
 	}
 	config["model_defaults"] = defaults;
 	Object.assign(config, modelChanges(config, String(overrides["model"] ?? config["model"] ?? ""), homeDir));
@@ -1029,17 +1103,27 @@ function formatSessionTimestamp(now: Date): string {
 
 export type SessionSurface = "headless" | "tui" | "graphical";
 
+function hasPriorTsSandboxState(homeDir: string): boolean {
+	// Upstream FreeHand (session.py:117,125,309,627; auth.py:107,138) writes config.json, auth.json,
+	// host_id, models.json, sessions, and trash. Only FreeHand TS writes sandbox-policies or ui state.
+	const policiesDir = join(homeDir, "sandbox-policies");
+	if (existsSync(policiesDir) && statSync(policiesDir).isDirectory()) {
+		if (readdirSync(policiesDir).some((name) => name !== "new-install-host")) return true;
+	}
+	return (["drafts", "observations"] as const).some((area) => {
+		const dir = join(homeDir, "ui", area);
+		return existsSync(dir) && statSync(dir).isDirectory()
+			&& readdirSync(dir, { withFileTypes: true }).some((entry) => entry.isDirectory());
+	});
+}
+
 export function configuredSandboxMode(homeDir: string, options?: { readonly initialize?: boolean }): SandboxMode {
 	const mode = readSettings(homeDir)["sandbox"];
 	if (mode === "host" || mode === "docker" || mode === "native") return mode;
 	if (mode !== undefined) throw new SettingsError("Unknown configured sandbox.");
 	const marker = join(homeDir, "sandbox-policies", "new-install-host");
 	if (existsSync(marker)) return "host";
-	// Existing installations used native. Empty desktop cache and sessions directories can precede first launch.
-	const prior = ["config.json", "auth.json", "host_id", "models.json"].some(file => existsSync(join(homeDir, file)))
-		|| ["sessions", "trash"].some(dir => existsSync(join(homeDir, dir))
-			&& readdirSync(join(homeDir, dir), { withFileTypes: true }).some(entry => entry.isDirectory()));
-	if (prior) return "native";
+	if (hasPriorTsSandboxState(homeDir)) return "native";
 	if (options?.initialize !== false) mkdirSync(marker, { recursive: true });
 	return "host";
 }
@@ -1297,7 +1381,12 @@ export function setSessionTitle(sessionDir: string, title: string): void {
 
 export function forkSession(
 	sourceDir: string,
-	options?: { readonly items?: readonly JsonObject[]; readonly rewindUsers?: number; readonly homeDir?: string },
+	options?: {
+		readonly items?: readonly JsonObject[];
+		readonly messages?: readonly JsonObject[];
+		readonly rewindUsers?: number;
+		readonly homeDir?: string;
+	},
 ): string {
 	const homeDir = options?.homeDir ?? freehandHome();
 	const src = sessionInfo(sourceDir);
@@ -1311,9 +1400,16 @@ export function forkSession(
 	});
 	const targetDir = created.dir;
 
-	for (const name of ["config.json", "prompt.md", "snapshots.json", "messages.json"]) {
+	for (const name of ["config.json", "prompt.md", "snapshots.json"]) {
 		const from = join(sourceDir, name);
 		if (existsSync(from)) copyFileSync(from, join(targetDir, name));
+	}
+	if (options?.messages !== undefined) {
+		writeFileSync(join(targetDir, "messages.json"), `${JSON.stringify(options.messages, null, 1)}\n`, "utf8");
+	} else {
+		const srcMessages = join(sourceDir, "messages.json");
+		if (existsSync(srcMessages)) copyFileSync(srcMessages, join(targetDir, "messages.json"));
+		else writeFileSync(join(targetDir, "messages.json"), "[]\n", "utf8");
 	}
 	for (const folder of ["images", "snapshots.git"]) {
 		const from = join(sourceDir, folder);
@@ -1341,14 +1437,21 @@ export function forkSession(
 		);
 	}
 	mkdirSync(join(targetDir, ".state"), { recursive: true });
+	const childMeta: MutableJsonObject = {
+		...srcMeta,
+		status: "idle",
+		finish_summary: null,
+		transcript_edit_pending: false,
+	};
+	delete childMeta["failed_request"];
 	writeFileSync(
 		join(targetDir, ".state", "meta.json"),
-		`${JSON.stringify({ ...srcMeta, status: "idle", finish_summary: null }, null, 1)}\n`,
+		`${JSON.stringify(childMeta, null, 1)}\n`,
 		"utf8",
 	);
 
 	let items: JsonObject[] = [];
-	if (options?.items) {
+	if (options?.items !== undefined) {
 		items = [...options.items];
 	} else if (existsSync(join(sourceDir, "transcript.json"))) {
 		try {
@@ -1363,8 +1466,9 @@ export function forkSession(
 
 	const copyAgent = new Agent({ sessionDir: targetDir, homeDir, logToStderr: false });
 	copyAgent.start();
+	copyAgent.editedPending = false;
 	copyAgent.items = items;
-	copyAgent.saveTranscript();
+	copyAgent.saveTranscript(true);
 	copyAgent.saveMeta();
 
 	const baseTitle = src?.title || "Untitled";
@@ -1382,6 +1486,11 @@ export async function trashSession(sessionDir: string, homeDir: string = freehan
 		const target = existsSync(join(trashRoot, name))
 			? join(trashRoot, `${name}-${Math.trunc(Date.now() / 1000)}`)
 			: join(trashRoot, name);
+		// Write the timestamp before the session becomes visible to gc.
+		const trashedAt = join(sessionDir, TRASHED_AT);
+		const now = new Date();
+		writeFileSync(trashedAt, "", "utf8");
+		utimesSync(trashedAt, now, now);
 		renameSync(sessionDir, target);
 		for (const area of ["drafts", "observations"] as const) {
 			try { rmSync(sessionUiDirectory(sessionDir, area, homeDir), { recursive: true, force: true }); }

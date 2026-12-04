@@ -1,6 +1,6 @@
 {
 	"name": "freehand-ts",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"private": true,
 	"description": "TypeScript agent runtime faithful to Microsoft FreeHand: ~200-word prompt, one bash tool, editable native transcript, and meter.",
 	"license": "MIT",
@@ -21,10 +21,12 @@
 		"check:reference": "npm run build && node scripts/check-reference.mjs",
 		"check:invariants": "node scripts/check-invariants.mjs",
 		"check": "npm run typecheck && npm run check:invariants",
-		"test": "npm run build && node --test 'tests/dist/**/*.test.js'",
+		"test": "npm run build && npm run test:only",
+		"test:only": "node --test 'tests/dist/**/*.test.js'",
 		"desktop": "npm run build && npm run start -w @freehand/desktop",
 		"package:desktop": "tsc -b packages/cli packages/desktop && node packages/desktop/build.mjs && node packages/desktop/package.mjs",
-		"test:desktop": "npm run build && npm run test -w @freehand/desktop",
+		"test:desktop": "npm run build && npm run test:desktop:only",
+		"test:desktop:only": "npm run test -w @freehand/desktop",
 		"test:desktop:smoke": "npm run build && npm run smoke -w @freehand/desktop"
 	},
 	"devDependencies": {

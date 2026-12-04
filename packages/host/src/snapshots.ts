@@ -4,6 +4,7 @@ import {
 	appendFileSync,
 	copyFileSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -16,7 +17,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { freehandHome, isJsonObject, withFileLock } from "@freehand/core";
 
 const SNAPSHOT_TIMEOUT_MS = 30_000;
@@ -119,11 +120,165 @@ function escapeGitignoreLiteral(filePath: string): string {
 	return out.endsWith(" ") ? `${out.slice(0, -1)}\\ ` : out;
 }
 
-function physicalPath(path: string): string {
-	const absolute = resolve(path);
-	if (existsSync(absolute)) return realpathSync(absolute);
-	const parent = dirname(absolute);
-	return parent === absolute ? absolute : join(physicalPath(parent), basename(absolute));
+function nativeRealpath(target: string): string {
+	return typeof realpathSync.native === "function" ? realpathSync.native(target) : realpathSync(target);
+}
+
+/**
+ * Resolves a physical filesystem path WITHOUT lexically collapsing `..` across symlinks
+ * (unlike `path.resolve`, which turns `A/link/../target` into `A/target` instead of `B/target`).
+ */
+function physicalPath(rawPath: string): string {
+	const anchored = isAbsolute(rawPath) ? rawPath : `${process.cwd()}${sep}${rawPath}`;
+	// First ask the OS directly so existing symlinks + `..` resolve in exact kernel order.
+	try {
+		return nativeRealpath(anchored);
+	} catch {
+		// Fall through to component-by-component resolution for not-yet-created paths.
+	}
+	const isWin = process.platform === "win32";
+	const splitRe = isWin ? /[\\/]+/ : /\/+/;
+	const rootPrefix = anchored.match(/^(?:[a-zA-Z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/]|\/)/)?.[0] ?? "";
+	const tail = anchored.slice(rootPrefix.length);
+	const parts = tail.split(splitRe).filter((p) => p.length > 0 && p !== ".");
+	let current = rootPrefix || sep;
+	try {
+		current = nativeRealpath(current);
+	} catch {
+		// Keep lexical root if unavailable.
+	}
+	for (const part of parts) {
+		if (part === "..") {
+			current = dirname(current);
+			try {
+				current = nativeRealpath(current);
+			} catch {
+				// Keep lexical parent if unavailable.
+			}
+			continue;
+		}
+		const next = join(current, part);
+		try {
+			current = nativeRealpath(next);
+		} catch {
+			current = next;
+		}
+	}
+	return current;
+}
+
+function sameExistingInode(left: string, right: string): boolean | null {
+	try {
+		const a = statSync(left, { bigint: true });
+		const b = statSync(right, { bigint: true });
+		return a.dev === b.dev && a.ino === b.ino;
+	} catch {
+		return null;
+	}
+}
+
+function directoryIsCaseInsensitive(dirPath: string): boolean {
+	if (process.platform !== "darwin" && process.platform !== "win32") return false;
+	try {
+		const base = basename(dirPath);
+		const toggled = base.toLowerCase() === base ? base.toUpperCase() : base.toLowerCase();
+		if (toggled === base) return false;
+		const sibling = join(dirname(dirPath), toggled);
+		return sameExistingInode(dirPath, sibling) === true;
+	} catch {
+		return false;
+	}
+}
+
+// Git treats a nested checkout as a gitlink. Its files and index are separate
+// even when two linked worktrees share the same Git object store.
+export function workspacesOverlap(leftPath: string, rightPath: string): boolean {
+	const left = physicalPath(leftPath);
+	const right = physicalPath(rightPath);
+	if (left === right) return true;
+	const exactSame = sameExistingInode(left, right);
+	if (exactSame === true) return true;
+
+	let cmpLeft = left;
+	let cmpRight = right;
+	// Only fold case for non-existent path tails when the existing physical ancestor is actually case-insensitive.
+	if (exactSame === null && (process.platform === "darwin" || process.platform === "win32")) {
+		const probeDir = existsSync(left) ? left : existsSync(right) ? right : existsSync(dirname(left)) ? dirname(left) : dirname(right);
+		if (existsSync(probeDir) && directoryIsCaseInsensitive(probeDir)) {
+			cmpLeft = left.toLowerCase();
+			cmpRight = right.toLowerCase();
+		}
+	}
+
+	const [parentCmp, childCmp, parentPhys] =
+		cmpLeft.length < cmpRight.length ? [cmpLeft, cmpRight, left] : [cmpRight, cmpLeft, right];
+	const rel = relative(parentCmp, childCmp);
+	if (!rel) return true;
+	if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) return false;
+	let dir = parentPhys;
+	for (const component of rel.split(sep)) {
+		dir = join(dir, component);
+		if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) return false;
+	}
+	return true;
+}
+
+type FileChange = readonly [status: string, path: string];
+
+function* gitParents(path: string): Generator<string> {
+	for (let slash = path.lastIndexOf("/"); slash >= 0; slash = path.lastIndexOf("/", slash - 1)) {
+		yield path.slice(0, slash);
+	}
+}
+
+function checkRestorePaths(workdir: string, changes: readonly FileChange[]): void {
+	const checked = new Set<string>();
+	const additions = new Set(changes.filter(([status]) => status === "A").map(([, path]) => join(workdir, path)));
+	const checkDirectory = (directory: string) => {
+		if (checked.has(directory)) return;
+		if (lstatSync(join(directory, ".git"), { throwIfNoEntry: false })) {
+			throw new SnapshotError(`Cannot restore files: nested Git repository at ${relative(workdir, directory)}. No files were changed; checkpoints were kept.`);
+		}
+		checked.add(directory);
+	};
+	try {
+		for (const [status, path] of changes) {
+			const target = join(workdir, path);
+			let directory = workdir;
+			for (const component of path.split("/").slice(0, -1)) {
+				directory = join(directory, component);
+				if (checked.has(directory)) continue;
+				const entry = lstatSync(directory, { throwIfNoEntry: false });
+				if (!entry?.isDirectory()) {
+					// A directory may have become a file or symlink. Its old children
+					// can be checked out after this plan removes the replacement.
+					if (entry?.isSymbolicLink() && (!additions.has(directory) || status === "A")) {
+						throw new SnapshotError(`Cannot restore ${path} through a symbolic link. No files were changed; checkpoints were kept.`);
+					}
+					break;
+				}
+				checkDirectory(directory);
+			}
+			if (directory !== workdir && !checked.has(directory)) continue;
+			// Directory replacements can erase untracked repositories several levels down.
+			// Never follow a symlink when inspecting the tree to be removed.
+			const pending = lstatSync(target, { throwIfNoEntry: false })?.isDirectory() ? [target] : [];
+			while (pending.length) {
+				const directory = pending.pop()!;
+				checkDirectory(directory);
+				for (const child of readdirSync(directory, { withFileTypes: true })) {
+					const childPath = join(directory, child.name);
+					if (child.isDirectory()) pending.push(childPath);
+					else if (!additions.has(childPath)) {
+						throw new SnapshotError(`Cannot replace ${path}: ${relative(workdir, childPath)} is outside the restore plan. No files were changed; checkpoints were kept.`);
+					}
+				}
+			}
+		}
+	} catch (error) {
+		if (error instanceof SnapshotError) throw error;
+		throw new SnapshotError(`Cannot check restore paths: ${error instanceof Error ? error.message : String(error)}. No files were changed; checkpoints were kept.`);
+	}
 }
 
 function storePath(path: string, homeDir: string): string {
@@ -461,44 +616,48 @@ export class Snapshots {
 		});
 	}
 
-	private computeSafeChanges(entries: readonly SnapshotCheckpoint[]): Array<readonly [string, string]> | null {
-		if (entries.length === 0 || !entries.every((e) => Boolean(e.end))) {
-			return null;
-		}
-		const first = entries[0]!;
-		const last = entries.at(-1)!;
+	/** Sibling sessions can run while this diff is on screen; undo checks again under its lock. */
+	public overlapReason(entries: readonly SnapshotCheckpoint[]): string | null {
+		const first = entries[0];
+		const last = entries.at(-1);
+		if (!first || !last) return null;
 		const sessionsRoot = dirname(dirname(this.indexPath));
-		if (existsSync(sessionsRoot)) {
-			const myCommits = new Map(entries.map((e) => [e.commit, e.owner]));
-			for (const sibling of readdirSync(sessionsRoot)) {
-				const sibIndex = join(sessionsRoot, sibling, "snapshots.json");
-				const sibCfg = join(sessionsRoot, sibling, "config.json");
-				if (sibIndex === this.indexPath || !existsSync(sibIndex) || !existsSync(sibCfg)) continue;
-				try {
-					const cfg: unknown = JSON.parse(readFileSync(sibCfg, "utf8"));
-					const folder = isJsonObject(cfg) && typeof cfg["workdir"] === "string" ? physicalPath(cfg["workdir"]) : null;
-					let others: SnapshotCheckpoint[];
-					try {
-						others = readCheckpoints(sibIndex);
-					} catch (error) {
-						if (folder === this.workdir) throw error;
-						continue;
-					}
-					for (const other of others) {
-						if ((other.workdir ?? folder) !== this.workdir) continue;
-						if (other.owner && (other.owner !== sibling || myCommits.get(other.commit) === other.owner)) continue;
-						const otherEnd = other.end_time ?? Number.POSITIVE_INFINITY;
-						if (other.time < (last.end_time ?? Number.POSITIVE_INFINITY) && otherEnd > first.time) {
-							throw new SnapshotError(
-								"Another session overlapped this turn in the same folder. Authorship is ambiguous; review the diff in Git or use separate worktrees.",
-							);
-						}
-					}
-				} catch (err) {
-					if (err instanceof SnapshotError) throw err;
+		const myCommits = new Map(entries.map(entry => [entry.commit, entry.owner]));
+		for (const sibling of readdirSync(sessionsRoot)) {
+			const directory = join(sessionsRoot, sibling);
+			const index = join(directory, "snapshots.json");
+			if (index === this.indexPath || !existsSync(index)) continue;
+			let folder: string | undefined;
+			try {
+				const config: unknown = JSON.parse(readFileSync(join(directory, "config.json"), "utf8"));
+				if (isJsonObject(config) && typeof config["workdir"] === "string") folder = config["workdir"];
+			} catch { /* Newer checkpoints store their own physical path. */ }
+			let others: SnapshotCheckpoint[];
+			try {
+				others = readCheckpoints(index);
+			} catch (error) {
+				if (folder && workspacesOverlap(folder, this.workdir)) {
+					return `Cannot verify which session changed these files. ${error instanceof Error ? error.message : String(error)}`;
+				}
+				continue;
+			}
+			for (const other of others) {
+				if (other.owner && (other.owner !== sibling || myCommits.get(other.commit) === other.owner)) continue;
+				if (other.time >= (last.end_time ?? Infinity) || (other.end_time ?? Infinity) <= first.time) continue;
+				const root = other.workdir || folder;
+				if (root && workspacesOverlap(root, this.workdir)) {
+					return "Another session overlapped this turn in the same working tree. Authorship is ambiguous; review the diff in Git or use separate worktrees.";
 				}
 			}
 		}
+		return null;
+	}
+
+	private computeSafeChanges(entries: readonly SnapshotCheckpoint[]): FileChange[] | null {
+		if (!entries.length || entries.some(entry => !entry.end)) return null;
+		const first = entries[0]!;
+		const overlap = this.overlapReason(entries);
+		if (overlap) throw new SnapshotError(overlap);
 
 		const owned = new Set<string>();
 		for (const entry of entries) {
@@ -509,15 +668,21 @@ export class Snapshots {
 			}
 		}
 		const nowTree = this.snapshotReadOnlyTreeSha();
-		const changedAfter = new Set<string>(
-			Snapshots.parseNullPairs(
-				this.runGit(["diff", "--name-status", "--no-renames", "-z", last.end!, nowTree]),
-			).map(([, p]) => p),
-		);
-		const conflicts = [...owned].filter((p) => changedAfter.has(p)).sort();
-		if (conflicts.length > 0) {
+		const ownedParents = new Set([...owned].flatMap(path => [...gitParents(path)]));
+		const conflicts = new Set<string>();
+		for (const [i, entry] of entries.entries()) {
+			// A user's edit can fall between two turns as well as after the final turn.
+			const next = entries[i + 1]?.commit ?? nowTree;
+			const outside = this.runGit(["diff", "--name-only", "--no-renames", "-z", entry.end!, next]);
+			for (const path of outside.split("\0").filter(Boolean)) {
+				if (owned.has(path) || ownedParents.has(path) || [...gitParents(path)].some(parent => owned.has(parent))) {
+					conflicts.add(path);
+				}
+			}
+		}
+		if (conflicts.size > 0) {
 			throw new SnapshotError(
-				`These files changed after this session's turn: ${conflicts.slice(0, 10).join(", ")}. Nothing was restored.`,
+				`These files changed after this session's turn: ${[...conflicts].sort().slice(0, 10).join(", ")}. Nothing was restored.`,
 			);
 		}
 		return Snapshots.parseNullPairs(
@@ -535,6 +700,7 @@ export class Snapshots {
 				: Snapshots.parseNullPairs(
 						this.runGit(["diff", "--name-status", "--no-renames", "-z", commit, this.snapshotReadOnlyTreeSha()]),
 					);
+		checkRestorePaths(this.workdir, targetChanges);
 		const toCheckout: string[] = [];
 		for (const [status, relPath] of targetChanges) {
 			const fullTarget = join(this.workdir, relPath);
@@ -557,6 +723,36 @@ export class Snapshots {
 			this.runGit(["checkout", "-f", commit, "--", ...toCheckout.slice(i, i + 200).map(path => `:(literal)${path}`)]);
 		}
 		return targetChanges;
+	}
+
+	private rangeRestorePlan(commit: string) {
+		const entries = this.entries();
+		const at = entries.findIndex(entry => entry.commit === commit);
+		if (at < 0) throw new SnapshotError("The selected checkpoint is no longer available.");
+		const range = entries.slice(at);
+		if (range.some(entry => entry.workdir && entry.workdir !== this.workdir)) {
+			throw new SnapshotError("The selected checkpoints belong to another working directory.");
+		}
+		const changes = this.computeSafeChanges(range);
+		if (!changes) throw new SnapshotError("These checkpoints have no recorded turn end. Inspect the diff before restoring files.");
+		return { changes, keep: entries.slice(0, at) };
+	}
+
+	public async previewRestoreTo(commit: string): Promise<readonly FileChange[]> {
+		return this.withRepoLock(() => {
+			const { changes } = this.rangeRestorePlan(commit);
+			checkRestorePaths(this.workdir, changes);
+			return changes;
+		});
+	}
+
+	public async restoreTo(commit: string): Promise<readonly FileChange[]> {
+		return this.withRepoLock(() => {
+			const { changes, keep } = this.rangeRestorePlan(commit);
+			this.applyRestore(commit, changes);
+			this.saveEntries(keep);
+			return changes;
+		});
 	}
 
 	public async undo(options?: { readonly requireEnd?: boolean; readonly expectedTurn?: string }): Promise<{

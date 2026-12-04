@@ -1,6 +1,32 @@
-import type { AuthMode } from "@freehand/core";
+import type { AuthMode, CompactionSettings } from "@freehand/core";
 import type { SandboxMode } from "@freehand/host";
-import type { Connection, DesktopBridge, Settings, SettingsChange, Workspace } from "./protocol.js";
+import { WorkspaceDataPanel } from "./workspace-data-panel.js";
+import type {
+	Connection,
+	ConnectionProfile,
+	DesktopBridge,
+	McpServerView,
+	Settings,
+	SettingsChange,
+	UserSkill,
+	Workspace,
+} from "./protocol.js";
+
+const TIER_CHOICES: readonly (readonly [string, string])[] = [
+	["default", "Standard (default)"],
+	["priority", "Priority (fast mode)"],
+	["auto", "Automatic (auto)"],
+	["flex", "Flex (flex)"],
+	["fast", "Fast (fast)"],
+	["ultrafast", "Ultrafast (ultrafast)"],
+	["scale", "Scale (scale)"],
+];
+
+interface ModelTierRow {
+	readonly row: HTMLDivElement;
+	readonly modelInput: HTMLInputElement;
+	readonly tierSelect: HTMLSelectElement;
+}
 
 export class SettingsPanel {
 	private readonly dialog = field("settings-dialog", HTMLDialogElement);
@@ -13,6 +39,14 @@ export class SettingsPanel {
 	private readonly scope = field("settings-scope", HTMLSelectElement);
 	private readonly current = field("settings-current", HTMLOptionElement);
 	private readonly scopeHint = field("settings-scope-hint", HTMLElement);
+	private readonly profilesWrap = field("settings-profiles", HTMLElement);
+	private readonly profileSelect = field("settings-profile", HTMLSelectElement);
+	private readonly profileNew = field("settings-profile-new", HTMLButtonElement);
+	private readonly profileActivate = field("settings-profile-activate", HTMLButtonElement);
+	private readonly profileDelete = field("settings-profile-delete", HTMLButtonElement);
+	private readonly profileName = field("settings-profile-name", HTMLInputElement);
+	private readonly profileDefaultWrap = field("settings-profile-default-wrap", HTMLElement);
+	private readonly profileDefault = field("settings-profile-default", HTMLInputElement);
 	private readonly model = field("settings-model", HTMLInputElement);
 	private readonly provider = field("settings-provider", HTMLSelectElement);
 	private readonly endpoint = field("settings-endpoint", HTMLInputElement);
@@ -21,22 +55,193 @@ export class SettingsPanel {
 	private readonly keyName = field("settings-key-name", HTMLInputElement);
 	private readonly key = field("settings-key", HTMLInputElement);
 	private readonly keyHint = field("settings-key-hint", HTMLElement);
+	private readonly tierWrap = field("settings-tier-wrap", HTMLElement);
+	private readonly serviceTier = field("settings-service-tier", HTMLSelectElement);
+	private readonly modelTiersWrap = field("settings-model-tiers-wrap", HTMLElement);
+	private readonly modelTiersList = field("settings-model-tiers", HTMLElement);
+	private readonly addModelTier = field("settings-add-model-tier", HTMLButtonElement);
 	private readonly bash = field("settings-bash", HTMLElement);
 	private readonly sandbox = field("settings-sandbox", HTMLSelectElement);
 	private readonly sandboxHint = field("settings-sandbox-hint", HTMLElement);
 	private readonly native = field("settings-native", HTMLOptionElement);
+	private readonly compactionEnabled = field("settings-compaction-enabled", HTMLInputElement);
+	private readonly compactionTuning = field("settings-compaction-tuning", HTMLElement);
+	private readonly compactionThreshold = field("settings-compaction-threshold", HTMLInputElement);
+	private readonly compactionReserve = field("settings-compaction-reserve", HTMLInputElement);
+	private readonly compactionRecent = field("settings-compaction-recent", HTMLInputElement);
+	private readonly compactionSave = field("settings-compaction-save", HTMLButtonElement);
+	private readonly nextQuestionSwitch = field("settings-next-question", HTMLButtonElement);
+	private readonly nextQuestionConsent = field("settings-next-question-consent", HTMLElement);
+	private readonly nextQuestionConfirm = field("settings-next-question-confirm", HTMLButtonElement);
+	private readonly nextQuestionCancel = field("settings-next-question-cancel", HTMLButtonElement);
+	private readonly skillsWrap = field("settings-skills", HTMLElement);
+	private readonly skillsList = field("settings-skills-list", HTMLElement);
+	private readonly skillNew = field("settings-skill-new", HTMLButtonElement);
+	private readonly skillEditor = field("settings-skill-editor", HTMLElement);
+	private readonly skillName = field("settings-skill-name", HTMLInputElement);
+	private readonly skillText = field("settings-skill-text", HTMLTextAreaElement);
+	private readonly skillSave = field("settings-skill-save", HTMLButtonElement);
+	private readonly skillCancel = field("settings-skill-cancel", HTMLButtonElement);
+	private readonly mcpWrap = field("settings-mcp", HTMLElement);
+	private readonly mcpList = field("settings-mcp-list", HTMLElement);
+	private readonly mcpNew = field("settings-mcp-new", HTMLButtonElement);
+	private readonly mcpEditor = field("settings-mcp-editor", HTMLElement);
+	private readonly mcpName = field("settings-mcp-name", HTMLInputElement);
+	private readonly mcpCommand = field("settings-mcp-command", HTMLInputElement);
+	private readonly mcpUrl = field("settings-mcp-url", HTMLInputElement);
+	private readonly mcpPairs = field("settings-mcp-pairs", HTMLInputElement);
+	private readonly mcpSave = field("settings-mcp-save", HTMLButtonElement);
+	private readonly mcpCancel = field("settings-mcp-cancel", HTMLButtonElement);
+	private readonly workspaceData: WorkspaceDataPanel;
+
 	private data: Settings | null = null;
+	private selectedProfileId = "current";
+	private creatingProfile = false;
+	private editingSkillName: string | null = null;
+	private modelTierRows: ModelTierRow[] = [];
 	private saving = false;
 
 	public constructor(private readonly api: DesktopBridge, private readonly onSaved: (view: Workspace) => void) {
+		this.workspaceData = new WorkspaceDataPanel(api, field("settings-workspace-data", HTMLElement), {
+			onConfigRepaired: () => { void this.loadSettings("defaults"); },
+		});
 		this.close.addEventListener("click", () => this.dialog.close());
 		this.cancel.addEventListener("click", () => this.dialog.close());
 		this.dialog.addEventListener("cancel", (event) => {
-			if (this.saving) event.preventDefault();
+			if (this.saving) {
+				event.preventDefault();
+				return;
+			}
+			if (!this.nextQuestionConsent.hidden) {
+				event.preventDefault();
+				this.nextQuestionConsent.hidden = true;
+			}
 		});
-		this.dialog.addEventListener("close", () => { this.key.value = ""; });
+		this.dialog.addEventListener("close", () => {
+			this.key.value = "";
+			this.nextQuestionConsent.hidden = true;
+			this.skillEditor.hidden = true;
+			this.mcpEditor.hidden = true;
+			this.workspaceData.resetForms();
+		});
 		this.form.addEventListener("submit", (event) => { event.preventDefault(); void this.apply(); });
-		this.scope.addEventListener("change", () => this.fill());
+		this.scope.addEventListener("change", () => {
+			this.creatingProfile = false;
+			this.nextQuestionConsent.hidden = true;
+			if (this.data) this.selectedProfileId = this.data.activeConnection;
+			this.fill();
+		});
+		this.profileSelect.addEventListener("change", () => {
+			this.creatingProfile = false;
+			this.selectedProfileId = this.profileSelect.value;
+			this.fill();
+		});
+		this.profileNew.addEventListener("click", () => this.startNewProfile());
+		this.profileActivate.addEventListener("click", () => {
+			if (this.creatingProfile || !this.selectedProfileId) return;
+			void this.mutateInline({
+				scope: "defaults",
+				operation: "activate",
+				connectionId: this.selectedProfileId,
+				model: "",
+			});
+		});
+		this.profileDelete.addEventListener("click", () => {
+			if (this.creatingProfile || !this.selectedProfileId) return;
+			void this.mutateInline({
+				scope: "defaults",
+				operation: "delete",
+				connectionId: this.selectedProfileId,
+				confirm: true,
+				model: "",
+			});
+		});
+		this.addModelTier.addEventListener("click", () => {
+			const entry = this.appendModelTierRow("", "");
+			entry.modelInput.focus();
+		});
+		this.compactionEnabled.addEventListener("change", () => {
+			this.compactionTuning.hidden = !this.compactionEnabled.checked;
+		});
+		this.compactionSave.addEventListener("click", () => {
+			try {
+				const compaction = this.readCompactionForm();
+				void this.mutateInline({
+					scope: this.existing ? "session" : "defaults",
+					model: "",
+					compaction,
+				});
+			} catch (error) {
+				this.showError(error);
+			}
+		});
+		this.nextQuestionSwitch.addEventListener("click", () => {
+			const currentlyOn = this.nextQuestionSwitch.getAttribute("aria-checked") === "true";
+			if (currentlyOn) {
+				this.nextQuestionConsent.hidden = true;
+				void this.mutateInline({
+					scope: this.existing ? "session" : "defaults",
+					model: "",
+					nextQuestion: false,
+				});
+			} else {
+				this.nextQuestionConsent.hidden = false;
+				this.nextQuestionConfirm.focus();
+			}
+		});
+		this.nextQuestionCancel.addEventListener("click", () => {
+			this.nextQuestionConsent.hidden = true;
+			this.nextQuestionSwitch.focus();
+		});
+		this.nextQuestionConfirm.addEventListener("click", () => {
+			this.nextQuestionConsent.hidden = true;
+			void this.mutateInline({
+				scope: this.existing ? "session" : "defaults",
+				model: "",
+				nextQuestion: true,
+			});
+		});
+		this.skillNew.addEventListener("click", () => this.openSkillEditor(null));
+		this.skillCancel.addEventListener("click", () => {
+			this.skillEditor.hidden = true;
+			this.editingSkillName = null;
+		});
+		this.skillSave.addEventListener("click", () => {
+			const name = this.skillName.value.trim();
+			const text = this.skillText.value;
+			const exists = Boolean(this.data?.skills.some((item) => item.name === name));
+			void this.mutateInline(
+				{
+					scope: "defaults",
+					model: "",
+					skill: { operation: "save", name, text, replace: exists || this.editingSkillName === name },
+				},
+				() => {
+					this.skillEditor.hidden = true;
+					this.editingSkillName = null;
+				},
+			);
+		});
+		this.mcpNew.addEventListener("click", () => this.openMcpEditor(null));
+		this.mcpCancel.addEventListener("click", () => { this.mcpEditor.hidden = true; });
+		this.mcpSave.addEventListener("click", () => {
+			void this.mutateInline(
+				{
+					scope: "defaults",
+					model: "",
+					mcp: {
+						operation: "save",
+						name: this.mcpName.value.trim(),
+						commandLine: this.mcpCommand.value.trim(),
+						url: this.mcpUrl.value.trim(),
+						pairsLine: this.mcpPairs.value.trim(),
+					},
+				},
+				() => {
+					this.mcpEditor.hidden = true;
+				},
+			);
+		});
 		this.auth.addEventListener("change", () => this.describeKey());
 		this.keyName.addEventListener("input", () => this.describeKey());
 		this.sandbox.addEventListener("change", () => this.describeBash());
@@ -44,10 +249,11 @@ export class SettingsPanel {
 			const provider = this.data?.providers.find((item) => item.name === this.provider.value);
 			if (!provider) return;
 			this.endpoint.value = provider.endpoint;
-			this.keyName.value = provider.keyName;
+			this.keyName.value = this.creatingProfile ? "" : provider.keyName;
 			this.model.value = "";
 			this.auth.value = "auto";
 			this.key.value = "";
+			this.updateTierVisibility();
 			this.describeKey();
 		});
 	}
@@ -55,15 +261,27 @@ export class SettingsPanel {
 	public async show(scope: SettingsChange["scope"]): Promise<void> {
 		if (this.dialog.open) return;
 		this.data = null;
+		this.creatingProfile = false;
+		this.editingSkillName = null;
+		this.nextQuestionConsent.hidden = true;
+		this.skillEditor.hidden = true;
+		this.mcpEditor.hidden = true;
 		this.error.hidden = true;
 		this.controls.disabled = true;
 		this.save.disabled = true;
 		this.dialog.showModal();
+		void this.workspaceData.refresh();
+		await this.loadSettings(scope);
+	}
+
+	private async loadSettings(scope: SettingsChange["scope"]): Promise<void> {
+		this.error.hidden = true;
 		try {
 			const result = await this.api.settings();
 			if (!result.ok) throw new Error(result.error);
 			if (!this.dialog.open) return;
 			this.data = result.data;
+			this.selectedProfileId = this.data.activeConnection;
 			this.scope.value = scope === "session" && this.data.session ? "session" : "defaults";
 			this.current.disabled = this.data.session === null;
 			this.controls.disabled = false;
@@ -79,27 +297,129 @@ export class SettingsPanel {
 		return this.scope.value === "session";
 	}
 
+	private selectedProfile(): ConnectionProfile | undefined {
+		if (!this.data || this.creatingProfile) return undefined;
+		return this.data.connections.find((item) => item.id === this.selectedProfileId)
+			?? this.data.connections.find((item) => item.id === this.data?.activeConnection)
+			?? this.data.connections[0];
+	}
+
 	private connection(): Connection | undefined {
-		return this.existing ? this.data?.session ?? undefined : this.data?.defaults;
+		if (this.existing) return this.data?.session ?? undefined;
+		return this.selectedProfile()?.connection ?? this.data?.defaults;
+	}
+
+	private currentCompaction(): CompactionSettings {
+		if (!this.data) {
+			return { enabled: false, threshold_tokens: null, reserve_tokens: 16_384, keep_recent_tokens: 20_000, model_overrides: {} };
+		}
+		return this.existing && this.data.sessionCompaction ? this.data.sessionCompaction : this.data.compactionDefaults;
+	}
+
+	private readCompactionForm(): CompactionSettings {
+		const base = this.currentCompaction();
+		const thresholdRaw = this.compactionThreshold.value.trim();
+		const threshold = thresholdRaw === "" ? null : Number(thresholdRaw);
+		const reserve = Number(this.compactionReserve.value.trim() || "16384");
+		const recent = Number(this.compactionRecent.value.trim() || "20000");
+		if (threshold !== null && (!Number.isSafeInteger(threshold) || threshold < 1)) {
+			throw new Error("compaction.threshold_tokens must be an integer >= 1");
+		}
+		if (!Number.isSafeInteger(reserve) || reserve < 0) {
+			throw new Error("compaction.reserve_tokens must be an integer >= 0");
+		}
+		if (!Number.isSafeInteger(recent) || recent < 0) {
+			throw new Error("compaction.keep_recent_tokens must be an integer >= 0");
+		}
+		return {
+			enabled: this.compactionEnabled.checked,
+			threshold_tokens: threshold,
+			reserve_tokens: reserve,
+			keep_recent_tokens: recent,
+			model_overrides: base.model_overrides,
+		};
+	}
+
+	private fillProfileOptions(): void {
+		if (!this.data) return;
+		this.profileSelect.replaceChildren();
+		for (const item of this.data.connections) {
+			const option = document.createElement("option");
+			option.value = item.id;
+			option.textContent = item.active ? `${item.name} (default)` : item.name;
+			this.profileSelect.append(option);
+		}
+		if (this.creatingProfile) {
+			const draft = document.createElement("option");
+			draft.value = "";
+			draft.textContent = "New connection (unsaved)";
+			this.profileSelect.append(draft);
+			this.profileSelect.value = "";
+		} else {
+			this.profileSelect.value = this.selectedProfile()?.id ?? this.data.activeConnection;
+		}
+	}
+
+	private startNewProfile(): void {
+		if (!this.data || this.existing) return;
+		this.creatingProfile = true;
+		this.error.hidden = true;
+		this.fillProfileOptions();
+		this.profileName.value = "";
+		this.profileName.disabled = false;
+		this.profileActivate.disabled = true;
+		this.profileDelete.disabled = true;
+		this.profileDefaultWrap.hidden = false;
+		this.profileDefault.checked = false;
+		const defaultProvider = this.data.providers.find((item) => item.name === "openai-responses") ?? this.data.providers[0];
+		this.provider.value = defaultProvider?.name ?? "openai-responses";
+		this.endpoint.value = defaultProvider?.endpoint ?? "";
+		this.model.value = "";
+		this.auth.value = "api_key";
+		this.keyName.value = "";
+		this.keyName.placeholder = "Auto-generated per connection";
+		this.key.value = "";
+		for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) input.disabled = false;
+		fillTierSelect(this.serviceTier, "", false);
+		this.renderModelTierRows({});
+		this.updateTierVisibility();
+		this.describeKey();
+		this.profileName.focus();
 	}
 
 	private fill(): void {
 		const connection = this.connection();
 		if (!connection || !this.data) return;
+		const profile = this.selectedProfile();
 		const fixed = this.existing || connection.gateway;
 		this.scopeHint.textContent = this.existing
-			? "This session keeps its saved connection. You can change its model or add a key for that connection."
-			: "These model defaults apply to sessions you create after saving.";
+			? "This session keeps its saved connection. You can change its model, key, compaction, or suggestions."
+			: "These defaults apply to sessions you create after saving.";
+		this.profilesWrap.hidden = this.existing;
+		if (!this.existing) {
+			this.fillProfileOptions();
+			this.profileName.value = profile?.name ?? "";
+			this.profileName.disabled = false;
+			const isActive = Boolean(profile?.active);
+			this.profileActivate.disabled = this.creatingProfile || isActive;
+			this.profileDelete.disabled = this.creatingProfile || isActive;
+			this.profileDefaultWrap.hidden = isActive;
+			this.profileDefault.checked = false;
+		}
 		this.model.value = connection.model;
 		this.provider.value = connection.provider;
 		this.endpoint.value = connection.endpoint;
 		this.auth.value = connection.auth;
 		this.keyName.value = connection.keyName;
+		this.keyName.placeholder = "";
 		for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) input.disabled = fixed;
 		this.endpointHint.textContent = connection.endpointHidden
 			? "The saved address contains private parameters. Leave blank to keep it."
 			: connection.gateway ? "The configured Freehand gateway routes this connection by model."
 			: "Include the API prefix if your service requires it, such as /v1.";
+		fillTierSelect(this.serviceTier, connection.serviceTier ?? "", false);
+		this.renderModelTierRows(connection.modelOptions);
+		this.updateTierVisibility();
 		this.bash.hidden = this.existing;
 		this.sandbox.value = this.data.sandbox;
 		this.native.disabled = this.data.nativeSandbox === null;
@@ -107,12 +427,186 @@ export class SettingsPanel {
 		const host = this.sandbox.querySelector<HTMLOptionElement>('option[value="host"]');
 		if (host) host.textContent = this.data.windows ? "Git Bash (host)" : "Host Bash";
 		this.key.value = "";
+		this.fillCompaction();
+		this.fillSuggestions();
+		this.skillsWrap.hidden = this.existing;
+		this.mcpWrap.hidden = this.existing;
+		if (!this.existing) {
+			this.renderSkills(this.data.skills);
+			this.renderMcpServers(this.data.mcpServers);
+		}
 		this.describeKey();
 		this.describeBash();
 	}
 
+	private fillCompaction(): void {
+		const compaction = this.currentCompaction();
+		this.compactionEnabled.checked = compaction.enabled;
+		this.compactionTuning.hidden = !compaction.enabled;
+		this.compactionThreshold.value = compaction.threshold_tokens === null ? "" : String(compaction.threshold_tokens);
+		this.compactionReserve.value = String(compaction.reserve_tokens);
+		this.compactionRecent.value = String(compaction.keep_recent_tokens);
+	}
+
+	private fillSuggestions(): void {
+		const enabled = this.existing
+			? Boolean(this.data?.sessionNextQuestion)
+			: Boolean(this.data?.nextQuestionDefaults);
+		this.nextQuestionSwitch.setAttribute("aria-checked", String(enabled));
+		this.nextQuestionSwitch.textContent = enabled ? "On" : "Off";
+		this.nextQuestionConsent.hidden = true;
+	}
+
+	private openSkillEditor(skill: UserSkill | null): void {
+		this.editingSkillName = skill?.name ?? null;
+		this.skillName.value = skill?.name ?? "";
+		this.skillName.disabled = skill !== null;
+		this.skillText.value = skill?.text ?? "";
+		this.skillEditor.hidden = false;
+		(skill ? this.skillText : this.skillName).focus();
+	}
+
+	private renderSkills(skills: readonly UserSkill[]): void {
+		this.skillsList.replaceChildren();
+		if (skills.length === 0) {
+			const empty = document.createElement("p");
+			empty.className = "field-hint";
+			empty.textContent = "No user skills saved yet.";
+			this.skillsList.append(empty);
+			return;
+		}
+		for (const skill of skills) {
+			const row = document.createElement("div");
+			row.className = "settings-item-row";
+			const info = document.createElement("div");
+			info.className = "settings-item-info";
+			const title = document.createElement("strong");
+			title.textContent = skill.name;
+			const desc = document.createElement("span");
+			desc.textContent = skill.description || skill.path;
+			info.append(title, desc);
+			const actions = document.createElement("div");
+			actions.className = "settings-item-actions";
+			const editBtn = document.createElement("button");
+			editBtn.type = "button";
+			editBtn.className = "outline";
+			editBtn.textContent = "Edit";
+			editBtn.addEventListener("click", () => this.openSkillEditor(skill));
+			const removeBtn = document.createElement("button");
+			removeBtn.type = "button";
+			removeBtn.className = "quiet";
+			removeBtn.textContent = "Remove";
+			removeBtn.addEventListener("click", () => {
+				void this.mutateInline({
+					scope: "defaults",
+					model: "",
+					skill: { operation: "remove", name: skill.name, confirm: true },
+				});
+			});
+			actions.append(editBtn, removeBtn);
+			row.append(info, actions);
+			this.skillsList.append(row);
+		}
+	}
+
+	private openMcpEditor(server: McpServerView | null): void {
+		this.mcpName.value = server?.name ?? "";
+		this.mcpCommand.value = server?.commandLine ?? "";
+		this.mcpUrl.value = server?.url ?? "";
+		this.mcpPairs.value = server?.pairsLine ?? "";
+		this.mcpEditor.hidden = false;
+		(server ? this.mcpCommand : this.mcpName).focus();
+	}
+
+	private renderMcpServers(servers: readonly McpServerView[]): void {
+		this.mcpList.replaceChildren();
+		if (servers.length === 0) {
+			const empty = document.createElement("p");
+			empty.className = "field-hint";
+			empty.textContent = "No MCP servers configured.";
+			this.mcpList.append(empty);
+			return;
+		}
+		for (const server of servers) {
+			const row = document.createElement("div");
+			row.className = "settings-item-row";
+			const info = document.createElement("div");
+			info.className = "settings-item-info";
+			const title = document.createElement("strong");
+			title.textContent = server.name;
+			const desc = document.createElement("span");
+			desc.textContent = server.transport === "http" ? server.url : server.commandLine;
+			info.append(title, desc);
+			const actions = document.createElement("div");
+			actions.className = "settings-item-actions";
+			const editBtn = document.createElement("button");
+			editBtn.type = "button";
+			editBtn.className = "outline";
+			editBtn.textContent = "Edit";
+			editBtn.addEventListener("click", () => this.openMcpEditor(server));
+			const removeBtn = document.createElement("button");
+			removeBtn.type = "button";
+			removeBtn.className = "quiet";
+			removeBtn.textContent = "Remove";
+			removeBtn.addEventListener("click", () => {
+				void this.mutateInline({
+					scope: "defaults",
+					model: "",
+					mcp: { operation: "remove", name: server.name, confirm: true },
+				});
+			});
+			actions.append(editBtn, removeBtn);
+			row.append(info, actions);
+			this.mcpList.append(row);
+		}
+	}
+
+	private renderModelTierRows(options: Connection["modelOptions"]): void {
+		this.modelTiersList.replaceChildren();
+		this.modelTierRows = [];
+		for (const [modelId, entry] of Object.entries(options)) {
+			this.appendModelTierRow(modelId, entry.serviceTier ?? "");
+		}
+	}
+
+	private appendModelTierRow(modelId: string, tierValue: string): ModelTierRow {
+		const row = document.createElement("div");
+		row.className = "settings-model-tier-row";
+		const modelInput = document.createElement("input");
+		modelInput.type = "text";
+		modelInput.maxLength = 1000;
+		modelInput.spellcheck = false;
+		modelInput.placeholder = "Exact model ID";
+		modelInput.setAttribute("aria-label", "Override model ID");
+		modelInput.value = modelId;
+		const tierSelect = document.createElement("select");
+		tierSelect.setAttribute("aria-label", "Override service_tier");
+		fillTierSelect(tierSelect, tierValue, true);
+		const remove = document.createElement("button");
+		remove.type = "button";
+		remove.className = "quiet";
+		remove.textContent = "Remove";
+		remove.setAttribute("aria-label", "Remove model override");
+		const entry: ModelTierRow = { row, modelInput, tierSelect };
+		remove.addEventListener("click", () => {
+			row.remove();
+			this.modelTierRows = this.modelTierRows.filter((item) => item !== entry);
+		});
+		row.append(modelInput, tierSelect, remove);
+		this.modelTiersList.append(row);
+		this.modelTierRows.push(entry);
+		return entry;
+	}
+
+	private updateTierVisibility(): void {
+		const isResponses = this.provider.value === "openai-responses";
+		this.tierWrap.hidden = !isResponses;
+		this.serviceTier.disabled = this.existing;
+		this.modelTiersWrap.hidden = !isResponses || this.existing;
+	}
+
 	private describeKey(): void {
-		const connection = this.connection();
+		const connection = this.creatingProfile ? undefined : this.connection();
 		this.key.disabled = this.auth.value === "none" || this.auth.value === "chatgpt";
 		if (this.key.disabled) this.key.value = "";
 		if (this.auth.value === "chatgpt") {
@@ -148,25 +642,109 @@ export class SettingsPanel {
 		}
 	}
 
+	private collectModelTierOverrides(): Record<string, string | null> {
+		const overrides: Record<string, string | null> = {};
+		for (const item of this.modelTierRows) {
+			const id = item.modelInput.value.trim();
+			if (!id || Object.hasOwn(overrides, id)) {
+				throw new Error("Each override needs a unique model ID.");
+			}
+			overrides[id] = item.tierSelect.value || null;
+		}
+		return overrides;
+	}
+
+	private async mutateInline(request: SettingsChange, onSuccess?: () => void): Promise<void> {
+		if (!this.data || this.saving) return;
+		this.saving = true;
+		this.error.hidden = true;
+		for (const control of [this.controls, this.save, this.close, this.cancel]) control.disabled = true;
+		try {
+			const result = await this.api.saveSettings(request);
+			if (!result.ok) throw new Error(result.error);
+			const refreshed = await this.api.settings();
+			if (!refreshed.ok) throw new Error(refreshed.error);
+			this.data = refreshed.data;
+			this.creatingProfile = false;
+			if (request.operation === "delete" || !this.data.connections.some((item) => item.id === this.selectedProfileId)) {
+				this.selectedProfileId = this.data.activeConnection;
+			}
+			onSuccess?.();
+			this.fill();
+			this.onSaved(result.data);
+		} catch (error) {
+			this.showError(error);
+		} finally {
+			this.saving = false;
+			for (const control of [this.controls, this.save, this.close, this.cancel]) control.disabled = false;
+		}
+	}
+
 	private async apply(): Promise<void> {
 		const original = this.connection();
-		if (!original || !this.data || this.saving) return;
+		if ((!original && !this.creatingProfile) || !this.data || this.saving) return;
 		const chosenProvider = this.data.providers.find(({ name }) => name === this.provider.value)?.name;
 		const authModes: readonly AuthMode[] = ["auto", "api_key", "none", "chatgpt"];
 		const auth = authModes.find((mode) => mode === this.auth.value);
 		const sandboxModes: readonly SandboxMode[] = ["native", "docker", "host"];
 		const sandbox = sandboxModes.find((mode) => mode === this.sandbox.value);
-		const editConnection = !this.existing && !original.gateway;
+		const editConnection = !this.existing && (this.creatingProfile || !original?.gateway);
+		const isResponses = this.provider.value === "openai-responses";
+		let modelTierOverrides: Record<string, string | null> | undefined;
+		let compaction: CompactionSettings | undefined;
+		try {
+			if (!this.existing && isResponses) {
+				modelTierOverrides = this.collectModelTierOverrides();
+			}
+			const nextCompaction = this.readCompactionForm();
+			if (JSON.stringify(nextCompaction) !== JSON.stringify(this.currentCompaction())) {
+				compaction = nextCompaction;
+			}
+		} catch (error) {
+			this.showError(error);
+			return;
+		}
+
+		const profile = this.selectedProfile();
+		const typedName = this.profileName.value.trim();
+		const useProfileFields = !this.existing && (
+			this.creatingProfile
+			|| this.data.connections.length > 1
+			|| (profile !== undefined && (!profile.active || (typedName.length > 0 && typedName !== profile.name)))
+			|| this.profileDefault.checked
+		);
+
+		const serviceTierValue = isResponses ? (this.serviceTier.value || null) : null;
+		const includeServiceTier = !this.existing && (
+			this.creatingProfile
+			|| (editConnection && !isResponses)
+			|| (isResponses && serviceTierValue !== (original?.serviceTier ?? null))
+		);
+		const includeModelOverrides = !this.existing && isResponses && (
+			this.creatingProfile
+			|| this.modelTierRows.length > 0
+			|| Object.keys(original?.modelOptions ?? {}).length > 0
+		);
+
 		const request: SettingsChange = {
 			scope: this.existing ? "session" : "defaults",
 			model: this.model.value,
 			apiKey: this.key.disabled ? undefined : this.key.value,
+			...(useProfileFields ? {
+				connectionId: this.creatingProfile ? "" : (profile?.id ?? this.data.activeConnection),
+				...(typedName ? { connectionName: typedName } : {}),
+				...(this.profileDefault.checked ? { makeDefault: true } : {}),
+			} : {}),
 			...(editConnection && {
-				...(chosenProvider !== original.provider ? { provider: chosenProvider } : {}),
-				...(this.endpoint.value !== original.endpoint ? { endpoint: this.endpoint.value.trim() } : {}),
-				...(this.keyName.value !== original.keyName ? { keyName: this.keyName.value.trim() } : {}),
-				...(auth !== original.auth ? { auth } : {}),
+				...(this.creatingProfile || chosenProvider !== original?.provider ? { provider: chosenProvider } : {}),
+				...(this.creatingProfile || this.endpoint.value !== original?.endpoint ? { endpoint: this.endpoint.value.trim() } : {}),
+				...((this.creatingProfile ? this.keyName.value.trim() !== "" : this.keyName.value !== original?.keyName)
+					? { keyName: this.keyName.value.trim() } : {}),
+				...(this.creatingProfile || auth !== original?.auth ? { auth } : {}),
 			}),
+			...(includeServiceTier ? { serviceTier: serviceTierValue } : {}),
+			...(includeModelOverrides && modelTierOverrides !== undefined ? { modelTierOverrides } : {}),
+			...(compaction !== undefined ? { compaction } : {}),
 			...(!this.existing && sandbox !== this.data.sandbox ? { sandbox } : {}),
 		};
 		this.saving = true;
@@ -190,6 +768,24 @@ export class SettingsPanel {
 		this.error.textContent = error instanceof Error ? error.message : String(error);
 		this.error.hidden = false;
 	}
+}
+
+function fillTierSelect(select: HTMLSelectElement, value: string, inherited: boolean): void {
+	select.replaceChildren();
+	const choices: Array<readonly [string, string]> = [
+		["", inherited ? "Inherit connection" : "Unspecified (server default)"],
+		...TIER_CHOICES,
+	];
+	if (value && !choices.some(([key]) => key === value)) {
+		choices.push([value, value]);
+	}
+	for (const [key, label] of choices) {
+		const option = document.createElement("option");
+		option.value = key;
+		option.textContent = label;
+		select.append(option);
+	}
+	select.value = value;
 }
 
 function field<T extends HTMLElement>(id: string, type: { new(): T }): T {

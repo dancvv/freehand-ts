@@ -5,7 +5,7 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { freehandHome, isJsonObject, iterSse, type JsonObject, type JsonValue } from "@freehand/core";
+import { CORE_VERSION, freehandHome, isJsonObject, iterSse, type JsonObject, type JsonValue } from "@freehand/core";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 const DEFAULT_MCP_TIMEOUT_MS = 120_000;
@@ -200,7 +200,7 @@ class HttpMcpTransport implements McpTransport {
 		const headers: Record<string, string> = {
 			"Content-Type": "application/json",
 			Accept: "application/json, text/event-stream",
-			"User-Agent": "freehand-ts/0.1.0",
+			"User-Agent": `freehand-ts/${CORE_VERSION}`,
 			...this.baseHeaders,
 		};
 		if (this.sessionId) headers["Mcp-Session-Id"] = this.sessionId;
@@ -266,7 +266,7 @@ export class McpClient {
 			const hello = await this.request("initialize", {
 				protocolVersion: MCP_PROTOCOL_VERSION,
 				capabilities: {},
-				clientInfo: { name: "freehand-ts", version: "0.1.0" },
+				clientInfo: { name: "freehand-ts", version: CORE_VERSION },
 			});
 			if (this.transport instanceof HttpMcpTransport) {
 				this.transport.protocolVersion =

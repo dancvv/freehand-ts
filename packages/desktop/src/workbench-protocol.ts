@@ -5,7 +5,9 @@ export const workbenchChannels = {
 	turns: "freehand:review-turns",
 	diff: "freehand:review-diff",
 	undo: "freehand:review-undo",
+	terminals: "freehand:terminal-list",
 	attach: "freehand:terminal-attach",
+	close: "freehand:terminal-close",
 	input: "freehand:terminal-input",
 	resize: "freehand:terminal-resize",
 	terminalEvent: "freehand:terminal-event",
@@ -32,29 +34,47 @@ export interface ReviewTurnList {
 }
 
 export type TurnReview =
-	| { readonly kind: "ready"; readonly turn: ReviewTurn; readonly diff: SnapshotDiffResult }
+	| { readonly kind: "ready"; readonly turn: ReviewTurn; readonly diff: SnapshotDiffResult; readonly overlapReason: string | null }
 	| { readonly kind: "unavailable"; readonly turn: ReviewTurn };
 
 export type TerminalSize = { readonly cols: number; readonly rows: number };
 
-export type TerminalAttachment = {
+export type TerminalSummary = {
 	readonly id: string;
+	readonly title: string;
 	readonly workdir: string;
-	readonly output: string;
-	readonly sequence: number;
 	readonly exitCode: number | null;
 };
 
-export type TerminalEvent = { readonly sessionId: string; readonly id: string; readonly sequence: number } & (
-	| { readonly kind: "data"; readonly data: string }
-	| { readonly kind: "exit"; readonly exitCode: number }
-);
+export type TerminalAttachment = TerminalSummary & {
+	readonly output: string;
+	readonly sequence: number;
+};
+
+export type TerminalAttachOptions = {
+	readonly id?: string;
+	readonly create?: boolean;
+	readonly title?: string;
+};
+
+export type TerminalEvent =
+	| { readonly kind: "started"; readonly sessionId: string; readonly terminal: TerminalSummary }
+	| { readonly kind: "closed"; readonly sessionId: string; readonly id: string }
+	| { readonly kind: "data"; readonly sessionId: string; readonly id: string; readonly sequence: number; readonly data: string }
+	| { readonly kind: "exit"; readonly sessionId: string; readonly id: string; readonly sequence: number; readonly exitCode: number };
 
 export interface WorkbenchBridge {
 	reviewTurns(sessionId: string): Promise<Reply<ReviewTurnList>>;
 	reviewDiff(sessionId: string, commit: string): Promise<Reply<TurnReview>>;
 	reviewUndo(sessionId: string, commit: string): Promise<Reply<void>>;
-	terminalAttach(sessionId: string, size: TerminalSize, start: boolean): Promise<Reply<TerminalAttachment | null>>;
+	terminalList(sessionId: string): Promise<Reply<readonly TerminalSummary[]>>;
+	terminalAttach(
+		sessionId: string,
+		size: TerminalSize,
+		start: boolean,
+		options?: TerminalAttachOptions,
+	): Promise<Reply<TerminalAttachment | null>>;
+	terminalClose(sessionId: string, id: string): Promise<Reply<void>>;
 	terminalInput(sessionId: string, id: string, data: string): Promise<Reply<void>>;
 	terminalResize(sessionId: string, id: string, size: TerminalSize): Promise<Reply<void>>;
 	onTerminalEvent(listener: (event: TerminalEvent) => void): () => void;

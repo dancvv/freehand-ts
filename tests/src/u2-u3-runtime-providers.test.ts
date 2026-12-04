@@ -229,7 +229,7 @@ test("HTTP 422 on malformed edited transcript rolls back to transcript.last_good
 					]);
 				} else if (Array.isArray(input) && input.some((item) => isJsonObject(item) && item["bad_schema"] === true)) {
 					res.writeHead(422, { "Content-Type": "application/json" });
-					res.end(JSON.stringify({ error: { code: "invalid_request_error", message: "missing type on item" } }));
+					res.end(JSON.stringify({ error: { code: "invalid_request_error", message: "input[0].content: missing field `type`" } }));
 				} else {
 					assert.ok(inputStr.includes("the API rejected your edited transcript (HTTP 422)"));
 					writeSseEvents(res, [
@@ -708,13 +708,6 @@ test("OpenAI Responses WebSocket transport sends auth headers and chains live mi
 												type: "message",
 												role: "assistant",
 												content: [{ type: "output_text", text: "Initial part." }],
-											},
-											{
-												type: "function_call",
-												status: "incomplete",
-												call_id: "unfinished",
-												name: "bash",
-												arguments: '{"command":"pwd","description":"Print the working directory"}',
 											},
 										],
 										usage: { input_tokens: 100, output_tokens: 10 },

@@ -8,11 +8,13 @@ import {
 	deploymentName,
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
+	isValidAnthropicImageSource,
 	iterSse,
 	parseDataUrl,
 	parseRetryAfter,
 	StreamFailure,
 	StreamInterrupted,
+	withDefaultUserAgent,
 	type DigestResult,
 	type ModelProvider,
 	type ProviderSendContext,
@@ -89,12 +91,7 @@ function materializeBlock(block: JsonValue, ctx: ProviderSendContext): JsonValue
 		return { ...block, content: block["content"].map(b => materializeBlock(b, ctx)) };
 	}
 	if (block["type"] !== "image") return block;
-	const src = block["source"];
-	if (isJsonObject(src) && (
-		(src["type"] === "url" && typeof src["url"] === "string" && src["url"]) ||
-		(src["type"] === "base64" && ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(String(src["media_type"])) &&
-			typeof src["data"] === "string" && src["data"])
-	)) return block;
+	if (isValidAnthropicImageSource(block["source"])) return block;
 	const cache = block["cache_control"] !== undefined ? { cache_control: block["cache_control"] } : {};
 	const missing = (reason: string): JsonObject => ({ type: "text", text: "[harness] image not sent: " + reason, ...cache });
 	const raw = block["path"];
@@ -453,11 +450,11 @@ export class AnthropicProvider implements ModelProvider {
 			const body = points.length > 0 ? { ...params, messages: markCachePoints(messages, points) } : params;
 			const response = await fetch(blockCache ? url : `${url}?beta=true`, {
 				method: "POST",
-				headers: blockCache ? {
+				headers: withDefaultUserAgent(blockCache ? {
 					...headers,
 					"anthropic-beta": "prompt-caching-2024-07-31,fine-grained-tool-streaming-2025-05-14",
 					...(cfg.prompt_cache_key ? { "x-session-id": ctx.sessionId } : {}),
-				} : headers,
+				} : headers),
 				body: JSON.stringify(body),
 				signal: ctx.signal,
 			});

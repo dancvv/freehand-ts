@@ -9,6 +9,7 @@ import {
 	parseRetryAfter,
 	StreamFailure,
 	StreamInterrupted,
+	withDefaultUserAgent,
 	type DigestResult,
 	type ModelProvider,
 	type ProviderSendContext,
@@ -336,7 +337,7 @@ export class GeminiProvider implements ModelProvider {
 
 		const resp = await fetch(url, {
 			method: "POST",
-			headers,
+			headers: withDefaultUserAgent(headers),
 			body: JSON.stringify(body),
 			signal: ctx.signal,
 		});

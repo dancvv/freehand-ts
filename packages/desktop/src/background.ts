@@ -4,27 +4,38 @@ export class BackgroundTurn {
 	private tray: Tray | null = null;
 	private finishTimer: ReturnType<typeof setTimeout> | null = null;
 
-	public constructor(private readonly open: () => void, private readonly stop: () => void) {}
+	public constructor(
+		private readonly open: () => void,
+		private readonly stop: () => void,
+		private readonly icon: string,
+		private readonly openNewWindow?: () => void,
+	) {}
 
-	public show(): void {
+	public show(runningCount = 1): void {
 		if (this.finishTimer) return;
+		const count = Math.max(1, runningCount);
 		const menu = Menu.buildFromTemplate([
 			{ label: "Open Freehand TS", click: this.open },
-			{ label: "Stop current turn", click: this.stop },
+			...(this.openNewWindow ? [{ label: "New Window", click: this.openNewWindow }] : []),
+			{ label: count > 1 ? "Stop all running turns" : "Stop current turn", click: this.stop },
 		]);
 		if (app.dock) {
 			void app.dock.show();
-			app.dock.setBadge("•");
+			app.dock.setBadge(count > 1 ? String(count) : "•");
 			app.dock.setMenu(menu);
-		} else if (!this.tray) {
-			try {
-				this.tray = new Tray(trayIcon());
-				this.tray.setToolTip("Freehand TS is running a turn");
-				this.tray.setContextMenu(menu);
-				this.tray.on("click", this.open);
-			} catch {
-				app.setBadgeCount(1);
+		} else {
+			const tooltip = count > 1 ? `Freehand TS is running ${count} turns` : "Freehand TS is running a turn";
+			if (!this.tray) {
+				try {
+					this.tray = new Tray(nativeImage.createFromPath(this.icon).resize({ width: 16, height: 16 }));
+					this.tray.on("click", this.open);
+				} catch {
+					app.setBadgeCount(count);
+					return;
+				}
 			}
+			this.tray.setToolTip(tooltip);
+			this.tray.setContextMenu(menu);
 		}
 	}
 
@@ -34,7 +45,21 @@ export class BackgroundTurn {
 		this.clearIndicator();
 	}
 
-	public complete(error: string | null, stopped: boolean): void {
+	public complete(error: string | null, stopped: boolean, remainingCount = 0): void {
+		if (remainingCount > 0) {
+			this.show(remainingCount);
+			if (!stopped && Notification.isSupported()) {
+				const notice = new Notification({
+					title: error ? "Freehand turn needs attention" : "Freehand turn completed",
+					body: `${remainingCount} ${remainingCount === 1 ? "turn is" : "turns are"} still running in the background.`,
+					icon: this.icon,
+					silent: true,
+				});
+				notice.on("click", this.open);
+				notice.show();
+			}
+			return;
+		}
 		this.clearIndicator();
 		if (stopped || !Notification.isSupported()) {
 			app.quit();
@@ -43,6 +68,7 @@ export class BackgroundTurn {
 		const notice = new Notification({
 			title: error ? "Freehand turn needs attention" : "Freehand turn completed",
 			body: "Open Freehand TS to view the conversation.",
+			icon: this.icon,
 			silent: true,
 		});
 		notice.on("click", this.open);
@@ -62,18 +88,4 @@ export class BackgroundTurn {
 		this.tray = null;
 		if (!app.dock) app.setBadgeCount(0);
 	}
-}
-
-function trayIcon() {
-	const size = 16;
-	const pixels = Buffer.alloc(size * size * 4);
-	for (let y = 1; y < size - 1; y++) {
-		for (let x = 1; x < size - 1; x++) {
-			const offset = (y * size + x) * 4;
-			const mark = (x < 8 && x === 7 - Math.abs(y - 7) && y > 3 && y < 11) ||
-				(y === 10 && x >= 9 && x <= 12);
-			pixels.set(mark ? [255, 255, 255, 255] : [153, 82, 36, 255], offset);
-		}
-	}
-	return nativeImage.createFromBitmap(pixels, { width: size, height: size });
 }

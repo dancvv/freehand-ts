@@ -1,3 +1,6 @@
+// Progress instructions and reminders from Microsoft FreeHand (runtime/progress.py).
+// Copyright (c) Microsoft Corporation. SPDX-License-Identifier: MIT
+
 export const PROGRESS_PROMPT = `
 ## Progress updates
 Before your first tool call, state in one sentence what you are about to do. While working, give short updates at

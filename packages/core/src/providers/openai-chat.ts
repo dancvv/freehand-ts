@@ -4,11 +4,13 @@ import {
 	deploymentName,
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
+	isValidAnthropicImageSource,
 	iterSse,
 	parseRetryAfter,
 	sessionUuid,
 	StreamFailure,
 	StreamInterrupted,
+	withDefaultUserAgent,
 	type DigestResult,
 	type ModelProvider,
 	type ProviderSendContext,
@@ -25,6 +27,51 @@ import {
 	type SendReasoningMode,
 	type UserInputPart,
 } from "../types.js";
+
+const CHAT_IMAGE_TYPES = new Set(["image_url", "input_image", "image"]);
+const UNAVAILABLE_CHAT_IMAGE = "[harness] image not sent: missing or invalid image URL or source.";
+
+export function normalizeChatImages(items: readonly JsonObject[]): JsonObject[] {
+	const normalizeBlock = (block: JsonValue): JsonValue => {
+		if (!isJsonObject(block) || typeof block["type"] !== "string" || !CHAT_IMAGE_TYPES.has(block["type"])) {
+			return block;
+		}
+		const kind = block["type"];
+		let raw: JsonValue | undefined = block["image_url"];
+		if (kind === "image_url" && isJsonObject(raw) && typeof raw["url"] === "string" && raw["url"].length > 0) {
+			return block;
+		}
+		const cache = block["cache_control"] !== undefined ? { cache_control: block["cache_control"] } : {};
+		let detail: JsonValue | undefined = block["detail"];
+		if (kind === "image") {
+			const source = block["source"];
+			raw = undefined;
+			if (isValidAnthropicImageSource(source)) {
+				raw = source.type === "url" ? source.url : `data:${source.media_type};base64,${source.data}`;
+			}
+		}
+		while (isJsonObject(raw)) {
+			detail = "detail" in raw ? raw["detail"] : detail;
+			if (typeof raw["url"] === "string" && raw["url"].length > 0) {
+				raw = raw["url"];
+				break;
+			}
+			raw = raw["image_url"];
+		}
+		if (typeof raw === "string" && raw.length > 0) {
+			const url: Record<string, JsonValue> = { url: raw };
+			if (detail === "auto" || detail === "low" || detail === "high") {
+				url["detail"] = detail;
+			}
+			return { type: "image_url", image_url: url, ...cache };
+		}
+		return { type: "text", text: UNAVAILABLE_CHAT_IMAGE, ...cache };
+	};
+
+	return items.map((item) =>
+		Array.isArray(item["content"]) ? { ...item, content: item["content"].map(normalizeBlock) } : item,
+	);
+}
 
 const INTERLEAVED_HOSTS = [
 	"deepseek.com",
@@ -312,7 +359,7 @@ export class OpenAIChatProvider implements ModelProvider {
 			if (!Array.isArray(it["content"])) continue;
 			const next: JsonValue[] = [];
 			for (const part of it["content"]) {
-				if (isJsonObject(part) && part["type"] === "image_url") {
+				if (isJsonObject(part) && typeof part["type"] === "string" && CHAT_IMAGE_TYPES.has(part["type"])) {
 					removed += 1;
 					next.push({ type: "text", text: IMAGE_REMOVED_NOTE });
 				} else {
@@ -365,7 +412,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		const idMap = new Map<string, string>();
 		let messages: JsonObject[] = [{ role: "system", content: ctx.prompt }];
 
-		for (const it of ctx.items) {
+		for (const it of normalizeChatImages(ctx.items)) {
 			const role = it["role"];
 			if (role === "assistant") {
 				const m: Record<string, JsonValue> = {};
@@ -472,12 +519,13 @@ export class OpenAIChatProvider implements ModelProvider {
 			headers["x-session-id"] = sessionUuid(ctx.sessionId);
 		}
 
+		const requestHeaders = withDefaultUserAgent(headers);
 		const attemptPost = async (): Promise<Response> => {
 			const body = this.buildBody(ctx);
 			ctx.recordSending(body, "messages");
 			return await fetch(url, {
 				method: "POST",
-				headers,
+				headers: requestHeaders,
 				body: JSON.stringify(body),
 				signal: ctx.signal,
 			});

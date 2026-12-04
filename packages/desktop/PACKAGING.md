@@ -29,9 +29,15 @@ From `dist/desktop/`, verify a package with `shasum -a 256 -c FILE.sha256` on ma
 
 - **Windows x64** — Extract the entire ZIP to a user-writable folder, then launch `Freehand TS\Freehand TS.exe`. To use the Bash tool, install Git for Windows. Freehand detects the standard Git Bash install or `bash.exe` on `PATH`. Set `FREEHAND_BASH_PATH` to the full path to Git's `bin\bash.exe` if you installed it elsewhere.
 - **macOS** — Open the matching DMG and drag `Freehand TS.app` to Applications. Apple silicon uses the arm64 build. Intel uses the x64 build. These packages have no Developer ID signature or notarization. If Gatekeeper blocks a package you built or verified, use macOS Privacy & Security to allow that specific app. The app bundle uses the independent identifier `org.freehandts.desktop`.
-- **Linux x64** — On a Debian-based distribution, install with `sudo apt install ./freehand-ts-<version>-linux-x64.deb`. Launch **Freehand TS** from the app menu or run `freehand-ts`. The package recommends Bubblewrap for the native Bash sandbox. The CI test targets Ubuntu 24.04.
+- **Linux x64** — On a Debian-based distribution, install with `sudo apt install ./freehand-ts-<version>-linux-x64.deb`. Launch **Freehand TS** from the app menu or run `freehand-ts-desktop`. The package recommends Bubblewrap for the native Bash sandbox. The CI test targets Ubuntu 24.04.
 
-Each target is produced without publisher signing. The bundled Electron binaries retain their original metadata, including any linker signatures. Windows may show SmartScreen prompts for the portable package.
+Each target is produced without publisher signing. The Windows executable contains the project's icons and product information and retains Electron's copyright in the version resource. macOS packages are not notarized. Windows may show SmartScreen prompts for the portable package.
+
+## Icons and licenses
+
+The editable app mark and its platform exports are in `assets/`. Run `node packages/desktop/assets/export.mjs` on macOS with librsvg (`rsvg-convert`) to regenerate them after editing the SVG. Normal packaging uses the checked-in exports.
+
+The installed application's `resources/app/` directory (`Contents/Resources/app/` on macOS) contains the project license, third-party notices, platform licenses and corresponding FFmpeg source with Electron's patches. The first package build needs Git and network access to fetch the pinned FFmpeg revision. Subsequent builds reuse its Git objects in `dist/legal-cache/`. Cross-target builds also fetch the target PTY package from the registry. The About dialog displays the project license and third-party notices offline.
 
 The desktop reads the shared Freehand settings from `~/.freehand/config.json`, or `%USERPROFILE%\.freehand\config.json` on Windows, and honors `FREEHAND_HOME`. Configure your model before starting a turn. A new installation uses **Host Bash**, matching upstream. Commands run with your user account's permissions. Existing installations keep their previous sandbox selection or legacy native default. A previous Windows installation set to **Native sandbox** needs a supported backend. In **Settings**, choose **Git Bash (host)** or configure Docker before starting a new session. macOS uses Seatbelt and Linux uses Bubblewrap in `native` mode.
 
@@ -39,9 +45,21 @@ The desktop reads the shared Freehand settings from `~/.freehand/config.json`, o
 
 | Platform | Launcher and a first command |
 |---|---|
-| Windows | Open PowerShell in the extracted `Freehand TS` folder and run `.\freehand.cmd --help`. Use `freehand.cmd --help` from the same directory in Command Prompt. |
-| macOS | Run `"/Applications/Freehand TS.app/Contents/MacOS/freehand" --help`. Adjust the path if you installed the app elsewhere. |
-| Linux | Run `freehand-ts-cli --help`, or use its absolute path `/usr/bin/freehand-ts-cli`. The package installs this command alongside the `freehand-ts` app launcher. |
+| Windows | Open PowerShell in the extracted `Freehand TS` folder and run `.\freehand-ts.cmd --help` or `.\fht.cmd --help`. To use either command from another project, add the extracted folder to your user `Path`, open a new terminal, and run `freehand-ts` or `fht`. |
+| macOS | Run `"/Applications/Freehand TS.app/Contents/MacOS/freehand-ts" --help` or use the `fht` launcher in the same directory. |
+| Linux | Run `freehand-ts --help` or `fht --help` from any project. The DEB also keeps the earlier `freehand-ts-cli` command. |
+
+On macOS, install both commands for your own account after moving the app to Applications. Adjust the app path if you chose another location.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "/Applications/Freehand TS.app/Contents/MacOS/freehand-ts" "$HOME/.local/bin/freehand-ts"
+ln -s "/Applications/Freehand TS.app/Contents/MacOS/fht" "$HOME/.local/bin/fht"
+export PATH="$HOME/.local/bin:$PATH"
+fht --help
+```
+
+Add the `export PATH` line to `~/.zshrc` to use these commands in new zsh terminals. If a link already exists, inspect it with `ls -l` before choosing which installation to use.
 
 Pass `sessions list --all` to the launcher to list saved sessions. After a desktop turn finishes, **Copy resume command** includes the installed runtime path, session ID and the desktop's Freehand home. Paste it in PowerShell on Windows or a shell such as Zsh or Bash on macOS and Linux. The clients share the native transcript, so you can refresh the desktop to read a terminal turn. Sessions created by this release retain their creation-time sandbox policy across clients. A legacy session without a saved policy resumes with native isolation, or Docker when its Docker marker or configured Docker mode is present. The CLI accepts an explicit `--sandbox` choice for recovery. The Bash mode requirements above apply to both clients.
 
@@ -60,3 +78,7 @@ Cross-building and inspecting a package establishes its format, contents and tar
 ## Publish a GitHub release
 
 Maintainers can tag the tested `main` commit as `v<package.json version>` and run **Publish desktop release** from that branch. It checks the tag, the runtime CI and the four native package jobs against the same commit. It verifies each downloaded package against its checksum, uploads all eight files to a draft release, then publishes it. A retry can finish an interrupted draft. The workflow refuses to replace an already published release.
+
+### Corresponding sources and notices
+
+A first package build fetches the pinned FFmpeg sources using Git from Chromium's official repository and caches the Git objects under `dist/legal-cache`. Reuse that directory for subsequent offline builds with the same revision. The packager exports that revision into each desktop artifact alongside the ordered Electron patches and instructions in `licenses/ffmpeg/`. When updating Electron, review its DEPS, Chromium revision, patches, framework licenses and build arguments together with the source pin in `stage-licenses.mjs`. [Desktop component inventory](../../THIRD_PARTY_NOTICES.md)

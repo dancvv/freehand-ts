@@ -1,0 +1,436 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createSession, sessionsRootDir } from "@freehand/host";
+import {
+	buildSessionLibrarySnapshot,
+	disambiguateProjectNames,
+	emptyTrashInLibrary,
+	purgeTrashEntryInLibrary,
+	renameSessionInLibrary,
+	renderSessionExport,
+	restoreSessionInLibrary,
+	searchSessionLibrary,
+	setSessionFlagInLibrary,
+	trashRootDir,
+	trashSessionInLibrary,
+	workspacesRootDir,
+} from "../dist/session-library-core.js";
+import { EMPTY_TRASH_CONFIRM } from "../dist/session-library-protocol.js";
+import { DesktopWorkspace } from "../dist/workspace.js";
+
+const TINY_PNG = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+	"base64",
+);
+
+function makeTempRoot(prefix) {
+	return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+}
+
+function writeJson(file, data) {
+	mkdirSync(join(file, ".."), { recursive: true });
+	writeFileSync(file, `${JSON.stringify(data, null, 1)}\n`, "utf8");
+}
+
+function seedConversation(sessionDir, { userText, assistantText, bashCmd, bashOut, extraJournal = [], updatedTs = 1_700_000_000 }) {
+	mkdirSync(join(sessionDir, "log", "outputs"), { recursive: true });
+	mkdirSync(join(sessionDir, ".state"), { recursive: true });
+	const outFile = join(sessionDir, "log", "outputs", "t1_c1.txt");
+	if (bashCmd) {
+		writeFileSync(outFile, `$ ${bashCmd}\n${bashOut ?? ""}\n`, "utf8");
+	}
+	const journalLines = [
+		{ ts: updatedTs - 2, turn: 1, kind: "user", text: `<context>\n<environment>\ncwd: /ignored\n</environment>\n</context>\n\n${userText}`, images: 0 },
+		...(bashCmd
+			? [
+					{ ts: updatedTs - 1.5, turn: 1, kind: "tool_call", tool: "bash", call_id: "call_1", args: JSON.stringify({ command: bashCmd, description: "Inspect fixture" }) },
+					{ ts: updatedTs - 1.2, turn: 1, kind: "tool_result", tool: "bash", call_id: "call_1", exit_code: 0, duration_s: 0.2, output: outFile },
+				]
+			: []),
+		{ ts: updatedTs - 1, turn: 1, kind: "assistant", text: assistantText },
+		...extraJournal,
+	];
+	writeFileSync(join(sessionDir, "log", "journal.jsonl"), `${journalLines.map((l) => JSON.stringify(l)).join("\n")}\n`, "utf8");
+	writeJson(join(sessionDir, "messages.json"), [{ time: updatedTs, text: userText }]);
+	writeJson(join(sessionDir, ".state", "meta.json"), {
+		turn: 1,
+		status: "idle",
+		model_calls: 1,
+		tool_calls: bashCmd ? 1 : 0,
+		input_tokens: 1200,
+		cached_tokens: 600,
+		output_tokens: 180,
+		cost_usd: 0.042,
+		cost_known: true,
+		transcript_edits: 0,
+	});
+	writeJson(join(sessionDir, "transcript.json"), {
+		provider: "openai-responses",
+		items: [
+			{ role: "user", content: [{ type: "input_text", text: userText }] },
+			{ role: "assistant", content: [{ type: "output_text", text: assistantText }] },
+		],
+	});
+}
+
+test("session library handles legacy sessions, two same-named projects, pin/archive flags, and archived full-text search", () => {
+	const root = makeTempRoot("freehand-session-lib-unit-");
+	try {
+		const homeDir = join(root, "home");
+		const projAlpha = join(root, "alpha", "report");
+		const projBeta = join(root, "beta", "report");
+		const missingLegacyProj = join(root, "deleted", "legacy-repo");
+		mkdirSync(homeDir, { recursive: true });
+		mkdirSync(projAlpha, { recursive: true });
+		mkdirSync(projBeta, { recursive: true });
+
+		// 1. Two same-named projects
+		const alphaSession = createSession({ cwd: projAlpha, surface: "graphical", sandbox: "host", homeDir });
+		seedConversation(alphaSession.dir, {
+			userText: "Check alpha metrics",
+			assistantText: "Alpha summary contains unique-archive-needle-7741.",
+			updatedTs: 1_700_000_200,
+		});
+
+		const betaSession = createSession({ cwd: projBeta, surface: "graphical", sandbox: "host", homeDir });
+		seedConversation(betaSession.dir, {
+			userText: "Check beta metrics",
+			assistantText: "Beta reply mentions beta-signal.",
+			updatedTs: 1_700_000_300,
+		});
+
+		// 2. No-project session with persistent workspace artifact
+		const looseSession = createSession({ cwd: null, surface: "graphical", sandbox: "host", homeDir });
+		seedConversation(looseSession.dir, {
+			userText: "Scratch pad note",
+			assistantText: "Stored scratch artifact outside any project.",
+			updatedTs: 1_700_000_400,
+		});
+		const looseArtifact = join(looseSession.cwd, "scratch-output.txt");
+		writeFileSync(looseArtifact, "KEEP_NO_PROJECT_ARTIFACT\n", "utf8");
+
+		// 3. Legacy session (no project key, no surface key, no messages.json, no journal.jsonl — transcript.json only!)
+		const legacyId = "20250101-120000-legacy";
+		const legacyDir = join(sessionsRootDir(homeDir), legacyId);
+		mkdirSync(legacyDir, { recursive: true });
+		writeJson(join(legacyDir, "session.json"), {
+			id: legacyId,
+			cwd: missingLegacyProj,
+			created: "2025-01-01T12:00:00Z",
+			interactive: true,
+		});
+		writeJson(join(legacyDir, "config.json"), {
+			provider: "openai-responses",
+			model: "gpt-6.1-sol",
+			workdir: missingLegacyProj,
+		});
+		writeJson(join(legacyDir, "transcript.json"), {
+			provider: "openai-responses",
+			items: [
+				{ role: "user", content: [{ type: "input_text", text: "<context>ignore-me-ctx</context>\nOld legacy question" }] },
+				{ role: "assistant", content: [{ type: "output_text", text: "Legacy transcript phrase obsidian-falcon-99" }] },
+			],
+		});
+
+		// Verify disambiguation of two same-named projects
+		const disambig = disambiguateProjectNames([projAlpha, projBeta]);
+		assert.equal(disambig.get(projAlpha), "alpha/report");
+		assert.equal(disambig.get(projBeta), "beta/report");
+
+		const ctx = {
+			homeDir,
+			activeSessionId: betaSession.id,
+			openTabIds: [betaSession.id, looseSession.id],
+			registeredProjects: [projAlpha, projBeta],
+			runningSessionIds: new Set(),
+		};
+
+		// Pin alphaSession, then archive it -> archive must clear pin!
+		const pinned = setSessionFlagInLibrary({ homeDir, sessionId: alphaSession.id, flag: "pinned", on: true, owner: { localRunning: false } });
+		assert.equal(pinned.pinned, true);
+		assert.equal(pinned.archived, false);
+
+		let snap = buildSessionLibrarySnapshot(ctx);
+		assert.equal(snap.pinned.length, 1);
+		assert.equal(snap.pinned[0]?.id, alphaSession.id);
+		assert.equal(snap.pinned[0]?.projectName, "alpha/report");
+		assert.equal(snap.open.map((s) => s.id).join(","), `${betaSession.id},${looseSession.id}`);
+		assert.equal(snap.noProject.length, 1);
+		assert.equal(snap.noProject[0]?.id, looseSession.id);
+		assert.equal(snap.noProject[0]?.projectName, "No project");
+
+		// Legacy session is visible and flagged legacy + missingCwd
+		const legacyFromSnap = Object.values(snap.projectSessions).flat().find((s) => s.id === legacyId);
+		assert.ok(legacyFromSnap);
+		assert.equal(legacyFromSnap.legacy, true);
+		assert.equal(legacyFromSnap.missingCwd, true);
+
+		// Archive alphaSession -> clears pinned, moves out of pinned & projectSessions into archived
+		const archived = setSessionFlagInLibrary({ homeDir, sessionId: alphaSession.id, flag: "archived", on: true, owner: { localRunning: false } });
+		assert.equal(archived.archived, true);
+		assert.equal(archived.pinned, false);
+		assert.throws(
+			() => setSessionFlagInLibrary({ homeDir, sessionId: alphaSession.id, flag: "pinned", on: true, owner: { localRunning: false } }),
+			/Unarchive this session before pinning it/,
+		);
+
+		snap = buildSessionLibrarySnapshot(ctx);
+		assert.equal(snap.pinned.length, 0);
+		assert.equal(snap.archived.length, 1);
+		assert.equal(snap.archived[0]?.id, alphaSession.id);
+		assert.equal(snap.projects.find((p) => p.path === projAlpha)?.archivedCount, 1);
+		assert.equal((snap.projectSessions[projAlpha] ?? []).length, 0);
+
+		// Full-text search finds archived session by body phrase only!
+		const archiveSearch = searchSessionLibrary(ctx, "unique-archive-needle-7741");
+		assert.equal(archiveSearch.hits.length, 1);
+		assert.equal(archiveSearch.hits[0]?.item.id, alphaSession.id);
+		assert.equal(archiveSearch.hits[0]?.item.archived, true);
+		assert.equal(archiveSearch.hits[0]?.matchIn, "body");
+		assert.ok(archiveSearch.hits[0]?.snippet.includes("unique-archive-needle-7741"));
+
+		// Full-text search finds legacy session via transcript.json fallback, ignoring <context> boilerplate!
+		const legacySearch = searchSessionLibrary(ctx, "obsidian-falcon-99");
+		assert.equal(legacySearch.hits.length, 1);
+		assert.equal(legacySearch.hits[0]?.item.id, legacyId);
+		assert.equal(legacySearch.hits[0]?.matchIn, "body");
+		assert.equal(searchSessionLibrary(ctx, "ignore-me-ctx").hits.length, 0);
+
+		// Search by disambiguated project name finds exact project & session
+		const betaSearch = searchSessionLibrary(ctx, "beta/report");
+		assert.ok(betaSearch.projects.some((p) => p.path === projBeta && p.name === "beta/report"));
+		assert.ok(betaSearch.hits.some((h) => h.item.id === betaSession.id));
+
+		// Unarchive brings alpha back into projectSessions
+		setSessionFlagInLibrary({ homeDir, sessionId: alphaSession.id, flag: "archived", on: false, owner: { localRunning: false } });
+		snap = buildSessionLibrarySnapshot(ctx);
+		assert.equal(snap.archived.length, 0);
+		assert.equal(snap.projectSessions[projAlpha]?.[0]?.id, alphaSession.id);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("library and search group historical sessions by their working folder", () => {
+	const root = makeTempRoot("fht-library-folders-");
+	try {
+		const homeDir = join(root, "home");
+		const parent = join(root, "app");
+		const child = join(parent, "client");
+		const other = join(root, "other-checkout");
+		const cwd = join(child, "src");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(other);
+		const ctx = { homeDir, registeredProjects: [parent, child], activeSessionId: null, openTabIds: [], runningSessionIds: new Set() };
+		const fixtures = [cwd, other].map((workdir) => {
+			const session = createSession({ cwd: workdir, surface: "graphical", sandbox: "host", homeDir });
+			const path = join(session.dir, "session.json");
+			writeJson(path, { ...JSON.parse(readFileSync(path, "utf8")), project: parent });
+			seedConversation(session.dir, { userText: "folder attribution", assistantText: "Answer" });
+			return session.id;
+		});
+		const snapshot = buildSessionLibrarySnapshot(ctx);
+		assert.deepEqual(snapshot.projectSessions[parent], []);
+		assert.deepEqual(snapshot.projectSessions[child]?.map(s => s.id), [fixtures[0]]);
+		assert.deepEqual(snapshot.projectSessions[other]?.map(s => s.id), [fixtures[1]]);
+		const results = searchSessionLibrary(ctx, "folder attribution");
+		assert.deepEqual(new Set(results.hits.map(hit => hit.item.project)), new Set([child, other]));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("active owner rules restrict mutations while allowing read/search/export, and export strips rewound turns & escapes HTML", async () => {
+	const root = makeTempRoot("freehand-session-lib-owner-");
+	try {
+		const homeDir = join(root, "home");
+		const project = join(root, "repo");
+		mkdirSync(homeDir, { recursive: true });
+		mkdirSync(project, { recursive: true });
+		const s = createSession({ cwd: project, surface: "graphical", sandbox: "host", homeDir });
+
+		// Store an image for HTML export embedding
+		mkdirSync(join(s.dir, "images"), { recursive: true });
+		writeFileSync(join(s.dir, "images", "0001.png"), TINY_PNG);
+
+		seedConversation(s.dir, {
+			userText: "First kept turn",
+			assistantText: "Kept answer with <script>alert(1)</script> and **bold** text.",
+			bashCmd: "echo kept-output",
+			bashOut: "kept-output",
+			extraJournal: [
+				{ ts: 1_700_000_010, turn: 2, kind: "user", text: "Second turn to rewind", images: 0 },
+				{ ts: 1_700_000_011, turn: 2, kind: "assistant", text: "REWOUND_PHRASE_MUST_NOT_APPEAR" },
+				{ ts: 1_700_000_012, turn: 2, kind: "rewind", users: 1 },
+			],
+		});
+		// Patch first user event in journal to have images: 1 so HTML embeds 0001.png
+		const jPath = join(s.dir, "log", "journal.jsonl");
+		writeFileSync(jPath, readFileSync(jPath, "utf8").replace('"images":0', '"images":1'), "utf8");
+
+		// 1. Local running turn blocks archive & trash, allows rename/export
+		assert.throws(
+			() => setSessionFlagInLibrary({ homeDir, sessionId: s.id, flag: "archived", on: true, owner: { localRunning: true } }),
+			/Stop this session before archiving/,
+		);
+		await assert.rejects(
+			() => trashSessionInLibrary({ homeDir, sessionId: s.id, owner: { localRunning: true } }),
+			/Stop this session before moving it to Trash/,
+		);
+		// Running integrated terminal blocks trash
+		await assert.rejects(
+			() => trashSessionInLibrary({ homeDir, sessionId: s.id, owner: { localRunning: false, hasRunningTerminal: true } }),
+			/running terminal/,
+		);
+
+		// 2. Active external owner (use live parent PID !== process.pid) blocks rename, pin, archive, trash
+		const externalPid = process.ppid;
+		writeJson(join(s.dir, ".state", "session.lock"), { pid: externalPid, ts: Date.now() });
+
+		assert.throws(
+			() => renameSessionInLibrary({ homeDir, sessionId: s.id, title: "Blocked rename", owner: { localRunning: false } }),
+			/another Freehand process/,
+		);
+		assert.throws(
+			() => setSessionFlagInLibrary({ homeDir, sessionId: s.id, flag: "pinned", on: true, owner: { localRunning: false } }),
+			/another Freehand process/,
+		);
+		assert.throws(
+			() => setSessionFlagInLibrary({ homeDir, sessionId: s.id, flag: "archived", on: true, owner: { localRunning: false } }),
+			/another Freehand process/,
+		);
+		await assert.rejects(
+			() => trashSessionInLibrary({ homeDir, sessionId: s.id, owner: { localRunning: false } }),
+			/another Freehand process/,
+		);
+
+		// 3. Read, search, and HTML/Markdown export remain available while externally owned, and omit rewound turns!
+		const ctx = {
+			homeDir,
+			activeSessionId: s.id,
+			openTabIds: [s.id],
+			registeredProjects: [project],
+			runningSessionIds: new Set(),
+		};
+		const snap = buildSessionLibrarySnapshot(ctx);
+		assert.equal(snap.open[0]?.externalOwnerPid, externalPid);
+		assert.equal(searchSessionLibrary(ctx, "REWOUND_PHRASE_MUST_NOT_APPEAR").hits.length, 0);
+		assert.equal(searchSessionLibrary(ctx, "First kept turn").hits.length, 1);
+
+		const mdExport = renderSessionExport({ homeDir, sessionId: s.id, format: "md" });
+		assert.ok(mdExport.content.includes("First kept turn"));
+		assert.ok(mdExport.content.includes("echo kept-output"));
+		assert.ok(mdExport.content.includes("kept-output"));
+		assert.equal(mdExport.content.includes("REWOUND_PHRASE_MUST_NOT_APPEAR"), false);
+		assert.equal(mdExport.content.includes("<environment>"), false);
+
+		const htmlExport = renderSessionExport({ homeDir, sessionId: s.id, format: "html" });
+		assert.ok(htmlExport.content.startsWith("<!doctype html>"));
+		assert.ok(htmlExport.content.includes("First kept turn"));
+		assert.ok(htmlExport.content.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+		assert.equal(htmlExport.content.includes("<script>alert(1)</script>"), false);
+		assert.ok(htmlExport.content.includes("<strong>bold</strong>"));
+		assert.ok(htmlExport.content.includes("data:image/png;base64,"));
+		assert.equal(htmlExport.content.includes("REWOUND_PHRASE_MUST_NOT_APPEAR"), false);
+
+		// Removing lock restores rename capability
+		rmSync(join(s.dir, ".state", "session.lock"), { force: true });
+		const renamed = renameSessionInLibrary({ homeDir, sessionId: s.id, title: "  Clean   Session   Title  ", owner: { localRunning: false } });
+		assert.equal(renamed.title, "Clean Session Title");
+		assert.throws(
+			() => renameSessionInLibrary({ homeDir, sessionId: s.id, title: "   ", owner: { localRunning: false } }),
+			/Enter a title/,
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("trash, restore, purge, and empty trash isolate data directories and preserve project files and no-project artifacts", async () => {
+	const root = makeTempRoot("freehand-session-lib-trash-");
+	const prevHome = process.env["FREEHAND_HOME"];
+	try {
+		const homeDir = join(root, "home");
+		const project = join(root, "user-project");
+		const stateFile = join(root, "workspace.json");
+		mkdirSync(homeDir, { recursive: true });
+		mkdirSync(project, { recursive: true });
+		const projectFile = join(project, "important-source.ts");
+		writeFileSync(projectFile, "export const untouched = true;\n", "utf8");
+
+		process.env["FREEHAND_HOME"] = homeDir;
+		const workspace = new DesktopWorkspace(stateFile);
+
+		// Create a project session & a no-project session
+		workspace.setProject(project);
+		const projView = workspace.newSession();
+		const projId = projView.session?.meter.sessionId;
+		assert.ok(projId);
+		const projDir = join(sessionsRootDir(homeDir), projId);
+		seedConversation(projDir, { userText: "Edit project", assistantText: "Project answer", updatedTs: 1_700_001_000 });
+
+		const looseView = workspace.newNoProjectSession();
+		const looseId = looseView.session?.meter.sessionId;
+		assert.ok(looseId);
+		const looseDir = join(sessionsRootDir(homeDir), looseId);
+		seedConversation(looseDir, { userText: "Scratch work", assistantText: "Scratch answer", updatedTs: 1_700_002_000 });
+		const looseWorkspaceDir = join(workspacesRootDir(homeDir), looseId);
+		const looseArtifact = join(looseWorkspaceDir, "artifact.txt");
+		writeFileSync(looseArtifact, "NO_PROJECT_ARTIFACT_DATA\n", "utf8");
+
+		// Trash project session -> moved to trash/, tab closed, project file intact
+		await trashSessionInLibrary({ homeDir, sessionId: projId, owner: { localRunning: false } });
+		const afterTrashView = workspace.afterSessionTrashed(projId);
+		assert.equal(afterTrashView.tabs.some((t) => t.id === projId), false);
+		assert.equal(existsSync(projDir), false);
+		assert.equal(existsSync(join(trashRootDir(homeDir), projId, "session.json")), true);
+		assert.equal(existsSync(join(trashRootDir(homeDir), projId, ".trashed-at")), true);
+		assert.equal(readFileSync(projectFile, "utf8"), "export const untouched = true;\n");
+
+		// Restore project session -> history intact & reopened
+		const restored = restoreSessionInLibrary({ homeDir, trashId: projId });
+		assert.equal(restored.sessionId, projId);
+		const afterRestoreView = workspace.afterSessionRestored(projId);
+		assert.equal(afterRestoreView.session?.meter.sessionId, projId);
+		assert.ok(afterRestoreView.session?.entries.some((e) => e.kind === "assistant" && e.text.includes("Project answer")));
+
+		// Trash both sessions to test confirmation guards + empty trash in temp dir
+		await trashSessionInLibrary({ homeDir, sessionId: projId, owner: { localRunning: false } });
+		workspace.afterSessionTrashed(projId);
+		await trashSessionInLibrary({ homeDir, sessionId: looseId, owner: { localRunning: false } });
+		workspace.afterSessionTrashed(looseId);
+
+		// Plant a symlink inside trash/ pointing to the user's project directory — emptyTrash MUST NOT follow or delete it!
+		const symlinkTrap = join(trashRootDir(homeDir), "20260101-000000-symlink");
+		symlinkSync(project, symlinkTrap);
+
+		// Single purge requires exact ID confirmation
+		assert.throws(
+			() => purgeTrashEntryInLibrary({ homeDir, trashId: projId, confirm: "wrong" }),
+			new RegExp(`Type ${projId}`),
+		);
+		purgeTrashEntryInLibrary({ homeDir, trashId: projId, confirm: projId });
+		assert.equal(existsSync(join(trashRootDir(homeDir), projId)), false);
+		assert.equal(readFileSync(projectFile, "utf8"), "export const untouched = true;\n");
+
+		// Empty Trash requires explicit EMPTY_TRASH confirmation
+		assert.throws(
+			() => emptyTrashInLibrary({ homeDir, confirm: "" }),
+			/Explicit confirmation is required/,
+		);
+		const emptied = emptyTrashInLibrary({ homeDir, confirm: EMPTY_TRASH_CONFIRM });
+		assert.deepEqual(emptied.removedIds, [looseId]);
+
+		// User project file AND no-project workspace artifact MUST STILL EXIST AND BE INTACT!
+		assert.equal(readFileSync(projectFile, "utf8"), "export const untouched = true;\n");
+		assert.equal(readFileSync(looseArtifact, "utf8"), "NO_PROJECT_ARTIFACT_DATA\n");
+		assert.equal(existsSync(join(trashRootDir(homeDir), looseId)), false);
+	} finally {
+		if (prevHome === undefined) delete process.env["FREEHAND_HOME"];
+		else process.env["FREEHAND_HOME"] = prevHome;
+		rmSync(root, { recursive: true, force: true });
+	}
+});

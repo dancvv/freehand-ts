@@ -1,35 +1,109 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { ReadStream, WriteStream } from "node:tty";
-import { SessionBusyError, type ReasoningEffort } from "@freehand/core";
-import { projectCompletions, TerminalImages, type PromptMessage } from "./terminal-input.js";
+import {
+	AuthStore,
+	CORE_VERSION,
+	getProvider,
+	isJsonObject,
+	isProviderName,
+	SessionBusyError,
+	type MutableJsonObject,
+	type ProviderName,
+	type ReasoningEffort,
+} from "@freehand/core";
 import {
 	allSessions,
 	configuredMcpServers,
+	CONTEXT_WINDOWS,
+	credentialsProblem,
 	discoverSkills,
+	discoverSlashCommands,
+	expandSlashCommand,
 	findSession,
 	folderTrust,
 	loadSettings,
+	readModelsCache,
+	readSessionConfig,
+	readSettings,
 	saveSetting,
-	setFolderTrust,
+	SERVICES,
 	sessionsForCwd,
+	setFolderTrust,
 	SnapshotError,
+	syncConnection,
+	withSettingsLock,
+	writeSessionConfig,
+	writeSettings,
 } from "@freehand/host";
 import type { FreehandSession, SessionEvent } from "@freehand/sdk";
 import {
 	barWidth,
 	cellsToAnsi,
 	ContextSlam,
-	PALETTES,
 	renderFooterCells,
 	renderSlamStage,
 	type BarKind,
 	type MeterPalette,
 } from "./meter.js";
-import { openTranscriptEditor, TerminalPrompt, terminalText } from "./terminal.js";
+import {
+	copyToClipboard,
+	openTranscriptEditor,
+	TerminalPrompt,
+	terminalText,
+	type MenuCandidate,
+	type OverlayPickerItem,
+} from "./terminal.js";
+import {
+	hasPlainRef,
+	plainDraft,
+	projectCompletions,
+	sliceDraft,
+	TerminalImages,
+	type DraftInput,
+	type PlainRefSpan,
+	type PromptMessage,
+} from "./terminal-input.js";
+import { runQuoteBrowser, type QuoteSelection } from "./tui-quote.js";
+import {
+	renderActivityLines,
+	renderAssistantReply,
+	renderColoredDiff,
+	renderReasoningBlock,
+	renderStatusFooter,
+	renderToolEndStyled,
+	renderToolStartStyled,
+	renderTurnReceipt,
+	renderUserTurn,
+	THREAD_BRANCH,
+} from "./tui-render.js";
+import {
+	formatShortPath,
+	probeTerminalTheme,
+	renderBrandBanner,
+	styleText,
+	TUI_PALETTES,
+	type TuiPalette,
+} from "./tui-style.js";
+import {
+	extractToolCommand,
+	extractToolDescription,
+	extractToolTimeout,
+	formatCollapsedToolsSummary,
+	formatExpandedToolsDump,
+	readSessionToolExecutions,
+	type ActiveToolExecution,
+} from "./tui-tools.js";
 import { runUserShell } from "./user-shell.js";
+import {
+	editWorkspaceInstructionRule,
+	formatInstructionsSummary,
+	resolveSessionWorkspace,
+	runFilesBrowser,
+	safeInlineText,
+} from "./workbench.js";
 
 const SYNC_BEGIN = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
@@ -111,27 +185,258 @@ export class DifferentialRegion {
 	}
 }
 
+interface SlashSpec {
+	readonly cmd: string;
+	readonly description: string;
+	readonly group: "Conversation" | "Session" | "Model" | "Workspace" | "Setup";
+	readonly autoSubmit?: boolean;
+}
+
+const SLASH_SPECS: readonly SlashSpec[] = [
+	{ cmd: "/model", description: "switch model (or Alt+P)", group: "Model", autoSubmit: true },
+	{ cmd: "/effort", description: "reasoning effort: low, medium, high, xhigh, max", group: "Model", autoSubmit: true },
+	{ cmd: "/thinking", description: "show or hide reasoning summaries", group: "Model", autoSubmit: true },
+	{ cmd: "/files", description: "browse, preview workspace files and insert path", group: "Workspace", autoSubmit: true },
+	{ cmd: "/quote", description: "quote a past question or reply into draft (Alt+Q)", group: "Workspace", autoSubmit: true },
+	{ cmd: "/instructions", description: "inspect or edit project instructions", group: "Workspace", autoSubmit: true },
+	{ cmd: "/diff", description: "file changes since last message (/diff all for session)", group: "Conversation", autoSubmit: true },
+	{ cmd: "/rewind", description: "backtrack or fork from any past turn (Esc Esc)", group: "Conversation", autoSubmit: true },
+	{ cmd: "/undo", description: "restore files from previous turn checkpoint", group: "Conversation", autoSubmit: true },
+	{ cmd: "/copy", description: "interactive copy picker (/copy 2 or /copy code)", group: "Conversation", autoSubmit: true },
+	{ cmd: "/tools", description: "tool call visibility: show_all, hide_successful, hide_all, zen", group: "Setup", autoSubmit: true },
+	{ cmd: "/fork", description: "branch conversation into a new session", group: "Conversation", autoSubmit: true },
+	{ cmd: "/context", description: "open native transcript.json in $EDITOR", group: "Conversation", autoSubmit: true },
+	{ cmd: "/export", description: "export conversation as Markdown or .html", group: "Conversation", autoSubmit: false },
+	{ cmd: "/history", description: "show current conversation transcript", group: "Conversation", autoSubmit: true },
+	{ cmd: "/resume", description: "switch to an earlier session", group: "Session", autoSubmit: true },
+	{ cmd: "/sessions", description: "list saved conversations (--all for every folder)", group: "Session", autoSubmit: true },
+	{ cmd: "/new", description: "start a fresh session in this folder", group: "Session", autoSubmit: true },
+	{ cmd: "/status", description: "model, credentials, context, and cost", group: "Session", autoSubmit: true },
+	{ cmd: "/queue", description: "list or queue a follow-up for the next turn", group: "Session", autoSubmit: true },
+	{ cmd: "/steer", description: "steer the running turn immediately", group: "Session", autoSubmit: false },
+	{ cmd: "/promote", description: "promote oldest queued next-turn message to steer now", group: "Session", autoSubmit: true },
+	{ cmd: "/retract", description: "take back or drop a pending message (Alt+Up)", group: "Session", autoSubmit: true },
+	{ cmd: "/cancel", description: "stop the running turn (Esc)", group: "Session", autoSubmit: true },
+	{ cmd: "/login", description: "save an API key for a provider", group: "Setup", autoSubmit: true },
+	{ cmd: "/theme", description: "switch dark, light, or auto terminal theme", group: "Setup", autoSubmit: true },
+	{ cmd: "/skills", description: "list skills visible in this folder", group: "Setup", autoSubmit: true },
+	{ cmd: "/mcp", description: "list configured MCP servers", group: "Setup", autoSubmit: true },
+	{ cmd: "/help", description: "commands and keyboard shortcuts", group: "Setup", autoSubmit: true },
+	{ cmd: "/quit", description: "exit FreeHand TS (Ctrl+D)", group: "Session", autoSubmit: true },
+];
+
+const TUI_UI_COMMAND_NAMES: ReadonlySet<string> = new Set(SLASH_SPECS.map((spec) => spec.cmd));
+
+const SLASH_ALIASES: Readonly<Record<string, string>> = {
+	"/exit": "/quit",
+	"/clear": "/new",
+	"/branch": "/fork",
+};
+
 function formatCompactTokens(n: number): string {
 	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
 	if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
 	return String(n);
 }
 
-function buildFooterLine(session: FreehandSession, columns: number, palette: MeterPalette, barKind: BarKind): string {
-	const snap = session.statusSnapshot();
-	const left = `  ${terminalText(snap.model)} · in ${formatCompactTokens(snap.inputTokens)} · out ${formatCompactTokens(snap.outputTokens)}`;
-	const right = snap.costKnown ? ` · $${snap.costUsd.toFixed(snap.costUsd >= 0.01 ? 2 : 4)}` : " · cost unknown";
-	const bw = barWidth(columns, barKind);
-	if (bw > 0 && columns >= left.length + right.length + bw + 12 && snap.contextWindow && snap.lastContextTokens > 0) {
-		const share = Math.min(1, snap.lastContextTokens / snap.contextWindow);
-		const barAnsi = cellsToAnsi(renderFooterCells(share, bw, palette, barKind));
-		return `\x1b[2m${left} · context \x1b[0m${barAnsi}\x1b[2m${right}\x1b[0m`;
+function levenshtein(a: string, b: string): number {
+	const m = a.length;
+	const n = b.length;
+	const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+	for (let i = 1; i <= m; i += 1) {
+		let prev = dp[0]!;
+		dp[0] = i;
+		for (let j = 1; j <= n; j += 1) {
+			const tmp = dp[j]!;
+			dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j]!, dp[j - 1]!);
+			prev = tmp;
+		}
 	}
-	const ctxPart =
-		snap.lastContextTokens > 0
-			? ` · context ${formatCompactTokens(snap.lastContextTokens)}`
-			: "";
-	return `\x1b[2m${left}${ctxPart}${right}\x1b[0m`;
+	return dp[n]!;
+}
+
+function closestCommand(input: string, candidates: readonly string[]): string | null {
+	let best: string | null = null;
+	let bestDist = 3;
+	for (const candidate of candidates) {
+		const d = levenshtein(input, candidate);
+		if (d < bestDist) {
+			bestDist = d;
+			best = candidate;
+		}
+	}
+	return best;
+}
+
+function readAssistantReplies(sessionDir: string): string[] {
+	const journalPath = join(sessionDir, "log", "journal.jsonl");
+	if (!existsSync(journalPath)) return [];
+	const replies: string[] = [];
+	for (const line of readFileSync(journalPath, "utf8").split(/\r?\n/)) {
+		if (!line.trim()) continue;
+		try {
+			const parsed: unknown = JSON.parse(line);
+			if (isJsonObject(parsed) && parsed["kind"] === "assistant" && typeof parsed["text"] === "string" && parsed["text"].trim()) {
+				replies.push(parsed["text"]);
+			}
+		} catch {}
+	}
+	return replies;
+}
+
+function extractLastCodeBlock(markdown: string): string | null {
+	const matches = [...markdown.matchAll(/```[^\n]*\n([\s\S]*?)```/g)];
+	const last = matches.at(-1);
+	return last?.[1]?.replace(/\n$/, "") ?? null;
+}
+
+interface ExtractedCodeBlock {
+	readonly lang: string;
+	readonly code: string;
+	readonly replyIndex: number;
+}
+
+function extractAllCodeBlocks(replies: readonly string[]): ExtractedCodeBlock[] {
+	const blocks: ExtractedCodeBlock[] = [];
+	for (let i = replies.length - 1; i >= 0; i -= 1) {
+		const md = replies[i]!;
+		const matches = [...md.matchAll(/```([^\n]*)\n([\s\S]*?)```/g)].reverse();
+		for (const m of matches) {
+			const code = (m[2] ?? "").replace(/\n$/, "");
+			if (!code.trim()) continue;
+			blocks.push({ lang: (m[1] ?? "").trim() || "code", code, replyIndex: i + 1 });
+		}
+	}
+	return blocks;
+}
+
+type ToolVisibilityMode = "show_all" | "hide_successful" | "hide_all" | "zen";
+
+function parseToolVisibility(raw: unknown): ToolVisibilityMode {
+	if (raw === "hide_successful" || raw === "hide_all" || raw === "zen") return raw;
+	return "show_all";
+}
+
+function buildFooterLine(
+	session: FreehandSession,
+	columns: number,
+	palette: TuiPalette,
+	barKind: BarKind,
+	rightHint: string,
+): string {
+	const snap = session.statusSnapshot();
+	const left = `  ${terminalText(snap.model)} · ${snap.reasoningEffort} · in ${formatCompactTokens(snap.inputTokens)} · out ${formatCompactTokens(snap.outputTokens)}`;
+	const rightCost = snap.costKnown
+		? ` · $${snap.costUsd.toFixed(snap.costUsd >= 0.01 ? 2 : 4)}`
+		: " · cost unknown";
+	const bw = barWidth(columns, barKind);
+	if (bw > 0 && columns >= left.length + rightCost.length + bw + 14 && snap.contextWindow && snap.lastContextTokens > 0) {
+		const share = Math.min(1, snap.lastContextTokens / snap.contextWindow);
+		const barAnsi = cellsToAnsi(renderFooterCells(share, bw, palette as MeterPalette, barKind));
+		return renderStatusFooter(left, barAnsi, rightCost, rightHint, palette, columns);
+	}
+	const ctxPart = snap.lastContextTokens > 0 ? ` · context ${formatCompactTokens(snap.lastContextTokens)}` : "";
+	return renderStatusFooter(`${left}${ctxPart}`, null, rightCost, rightHint, palette, columns);
+}
+
+function availableModelItems(session: FreehandSession): OverlayPickerItem[] {
+	const current = session.agent.cfg.model;
+	const seen = new Set<string>();
+	const items: OverlayPickerItem[] = [];
+	const add = (slug: string, detail: string) => {
+		if (!slug || seen.has(slug)) return;
+		seen.add(slug);
+		items.push({ id: slug, label: slug, detail, active: slug === current });
+	};
+	const cwText = (slug: string) => {
+		const cw = CONTEXT_WINDOWS[slug];
+		return cw ? `${formatCompactTokens(cw)} ctx` : "";
+	};
+	add(current, [session.agent.cfg.provider, cwText(current)].filter(Boolean).join(" · "));
+
+	const settings = loadSettings(session.homeDir);
+	const rawConnections = settings["connections"];
+	const activeCid = typeof settings["active_connection"] === "string" ? settings["active_connection"] : "";
+	if (isJsonObject(rawConnections)) {
+		for (const [cid, entry] of Object.entries(rawConnections)) {
+			if (!isJsonObject(entry) || !isJsonObject(entry["config"])) continue;
+			const cfg = entry["config"];
+			const model = typeof cfg["model"] === "string" ? cfg["model"] : "";
+			if (!model) continue;
+			const name = typeof entry["name"] === "string" && entry["name"] ? entry["name"] : cid;
+			const prov = typeof cfg["provider"] === "string" ? cfg["provider"] : "openai-responses";
+			items.push({
+				id: `conn:${cid}`,
+				label: `${model} [${name}]`,
+				detail: `${prov} · saved connection`,
+				active: cid === activeCid && model === current && prov === session.agent.cfg.provider,
+			});
+		}
+	}
+
+	const cache = readModelsCache(session.homeDir);
+	const cachedModels = isJsonObject(cache["models"]) ? cache["models"] : {};
+	for (const [slug, info] of Object.entries(cachedModels)) {
+		if (!isJsonObject(info)) continue;
+		const cw = typeof info["context_window"] === "number" ? `${formatCompactTokens(info["context_window"])} ctx` : cwText(slug);
+		const name = typeof info["display_name"] === "string" && info["display_name"] !== slug ? info["display_name"] : "";
+		add(slug, [name, cw].filter(Boolean).join(" · "));
+	}
+	for (const spec of Object.values(SERVICES)) {
+		if (spec.model) {
+			add(spec.model, [spec.label, cwText(spec.model)].filter(Boolean).join(" · "));
+		}
+	}
+	for (const [slug, cw] of Object.entries(CONTEXT_WINDOWS)) {
+		add(slug, `${formatCompactTokens(cw)} ctx`);
+	}
+	return items;
+}
+
+async function applyConnectionToSessionAndDefaults(
+	session: FreehandSession,
+	patch: {
+		readonly model: string;
+		readonly provider: ProviderName;
+		readonly apiBase?: string | null;
+		readonly apiKeyEnv?: string | null;
+		readonly auth?: "auto" | "api_key" | "chatgpt" | "none";
+		readonly activeConnectionId?: string;
+	},
+): Promise<void> {
+	const prov = getProvider(patch.provider);
+	const apiBase = patch.apiBase === undefined ? prov.defaultApiBase : (patch.apiBase || prov.defaultApiBase);
+	const apiKeyEnv = patch.apiKeyEnv === undefined ? prov.defaultApiKeyEnv : (patch.apiKeyEnv || prov.defaultApiKeyEnv);
+	const authMode = patch.auth ?? "api_key";
+
+	await withSettingsLock(() => {
+		const data: MutableJsonObject = { ...readSettings(session.homeDir) };
+		data["model"] = patch.model;
+		data["provider"] = patch.provider;
+		data["api_base"] = apiBase;
+		data["api_key_env"] = apiKeyEnv;
+		data["auth"] = authMode;
+		if (patch.activeConnectionId) {
+			data["active_connection"] = patch.activeConnectionId;
+		} else {
+			syncConnection(data);
+		}
+		writeSettings(data, session.homeDir);
+	}, session.homeDir);
+
+	await session.switchModel(patch.model, { provider: patch.provider });
+	await session.editSession(() => {
+		const saved: MutableJsonObject = { ...readSessionConfig(session.sessionDir) };
+		saved["provider"] = patch.provider;
+		saved["model"] = patch.model;
+		saved["api_base"] = apiBase;
+		saved["api_key_env"] = apiKeyEnv;
+		saved["auth"] = authMode;
+		writeSessionConfig(session.sessionDir, saved);
+		session.agent.cfg.api_base = apiBase;
+		session.agent.cfg.api_key_env = apiKeyEnv;
+		session.agent.cfg.auth = authMode;
+	});
 }
 
 export interface InteractiveTuiOptions {
@@ -171,38 +476,93 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	let session = options.session;
 	const input = options.input ?? process.stdin;
 	const output = options.output ?? process.stdout;
-	const terminal = input instanceof ReadStream && output instanceof WriteStream && process.env["TERM"] !== "dumb"
-		? new TerminalPrompt(input, output)
+	const ttyInput = input instanceof ReadStream ? input : null;
+	const ttyOutput = output instanceof WriteStream ? output : null;
+	const settings = loadSettings(session.homeDir);
+	const detectedTerminalMode = await probeTerminalTheme(settings["theme"], ttyInput, ttyOutput);
+	let palette: TuiPalette = TUI_PALETTES[detectedTerminalMode];
+	let showThinking = settings["thinking"] !== false;
+	let toolVisibility: ToolVisibilityMode = parseToolVisibility(settings["tool_visibility"]);
+
+	const terminal = ttyInput && ttyOutput && process.env["TERM"] !== "dumb"
+		? new TerminalPrompt(ttyInput, ttyOutput)
 		: null;
+	terminal?.setPalette(palette);
 	const cols = () => terminal?.columns ?? 100;
 
-	const settings = loadSettings(session.homeDir);
-	const palette: MeterPalette = settings["theme"] === "light" ? PALETTES.light : PALETTES.dark;
 	const barKind: BarKind =
 		settings["context_bar"] === "line" || settings["context_bar"] === "block" ? settings["context_bar"] : "wide";
 
 	const rl = terminal?.reader ?? createInterface({ input, crlfDelay: Infinity });
-	const lineQueue: string[] = [];
-	let lineWaiter: ((line: string | null) => void) | null = null;
+	const lineQueue: DraftInput[] = [];
+	const subpromptQueue: string[] = [];
+	let lineWaiter: ((draft: DraftInput | null) => void) | null = null;
+	let subpromptWaiter: ((line: string | null) => void) | null = null;
+	let subpromptAbort: AbortController | null = null;
+	let inSubprompt = false;
 	let closed = false;
 	const attachments = new TerminalImages();
-	const makeMessage = (text: string) => attachments.message(text, session.workdir, session.agent.cfg.image_max_bytes, print);
-	type PendingPrompt = PromptMessage & { readonly sequence: number };
+	const makeMessage = (draft: DraftInput) =>
+		attachments.message(draft.text, session.workdir, session.agent.cfg.image_max_bytes, print, draft.plainRefs);
+	type QueuedTurn = PromptMessage & { readonly plainRefs: readonly PlainRefSpan[] };
+	type PendingPrompt = QueuedTurn & { readonly id: string; readonly sequence: number; readonly rawText?: string };
 	let sequence = 0;
 	const steering: PendingPrompt[] = [];
 	const nextTurns: PendingPrompt[] = [];
-	const returned: string[] = [];
-	const returnDraft = (text: string) => {
-		if (terminal && !terminal.reader.line) terminal.insert(text);
-		else returned.push(text);
+	const returnedBySession = new Map<string, DraftInput[]>();
+	const quoteOriginsBySession = new Map<string, QuoteSelection[]>();
+	const getReturned = (): DraftInput[] => {
+		let list = returnedBySession.get(session.sessionDir);
+		if (!list) {
+			list = [];
+			returnedBySession.set(session.sessionDir, list);
+		}
+		return list;
 	};
-	let processLine = (line: string): void => { lineQueue.push(line); };
+	const returnDraft = (draft: DraftInput) => {
+		if (terminal && !terminal.reader.line) terminal.insert(draft.text, 0, { plainRefs: draft.plainRefs });
+		else getReturned().push(draft);
+	};
+	const returnDraftBatch = (drafts: readonly DraftInput[]) => {
+		if (drafts.length === 0) return;
+		const list = getReturned();
+		if (terminal && !terminal.reader.line) {
+			const [first, ...rest] = drafts;
+			terminal.insert(first!.text, 0, { plainRefs: first!.plainRefs });
+			for (let i = rest.length - 1; i >= 0; i -= 1) list.push(rest[i]!);
+			return;
+		}
+		for (let i = drafts.length - 1; i >= 0; i -= 1) list.push(drafts[i]!);
+	};
+	let processLine = (draft: DraftInput): void => { lineQueue.push(draft); };
 	let onClose = () => {};
-	rl.on("line", (line) => processLine(terminal?.submittedLine(line) ?? line));
+	rl.on("line", (line) => processLine(terminal ? terminal.submittedDraft(line) : plainDraft(line)));
+	const readSubpromptLine = (): Promise<string | null> => {
+		if (subpromptAbort?.signal.aborted) return Promise.resolve(null);
+		if (subpromptQueue.length > 0) return Promise.resolve(subpromptQueue.shift()!);
+		if (!terminal && lineQueue.length > 0) return Promise.resolve(lineQueue.shift()!.text);
+		if (closed) return Promise.resolve(null);
+		return new Promise<string | null>((resolve) => {
+			subpromptWaiter = resolve;
+		});
+	};
+	const cancelSubprompt = (): void => {
+		if (!inSubprompt) return;
+		subpromptAbort?.abort();
+		subpromptQueue.length = 0;
+		const w = subpromptWaiter;
+		subpromptWaiter = null;
+		w?.(null);
+	};
 	rl.once("close", () => {
 		closed = true;
 		onClose();
 	});
+
+	const printRaw = (styledText: string) => {
+		if (terminal) terminal.print(styledText);
+		else output.write(`${terminalText(styledText)}\n`);
+	};
 	const print = (line: string) => {
 		const text = terminalText(line);
 		if (terminal) terminal.print(text);
@@ -211,10 +571,38 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 
 	const showSession = (resumed: boolean): void => {
 		const snap = session.statusSnapshot();
-		print(`${resumed ? "Resumed" : "FreeHand TS"} ${snap.sessionId} · ${session.workdir}`);
-		if (resumed) print(session.exportMarkdown());
-		print(`${snap.model} (${snap.provider}) · sandbox:${snap.sandboxMode} · /help for commands\nShell shortcuts have changed: ! shares output with the model, !! keeps it local.\nTab completes @files and /commands. Ctrl+J adds a line. Ctrl+V attaches a clipboard image.\n`);
+		const cfg = session.agent.cfg;
+		const metaParts = [
+			snap.model,
+			snap.reasoningEffort,
+			snap.provider !== "openai-responses" ? snap.provider : "",
+			`sandbox:${snap.sandboxMode}`,
+		].filter(Boolean);
+		const infoLines = [
+			metaParts.join(" · "),
+			formatShortPath(session.workdir),
+		];
+		if (terminal) {
+			const bannerLines = renderBrandBanner(palette, CORE_VERSION, infoLines, cols(), true);
+			printRaw(`\n${bannerLines.join("\n")}\n`);
+			if (resumed) {
+				printRaw(styleText(`  Resumed ${snap.sessionId} · ${snap.turn} turn(s)`, { fg: palette.dim }));
+				const md = session.exportMarkdown().trim();
+				if (md) printRaw(renderAssistantReply(md, palette, cols()));
+			}
+		} else {
+			print(`${resumed ? "Resumed" : "FreeHand TS"} ${snap.sessionId} · ${session.workdir}`);
+			if (resumed) print(session.exportMarkdown());
+			print(`${metaParts.join(" · ")} · /help for commands`);
+		}
+		if (!resumed && !cfg.api_base?.startsWith("http://127.0.0.1") && !cfg.api_base?.startsWith("http://localhost")) {
+			const authIssue = credentialsProblem(cfg as unknown as Record<string, never>, session.homeDir);
+			if (authIssue) {
+				printRaw(`  ${styleText("!", { fg: palette.warn, bold: true })} ${styleText("No credentials configured for this provider. Run /login to connect.", { fg: palette.warn })}`);
+			}
+		}
 	};
+
 	try {
 		if (!options.resumed) {
 			const trusted = await promptFolderTrustIfNeeded(session.workdir, session.homeDir, rl, output);
@@ -232,62 +620,226 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	}
 
 	let turnState: "idle" | "running" | "stopping" = "idle";
+	let turnStartedMs = 0;
+	let streamChars = 0;
+	let commandStartedMs = 0;
 	let activeSlam: ContextSlam | null = null;
 	let slamTimer: ReturnType<typeof setInterval> | null = null;
+	let pulseTimer: ReturnType<typeof setInterval> | null = null;
 	let activityText = "";
 	let preview = "";
 	let userShell: AbortController | null = null;
+	let activeShellPromise: Promise<void> | null = null;
+	let fullToolOutput = false;
+	let activeTool: ActiveToolExecution | null = null;
 
-	const renderDynamicFooter = (): string[] => {
-		const width = cols();
-		const lines: string[] = [];
-		if (preview) {
-			const tail = terminalText(preview);
-			lines.push(tail.length > width - 4 ? `… ${tail.slice(4 - width)}` : tail);
-		}
-		if (activityText) {
-			const activity = turnState === "stopping" ? "Stopping…" : `${activityText} · Ctrl+C to stop`;
-			lines.push(`  \x1b[36m⠋\x1b[0m \x1b[2m${terminalText(activity).slice(0, width - 5)}\x1b[0m`);
-		}
-		if (steering.length || nextTurns.length) {
-			lines.push(`  Waiting for a model request: ${steering.length} · Queued for a separate turn: ${nextTurns.length}`);
-		}
-		if (activeSlam && !activeSlam.isDone()) {
-			const bw = Math.max(12, barWidth(width, barKind) || 20);
-			const stageRows = renderSlamStage({
-				slam: activeSlam,
-				width: Math.min(width, 100),
-				palette,
-				originCol: 24,
-				originWidth: bw,
-				kind: barKind,
-			});
-			for (const row of stageRows) {
-				lines.push(cellsToAnsi(row));
-			}
-		}
-		lines.push(buildFooterLine(session, width, palette, barKind));
-		return lines;
+	type PendingEntry =
+		| { readonly kind: "steering"; readonly item: PendingPrompt }
+		| { readonly kind: "next"; readonly item: PendingPrompt; readonly nextPos: number };
+
+	const listPendingEntries = (): PendingEntry[] => {
+		const entries: PendingEntry[] = [
+			...steering.map((item): PendingEntry => ({ kind: "steering", item })),
+			...nextTurns.map((item, idx): PendingEntry => ({ kind: "next", item, nextPos: idx + 1 })),
+		];
+		entries.sort((a, b) => a.item.sequence - b.item.sequence);
+		return entries;
 	};
-	const refresh = () => terminal?.update(renderDynamicFooter());
+
+	const shortPreview = (text: string, maxChars = 56): string => {
+		const clean = safeInlineText(text).replace(/\s+/g, " ").trim();
+		return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 1)}…`;
+	};
+
+	const printPendingQueue = (): void => {
+		const snapId = session.statusSnapshot().sessionId;
+		const pending = listPendingEntries();
+		const saved = getReturned();
+		if (pending.length === 0 && saved.length === 0) {
+			print(`No pending messages for session ${snapId}.`);
+			return;
+		}
+		const lines: string[] = [`Pending queue (session ${snapId}):`];
+		for (let i = 0; i < pending.length; i += 1) {
+			const entry = pending[i]!;
+			const badge =
+				entry.kind === "steering"
+					? "current turn · waiting"
+					: `next turn #${entry.nextPos} · waiting`;
+			lines.push(`  ${i + 1}. [${badge}] ${shortPreview(entry.item.rawText ?? entry.item.text, 72)}`);
+		}
+		if (saved.length > 0) {
+			lines.push(`  Saved unsent drafts: ${saved.length} (use ↑ on empty input or /retract to retrieve)`);
+		}
+		lines.push("Actions: Enter steer current turn · /queue <text> queue next turn · /retract [n] edit · /retract drop [n] remove");
+		print(lines.join("\n"));
+	};
+
+	const placeDraftForEdit = (draft: DraftInput): void => {
+		if (!terminal) {
+			getReturned().push(draft);
+			return;
+		}
+		if (!terminal.reader.line) {
+			terminal.insert(draft.text, 0, { plainRefs: draft.plainRefs });
+		} else {
+			terminal.prependBlock(draft.text, draft.plainRefs);
+		}
+	};
+
+	const handleRetractCommand = (rawArg: string): void => {
+		const trimmedArg = rawArg.trim();
+		const isDrop = /^(?:drop|--drop)(?:\s|$)/i.test(trimmedArg);
+		const numStr = isDrop ? trimmedArg.replace(/^(?:drop|--drop)\s*/i, "").trim() : trimmedArg;
+		const pending = listPendingEntries();
+		const saved = getReturned();
+
+		if (pending.length === 0) {
+			if (saved.length > 0 && !numStr) {
+				const draft = saved.pop()!;
+				if (isDrop) {
+					print(`Retracted saved draft: ${shortPreview(draft.text)}`);
+				} else {
+					placeDraftForEdit(draft);
+					print("Saved draft restored for editing.");
+				}
+				refresh();
+				return;
+			}
+			print("No pending messages to retract.");
+			return;
+		}
+
+		let targetIndex = pending.length - 1;
+		if (numStr) {
+			if (!/^\d+$/.test(numStr)) {
+				print(`Invalid queue number: ${safeInlineText(numStr)}`);
+				return;
+			}
+			const parsed = Number(numStr);
+			if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > pending.length) {
+				print(`Queue number out of range (1-${pending.length}): ${safeInlineText(numStr)}`);
+				return;
+			}
+			targetIndex = parsed - 1;
+		}
+
+		const target = pending[targetIndex]!;
+		const displayNum = targetIndex + 1;
+		if (target.kind === "next") {
+			const idx = nextTurns.findIndex((item) => item.id === target.item.id);
+			if (idx >= 0) nextTurns.splice(idx, 1);
+			if (isDrop) {
+				print(`Retracted next-turn message #${displayNum} before delivery: ${shortPreview(target.item.text)}`);
+			} else {
+				placeDraftForEdit(plainDraft(target.item.text, target.item.plainRefs));
+				print("Next turn taken back.");
+			}
+			refresh();
+			return;
+		}
+
+		if (!session.agent.unqueueMessage(target.item.text, target.item.id)) {
+			print("The model is already receiving that message.");
+			return;
+		}
+		const idx = steering.findIndex((item) => item.id === target.item.id);
+		if (idx >= 0) steering.splice(idx, 1);
+		if (isDrop) {
+			print(`Retracted queued message #${displayNum} before delivery: ${shortPreview(target.item.rawText ?? target.item.text)}`);
+		} else {
+			placeDraftForEdit(plainDraft(target.item.rawText ?? target.item.text, target.item.plainRefs));
+			print("Pending message taken back.");
+		}
+		refresh();
+	};
+
+	const refresh = () => {
+		if (!terminal) return;
+		const width = cols();
+		const above: string[] = [];
+		if (activeSlam) {
+			above.push(
+				...renderSlamStage({
+					slam: activeSlam,
+					width,
+					palette,
+					originCol: 10,
+					originWidth: Math.max(8, barWidth(width, barKind)),
+					kind: barKind,
+				}).map(cellsToAnsi),
+			);
+		} else if (turnState !== "idle" || userShell) {
+			const pending = listPendingEntries().map((entry) => ({
+				text: entry.item.rawText ?? entry.item.text,
+				kind: entry.kind,
+			}));
+			const tailLines = preview ? preview.split("\n").filter(Boolean) : [];
+			above.push(
+				...renderActivityLines(
+					{
+						busy: true,
+						stopping: turnState === "stopping",
+						sessionId: session.statusSnapshot().sessionId,
+						activityText,
+						startedMs: turnStartedMs || Date.now(),
+						streamChars,
+						runningCommand: activeTool?.command ?? null,
+						commandStartedMs: commandStartedMs || Date.now(),
+						tailLines,
+						queued: pending,
+					},
+					palette,
+					width,
+				),
+			);
+		}
+		const pendingCount = steering.length + nextTurns.length;
+		const rightHint = pendingCount > 0
+			? `${pendingCount} queued · ↑ take back`
+			: fullToolOutput
+				? "Ctrl+O fold output · ? shortcuts"
+				: "? shortcuts · Alt+P model";
+		const footer = buildFooterLine(session, width, palette, barKind, rightHint);
+		terminal.setDock(above, footer);
+	};
+
+	const stopPulse = () => {
+		if (pulseTimer) {
+			clearInterval(pulseTimer);
+			pulseTimer = null;
+		}
+	};
+
+	const startPulse = () => {
+		if (!terminal || pulseTimer) return;
+		pulseTimer = setInterval(() => {
+			if (turnState !== "idle" || userShell) refresh();
+			else stopPulse();
+		}, 140);
+	};
 
 	const finishSlam = () => {
 		if (slamTimer) clearInterval(slamTimer);
 		slamTimer = null;
 		if (!activeSlam) return;
-		print(cellsToAnsi(activeSlam.resultLine(palette)));
+		printRaw(cellsToAnsi(activeSlam.resultLine(palette)));
 		activeSlam = null;
 	};
 
-	const runUserTurn = async ({ text, images }: PromptMessage): Promise<boolean> => {
+	const runUserTurn = async ({ text, images, plainRefs }: QueuedTurn): Promise<boolean> => {
 		turnState = "running";
+		turnStartedMs = Date.now();
+		streamChars = 0;
 		activityText = "Thinking";
-		const started = Date.now();
-		print(`› ${text}`);
+		startPulse();
+		printRaw(`\n${renderUserTurn(text, palette, cols())}`);
 		refresh();
 
 		const draft: Array<{ kind: "text" | "reasoning"; text: string }> = [];
 		let succeeded = false;
+		let finalStatus = "error";
+		let finalSummary: string | null = null;
 
 		const clearDraft = () => {
 			draft.length = 0;
@@ -296,24 +848,31 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		};
 
 		const showDelta = (nextKind: "text" | "reasoning", delta: string) => {
+			streamChars += delta.length;
 			let part = draft.at(-1);
 			if (part?.kind !== nextKind) {
 				part = { kind: nextKind, text: "" };
 				draft.push(part);
 			}
 			part.text += delta;
-			const text = part.text.trimEnd();
-			preview = text.slice(text.lastIndexOf("\n") + 1);
+			const trimmed = part.text.trimEnd();
+			preview = trimmed.slice(trimmed.lastIndexOf("\n") + 1);
 			refresh();
 		};
 
-		const commitDraft = (text: string) => {
+		const commitDraft = (replyText: string) => {
 			const parts = draft.slice();
 			clearDraft();
-			for (const part of parts) {
-				if (part.kind === "reasoning" && part.text) print(`  ${part.text}`);
+			if (showThinking) {
+				for (const part of parts) {
+					if (part.kind === "reasoning" && part.text.trim()) {
+						printRaw(renderReasoningBlock(part.text, palette, cols()));
+					}
+				}
 			}
-			if (text) print(text);
+			if (replyText) {
+				printRaw(terminal ? renderAssistantReply(replyText, palette, cols()) : terminalText(replyText));
+			}
 		};
 
 		try {
@@ -322,16 +881,27 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			}
 		} catch (error) {
 			clearDraft();
-			if (error instanceof SessionBusyError) returnDraft(text);
-			print(`Turn failed: ${error instanceof Error ? error.message : String(error)}`);
+			if (error instanceof SessionBusyError) returnDraft(plainDraft(text, plainRefs));
+			finalStatus = "error";
+			finalSummary = error instanceof Error ? error.message : String(error);
 		} finally {
+			stopPulse();
 			clearDraft();
 			finishSlam();
+			activeTool = null;
 			activityText = "";
 			turnState = "idle";
+			const elapsed = ((Date.now() - turnStartedMs) / 1000).toFixed(1);
+			if (terminal) {
+				printRaw(renderTurnReceipt(finalStatus, elapsed, succeeded ? null : finalSummary, palette, cols()));
+				if (!succeeded && finalSummary && /HTTP 401|API key|authentication|sign in/i.test(finalSummary)) {
+					printRaw(`  ${styleText("Tip:", { fg: palette.accent, bold: true })} ${styleText("Run /login to configure credentials, then press ↑ to resend.", { fg: palette.dim })}`);
+				}
+			} else {
+				if (!succeeded && finalSummary) print(`  [${finalStatus}] ${finalSummary}`);
+				print(`${buildFooterLine(session, cols(), palette, barKind, "")} · ${elapsed}s\n`);
+			}
 			refresh();
-			const elapsed = ((Date.now() - started) / 1000).toFixed(1);
-			print(`${buildFooterLine(session, cols(), palette, barKind)} · ${elapsed}s\n`);
 		}
 		return succeeded;
 
@@ -352,21 +922,40 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					showDelta("text", ev.delta);
 					break;
 				case "assistant_part":
-					commitDraft(ev.text);
+					if (toolVisibility !== "zen") commitDraft(ev.text);
+					else clearDraft();
 					break;
 				case "tool_start": {
-					const cmd = typeof ev.args["command"] === "string" ? ev.args["command"] : JSON.stringify(ev.args);
-					const oneLine = cmd.split(/\r?\n/, 1)[0] ?? cmd;
-					const timeout = ev.args["timeout_s"] ?? session.agent.cfg.bash_timeout_s;
-					activityText = `Running ${ev.name}`;
-					print(`  $ ${oneLine}${ev.name === "bash" && timeout ? ` (timeout ${String(timeout)}s)` : ""}`);
+					const command = extractToolCommand(ev.args);
+					const timeout = extractToolTimeout(ev.args) ?? session.agent.cfg.bash_timeout_s;
+					const desc = extractToolDescription(ev.args);
+					commandStartedMs = Date.now();
+					activeTool = {
+						tool: ev.name,
+						command,
+						description: desc,
+						timeoutS: timeout,
+						outputPath: ev.outputPath,
+					};
+					activityText = desc ? `Running ${ev.name} · ${desc}` : `Running ${ev.name}`;
+					if (toolVisibility === "show_all") {
+						printRaw(renderToolStartStyled(ev.name, ev.args, session.agent.cfg.bash_timeout_s, fullToolOutput, palette, cols()));
+					}
 					refresh();
 					break;
 				}
 				case "tool_end": {
-					const lines = ev.result.split(/\r?\n/);
-					if (lines.length > 8) print(`    … ${lines.length - 8} earlier lines · /history for bash output`);
-					print(lines.slice(-8).map((line) => `    ${line}`).join("\n"));
+					const outputPath = activeTool?.outputPath ?? null;
+					const command = activeTool?.command ?? extractToolCommand(ev.args);
+					const failed = /\[exit [1-9]|\[timed out|\[error|\[stopped/i.test(ev.result);
+					activeTool = null;
+					if (toolVisibility === "show_all" || (toolVisibility === "hide_successful" && failed)) {
+						if (toolVisibility === "hide_successful" && failed) {
+							printRaw(renderToolStartStyled(ev.name, ev.args, session.agent.cfg.bash_timeout_s, fullToolOutput, palette, cols()));
+						}
+						const rendered = renderToolEndStyled(ev.name, command, ev.result, outputPath, fullToolOutput, palette);
+						if (rendered) printRaw(rendered);
+					}
 					activityText = "Thinking";
 					refresh();
 					break;
@@ -389,7 +978,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 							refresh();
 						}, 33);
 					} else {
-						print(`  ◆ Context edited (${note})`);
+						printRaw(`${styleText(THREAD_BRANCH, { fg: palette.rule })}${styleText(`◆ Context edited (${note})`, { fg: palette.accent })}`);
 					}
 					break;
 				}
@@ -404,19 +993,23 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					refresh();
 					break;
 				case "delivered": {
-					const index = steering.findIndex((message) => message.text === ev.text);
+					const index = ev.id
+						? steering.findIndex((message) => message.id === ev.id)
+						: steering.findIndex((message) => message.text === ev.text);
 					if (index >= 0) steering.splice(index, 1);
-					print(`  ↳ Sent to the model: ${ev.text}${ev.steered ? " (live)" : ""}`);
+					const deliveryKind = ev.steered ? "delivered live" : "delivered next step";
+					printRaw(
+						`${styleText(THREAD_BRANCH, { fg: palette.rule })}${styleText("↳ ", { fg: palette.accent })}${styleText(`[${deliveryKind} · ${session.statusSnapshot().sessionId}] Sent to the model: ${ev.text}${ev.steered ? " (live)" : ""}`, { fg: palette.dim })}`,
+					);
 					refresh();
 					break;
 				}
 				case "turn_result":
+					finalStatus = ev.result.status;
+					finalSummary = ev.result.summary;
 					succeeded = ev.result.status === "replied" || ev.result.status === "done";
 					if (succeeded) commitDraft(ev.result.summary);
-					else {
-						clearDraft();
-						print(`  [${ev.result.status}] ${ev.result.summary}`);
-					}
+					else clearDraft();
 					break;
 				default:
 					break;
@@ -424,115 +1017,619 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		}
 	};
 
-	const handleSlashCommand = async (rawLine: string): Promise<"continue" | "quit"> => {
-		const [cmd, ...rest] = rawLine.trim().split(/\s+/);
-		const arg = rest.join(" ").trim();
+	const runSubpromptSession = async <T>(
+		label: string,
+		run: (signal: AbortSignal) => Promise<T | null>,
+	): Promise<{ readonly value: T | null; readonly aborted: boolean }> => {
+		const existingAbort = inSubprompt ? subpromptAbort : null;
+		const controller = existingAbort ?? new AbortController();
+		if (!existingAbort) {
+			inSubprompt = true;
+			subpromptQueue.length = 0;
+			subpromptAbort = controller;
+			terminal?.setSubprompt(label);
+		}
+		let value: T | null = null;
+		try {
+			if (!controller.signal.aborted) {
+				const pending = run(controller.signal);
+				value = await new Promise<T | null>((resolve, reject) => {
+					const onAbort = () => {
+						pending.catch(() => {});
+						resolve(null);
+					};
+					if (controller.signal.aborted) {
+						onAbort();
+						return;
+					}
+					controller.signal.addEventListener("abort", onAbort, { once: true });
+					pending.then(
+						(result) => {
+							controller.signal.removeEventListener("abort", onAbort);
+							resolve(controller.signal.aborted ? null : result);
+						},
+						(error) => {
+							controller.signal.removeEventListener("abort", onAbort);
+							if (controller.signal.aborted) resolve(null);
+							else reject(error);
+						},
+					);
+				});
+			}
+		} finally {
+			inSubprompt = false;
+			subpromptWaiter = null;
+			subpromptQueue.length = 0;
+			if (subpromptAbort === controller) subpromptAbort = null;
+			terminal?.setSubprompt(null);
+			terminal?.setSubpromptPicker(null);
+		}
+		return { value, aborted: controller.signal.aborted };
+	};
+
+	const switchModelSlug = async (rawChoice: string): Promise<void> => {
+		if (rawChoice.startsWith("conn:")) {
+			const cid = rawChoice.slice(5);
+			const latest = loadSettings(session.homeDir);
+			const profiles = isJsonObject(latest["connections"]) ? latest["connections"] : null;
+			const entry = profiles && isJsonObject(profiles[cid]) ? profiles[cid] : null;
+			const cfg = entry && isJsonObject(entry["config"]) ? entry["config"] : null;
+			if (cfg && typeof cfg["model"] === "string" && cfg["model"]) {
+				const prov = isProviderName(cfg["provider"]) ? cfg["provider"] : "openai-responses";
+				const auth = cfg["auth"] === "auto" || cfg["auth"] === "api_key" || cfg["auth"] === "chatgpt" || cfg["auth"] === "none"
+					? cfg["auth"]
+					: "auto";
+				await applyConnectionToSessionAndDefaults(session, {
+					model: cfg["model"],
+					provider: prov,
+					apiBase: typeof cfg["api_base"] === "string" ? cfg["api_base"] : null,
+					apiKeyEnv: typeof cfg["api_key_env"] === "string" ? cfg["api_key_env"] : null,
+					auth,
+					activeConnectionId: cid,
+				});
+				return;
+			}
+		}
+		const matchedService = Object.values(SERVICES).find((s) => s.model === rawChoice);
+		if (matchedService && matchedService.provider !== session.agent.cfg.provider) {
+			const store = new AuthStore(session.homeDir);
+			if (store.resolveApiKey(matchedService.api_key_env)) {
+				await applyConnectionToSessionAndDefaults(session, {
+					model: rawChoice,
+					provider: matchedService.provider,
+					apiBase: matchedService.api_base ?? null,
+					apiKeyEnv: matchedService.api_key_env,
+					auth: "api_key",
+				});
+				return;
+			}
+		}
+		await session.switchModel(rawChoice);
+		await saveSetting("model", rawChoice, session.homeDir);
+	};
+
+	const openInteractiveModelPicker = async (): Promise<void> => {
+		if (!terminal) return;
+		const items = availableModelItems(session);
+		const picked = await terminal.pickOverlay({
+			title: "Switch model or saved connection (type to filter or enter a custom model slug)",
+			items,
+			allowCustom: true,
+			hint: "↑↓ move · Enter switch · Esc cancel",
+		});
+		if (picked.kind === "cancelled") return;
+		const slug = picked.kind === "selected" ? picked.item.id : picked.value;
+		await switchModelSlug(slug);
+		printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Switched model to ${session.agent.cfg.model}`, { fg: palette.accent, bold: true })} (${session.agent.cfg.provider})`);
+		refresh();
+	};
+
+	const openInteractiveLogin = async (): Promise<void> => {
+		if (!terminal) {
+			print("Run `freehand-ts login <service>` to save an API key.");
+			return;
+		}
+		const serviceItems: OverlayPickerItem[] = Object.entries(SERVICES).map(([id, spec]) => ({
+			id,
+			label: spec.label,
+			detail: `${spec.api_key_env} · ${spec.model}`,
+		}));
+		const chosen = await terminal.pickOverlay({
+			title: "Connect a model provider (shared with Desktop via ~/.freehand)",
+			items: serviceItems,
+			hint: "↑↓ choose provider · Enter continue · Esc cancel",
+		});
+		if (chosen.kind !== "selected") return;
+		const spec = SERVICES[chosen.item.id];
+		if (!spec) return;
+		const { value: key, aborted } = await runSubpromptSession(`${spec.api_key_env}> `, async () => {
+			printRaw(`  ${styleText(`Paste API key for ${spec.label} (saved with mode 0600, Esc cancels):`, { fg: palette.dim })}`);
+			return await readSubpromptLine();
+		});
+		if (aborted || !key?.trim()) {
+			terminal.flash("Login cancelled");
+			return;
+		}
+		const store = new AuthStore(session.homeDir);
+		await store.setApiKey(spec.api_key_env, key.trim());
+		await applyConnectionToSessionAndDefaults(session, {
+			model: spec.model ?? session.agent.cfg.model,
+			provider: spec.provider,
+			apiBase: spec.api_base ?? null,
+			apiKeyEnv: spec.api_key_env,
+			auth: "api_key",
+		});
+		printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Saved ${spec.api_key_env} and switched to ${styleText(spec.label, { fg: palette.accent, bold: true })} (${session.agent.cfg.model}).`);
+		refresh();
+	};
+
+	const openInteractiveRewind = async (): Promise<void> => {
+		if (!terminal) return;
+		const asked = session.askedMessages();
+		if (asked.length === 0) {
+			const picked = await terminal.pickOverlay({
+				title: "Undo / rewind files",
+				items: [
+					{ id: "undo", label: "Undo file changes from last turn", detail: "Restores workspace files to last checkpoint" },
+				],
+				hint: "Enter undo · Esc cancel",
+			});
+			if (picked.kind !== "selected") return;
+			try {
+				const undone = await session.undo();
+				if (!undone) printRaw(`  ${styleText("No checkpoints to undo.", { fg: palette.dim })}`);
+				else printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}".`);
+			} catch (err) {
+				printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} Undo refused: ${err instanceof SnapshotError ? err.message : String(err)}`);
+			}
+			refresh();
+			return;
+		}
+		const turnItems: OverlayPickerItem[] = [...asked]
+			.map((msg, idx) => ({
+				id: String(idx),
+				label: `#${idx + 1}  ${safeInlineText(msg.text.replace(/\s+/g, " ").trim()).slice(0, 72) || "(image message)"}`,
+				detail: msg.imagesCount > 0 ? `${msg.imagesCount} image(s)` : undefined,
+				filterText: `${idx + 1} ${msg.text}`,
+			}))
+			.reverse();
+		const turnPick = await terminal.pickOverlay({
+			title: "Backtrack or fork from a turn",
+			items: turnItems,
+			hint: "↑↓ choose turn · Enter actions · Esc cancel",
+		});
+		if (turnPick.kind !== "selected") return;
+		const idx = Number(turnPick.item.id);
+		const targetMsg = asked[idx];
+		if (!targetMsg) return;
+		let codeHint = "restores workspace files to before this turn";
+		try {
+			const preview = await session.rewindPreview(idx);
+			if (preview.canRevertFiles) {
+				codeHint = preview.files.length === 0
+					? "no workspace file changes after this turn"
+					: `restores ${preview.files.length} file(s)`;
+			} else if (preview.off) {
+				codeHint = preview.off;
+			}
+		} catch {}
+		const actionPick = await terminal.pickOverlay({
+			title: `Turn #${idx + 1}: ${safeInlineText(targetMsg.text.replace(/\s+/g, " ").trim()).slice(0, 52)}`,
+			items: [
+				{ id: "both", label: "Rewind conversation & code", detail: codeHint },
+				{ id: "conversation", label: "Rewind conversation only", detail: "keeps workspace files, restores prompt to draft" },
+				{ id: "code", label: "Rewind code only", detail: codeHint },
+				{ id: "fork", label: "Fork in new session", detail: "branch from this turn without touching current history" },
+			],
+			hint: "↑↓ choose action · Enter confirm · Esc cancel",
+		});
+		if (actionPick.kind !== "selected") return;
+		try {
+			if (actionPick.item.id === "fork") {
+				const branched = await session.branch(idx);
+				if (options.onResumeSession) {
+					session = options.onResumeSession(branched.sessionDir);
+					activeTool = null;
+					attachments.clear();
+				}
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Forked turn #${idx + 1} into session ${styleText(branched.sessionId, { fg: palette.accent, bold: true })}.`);
+			} else {
+				const mode = actionPick.item.id as "conversation" | "code" | "both";
+				const result = await session.rewind(idx, mode);
+				if (mode !== "code" && result.text.trim()) {
+					terminal.insert(result.text);
+				}
+				const fileNote = mode !== "conversation" ? ` (${result.fileCount} file(s) restored)` : "";
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Rewound ${mode} to turn #${idx + 1}${fileNote}.`);
+			}
+		} catch (err) {
+			printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} Backtrack failed: ${err instanceof Error ? err.message : String(err)}`);
+		}
+		refresh();
+	};
+
+	// Upstream ui.py:1787-1789: session trust decided when the session began.
+	const isProjectTrusted = (): boolean => {
+		try {
+			return readSessionConfig(session.sessionDir)["project_instructions"] !== false;
+		} catch {
+			return true;
+		}
+	};
+
+	const discoveredMessageSpecs = (): ReadonlyArray<{
+		readonly cmd: string;
+		readonly description: string;
+		readonly autoSubmit: boolean;
+	}> =>
+		discoverSlashCommands({
+			cwd: session.workdir,
+			project: isProjectTrusted(),
+			homeDir: session.homeDir,
+			taken: TUI_UI_COMMAND_NAMES,
+		}).map((command) => ({
+			cmd: `/${command.name}`,
+			description: command.kind === "skill" ? `${command.description} (skill)` : command.description,
+			autoSubmit: false,
+		}));
+
+	const expandUserSlashCommand = (trimmedText: string): string | null =>
+		expandSlashCommand({
+			cwd: session.workdir,
+			text: trimmedText,
+			project: isProjectTrusted(),
+			homeDir: session.homeDir,
+			taken: TUI_UI_COMMAND_NAMES,
+		});
+
+	const reportUnknownCommand = (cmd: string, trimmedRaw: string): void => {
+		const allCommands = [...SLASH_SPECS.map((s) => s.cmd), ...discoveredMessageSpecs().map((s) => s.cmd)];
+		const suggestion = closestCommand(cmd, allCommands);
+		const hint = suggestion ? ` Did you mean ${suggestion}?` : "";
+		printRaw(`  ${styleText("!", { fg: palette.warn, bold: true })} ${styleText(`No command ${cmd}.${hint} /help lists them.`, { fg: palette.warn })}`);
+		if (terminal && !terminal.reader.line) terminal.insert(trimmedRaw);
+	};
+
+	const handleSlashCommand = async (rawLine: string): Promise<"continue" | "quit" | { readonly submitText: string }> => {
+		const trimmedRaw = rawLine.trim();
+		const firstSpace = trimmedRaw.search(/\s/);
+		const rawCmd = firstSpace === -1 ? trimmedRaw : trimmedRaw.slice(0, firstSpace);
+		const cmd = SLASH_ALIASES[rawCmd] ?? rawCmd;
+		const arg = firstSpace === -1 ? "" : trimmedRaw.slice(firstSpace).trim();
 		const write = (text: string) => print(text.replace(/\n$/, ""));
 		switch (cmd) {
 			case "/quit":
-			case "/exit":
 				return "quit";
-			case "/help":
-				write(
-					[
-						"Slash commands:",
-						"  /status              session tokens, cost, model, and sandbox",
-						"  /model [slug]        show or switch model (converts transcript if provider changes)",
-						"  /effort [level]      set reasoning effort (low, medium, high, xhigh, max)",
-						"  /undo                restore files from the previous turn's checkpoint",
-						"  /diff [path]         show changes since last message (/diff all for session)",
-						"  /fork                branch this conversation into a new session",
-						"  /context             open transcript.json in $VISUAL / $EDITOR",
-						"  /skills              list discovered skills",
-						"  /mcp                 list configured MCP servers",
-						"  /export [file]       export session Markdown or .html",
-						"  /history             show the current conversation",
-						"  /sessions [--all]    list saved conversations",
-						"  /resume [id]         open a saved conversation by ID or use the latest here",
-						"  /new                 start a fresh session in this folder",
-						"  /cancel              stop the current turn (Ctrl+C or Esc)",
-						"  /queue TEXT          send as a separate turn after the current one",
-						"  ↑ on empty input     take back the latest pending message",
-						"  /quit                exit freehand",
-						"  !cmd / !!cmd         share output with the model / run locally without sharing",
-						"",
-					].join("\n"),
-				);
+			case "/help": {
+				const groups = ["Model", "Workspace", "Conversation", "Session", "Setup"] as const;
+				const lines: string[] = [];
+				for (const g of groups) {
+					lines.push(styleText(`  ${g}`, { fg: palette.accent, bold: true }));
+					for (const spec of SLASH_SPECS.filter((s) => s.group === g)) {
+						lines.push(`    ${styleText(spec.cmd.padEnd(16), { fg: palette.text, bold: true })} ${styleText(spec.description, { fg: palette.dim })}`);
+					}
+				}
+				const messageCommands = discoveredMessageSpecs();
+				if (messageCommands.length > 0) {
+					lines.push(styleText("  Commands", { fg: palette.accent, bold: true }));
+					for (const spec of messageCommands) {
+						lines.push(`    ${styleText(spec.cmd.padEnd(16), { fg: palette.text, bold: true })} ${styleText(spec.description, { fg: palette.dim })}`);
+					}
+				}
+				lines.push(styleText("  Shell & Shortcuts", { fg: palette.accent, bold: true }));
+				lines.push(`    ${styleText("!cmd / !!cmd".padEnd(16), { fg: palette.shell, bold: true })} ${styleText("run shell (share with model / local only)", { fg: palette.dim })}`);
+				lines.push(`    ${styleText("? / Alt+P / ^R".padEnd(16), { fg: palette.text, bold: true })} ${styleText("shortcuts / switch model / search history", { fg: palette.dim })}`);
+				lines.push(`    ${styleText("^O / Alt+Q / ^G".padEnd(16), { fg: palette.text, bold: true })} ${styleText("tool output / quote message / edit in $EDITOR", { fg: palette.dim })}`);
+				printRaw(lines.join("\n"));
 				return "continue";
+			}
 			case "/status": {
 				const s = session.statusSnapshot();
 				write(
 					`Session ${s.sessionId} · turn ${s.turn} · ${s.provider} ${s.model} (${s.reasoningEffort}) · sandbox:${s.sandboxMode}\n` +
 						`Tokens: in ${s.inputTokens.toLocaleString("en-US")} (cached ${s.cachedTokens.toLocaleString("en-US")}), out ${s.outputTokens.toLocaleString("en-US")}` +
-						(s.costKnown ? ` · $${s.costUsd.toFixed(2)}\n\n` : "\n\n"),
+						(s.costKnown ? ` · $${s.costUsd.toFixed(2)}` : ""),
 				);
 				return "continue";
 			}
 			case "/cancel":
-				write("No turn is running.\n");
+				write("No turn is running.");
 				return "continue";
-			case "/history":
-				write(session.exportMarkdown());
+			case "/queue":
+				printPendingQueue();
 				return "continue";
+			case "/promote":
+				write("No turn is running to promote a queued message into.");
+				return "continue";
+			case "/steer":
+				if (arg.trim()) return { submitText: arg.trim() };
+				write("Usage: /steer <message>");
+				return "continue";
+			case "/retract":
+				handleRetractCommand(arg);
+				return "continue";
+			case "/history": {
+				const md = session.exportMarkdown();
+				if (terminal) printRaw(renderAssistantReply(md, palette, cols()));
+				else write(md);
+				return "continue";
+			}
 			case "/sessions": {
 				const rows = arg === "--all"
 					? allSessions(session.homeDir)
 					: sessionsForCwd(session.workdir, { interactiveOnly: false, homeDir: session.homeDir });
-				write(rows.length === 0 ? "No saved conversations.\n" : rows.map((row) =>
+				write(rows.length === 0 ? "No saved conversations." : rows.map((row) =>
 					`${row.id}  ${row.title || "(untitled)"}${arg === "--all" ? `  ${row.cwd}` : ""}`,
 				).join("\n"));
 				return "continue";
 			}
 			case "/resume": {
 				if (!options.onResumeSession) return "continue";
+				if (!arg && terminal) {
+					let showAll = false;
+					const loadItems = (): OverlayPickerItem[] => {
+						const rows = showAll
+							? allSessions(session.homeDir)
+							: sessionsForCwd(session.workdir, { interactiveOnly: false, homeDir: session.homeDir });
+						return rows
+							.filter((row) => row.path !== session.sessionDir)
+							.map((row) => ({
+								id: row.path,
+								label: row.title || row.id,
+								detail: `${row.id} · ${formatShortPath(row.cwd)}`,
+								filterText: `${row.id} ${row.title} ${row.cwd}`,
+							}));
+					};
+					const initial = loadItems();
+					if (initial.length === 0) {
+						showAll = true;
+					}
+					const items = loadItems();
+					if (items.length === 0) {
+						write("No saved conversations found.");
+						return "continue";
+					}
+					const picked = await terminal.pickOverlay({
+						title: showAll ? "Resume session (all folders)" : "Resume session (this folder)",
+						items,
+						hint: "↑↓ move · Enter resume · Ctrl+A toggle all folders · Esc cancel",
+						onExtraKey: (key) => {
+							if (key.ctrl && key.name === "a") {
+								showAll = !showAll;
+								return {
+									refreshItems: loadItems(),
+									title: showAll ? "Resume session (all folders)" : "Resume session (this folder)",
+								};
+							}
+							return null;
+						},
+					});
+					if (picked.kind !== "selected") return "continue";
+					session = options.onResumeSession(picked.item.id);
+					activeTool = null;
+					attachments.clear();
+					showSession(true);
+					refresh();
+					return "continue";
+				}
 				const path = arg ? findSession(arg, session.homeDir) : sessionsForCwd(session.workdir, {
 					homeDir: session.homeDir,
 				}).find((row) => row.path !== session.sessionDir)?.path;
 				if (!path) {
-					write("No single saved conversation matches. Use /sessions --all to find its ID.\n");
+					write("No single saved conversation matches. Use /sessions --all to find its ID.");
 					return "continue";
 				}
 				session = options.onResumeSession(path);
+				activeTool = null;
 				attachments.clear();
-				returned.length = 0;
 				showSession(true);
 				refresh();
 				return "continue";
 			}
 			case "/model": {
 				if (!arg) {
+					if (terminal) {
+						await openInteractiveModelPicker();
+						return "continue";
+					}
 					await session.editSession(() => {});
-					write(`Current model: ${session.agent.cfg.model} (${session.agent.cfg.provider})\n\n`);
+					write(`Current model: ${session.agent.cfg.model} (${session.agent.cfg.provider})`);
 					return "continue";
 				}
-				await session.switchModel(arg);
-				await saveSetting("model", arg, session.homeDir);
-				write(`Switched model to ${session.agent.cfg.model} (${session.agent.cfg.provider}).\n\n`);
+				await switchModelSlug(arg);
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Switched model to ${session.agent.cfg.model}`, { fg: palette.accent, bold: true })} (${session.agent.cfg.provider}).`);
 				return "continue";
 			}
 			case "/effort": {
-				const valid: readonly ReasoningEffort[] = ["none", "off", "low", "medium", "high", "xhigh", "max"];
+				const valid: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max", "none", "off"];
+				if (!arg && terminal) {
+					const current = session.agent.cfg.reasoning_effort;
+					const picked = await terminal.pickOverlay({
+						title: "Reasoning effort",
+						items: valid.map((lvl) => ({ id: lvl, label: lvl, active: lvl === current })),
+					});
+					if (picked.kind !== "selected") return "continue";
+					const chosen = picked.item.id as ReasoningEffort;
+					await session.editSession((edit) => edit.setReasoningEffort(chosen));
+					await saveSetting("reasoning_effort", chosen, session.homeDir);
+					printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Reasoning effort set to ${chosen}.`, { fg: palette.accent, bold: true })}`);
+					return "continue";
+				}
 				const effort = valid.find((level) => level === arg);
 				if (!effort) {
 					await session.editSession(() => {});
-					write(`Current effort: ${session.agent.cfg.reasoning_effort}. Options: ${valid.join(", ")}\n\n`);
+					write(`Current effort: ${session.agent.cfg.reasoning_effort}. Options: ${valid.join(", ")}`);
 					return "continue";
 				}
 				await session.editSession((edit) => edit.setReasoningEffort(effort));
 				await saveSetting("reasoning_effort", arg, session.homeDir);
-				write(`Reasoning effort set to ${arg}.\n\n`);
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Reasoning effort set to ${arg}.`, { fg: palette.accent, bold: true })}`);
+				return "continue";
+			}
+			case "/thinking": {
+				if (!arg && terminal) {
+					const picked = await terminal.pickOverlay({
+						title: "Reasoning summaries",
+						items: [
+							{ id: "on", label: "Show reasoning summaries", active: showThinking },
+							{ id: "off", label: "Hide reasoning summaries", active: !showThinking },
+						],
+					});
+					if (picked.kind !== "selected") return "continue";
+					showThinking = picked.item.id === "on";
+				} else if (arg === "on" || arg === "full" || arg === "off") {
+					showThinking = arg !== "off";
+				} else {
+					showThinking = !showThinking;
+				}
+				await saveSetting("thinking", showThinking, session.homeDir);
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Reasoning summaries ${showThinking ? "shown" : "hidden"}.`);
+				return "continue";
+			}
+			case "/theme": {
+				const modes = ["auto", "dark", "light"] as const;
+				let nextMode: "auto" | "dark" | "light" | null = null;
+				if (arg === "auto" || arg === "dark" || arg === "light") {
+					nextMode = arg;
+				} else if (terminal) {
+					const picked = await terminal.pickOverlay({
+						title: "Terminal theme",
+						items: modes.map((m) => ({
+							id: m,
+							label: m,
+							detail: m === "auto" ? "detect terminal background" : `${m} palette`,
+							active: m === (loadSettings(session.homeDir)["theme"] ?? "auto"),
+						})),
+					});
+					if (picked.kind === "selected") nextMode = picked.item.id as "auto" | "dark" | "light";
+				}
+				if (!nextMode) return "continue";
+				await saveSetting("theme", nextMode, session.homeDir);
+				palette = TUI_PALETTES[nextMode === "auto" ? detectedTerminalMode : nextMode];
+				terminal?.setPalette(palette);
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Theme set to ${nextMode} (${palette.mode}).`);
+				return "continue";
+			}
+			case "/login": {
+				await openInteractiveLogin();
+				return "continue";
+			}
+			case "/tools": {
+				const optionsList: readonly { readonly id: ToolVisibilityMode; readonly label: string; readonly detail: string }[] = [
+					{ id: "show_all", label: "Show all", detail: "show every tool step and result" },
+					{ id: "hide_successful", label: "Hide successful", detail: "keep running and failed commands only" },
+					{ id: "hide_all", label: "Hide all", detail: "fold tool execution into Worked for summary" },
+					{ id: "zen", label: "Zen", detail: "final replies and errors only" },
+				];
+				let chosen: ToolVisibilityMode | null = null;
+				if (arg === "show_all" || arg === "all") chosen = "show_all";
+				else if (arg === "hide_successful" || arg === "errors") chosen = "hide_successful";
+				else if (arg === "hide_all" || arg === "minimal") chosen = "hide_all";
+				else if (arg === "zen") chosen = "zen";
+				else if (terminal) {
+					const picked = await terminal.pickOverlay({
+						title: "Tool calls in chat (shared with Desktop)",
+						items: optionsList.map((o) => ({ ...o, active: o.id === toolVisibility })),
+					});
+					if (picked.kind === "selected") chosen = picked.item.id as ToolVisibilityMode;
+				}
+				if (!chosen) {
+					write(`Current tool visibility: ${toolVisibility} (options: show_all, hide_successful, hide_all, zen)`);
+					return "continue";
+				}
+				toolVisibility = chosen;
+				await saveSetting("tool_visibility", chosen, session.homeDir);
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Tool visibility set to ${chosen}.`, { fg: palette.accent, bold: true })}`);
+				return "continue";
+			}
+			case "/rewind": {
+				if (terminal) {
+					await openInteractiveRewind();
+					return "continue";
+				}
+				write("Interactive /rewind requires a TTY. Use /undo to revert the last checkpoint.");
+				return "continue";
+			}
+			case "/copy": {
+				const replies = readAssistantReplies(session.sessionDir);
+				if (replies.length === 0) {
+					write("No assistant reply to copy yet.");
+					return "continue";
+				}
+				let textToCopy: string | null = null;
+				if (!arg && terminal) {
+					const blocks = extractAllCodeBlocks(replies);
+					const copyMap = new Map<string, string>();
+					const items: OverlayPickerItem[] = [];
+					for (let i = replies.length - 1; i >= 0; i -= 1) {
+						const r = replies[i]!;
+						const id = `reply:${i}`;
+						copyMap.set(id, r);
+						const preview = safeInlineText(r.replace(/\s+/g, " ").trim()).slice(0, 64);
+						items.push({
+							id,
+							label: `Reply #${i + 1}  ${preview}`,
+							detail: `${r.split("\n").length} lines · ${r.length} chars`,
+							filterText: r,
+						});
+					}
+					blocks.forEach((b, idx) => {
+						const id = `code:${idx}`;
+						copyMap.set(id, b.code);
+						const first = safeInlineText((b.code.split("\n")[0] ?? "").trim()).slice(0, 56);
+						items.push({
+							id,
+							label: `[${b.lang}] ${first}`,
+							detail: `from reply #${b.replyIndex} · ${b.code.split("\n").length} lines`,
+							filterText: `${b.lang} ${b.code}`,
+						});
+					});
+					const picked = await terminal.pickOverlay({
+						title: "Copy reply or code block to clipboard",
+						items,
+						hint: "↑↓ move · type to filter · Enter copy · Esc cancel",
+					});
+					if (picked.kind !== "selected") return "continue";
+					textToCopy = copyMap.get(picked.item.id) ?? null;
+				} else if (arg === "code") {
+					for (let i = replies.length - 1; i >= 0; i -= 1) {
+						const code = extractLastCodeBlock(replies[i]!);
+						if (code !== null) {
+							textToCopy = code;
+							break;
+						}
+					}
+					if (textToCopy === null) {
+						write("No fenced code block found in recent replies.");
+						return "continue";
+					}
+				} else if (arg && /^\d+$/.test(arg)) {
+					const n = Number(arg);
+					textToCopy = replies[replies.length - n] ?? null;
+					if (!textToCopy) {
+						write(`Only ${replies.length} reply(s) in this session.`);
+						return "continue";
+					}
+				} else {
+					textToCopy = replies.at(-1) ?? null;
+				}
+				if (textToCopy && copyToClipboard(textToCopy, ttyOutput ?? undefined)) {
+					printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Copied ${textToCopy.length} chars to clipboard.`);
+				} else {
+					write("Could not copy to clipboard.");
+				}
 				return "continue";
 			}
 			case "/undo": {
 				try {
 					const undone = await session.undo();
 					if (!undone) {
-						write("No checkpoints to undo.\n\n");
+						write("No checkpoints to undo.");
 					} else {
-						write(`Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}".\n\n`);
+						printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}".`);
 					}
 				} catch (err) {
-					write(`Undo refused: ${err instanceof SnapshotError ? err.message : String(err)}\n\n`);
+					write(`Undo refused: ${err instanceof SnapshotError ? err.message : String(err)}`);
 				}
 				return "continue";
 			}
@@ -540,25 +1637,27 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				try {
 					const d = arg === "all" ? await session.diffScope({ kind: "session" }) : await session.diff(arg || undefined);
 					if (!d || d.files.length === 0) {
-						write(arg === "all" ? "No file changes since session start.\n\n" : "No file changes since the last message.\n\n");
+						write(arg === "all" ? "No file changes since session start." : "No file changes since the last message.");
+					} else if (terminal) {
+						printRaw(`${styleText(`${d.files.length} file(s) changed:`, { fg: palette.accent, bold: true })}\n${renderColoredDiff(d.patch, palette, cols())}`);
 					} else {
-						write(`${d.files.length} file(s) changed:\n${d.patch}\n\n`);
+						write(`${d.files.length} file(s) changed:\n${d.patch}`);
 					}
 				} catch (err) {
-					write(`Diff failed: ${err instanceof Error ? err.message : String(err)}\n\n`);
+					write(`Diff failed: ${err instanceof Error ? err.message : String(err)}`);
 				}
 				return "continue";
 			}
 			case "/fork": {
 				const forkedDir = session.fork();
-				write(`Forked into ${basename(forkedDir)} (${forkedDir}).\n\n`);
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Forked into ${basename(forkedDir)} (${forkedDir}).`);
 				return "continue";
 			}
 			case "/context": {
 				const editor = process.env["VISUAL"] || process.env["EDITOR"];
 				const transcriptPath = join(session.sessionDir, "transcript.json");
 				if (!editor) {
-					write(`Transcript path: ${transcriptPath} (set $EDITOR to open directly)\n\n`);
+					write(`Transcript path: ${transcriptPath} (set $EDITOR to open directly)`);
 					return "continue";
 				}
 				await session.editSession(async () => {
@@ -566,26 +1665,25 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					if (terminal) await terminal.withTerminal(openEditor);
 					else await openEditor();
 				});
-				write("Transcript edits are read with the next message.\n\n");
+				write("Transcript edits are read with the next message.");
 				return "continue";
 			}
 			case "/skills": {
 				const skills = discoverSkills(session.workdir, {
-					project: folderTrust(session.workdir, session.homeDir) === true,
+					project: isProjectTrusted(),
 					homeDir: session.homeDir,
 				});
-				if (skills.length === 0) write("No skills discovered.\n\n");
+				if (skills.length === 0) write("No skills discovered.");
 				else {
-					for (const sk of skills) write(`- ${sk.name}: ${sk.description} (${sk.path})\n`);
-					write("\n");
+					for (const sk of skills) write(`- ${sk.name}: ${sk.description} (${sk.path})`);
 				}
 				return "continue";
 			}
 			case "/mcp": {
 				const servers = configuredMcpServers(loadSettings(session.homeDir));
 				const names = Object.keys(servers);
-				if (names.length === 0) write("No MCP servers configured.\n\n");
-				else write(`MCP servers: ${names.join(", ")}\n\n`);
+				if (names.length === 0) write("No MCP servers configured.");
+				else write(`MCP servers: ${names.join(", ")}`);
 				return "continue";
 			}
 			case "/export": {
@@ -593,29 +1691,125 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				const content = isHtml ? session.exportHtml() : session.exportMarkdown();
 				if (arg) {
 					writeFileSync(arg, content, "utf8");
-					write(`Exported session to ${arg}.\n\n`);
+					write(`Exported session to ${arg}.`);
 				} else {
-					write(`${content}\n`);
+					write(content);
 				}
+				return "continue";
+			}
+			case "/files": {
+				const { value: chosen, aborted } = await runSubpromptSession("files> ", (signal) =>
+					runFilesBrowser({
+						getSession: () => session,
+						initialArg: arg,
+						print: (line) => { if (!signal.aborted) write(line); },
+						readLine: readSubpromptLine,
+						setSubprompt: (label) => { if (!signal.aborted) terminal?.setSubprompt(label); },
+						signal,
+						canInsert: Boolean(terminal),
+						onViewChange: (view) => terminal?.setSubpromptPicker(view),
+					}),
+				);
+				if (chosen && !aborted) {
+					if (terminal) {
+						const { line, cursor } = terminal.reader;
+						const before = line.slice(0, cursor);
+						const after = line.slice(cursor);
+						if (before.length > 0 && !/\s$/.test(before)) terminal.insert(" ");
+						terminal.insert(chosen, 0, { plainRef: true });
+						if (after.length > 0 && !/^\s/.test(after)) terminal.insert(" ");
+						write(`Inserted path into draft (not sent): ${safeInlineText(chosen)}`);
+					} else {
+						write(`Selected path (not inserted — non-TTY): ${safeInlineText(chosen)}`);
+					}
+				}
+				return "continue";
+			}
+			case "/quote": {
+				const { value: chosen, aborted } = await runSubpromptSession("quote> ", (signal) =>
+					runQuoteBrowser({
+						getSession: () => session,
+						initialArg: arg,
+						print: (line) => { if (!signal.aborted) write(line); },
+						readLine: readSubpromptLine,
+						setSubprompt: (label) => { if (!signal.aborted) terminal?.setSubprompt(label); },
+						signal,
+						canInsert: Boolean(terminal),
+						onViewChange: (view) => terminal?.setSubpromptPicker(view),
+						getHighlightedChoice: () => terminal?.activeSubpromptChoice() ?? null,
+					}),
+				);
+				if (chosen && !aborted && session.sessionDir === chosen.sessionDir) {
+					if (terminal) {
+						terminal.prependBlock(chosen.blockText, [
+							{ start: 0, end: chosen.blockText.length, text: chosen.blockText },
+						]);
+						const list = quoteOriginsBySession.get(chosen.sessionDir) ?? [];
+						list.push(chosen);
+						quoteOriginsBySession.set(chosen.sessionDir, list);
+						const roleLabel = chosen.role === "assistant" ? "Reply" : "Question";
+						write(
+							`Inserted quote into draft (not sent): #${chosen.messageIndex} [${roleLabel}], ${chosen.rangeLabel} · session ${chosen.sessionId}`,
+						);
+					} else {
+						write(`Confirmed quote (not inserted — non-TTY):\n${chosen.blockText}`);
+					}
+				}
+				return "continue";
+			}
+			case "/instructions": {
+				if (!arg) {
+					write(await formatInstructionsSummary(session));
+					return "continue";
+				}
+				if (arg === "edit") {
+					const editor = process.env["VISUAL"] || process.env["EDITOR"];
+					await editWorkspaceInstructionRule({
+						getSession: () => session,
+						editor,
+						print: write,
+						...(terminal ? { withTerminal: <T>(run: () => Promise<T>) => terminal.withTerminal(run) } : {}),
+					});
+					return "continue";
+				}
+				write("Usage: /instructions [edit]");
 				return "continue";
 			}
 			case "/new": {
 				if (options.onNewSession) {
 					session = options.onNewSession(session.workdir);
+					activeTool = null;
 					attachments.clear();
-					returned.length = 0;
-					write(`Started new session ${basename(session.sessionDir)}.\n\n`);
+					printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Started new session ${basename(session.sessionDir)}.`);
 					refresh();
 				}
 				return "continue";
 			}
-			default:
-				write(`Unknown command: ${cmd}. Type /help for available commands.\n\n`);
-				return "continue";
+			default: {
+				// Upstream ui.py:1715-1725: expand /init, /review, user commands, and skills via usercommands.
+				if (/^\/[a-z0-9][a-z0-9_-]*$/.test(cmd)) {
+					const expanded = expandUserSlashCommand(trimmedRaw);
+					if (expanded !== null) {
+						return { submitText: expanded };
+					}
+				}
+				if (/^\/[a-z0-9_-]+$/.test(cmd)) {
+					reportUnknownCommand(cmd, trimmedRaw);
+					return "continue";
+				}
+				return { submitText: rawLine };
+			}
 		}
 	};
 
+	const abortUserShell = (): void => {
+		userShell?.abort();
+	};
+	const awaitActiveShell = async (): Promise<void> => {
+		if (activeShellPromise) await activeShellPromise;
+	};
 	const stopTurn = () => {
+		if (inSubprompt) { cancelSubprompt(); return; }
 		if (userShell) { userShell.abort(); return; }
 		if (turnState === "running") {
 			turnState = "stopping";
@@ -625,6 +1819,10 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	};
 	const onSigInt = () => {
 		if (terminal?.suspended) return;
+		if (inSubprompt) {
+			cancelSubprompt();
+			return;
+		}
 		if (turnState !== "idle" || userShell) {
 			stopTurn();
 		} else {
@@ -633,19 +1831,38 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	};
 	process.on("SIGINT", onSigInt);
 	rl.on("SIGINT", onSigInt);
-	terminal?.onEscape(stopTurn);
-	const queueNext = (text: string) => {
-		if (turnState === "stopping") { returnDraft(text); return; }
-		if (turnState === "idle") { processLine("/queue " + text); return; }
-		const message = makeMessage(text);
-		nextTurns.push({ ...message, sequence: ++sequence });
-		print(`  ↳ Queued for next turn: ${text}`);
+	terminal?.onEscape(() => {
+		if (inSubprompt) {
+			cancelSubprompt();
+			return;
+		}
+		stopTurn();
+	});
+
+	const queueNext = (draft: DraftInput) => {
+		if (turnState === "stopping") { returnDraft(draft); return; }
+		if (turnState === "idle") {
+			const shiftedRefs = draft.plainRefs.map((span) => ({
+				start: span.start + 7,
+				end: span.end + 7,
+				text: span.text,
+			}));
+			processLine(plainDraft("/queue " + draft.text, shiftedRefs));
+			return;
+		}
+		const message = makeMessage(draft);
+		const seq = ++sequence;
+		nextTurns.push({ ...message, id: `q-${seq}`, plainRefs: draft.plainRefs, sequence: seq });
+		printRaw(
+			`${styleText(THREAD_BRANCH, { fg: palette.rule })}${styleText("↳ ", { fg: palette.accent })}${styleText(`[next turn #${nextTurns.length} · ${session.statusSnapshot().sessionId}] Queued for next turn: ${draft.text}`, { fg: palette.dim })}`,
+		);
 		refresh();
 	};
-	const slashCommands = ["/help", "/status", "/model", "/effort", "/undo", "/diff", "/fork", "/context",
-		"/skills", "/mcp", "/export", "/history", "/sessions", "/resume", "/new", "/cancel", "/queue", "/quit"];
+
 	terminal?.setActions({
+		isBusy: () => turnState !== "idle" || userShell !== null,
 		withdraw: () => {
+			const returned = getReturned();
 			if (returned.length) return returned.pop()!;
 			const last = nextTurns.at(-1);
 			const waiting = steering.at(-1);
@@ -653,13 +1870,13 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				nextTurns.pop();
 				print("Next turn taken back.");
 				refresh();
-				return last.text;
+				return plainDraft(last.text, last.plainRefs);
 			}
-			if (waiting && session.agent.unqueueMessage(waiting.text)) {
+			if (waiting && session.agent.unqueueMessage(waiting.text, waiting.id)) {
 				steering.pop();
 				print("Pending message taken back.");
 				refresh();
-				return waiting.text;
+				return plainDraft(waiting.rawText ?? waiting.text, waiting.plainRefs);
 			}
 			if (waiting) {
 				print("The model is already receiving that message.");
@@ -669,58 +1886,300 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		},
 		clipboard: () => attachments.fromClipboard(session.agent.cfg.image_max_bytes),
 		paste: (text) => attachments.fromPaste(text, session.workdir, session.agent.cfg.image_max_bytes),
-		complete: (word) => word.startsWith("@")
-			? projectCompletions(session.workdir, word.slice(1)).map((name) => "@" + name)
-			: slashCommands.filter((cmd) => cmd.startsWith(word)),
-		queueNext: (line) => {
-			try { queueNext(line); } catch (error) { print(String(error)); returnDraft(line); }
+		complete: (word): readonly MenuCandidate[] => {
+			if (!word.startsWith("@")) {
+				const q = word.toLowerCase();
+				const allSpecs = [...SLASH_SPECS, ...discoveredMessageSpecs()];
+				const starts = allSpecs.filter((s) => s.cmd.startsWith(q));
+				const contains = q.length > 1
+					? allSpecs.filter((s) => !s.cmd.startsWith(q) && (s.cmd.includes(q.slice(1)) || s.description.toLowerCase().includes(q.slice(1))))
+					: [];
+				return [...starts, ...contains].map((s) => ({
+					insert: s.cmd,
+					label: s.cmd,
+					description: s.description,
+					isFile: false,
+					autoSubmit: s.autoSubmit,
+				}));
+			}
+			try {
+				const ws = resolveSessionWorkspace(session);
+				return projectCompletions(ws.cwd, word.slice(1)).map((name) => ({
+					insert: `@${name}`,
+					label: name,
+					description: name.endsWith("/") ? "folder" : "file",
+					isFile: true,
+				}));
+			} catch {
+				return [];
+			}
+		},
+		queueNext: (line, plainRefs) => {
+			const draft = plainDraft(line, plainRefs);
+			try { queueNext(draft); } catch (error) { print(String(error)); returnDraft(draft); }
+		},
+		toggleToolOutput: () => {
+			if (closed || inSubprompt || userShell) return;
+			fullToolOutput = !fullToolOutput;
+			const snapId = session.statusSnapshot().sessionId;
+			const records = readSessionToolExecutions(session.sessionDir, activeTool);
+			print(
+				fullToolOutput
+					? formatExpandedToolsDump(snapId, records)
+					: formatCollapsedToolsSummary(snapId, records),
+			);
+			refresh();
+		},
+		openQuote: () => {
+			if (closed || inSubprompt || turnState !== "idle" || userShell || !lineWaiter) return;
+			processLine(plainDraft("/quote"));
+			inSubprompt = true;
+			subpromptQueue.length = 0;
+			subpromptAbort = new AbortController();
+			terminal?.setSubprompt("quote> ");
+		},
+		openModelPicker: () => {
+			if (closed || inSubprompt || turnState !== "idle" || userShell || !lineWaiter) return;
+			processLine(plainDraft("/model"));
+		},
+		openRewindPicker: () => {
+			if (closed || inSubprompt || turnState !== "idle" || userShell || !lineWaiter) return;
+			void openInteractiveRewind();
 		},
 	});
 
+	const queueSteeringDraft = (draft: DraftInput, expandedText?: string): void => {
+		if (turnState === "stopping") { returnDraft(draft); return; }
+		try {
+			// Upstream agent.py:827-834 & agent.ts:508-514: core queueMessage supports images while a turn runs.
+			const message = makeMessage(expandedText === undefined ? draft : plainDraft(expandedText));
+			const seq = ++sequence;
+			const id = `q-${seq}`;
+			session.queueFollowUp(message.text, message.images, id);
+			steering.push({
+				...message,
+				id,
+				plainRefs: draft.plainRefs,
+				sequence: seq,
+				...(expandedText !== undefined ? { rawText: draft.text } : {}),
+			});
+			printRaw(
+				`${styleText(THREAD_BRANCH, { fg: palette.rule })}${styleText("↳ ", { fg: palette.accent })}${styleText(`[current turn · ${session.statusSnapshot().sessionId}] Queued: ${draft.text}`, { fg: palette.dim })}`,
+			);
+			refresh();
+		} catch (error) { print(String(error)); returnDraft(draft); }
+	};
+
+	const runShellCommand = async (rawTrimmed: string, midTurn: boolean): Promise<void> => {
+		const share = !rawTrimmed.startsWith("!!");
+		const shellCmd = rawTrimmed.slice(share ? 1 : 2).trim();
+		if (!shellCmd) return;
+		if (userShell) {
+			print("A shell command is already running. Stop it before starting another.");
+			return;
+		}
+		const controller = new AbortController();
+		userShell = controller;
+		if (!midTurn) turnStartedMs = Date.now();
+		startPulse();
+		const runShell = async () => {
+			if (!midTurn) {
+				activityText = "Running " + shellCmd.split("\n")[0]!.slice(0, 48);
+				refresh();
+			}
+			const result = await runUserShell(
+				shellCmd,
+				session.workdir,
+				session.agent.cfg.tool_output_max_chars,
+				controller.signal,
+				(tail) => {
+					if (!midTurn) {
+						preview = tail;
+						refresh();
+					}
+				},
+			);
+			// Upstream control.py:817-818: stopped `!` commands append "\n[stopped]" and still share output.
+			const stopped = controller.signal.aborted || result.exitCode < 0;
+			return { output: result.output, exitCode: result.exitCode, stopped };
+		};
+		try {
+			let result: { readonly output: string; readonly exitCode: number; readonly stopped: boolean };
+			let deliveredMidTurn = false;
+			if (!midTurn && share) {
+				result = await session.editSession(async (edit) => {
+					const executed = await runShell();
+					edit.addSharedShellOutput(shellCmd, executed.output, executed.exitCode, { stopped: executed.stopped });
+					return executed;
+				});
+			} else {
+				result = await runShell();
+				if (share) {
+					// Upstream control.py:820-825: FreehandSession.addSharedShellOutput formats and queues while busy.
+					deliveredMidTurn = turnState !== "idle";
+					await session.addSharedShellOutput(shellCmd, result.output, result.exitCode, { stopped: result.stopped });
+				}
+			}
+			const displayOutput = result.stopped ? `${result.output}\n[stopped]` : result.output;
+			const exitStyled = result.exitCode === 0
+				? styleText(`[exit 0]`, { fg: palette.ok })
+				: styleText(`[exit ${result.exitCode}]`, { fg: palette.err, bold: true });
+			printRaw(
+				`${styleText(share ? "! " : "!! ", { fg: palette.shell, bold: true })}${styleText(shellCmd, { fg: palette.text })}\n${terminalText(displayOutput.trimEnd())}\n${exitStyled}` +
+					(share
+						? `\n${styleText(
+								deliveredMidTurn ? "(shared command output at model's next step)" : "(shared command output with transcript)",
+								{ fg: palette.dim },
+							)}`
+						: ""),
+			);
+		} catch (error) {
+			print(error instanceof Error ? error.message : String(error));
+		} finally {
+			userShell = null;
+			if (turnState === "idle") {
+				stopPulse();
+				activityText = "";
+				preview = "";
+			}
+			refresh();
+		}
+	};
+
 	try {
-		processLine = (line) => {
+		processLine = (draft) => {
+			if (inSubprompt) {
+				if (subpromptAbort?.signal.aborted) return;
+				if (subpromptWaiter) {
+					const w = subpromptWaiter;
+					subpromptWaiter = null;
+					w(draft.text);
+				} else if (process.stdin.isTTY) {
+					subpromptQueue.push(draft.text);
+				} else {
+					lineQueue.push(draft);
+				}
+				return;
+			}
+			const line = draft.text;
 			const trimmed = line.trim();
 			if (!trimmed) return;
-			if ((turnState !== "idle" || userShell) && line === "/cancel") {
+			const hasRef = hasPlainRef(draft);
+			const queuePrefix =
+				line.startsWith("/queue ") &&
+				!draft.plainRefs.some(
+					(span) =>
+						span.start >= 0 &&
+						span.end <= draft.text.length &&
+						span.end > span.start &&
+						span.start < 7 &&
+						draft.text.slice(span.start, span.end) === span.text,
+				);
+			if ((turnState !== "idle" || userShell) && !hasRef && line === "/cancel") {
 				stopTurn();
 				return;
 			}
-			if ((turnState !== "idle" || userShell) && (line === "/quit" || line === "/exit")) {
+			if ((turnState !== "idle" || userShell) && !hasRef && (line === "/quit" || line === "/exit")) {
 				rl.close();
 				return;
 			}
-			if (turnState !== "idle" && line.startsWith("/queue ")) {
-				const value = line.slice(7);
-				if (!value.trim()) return;
+			if (turnState !== "idle" && !hasRef && trimmed === "/queue") {
+				printPendingQueue();
+				return;
+			}
+			if (turnState !== "idle" && !hasRef && trimmed === "/promote") {
+				if (turnState === "stopping") {
+					print("Turn is stopping; wait for it to finish before promoting.");
+					return;
+				}
+				const oldest = nextTurns[0];
+				if (!oldest) {
+					print("No queued next-turn message to promote.");
+					return;
+				}
+				try {
+					session.queueFollowUp(oldest.text, oldest.images, oldest.id);
+					nextTurns.shift();
+					steering.push(oldest);
+					printRaw(
+						`${styleText(THREAD_BRANCH, { fg: palette.rule })}${styleText("↑ ", { fg: palette.accent })}${styleText(`Promoted to steer: ${shortPreview(oldest.rawText ?? oldest.text)}`, { fg: palette.dim })}`,
+					);
+					refresh();
+				} catch (error) {
+					print(String(error));
+				}
+				return;
+			}
+			if (turnState !== "idle" && !hasRef && trimmed.startsWith("/steer ")) {
+				const steerDraft = sliceDraft(draft, 7);
+				if (!steerDraft.text.trim()) return;
+				queueSteeringDraft(steerDraft);
+				return;
+			}
+			if (turnState !== "idle" && !hasRef && (trimmed === "/retract" || trimmed.startsWith("/retract "))) {
+				handleRetractCommand(trimmed.slice("/retract".length));
+				return;
+			}
+			if (turnState !== "idle" && queuePrefix) {
+				const value = sliceDraft(draft, 7);
+				if (!value.text.trim()) return;
 				try { queueNext(value); } catch (error) { print(String(error)); returnDraft(value); }
 				return;
 			}
-			if (turnState !== "idle" && !line.startsWith("/") && !line.startsWith("!")) {
-				if (turnState === "stopping") { returnDraft(line); return; }
-				try {
-					const message = makeMessage(line);
-					if (message.images.length) {
-						returnDraft(line);
-						print("Images can be sent in a separate turn. Use /queue or Ctrl+Enter.");
+			if (turnState !== "idle" && !hasRef && line.startsWith("!")) {
+				if (userShell) {
+					print("A shell command is already running. Stop it before starting another.");
+					return;
+				}
+				const shellRun = runShellCommand(trimmed, true);
+				activeShellPromise = shellRun.finally(() => {
+					if (activeShellPromise === shellRun) activeShellPromise = null;
+				});
+				return;
+			}
+			if (turnState !== "idle" && !hasRef && line.startsWith("/")) {
+				const firstSpace = trimmed.search(/\s/);
+				const rawCmd = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
+				const cmd = SLASH_ALIASES[rawCmd] ?? rawCmd;
+				if (!TUI_UI_COMMAND_NAMES.has(cmd)) {
+					if (/^\/[a-z0-9][a-z0-9_-]*$/.test(cmd)) {
+						const expanded = expandUserSlashCommand(trimmed);
+						if (expanded !== null) {
+							queueSteeringDraft(draft, expanded);
+							return;
+						}
+					}
+					if (/^\/[a-z0-9_-]+$/.test(cmd)) {
+						reportUnknownCommand(cmd, trimmed);
 						return;
 					}
-					session.queueFollowUp(message.text, message.images);
-					steering.push({ ...message, sequence: ++sequence });
-					print(`  ↳ Queued: ${line}`);
-					refresh();
-				} catch (error) { print(String(error)); returnDraft(line); }
+					queueSteeringDraft(draft);
+					return;
+				}
+			}
+			if (turnState !== "idle" && (hasRef || (!line.startsWith("/") && !line.startsWith("!")))) {
+				queueSteeringDraft(draft);
 				return;
 			}
 			if (lineWaiter) {
 				const w = lineWaiter;
 				lineWaiter = null;
-				w(line);
+				w(draft);
 			} else {
-				lineQueue.push(line);
+				lineQueue.push(draft);
 			}
 		};
 
 		onClose = () => {
+			if (terminal) {
+				subpromptAbort?.abort();
+				subpromptQueue.length = 0;
+			}
+			if (subpromptWaiter) {
+				const w = subpromptWaiter;
+				subpromptWaiter = null;
+				w(null);
+			}
 			if (terminal) stopTurn();
 			if (lineWaiter) {
 				const w = lineWaiter;
@@ -729,51 +2188,96 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			}
 		};
 
-		const runMessage = async (line: string) => {
-			let next: PromptMessage | undefined;
-			try { next = makeMessage(line); }
-			catch (error) { print(String(error)); returnDraft(line); return; }
+		const runMessage = async (draft: DraftInput) => {
+			const authIssue = credentialsProblem(session.agent.cfg as unknown as Record<string, never>, session.homeDir);
+			if (authIssue && terminal) {
+				returnDraft(draft);
+				printRaw(`  ${styleText("!", { fg: palette.warn, bold: true })} ${styleText(authIssue, { fg: palette.warn })}`);
+				await openInteractiveLogin();
+				return;
+			}
+			let next: QueuedTurn | undefined;
+			try { next = { ...makeMessage(draft), plainRefs: draft.plainRefs }; }
+			catch (error) { print(String(error)); returnDraft(draft); return; }
+			quoteOriginsBySession.delete(session.sessionDir);
+			const takeSteeringEntry = (message: { readonly id?: string; readonly text: string }): PendingPrompt | undefined => {
+				const idx = message.id
+					? steering.findIndex((item) => item.id === message.id)
+					: steering.findIndex((item) => item.text === message.text);
+				return idx >= 0 ? steering.splice(idx, 1)[0] : undefined;
+			};
 			while (next) {
 				const succeeded = await runUserTurn(next);
-				const pending = session.agent.takePending();
-				steering.length = 0;
 				if (!succeeded || (terminal && closed)) {
-					const unsent = [...pending, ...nextTurns.splice(0)];
-					for (const message of unsent) returnDraft(message.text);
+					const pending = session.agent.takePending();
+					const unsent: DraftInput[] = [
+						...pending.map((message) => {
+							const entry = takeSteeringEntry(message);
+							return plainDraft(entry?.rawText ?? message.text, entry?.plainRefs ?? []);
+						}),
+						...nextTurns.splice(0).map((message) => plainDraft(message.text, message.plainRefs)),
+					];
+					steering.length = 0;
+					returnDraftBatch(unsent);
 					if (unsent.length) print("Queued messages were left unsent. Use ↑ on empty input to retrieve drafts.");
 					refresh();
 					break;
 				}
-				next = pending.length ? {
-					text: pending.map((message) => message.text).join("\n\n"),
-					images: pending.flatMap((message) => message.images),
-				} : nextTurns.shift();
+				// Upstream control.py:607 & agent.py:1694-1697: take one leftover message so runTurn
+				// delivers each remaining queued message as its own user item without joining with "\n\n".
+				const [leftover] = session.agent.takePending(1);
+				if (leftover) {
+					const entry = takeSteeringEntry(leftover);
+					next = {
+						text: leftover.text,
+						images: leftover.images,
+						plainRefs: entry?.plainRefs ?? [],
+					};
+				} else {
+					next = nextTurns.shift();
+				}
 			}
 		};
 
 		refresh();
-		if (options.initialMessage) await runMessage(options.initialMessage);
+		if (options.initialMessage) await runMessage(plainDraft(options.initialMessage));
 
 		while (!closed || lineQueue.length > 0) {
-			const nextLine =
+			const nextDraft =
 				lineQueue.length > 0
 					? (lineQueue.shift() ?? null)
-					: await new Promise<string | null>((resolve) => {
+					: await new Promise<DraftInput | null>((resolve) => {
 							lineWaiter = resolve;
 						});
-			if (nextLine === null) break;
+			if (nextDraft === null) break;
+			const nextLine = nextDraft.text;
 			const trimmed = nextLine.trim();
 			if (!trimmed) continue;
-			if (nextLine.startsWith("/queue ")) {
-				const message = nextLine.slice(7);
-				if (message.trim()) await runMessage(message);
+			const hasRef = hasPlainRef(nextDraft);
+			const queuePrefix =
+				nextLine.startsWith("/queue ") &&
+				!nextDraft.plainRefs.some(
+					(span) =>
+						span.start >= 0 &&
+						span.end <= nextDraft.text.length &&
+						span.end > span.start &&
+						span.start < 7 &&
+						nextDraft.text.slice(span.start, span.end) === span.text,
+				);
+			if (queuePrefix) {
+				const message = sliceDraft(nextDraft, 7);
+				if (message.text.trim()) await runMessage(message);
 				continue;
 			}
 
-			if (nextLine.startsWith("/")) {
+			if (!hasRef && nextLine.startsWith("/")) {
 				try {
-					const action = await handleSlashCommand(trimmed);
+					const action = await handleSlashCommand(nextLine);
 					if (action === "quit") break;
+					if (typeof action === "object" && "submitText" in action) {
+						await runMessage(plainDraft(action.submitText));
+						continue;
+					}
 				} catch (error) {
 					print(error instanceof Error ? error.message : String(error));
 				}
@@ -781,42 +2285,17 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				continue;
 			}
 
-			if (nextLine.startsWith("!")) {
-				const share = !trimmed.startsWith("!!");
-				const shellCmd = trimmed.slice(share ? 1 : 2).trim();
-				if (!shellCmd) continue;
-				const controller = new AbortController();
-				userShell = controller;
-				const runShell = async () => {
-					activityText = "Running " + shellCmd.split("\n")[0]!.slice(0, 48);
-					refresh();
-					const result = await runUserShell(shellCmd, session.workdir, session.agent.cfg.tool_output_max_chars,
-						controller.signal, (tail) => { preview = tail; refresh(); });
-					if (controller.signal.aborted) throw new Error("Stopped command.");
-					return result;
-				};
-				try {
-					const result = share ? await session.editSession(async (edit) => {
-						const result = await runShell();
-						edit.addSharedShellOutput(shellCmd, result.output, result.exitCode);
-						return result;
-					}) : await runShell();
-					print(`${result.output.trimEnd()}\n[exit ${result.exitCode}]`);
-					if (share) print("(shared command output with transcript)");
-				} catch (error) {
-					print(error instanceof Error ? error.message : String(error));
-				} finally {
-					userShell = null;
-					activityText = "";
-					preview = "";
-					refresh();
-				}
+			if (!hasRef && nextLine.startsWith("!")) {
+				await runShellCommand(trimmed, false);
 				continue;
 			}
 
-			await runMessage(nextLine);
+			await runMessage(nextDraft);
 		}
 	} finally {
+		abortUserShell();
+		await awaitActiveShell();
+		stopPulse();
 		finishSlam();
 		process.off("SIGINT", onSigInt);
 		rl.off("SIGINT", onSigInt);

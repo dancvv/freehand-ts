@@ -85,6 +85,7 @@ export interface AgentConfig {
 	prompt_cache_key: boolean;
 	reasoning_effort: ReasoningEffort;
 	reasoning_summary: ReasoningSummaryMode;
+	service_tier: JsonValue;
 	progress_updates: boolean;
 	mid_turn_steering: MidTurnSteeringMode;
 	max_output_tokens: number | null;
@@ -132,6 +133,7 @@ export const DEFAULT_CONFIG: AgentConfig = {
 	prompt_cache_key: true,
 	reasoning_effort: "high",
 	reasoning_summary: null,
+	service_tier: null,
 	progress_updates: false,
 	mid_turn_steering: "auto",
 	max_output_tokens: null,
@@ -172,6 +174,16 @@ export function isProviderName(value: unknown): value is ProviderName {
 		value === "gemini" ||
 		value === "openai-chat"
 	);
+}
+
+export function isValidServiceTier(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= 100 && !/\s/.test(value);
+}
+
+export function parseServiceTier(value: unknown): string | null {
+	if (value === null || value === undefined) return null;
+	if (isValidServiceTier(value)) return value;
+	throw new Error("Service tier must be a nonempty name, or null to leave it unspecified.");
 }
 
 function tokenRate(raw: unknown): TokenRate | null {
@@ -333,6 +345,9 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 		raw["reasoning_summary"] === "detailed"
 	) {
 		cfg.reasoning_summary = raw["reasoning_summary"];
+	}
+	if (raw["service_tier"] !== undefined) {
+		cfg.service_tier = raw["service_tier"];
 	}
 	if (typeof raw["progress_updates"] === "boolean") cfg.progress_updates = raw["progress_updates"];
 	if (raw["mid_turn_steering"] === "auto" || typeof raw["mid_turn_steering"] === "boolean") {
@@ -602,6 +617,8 @@ export interface AgentMeta {
 	src_hash: string;
 	transcript_sha: string;
 	transcript_edit_pending?: boolean;
+	context_sent?: boolean;
+	context_item?: number | null;
 	version: string;
 	cost_known: boolean;
 	session_id: string;

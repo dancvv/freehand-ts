@@ -84,7 +84,10 @@ function bash(callId: string, command: string): JsonObject {
 
 function rejectBadEdit(request: ProviderSendContext): void {
 	if (request.items.some((item) => item["bad_schema"] === true)) {
-		throw new HTTPStatusError(422, '{"error":{"code":"invalid_request_error","message":"missing type"}}');
+		throw new HTTPStatusError(
+			422,
+			'{"error":{"code":"invalid_request_error","message":"input[0].content: missing field `type`"}}',
+		);
 	}
 }
 
@@ -134,7 +137,15 @@ test("an HTTP 200 Responses stream rejecting a transcript edit restores the acce
 	t.mock.method(globalThis, "fetch", async () => {
 		calls += 1;
 		const event = calls === 2
-			? { type: "response.failed", response: { error: { type: "invalid_request_error", message: "missing item type" } } }
+			? {
+				type: "response.failed",
+				response: {
+					error: {
+						type: "invalid_request_error",
+						message: "No tool call found for function call output with call_id orphan.",
+					},
+				},
+			}
 			: { type: "response.completed", response: complete([message("assistant", "Finished")]) };
 		return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
 	});
@@ -183,7 +194,7 @@ test("an image rejected inside a stream is removed with an explanation to the mo
 	const result = await fixture.agent.submit("Read this image", [{ type: "input_image", image_url: "data:image/png;base64,broken", detail: "auto" }]);
 	assert.equal(result.status, "replied");
 	const retry = JSON.stringify(fixture.requests[2]);
-	assert.match(retry, /the API rejected an attached image \(stream error\)/);
+	assert.match(retry, /an attached image was removed because the API rejected it as invalid image data/);
 	assert.doesNotMatch(retry, /data:image\/png;base64,broken/);
 });
 
@@ -393,4 +404,98 @@ test("an incomplete reply gives the model the upstream notice and keeps the turn
 		{ type: "input_text", text: "[harness] the model response was cut off: null" },
 		{ type: "input_text", text: '[harness] the model response was cut off: {"reason": "max_output_tokens", "extra": ["\\u00e9", 3]}' },
 	]);
+});
+
+test("422 recovery reverts only content-schema errors, strips rejected images across shapes, and bounds unrelated 422s", async (t) => {
+	const cases: ReadonlyArray<readonly [string, boolean]> = [
+		["tools[0]: missing field `name`", false],
+		["reasoning_effort: invalid value", false],
+		["messages[1].content: exceeds the service size limit", false],
+		["missing field `url`", false],
+		["Failed to deserialize the JSON body into the target type: messages[1].content: missing field `url`", true],
+	];
+
+	for (const [errMsg, expectedReverted] of cases) {
+		let calls = 0;
+		const fixture = setup(t, () => {
+			calls += 1;
+			if (calls === 1) {
+				return complete([bash(
+					"edit-422",
+					`node -e 'const fs=require("fs");const p=process.env.FREEHAND_SESSION+"/transcript.json";const d=JSON.parse(fs.readFileSync(p,"utf8"));d.items.push({extra_edit:true});fs.writeFileSync(p,JSON.stringify(d));'`,
+				)]);
+			}
+			throw new HTTPStatusError(422, JSON.stringify({ error: { message: errMsg } }));
+		});
+		assert.equal(await fixture.agent.runHeadless(), 1);
+		assert.equal(calls, expectedReverted ? 3 : 2, `unexpected call count for ${errMsg}`);
+		const parsedTranscript = JSON.parse(readFileSync(join(fixture.sessionDir, "transcript.json"), "utf8")) as { items: JsonObject[] };
+		assert.equal(parsedTranscript.items.some((item) => item["extra_edit"] === true), !expectedReverted, `unexpected revert state for ${errMsg}`);
+	}
+
+	let imgCalls = 0;
+	const imgFixture = setup(t, () => {
+		imgCalls += 1;
+		if (imgCalls === 2) {
+			throw new HTTPStatusError(422, JSON.stringify({ error: { message: "invalid image data" } }));
+		}
+		return complete([message("assistant", "Recovered after 422 image strip")]);
+	});
+	assert.equal(await imgFixture.agent.runHeadless(), 0);
+	const imgRes = await imgFixture.agent.submit(
+		"Inspect image",
+		[{ type: "input_image", image_url: "data:image/png;base64,corrupt", detail: "auto" }],
+	);
+	assert.equal(imgRes.status, "replied");
+	assert.equal(imgCalls, 3);
+	const savedAfterStrip = readFileSync(join(imgFixture.sessionDir, "transcript.json"), "utf8");
+	assert.match(savedAfterStrip, /the API rejected an attached image \(HTTP 422\)/);
+	assert.doesNotMatch(savedAfterStrip, /data:image\/png;base64,corrupt/);
+});
+
+test("stream validation_error reverts orphan tool edits immediately while unrelated validation_error keeps stream retries", async (t) => {
+	let sseCalls = 0;
+	const fetchMock = t.mock.method(globalThis, "fetch", async () => {
+		sseCalls += 1;
+		const event = sseCalls === 2
+			? { type: "error", code: "validation_error", message: "No tool call found for function call output with call_id orphan." }
+			: { type: "response.completed", response: complete([message("assistant", "Recovered from stream error")]) };
+		return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+	});
+	const provider = new OpenAIResponsesProvider();
+	const fixture = setup(t, (request) => provider.send(request), { stream: true, mid_turn_steering: false });
+	assert.equal(await fixture.agent.runHeadless(), 0);
+	writeFileSync(join(fixture.sessionDir, "transcript.json"), '{"items":[{"type":"function_call_output","call_id":"orphan","output":"x"}]}');
+	const resumed = fixture.open();
+	assert.equal(resumed.start(), true);
+	assert.equal((await resumed.submit("Continue")).status, "replied");
+	assert.equal(sseCalls, 3);
+	assert.match(JSON.stringify(fixture.requests[2]), /the API rejected your edited transcript \(stream validation\)/);
+	fetchMock.mock.restore();
+
+	let tierCalls = 0;
+	const retryFixture = setup(t, () => {
+		tierCalls += 1;
+		if (tierCalls === 2) {
+			throw new StreamFailure("validation_error", '{"error":{"code":"validation_error","message":"Unsupported service tier"}}');
+		}
+		return complete([message("assistant", "Retried stream")]);
+	}, { stream_max_retries: 2 });
+	assert.equal(await retryFixture.agent.runHeadless(), 0);
+	writeFileSync(join(retryFixture.sessionDir, "transcript.json"), JSON.stringify({ items: [message("user", "Edited but valid")] }));
+	const resumedTier = retryFixture.open();
+	assert.equal(resumedTier.start(), true);
+	assert.equal((await resumedTier.submit("Run with edit")).status, "replied");
+	assert.equal(tierCalls, 3);
+	assert.match(readFileSync(join(retryFixture.sessionDir, "transcript.json"), "utf8"), /Edited but valid/);
+});
+
+test("HTTP 503 without Retry-After stops after request_max_retries without spending stream retries", async (t) => {
+	let sends = 0;
+	const fixture = setup(t, () => {
+		sends += 1;
+		throw new HTTPStatusError(503, '{"error":{"message":"busy"}}');
+	}, { request_max_retries: 2, stream_max_retries: 3 });
+	assert.equal(await fixture.agent.runHeadless(), 1);
+	assert.equal(sends, 3);
 });

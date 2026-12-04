@@ -1,0 +1,307 @@
+/* Standalone Session Library & Search component styles */
+
+.session-library-bar {
+	display: flex;
+	gap: 4px;
+	margin: 0 10px 6px;
+}
+
+.session-library-bar button {
+	flex: 1 1 0;
+	min-width: 0;
+	font-size: 11.5px;
+	font-weight: 550;
+	padding: 4px 7px;
+	border-radius: 6px;
+	border: 1px solid transparent;
+	background: transparent;
+	color: var(--muted, inherit);
+	cursor: pointer;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.session-library-bar button:hover:not(:disabled) {
+	background: var(--hover, rgba(128, 128, 128, 0.12));
+	color: var(--ink, inherit);
+}
+
+.session-library-bar button:focus-visible {
+	border-color: var(--accent, #0e8a7e);
+}
+
+.session-pin-badge {
+	font-size: 11px;
+	opacity: 0.8;
+	margin-right: 4px;
+}
+
+.session-library-dialog {
+	width: min(860px, calc(100vw - 32px));
+	max-width: 860px;
+	max-height: min(760px, calc(100vh - 48px));
+	padding: 0;
+}
+
+.session-library-shell {
+	display: flex;
+	flex-direction: column;
+	max-height: min(760px, calc(100vh - 48px));
+}
+
+.session-library-toolbar {
+	padding: 12px 18px 8px;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+}
+
+.session-library-search {
+	width: 100%;
+	padding: 9px 12px;
+	border-radius: 8px;
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.32));
+	background: var(--input-bg, transparent);
+	color: inherit;
+	font: inherit;
+}
+
+.session-library-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.session-library-tab {
+	font-size: 12px;
+	padding: 5px 10px;
+	border-radius: 999px;
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.session-library-tab[aria-selected="true"] {
+	background: var(--accent, #0e8a7e);
+	border-color: var(--accent, #0e8a7e);
+	color: #ffffff;
+}
+
+.session-library-count {
+	font-size: 11px;
+	opacity: 0.85;
+	font-variant-numeric: tabular-nums;
+}
+
+.session-library-body {
+	padding: 14px 18px 18px;
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	min-height: 280px;
+}
+
+.session-library-banner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 10px 12px;
+	border-radius: 8px;
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.24));
+	background: var(--hover, rgba(128, 128, 128, 0.08));
+	font-size: 12.5px;
+}
+
+.session-library-banner p {
+	margin: 0;
+}
+
+.session-library-section-head {
+	font-size: 11px;
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+	opacity: 0.72;
+	margin: 4px 0 2px;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.session-library-card {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 10px 12px;
+	border-radius: 9px;
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+	background: transparent;
+}
+
+.session-library-card:hover {
+	border-color: var(--accent, #0e8a7e);
+}
+
+.session-library-card-main {
+	min-width: 0;
+	flex: 1 1 auto;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.session-library-card-title {
+	font-weight: 600;
+	font-size: 13.5px;
+	overflow-wrap: anywhere;
+}
+
+.session-library-card-meta {
+	font-size: 12px;
+	opacity: 0.75;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+
+.session-library-snippet {
+	font-size: 12px;
+	opacity: 0.88;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	padding: 4px 8px;
+	border-radius: 6px;
+	background: var(--hover, rgba(128, 128, 128, 0.1));
+	overflow-wrap: anywhere;
+}
+
+.session-library-pill {
+	font-size: 11px;
+	padding: 1px 7px;
+	border-radius: 999px;
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+	white-space: nowrap;
+}
+
+.session-library-pill.running {
+	border-color: var(--accent, #0e8a7e);
+	color: var(--accent, #0e8a7e);
+}
+
+.session-library-pill.unread {
+	border-color: #2f9e44;
+	color: #2f9e44;
+}
+
+.session-library-pill.locked {
+	border-color: #d97706;
+	color: #d97706;
+}
+
+.session-library-pill.archived {
+	opacity: 0.85;
+}
+
+.session-library-card-actions {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 5px;
+	flex-shrink: 0;
+}
+
+.session-library-card-actions button {
+	font-size: 12px;
+	padding: 4px 8px;
+	border-radius: 6px;
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+}
+
+.session-library-card-actions button:hover:not(:disabled) {
+	background: var(--hover, rgba(128, 128, 128, 0.14));
+}
+
+.session-library-card-actions button:disabled {
+	opacity: 0.45;
+	cursor: not-allowed;
+}
+
+.session-library-card-actions button.danger {
+	color: var(--danger, #e05d5d);
+	border-color: rgba(224, 93, 93, 0.45);
+}
+
+.session-library-empty {
+	font-size: 13px;
+	opacity: 0.72;
+	padding: 16px 4px;
+	margin: 0;
+}
+
+.session-library-status {
+	font-size: 12px;
+	opacity: 0.78;
+	padding: 0 18px 12px;
+	margin: 0;
+}
+
+.session-library-toast {
+	position: fixed;
+	right: 18px;
+	bottom: 18px;
+	z-index: 60;
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 10px 14px;
+	border-radius: 10px;
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+	background: var(--panel-bg, var(--bg, #1f2326));
+	color: var(--fg, inherit);
+	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+	font-size: 13px;
+	max-width: min(460px, calc(100vw - 36px));
+}
+
+.session-library-toast[hidden] {
+	display: none;
+}
+
+.session-library-confirm-input {
+	width: 100%;
+	padding: 8px 10px;
+	border-radius: 7px;
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.34));
+	background: var(--input-bg, transparent);
+	color: inherit;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 13px;
+}
+
+.session-library-mono {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
+
+.palette-item-snippet {
+	display: block;
+	font-size: 11.5px;
+	opacity: 0.78;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}

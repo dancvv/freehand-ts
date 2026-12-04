@@ -29,6 +29,16 @@ import { FreehandSession, parseRpcCommand } from "@freehand/sdk";
 const ROOT_DIR = fileURLToPath(new URL("../..", import.meta.url));
 const CLI_BIN = join(ROOT_DIR, "packages/cli/dist/bin.js");
 
+test("CLI registers only its TS command names and identifies them in help and version", () => {
+	const manifest = JSON.parse(readFileSync(join(ROOT_DIR, "packages/cli/package.json"), "utf8"));
+	assert.deepEqual(manifest.bin, { "freehand-ts": "./dist/bin.js", fht: "./dist/bin.js" });
+	assert.equal(execFileSync(process.execPath, [CLI_BIN, "--version"], { encoding: "utf8" }).trim(), `freehand-ts ${manifest.version}`);
+	const help = execFileSync(process.execPath, [CLI_BIN, "--help"], { encoding: "utf8" });
+	assert.match(help, /freehand-ts --rpc/);
+	assert.match(help, /\bfht\b/);
+	assert.doesNotMatch(help, /^\s*(?:fh|freehand|fhts)\s/m);
+});
+
 async function withMockSseServer(
 	handler: (req: IncomingMessage, bodyText: string, res: ServerResponse) => void,
 	fn: (baseUrl: string) => Promise<void>,

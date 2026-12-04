@@ -278,7 +278,7 @@ try {
 	});
 	await page.locator("#project-trust").click();
 	await expect(page.locator("#project-trust")).toHaveText("Instructions trusted");
-	await page.getByRole("button", { name: /new session/i }).first().click();
+	await page.locator("#new-session").click();
 	await expect(page.locator("#prompt")).toBeFocused();
 	await page.locator("#prompt").fill("First line");
 	await page.locator("#prompt").press("Shift+Enter");
@@ -310,13 +310,14 @@ try {
 	await assert.rejects(readFile(join(project, "canceled-too-late")), { code: "ENOENT" });
 	await send(page, "Return a model error.");
 	await expect(page.locator(".turn-failure")).toContainText("Smoke endpoint rejected the prompt.");
-	await page.getByRole("button", { name: "Try again" }).click();
+	await page.getByRole("button", { name: "Continue failed request" }).click();
 	await expect(page.locator("#timeline")).toContainText("The reply recovered in place.");
 	await expect(page.locator("#phase")).toHaveText("Ready");
 
+	await page.getByRole("button", { name: "Session details", exact: true }).click();
 	await page.locator("#copy-resume").click();
 	const resume = await app.evaluate(({ clipboard }) => clipboard.readText());
-	assert.match(resume, /^freehand --resume [\w.-]+$/);
+	assert.match(resume, /^freehand-ts --resume [\w.-]+$/);
 	const id = resume.split(" ").at(-1);
 	await app.close();
 	app = undefined;
@@ -340,7 +341,8 @@ try {
 	await expect(page.locator("#phase")).toHaveText("Ready");
 	await page.screenshot({ path: join(output, "04-restored.png") });
 
-	await page.getByRole("button", { name: "Show all sessions" }).click();
+	await page.locator("#clear-project").click();
+	await expect(page.locator(`#tabs [data-tab-session-id="${id}"]`)).toHaveCount(0);
 	await page.locator(".session-item").filter({ hasText: testMessage }).click();
 	await expect(page.locator("#timeline")).toContainText("The desktop received the terminal context.");
 
@@ -358,7 +360,18 @@ try {
 	await expect(page.locator(".assistant .message-text").last()).toHaveText("The background turn is still running.");
 
 	const quitWindow = page.waitForEvent("close");
-	await app.evaluate(({ app: electronApp }) => { electronApp.quit(); });
+	const quitChoices = await app.evaluate(({ app: electronApp, dialog }) => {
+		const showMessageBox = dialog.showMessageBox;
+		let choices;
+		dialog.showMessageBox = async (...args) => {
+			dialog.showMessageBox = showMessageBox;
+			choices = args.at(-1).buttons;
+			return { response: choices.indexOf("Keep running in background"), checkboxChecked: false };
+		};
+		electronApp.quit();
+		return choices;
+	});
+	assert.deepEqual(quitChoices, ["Keep running in background", "Stop all and quit", "Cancel"]);
 	await quitWindow;
 	assert.equal(app.process().exitCode, null);
 	const reopened = app.waitForEvent("window");

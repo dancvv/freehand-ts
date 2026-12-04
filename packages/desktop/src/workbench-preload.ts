@@ -6,7 +6,9 @@ export function createWorkbenchBridge(ipc: Pick<IpcRenderer, "invoke" | "on" | "
 		reviewTurns: (sessionId) => ipc.invoke(channels.turns, { sessionId }),
 		reviewDiff: (sessionId, commit) => ipc.invoke(channels.diff, { sessionId, commit }),
 		reviewUndo: (sessionId, commit) => ipc.invoke(channels.undo, { sessionId, commit }),
-		terminalAttach: (sessionId, size, start) => ipc.invoke(channels.attach, { sessionId, ...size, start }),
+		terminalList: (sessionId) => ipc.invoke(channels.terminals, { sessionId }),
+		terminalAttach: (sessionId, size, start, options) => ipc.invoke(channels.attach, { sessionId, ...size, start, ...(options ?? {}) }),
+		terminalClose: (sessionId, id) => ipc.invoke(channels.close, { sessionId, id }),
 		terminalInput: (sessionId, id, data) => ipc.invoke(channels.input, { sessionId, id, data }),
 		terminalResize: (sessionId, id, size) => ipc.invoke(channels.resize, { sessionId, id, ...size }),
 		onTerminalEvent: (listener) => {

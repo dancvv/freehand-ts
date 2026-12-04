@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { isJsonObject, type JsonObject } from "@freehand/core";
-import { allSessions, configuredSandboxMode, createSession, readSessionConfig, writeSettings } from "@freehand/host";
+import { isJsonObject, type JsonObject, type JsonValue } from "@freehand/core";
+import { allSessions, configuredSandboxMode, createSession, listWorkspaceDirectory, readSessionConfig, setFolderTrust, writeSessionConfig, writeSettings } from "@freehand/host";
 import { FreehandSession } from "@freehand/sdk";
+import { resolveSessionWorkspace } from "../../packages/cli/dist/workbench.js";
 
 const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
 const pythonAvailable = process.platform !== "win32" && spawnSync("python3", ["-c", "import pty"]).status === 0;
@@ -186,8 +187,8 @@ test("terminal entry streams replies, steers Bash, cancels and continues on a re
 	event(second.response, { type: "response.output_text.delta", delta: " is complete." });
 	reply(second.response, "Partial answer is complete.");
 	await live.see("Partial answer is complete.");
-	await live.see("\x1b[0J  gpt-6.1-sol · in 240 · out 24");
-	assert.match(live.output(), /\$0\.\d{4} · \d+\.\d+s/);
+	await live.see("Worked for ");
+	await live.see("in 240 · out 24");
 	live.send("\x01" + "\x1b[C".repeat(9) + "\x7f\x7fBash\r");
 
 	const third = await provider.request(2);
@@ -391,10 +392,12 @@ test("terminal distinguishes steering and separate turns, restores cancelled dra
 	live.send("!touch started; sleep 20; touch completed\r");
 	await until(() => existsSync(join(cwd, "started")), () => "Manual command did not start");
 	live.send("\x03");
-	await live.see("Stopped command.");
+	await live.see("[stopped]");
+	await live.see("(shared command output with transcript)");
 	assert.equal(existsSync(join(cwd, "completed")), false);
 	live.send("/queue !touch text-only\r");
 	const literal = await provider.request(4);
+	assert.match(JSON.stringify(literal.body["input"]), /I ran this command myself:\\n\$ touch started; sleep 20; touch completed\\n\\n\[stopped\]\\n\[exit -?\d+\]/);
 	assert.match(JSON.stringify(literal.body["input"]), /!touch text-only/);
 	assert.equal(existsSync(join(cwd, "text-only")), false);
 	reply(literal.response, "Literal queue text received.");
@@ -542,9 +545,15 @@ test("CLI setup preserves fresh, upgraded and explicitly configured Bash modes",
 	assert.equal(help.status, 0, help.stderr);
 	assert.match(help.stdout, /Fresh installs use host/);
 	assert.equal(existsSync(fresh), false);
-	for (const [name, expected] of [["fresh", "host"], ["upgrade", "native"], ["explicit", "docker"]] as const) {
+	for (const [name, expected] of [["fresh", "host"], ["upstream", "host"], ["upgrade", "native"], ["explicit", "docker"]] as const) {
 		const home = join(root, name);
-		if (name !== "fresh") writeSettings(name === "explicit" ? { sandbox: "docker" } : { theme: "light" }, home);
+		if (name === "upstream") writeSettings({ theme: "light" }, home);
+		if (name === "upgrade") {
+			writeSettings({ theme: "light" }, home);
+			mkdirSync(join(home, "sandbox-policies"), { recursive: true });
+			writeFileSync(join(home, "sandbox-policies", "legacy.json"), JSON.stringify({ mode: "native" }));
+		}
+		if (name === "explicit") writeSettings({ sandbox: "docker" }, home);
 		const login = run(home, ["login", "openai"], "local-test-only\n");
 		assert.equal(login.status, 0, login.stderr);
 		assert.equal(configuredSandboxMode(home), expected);
@@ -608,4 +617,342 @@ test("terminal lists and resumes conversations from the desktop's shared session
 	live.send("/quit\r");
 	assert.equal(await live.done, 0);
 	assert.equal(provider.count(), 3);
+});
+
+test("terminal browses the resumed workspace and sends picked paths as editable text", {
+	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
+	timeout: 25000,
+}, async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-files-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	const main = join(root, "main");
+	const linked = join(root, "linked");
+	mkdirSync(main);
+	const git = (...args: string[]) => {
+		const result = spawnSync("git", ["-C", main, ...args], { encoding: "utf8" });
+		assert.equal(result.status, 0, result.stderr);
+	};
+	git("init", "-q");
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture");
+	git("worktree", "add", "--detach", linked);
+	const alpha = join(main, "workspace");
+	const beta = join(linked, "workspace");
+	for (const dir of [join(alpha, "archive"), join(beta, "archive"), join(beta, "notes")]) {
+		mkdirSync(dir, { recursive: true });
+	}
+	writeFileSync(join(alpha, "archive", "same.txt"), "Main worktree text.");
+	writeFileSync(join(beta, "archive", "same.txt"), "Linked private line.\n\x1b]52;c;RklYVFVSRQ==\x07Plain second line.");
+	writeFileSync(join(beta, "notes", "same.txt"), "Another same basename.");
+	writeFileSync(join(beta, "archive", "blob.bin"), Buffer.from([0x00, 0xff]));
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=";
+	const imageName = "archive/屏幕 (参考) 截图.png";
+	const imagePath = join(beta, imageName);
+	writeFileSync(imagePath, Buffer.from(png, "base64"));
+	// The suffix is another real image so a partial path match would attach it.
+	writeFileSync(join(beta, "截图.png"), Buffer.from(png, "base64"));
+	const bangName = "!touch unintended";
+	writeFileSync(join(beta, bangName), "Bang file body.");
+	const shellName = "; touch scripted";
+	writeFileSync(join(beta, shellName), "Shell punctuation file body.");
+	const provider = await mockProvider(t);
+	writeSettings({ api_base: provider.url, auth: "none", sandbox: "host" }, home);
+	const session = createSession({ cwd: beta, homeDir: home, interactive: true });
+	const live = terminal(t, ["--resume", session.id], alpha, home);
+	await live.see("\x1b[?2004h");
+
+	const entryNumber = (start: number, path: string): string => {
+		const entries = live.output().slice(start).matchAll(/^ *(\d+)\. \[(?:dir|file)\] +(.*)$/gm);
+		const number = Array.from(entries).find((entry) => entry[2] === path)?.[1];
+		assert.ok(number, `No number for ${path} in ${live.output().slice(start)}`);
+		return number;
+	};
+	const moveToEntry = (start: number, path: string): void => {
+		const index = Number(entryNumber(start, path)) - 1;
+		if (index > 0) live.send("\x1b[B".repeat(index));
+	};
+	let start = live.output().length;
+	live.send("/files\r");
+	await live.see("Files · " + beta, start);
+	await live.see("Actions:", start);
+	start = live.output().length;
+	live.send("\x1b");
+	await live.see("› ", start);
+	assert.equal(provider.count(), 0);
+
+	start = live.output().length;
+	live.send("/files\r");
+	await live.see("Actions:", start);
+	moveToEntry(start, "archive/");
+	start = live.output().length;
+	live.send("\r");
+	await live.see("Directory: archive/", start);
+	await live.see("Actions:", start);
+	const binary = entryNumber(start, "archive/blob.bin");
+	live.send("p " + binary + "\r");
+	await live.see("Preview [unavailable]: archive/blob.bin", start);
+
+	start = live.output().length;
+	live.send("/same\r");
+	await live.see('Search: "same" (2 matches)', start);
+	await live.see("Actions:", start);
+	assert.ok(entryNumber(start, "notes/same.txt"));
+	moveToEntry(start, "archive/same.txt");
+	live.send("\r");
+	await live.see("Linked private line.", start);
+	await live.see("Plain second line.", start);
+	assert.doesNotMatch(live.output().slice(start), /Main worktree text|RklYVFVSRQ/);
+
+	start = live.output().length;
+	live.send("/截图\r");
+	await live.see("Actions:", start);
+	await live.see("↑/↓ choose", start);
+	const choice = live.output().length;
+	live.send("\x1b[B\x1b[A");
+	moveToEntry(start, imageName);
+	await live.see("▸", choice);
+	await live.see(imageName, choice);
+	live.send("\r");
+	await live.see("Preview [image]: " + imageName, start);
+	live.send("\t");
+	await live.see("Inserted path into draft", start);
+	assert.equal(provider.count(), 0);
+	live.send("\x01\x1b[200~Discuss this:\n  before \x1b[201~\x05 after");
+	await live.see("after", start);
+	assert.equal(provider.count(), 0);
+	live.send("\r");
+	const first = await provider.request(0);
+	const firstInput = JSON.stringify(first.body["input"]);
+	assert.ok(firstInput.includes(JSON.stringify(`Discuss this:\n  before ${imageName} after`).slice(1, -1)), firstInput);
+	assert.doesNotMatch(firstInput, /input_image|Linked private line|Plain second line/);
+	reply(first.response, "Plain path received.");
+	await live.see("Plain path received.");
+
+	start = live.output().length;
+	live.send("/fil\t\r");
+	await live.see("Actions:", start);
+	live.send("i " + entryNumber(start, bangName) + "\r");
+	await live.see("Inserted path into draft", start);
+	assert.equal(provider.count(), 1);
+	live.send("\r");
+	const second = await provider.request(1);
+	assert.ok(JSON.stringify(second.body["input"]).includes(bangName));
+	assert.equal(existsSync(join(beta, "unintended")), false);
+	reply(second.response, "Bang path received.");
+	await live.see("Bang path received.");
+
+	start = live.output().length;
+	live.send("/files\r");
+	await live.see("Actions:", start);
+	live.send("i " + entryNumber(start, shellName) + "\r");
+	await live.see("Inserted path into draft", start);
+	live.send("\x01!printf compose ");
+	await live.see("!printf compose ", start);
+	assert.equal(provider.count(), 2);
+	live.send("\r");
+	const third = await provider.request(2);
+	assert.ok(JSON.stringify(third.body["input"]).includes("!printf compose " + shellName));
+	assert.equal(existsSync(join(beta, "scripted")), false);
+	reply(third.response, "Shell punctuation received as text.");
+	await live.see("Shell punctuation received as text.");
+
+	live.send("\x1b[200~" + imagePath + "\x1b[201~");
+	await live.see("[Image #1]");
+	assert.equal(provider.count(), 3);
+	live.send("\r");
+	const fourth = await provider.request(3);
+	assert.equal(JSON.stringify(fourth.body["input"]).match(/data:image\/png;base64/g)?.length, 1);
+	reply(fourth.response, "Deliberate paste received.");
+	await live.see("Deliberate paste received.");
+
+	const broken = createSession({ cwd: beta, homeDir: home, interactive: true });
+	writeSessionConfig(broken.dir, { ...readSessionConfig(broken.dir), workdir: alpha });
+	live.send(`/resume ${broken.id}\r`);
+	await live.see(`Resumed ${broken.id}`);
+	start = live.output().length;
+	live.send("/files\r");
+	await live.see("Session workspace metadata contradicts runtime cwd", start);
+	assert.doesNotMatch(live.output().slice(start), /Actions:/);
+	live.send("/quit\r");
+	assert.equal(await live.done, 0);
+	assert.equal(provider.count(), 4);
+
+	const pipe = spawn(process.execPath, [cli, "--resume", session.id], {
+		cwd: alpha,
+		env: { ...process.env, FREEHAND_HOME: home, TERM: "dumb", OPENAI_API_KEY: "local-test-only" },
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	t.after(() => { if (pipe.exitCode === null) pipe.kill(); });
+	let pipeOutput = "";
+	let pipeCode: number | null | undefined;
+	pipe.once("close", (code) => { pipeCode = code; });
+	pipe.stdout.setEncoding("utf8").on("data", (part: string) => { pipeOutput += part; });
+	pipe.stderr.setEncoding("utf8").on("data", (part: string) => { pipeOutput += part; });
+	pipe.stdin.write("/files archive/same.txt\np 1\n");
+	await until(() => pipeOutput.includes("Preview [text]: archive/same.txt"), () => pipeOutput);
+	pipe.stdin.end("i\n/instructions\n/quit\n");
+	await until(() => pipeCode !== undefined || provider.count() > 4, () => pipeOutput);
+	assert.equal(pipeCode, 0, pipeOutput);
+	assert.match(pipeOutput, /Selected path.*archive\/same\.txt/);
+	assert.match(pipeOutput, /Instructions \(current disk\)/);
+	assert.equal(provider.count(), 4);
+});
+
+test("terminal instructions follow the current session policy and keep an editor draft on conflict", {
+	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
+	timeout: 25000,
+}, async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-rules-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	const alpha = join(root, "alpha", "workspace");
+	const beta = join(root, "beta", "workspace");
+	const editor = join(root, "rule editor.cjs");
+	for (const dir of [home, alpha, beta]) mkdirSync(dir, { recursive: true });
+	const provider = await mockProvider(t);
+	writeSettings({ api_base: provider.url, auth: "none", sandbox: "host" }, home);
+	await setFolderTrust(alpha, true, home);
+	await setFolderTrust(beta, true, home);
+	writeFileSync(join(home, "AGENTS.md"), "Fixture user rule.");
+	writeFileSync(join(alpha, "AGENTS.md"), "Fixture Alpha rule.");
+	writeFileSync(join(alpha, "CLAUDE.md"), "Fixture fallback stays unchanged.");
+	writeFileSync(join(beta, "AGENTS.md"), "Fixture Beta rule.");
+	const a = createSession({ cwd: alpha, homeDir: home, interactive: true });
+	const b = createSession({ cwd: beta, homeDir: home, interactive: true, overrides: { project_instructions: false } });
+	const scratch = createSession({ cwd: null, homeDir: home, interactive: true });
+	writeFileSync(editor, [
+		'const assert = require("node:assert/strict");',
+		'const fs = require("node:fs");',
+		'const path = require("node:path");',
+		'const copy = process.argv[2];',
+		'assert.equal(path.basename(copy), "AGENTS.md");',
+		'assert.equal(fs.statSync(copy).mode & 0o077, 0);',
+		'assert.equal(fs.statSync(path.dirname(copy)).mode & 0o077, 0);',
+		'assert(!process.cwd().endsWith("/workspace"));',
+		'assert(!fs.realpathSync(copy).includes("/workspace/"));',
+		'console.log("Draft copy " + copy);',
+		'require("node:readline").createInterface({ input: process.stdin }).once("line", (line) => {',
+		'  fs.writeFileSync(copy, line);',
+		'  process.exit(0);',
+		'});',
+	].join("\n"));
+	const live = terminal(t, ["--resume", a.id], beta, home, {
+		VISUAL: `"${process.execPath}" "${editor}"`,
+	});
+	await live.see("\x1b[?2004h");
+	const list = live.output().length;
+	live.send("/instr\t\r");
+	await live.see(join(home, "AGENTS.md"), list);
+	await live.see(join(alpha, "AGENTS.md"), list);
+	await live.see(join(alpha, "CLAUDE.md"), list);
+	assert.equal(provider.count(), 0);
+
+	const opening = live.output().length;
+	live.send("/instructions edit\r");
+	await live.see("Draft copy ", opening);
+	live.send("Updated project rule.\r");
+	const alphaFile = join(alpha, "AGENTS.md");
+	await until(() => readFileSync(alphaFile, "utf8").includes("Updated project rule."), () => live.output().slice(opening));
+	assert.equal(readFileSync(join(alpha, "CLAUDE.md"), "utf8"), "Fixture fallback stays unchanged.");
+	assert.equal(readFileSync(join(home, "AGENTS.md"), "utf8"), "Fixture user rule.");
+	assert.equal(provider.count(), 0);
+
+	const conflicting = live.output().length;
+	live.send("/instructions edit\r");
+	await live.see("Draft copy ", conflicting);
+	const tempLine = live.output().slice(conflicting).match(/Draft copy (.+)\r?\n/);
+	assert.ok(tempLine?.[1]);
+	const draftPath = tempLine[1].trim();
+	writeFileSync(alphaFile, "An external writer changed this rule.");
+	live.send("Preserve this editor draft.\r");
+	await live.see(draftPath, conflicting + live.output().slice(conflicting).indexOf(draftPath) + draftPath.length);
+	assert.equal(readFileSync(alphaFile, "utf8"), "An external writer changed this rule.");
+	assert.match(readFileSync(draftPath, "utf8"), /Preserve this editor draft/);
+	t.after(() => rmSync(dirname(draftPath), { recursive: true, force: true }));
+
+	live.send("First actual message.\r");
+	const first = await provider.request(0);
+	const history = JSON.stringify(first.body["input"]);
+	assert.match(history, /external writer changed this rule/);
+	assert.doesNotMatch(history, /Preserve this editor draft/);
+	reply(first.response, "Instruction fixture acknowledged.");
+	await live.see("Instruction fixture acknowledged.");
+	const existing = live.output().length;
+	live.send("/instructions\r");
+	await live.see("current disk eligibility only", existing);
+	assert.equal(provider.count(), 1);
+	live.send(`/resume ${b.id}\r`);
+	await live.see(`Resumed ${b.id}`);
+	const disabled = live.output().length;
+	live.send("/instructions\r");
+	await live.see("Project instructions policy: disabled", disabled);
+	await live.see(join(beta, "AGENTS.md"), disabled);
+	assert.doesNotMatch(live.output().slice(disabled), /Fixture Alpha|Fixture Beta/);
+	live.send("Use the chosen session policy.\r");
+	const second = await provider.request(1);
+	assert.doesNotMatch(JSON.stringify(second.body["input"]), /Fixture Beta rule/);
+	reply(second.response, "Disabled fixture acknowledged.");
+	await live.see("Disabled fixture acknowledged.");
+	live.send(`/resume ${scratch.id}\r`);
+	await live.see(`Resumed ${scratch.id}`);
+	const scratchEdit = live.output().length;
+	live.send("/instructions edit\r/help\r");
+	await live.see("/context", scratchEdit);
+	assert.doesNotMatch(live.output().slice(scratchEdit), /Draft copy/);
+	assert.equal(existsSync(join(scratch.cwd, "AGENTS.md")), false);
+	live.send("/quit\r");
+	assert.equal(await live.done, 0);
+	assert.equal(provider.count(), 2);
+});
+
+test("terminal workspace resolution accepts one saved directory and rejects conflicting physical roots", {
+	skip: process.platform === "win32" && "This fixture uses a POSIX directory symlink",
+}, async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-legacy-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	const workspace = join(root, "workspace");
+	const other = join(root, "other");
+	const alias = join(root, "alias");
+	mkdirSync(workspace);
+	mkdirSync(other);
+	symlinkSync(workspace, alias, "dir");
+	writeFileSync(join(workspace, "local.txt"), "File inside the live workspace.");
+	const created = createSession({ cwd: workspace, homeDir: home, interactive: true });
+	const session = FreehandSession.open({ sessionDir: created.dir, cwd: other, homeDir: home, hooks: false });
+	const metaPath = join(created.dir, "session.json");
+	const meta: unknown = JSON.parse(readFileSync(metaPath, "utf8"));
+	assert.ok(isJsonObject(meta));
+	const { cwd: _savedCwd, ...noMetaCwd } = meta;
+	const { workdir: _savedWorkdir, ...noConfigWorkdir } = readSessionConfig(created.dir);
+	const writeCwd = (cwd: JsonValue | undefined) => {
+		writeFileSync(metaPath, JSON.stringify(cwd === undefined ? noMetaCwd : { ...noMetaCwd, cwd }));
+	};
+	const writeWorkdir = (workdir: JsonValue | undefined) => {
+		writeSessionConfig(created.dir, workdir === undefined ? noConfigWorkdir : { ...noConfigWorkdir, workdir });
+	};
+	const list = () => listWorkspaceDirectory(resolveSessionWorkspace(session).cwd, "");
+	const expected = [{ kind: "file", path: "local.txt" }];
+
+	writeCwd(alias);
+	writeWorkdir(undefined);
+	assert.deepEqual((await list()).entries, expected);
+	writeCwd(undefined);
+	writeWorkdir(alias);
+	assert.deepEqual((await list()).entries, expected);
+	writeCwd(workspace);
+	assert.deepEqual((await list()).entries, expected);
+
+	writeCwd("relative/path");
+	assert.throws(() => resolveSessionWorkspace(session));
+	writeCwd(workspace);
+	writeWorkdir(null);
+	assert.throws(() => resolveSessionWorkspace(session));
+	writeWorkdir(other);
+	assert.throws(() => resolveSessionWorkspace(session));
+	writeCwd(undefined);
+	assert.throws(() => resolveSessionWorkspace(session));
+	writeWorkdir(undefined);
+	assert.throws(() => resolveSessionWorkspace(session));
 });

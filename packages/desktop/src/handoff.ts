@@ -6,11 +6,21 @@ export interface InstalledCli {
 	readonly resources: string;
 }
 
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+function launcherPath(installation: InstalledCli): string {
+	return join(dirname(installation.executable), "freehand-ts");
+}
+
+export function installedMcpCommand(installation: InstalledCli): string {
+	if (process.platform !== "win32") return `${shellQuote(launcherPath(installation))} mcp`;
+	const entry = join(installation.resources, "app", "node_modules", "@freehand", "cli", "dist", "bin.js");
+	return `ELECTRON_RUN_AS_NODE=1 ${shellQuote(installation.executable)} ${shellQuote(entry)} mcp`;
+}
+
 export function installedResumeCommand(installation: InstalledCli, home: string, sessionId: SessionId): string {
 	if (process.platform !== "win32") {
-		const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-		const launcher = join(dirname(installation.executable), "freehand");
-		return `env FREEHAND_HOME=${quote(home)} ${quote(launcher)} --resume ${quote(sessionId)}`;
+		return `env FREEHAND_HOME=${shellQuote(home)} ${shellQuote(launcherPath(installation))} --resume ${shellQuote(sessionId)}`;
 	}
 
 	const quote = (value: string) => `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;

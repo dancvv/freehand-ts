@@ -1,3 +1,8 @@
+// Optional compaction ported from Microsoft FreeHand (runtime/compaction.py).
+// Copyright (c) Microsoft Corporation. SPDX-License-Identifier: MIT
+// Adapted from pi-mono (https://github.com/badlogic/pi-mono), Copyright (c) 2026 Earendil Inc.
+// See the @freehand/core THIRD_PARTY_NOTICES.md for the source paths and MIT notice.
+
 import { createHash } from "node:crypto";
 import type { ModelProvider } from "./providers/base.js";
 import { convertTranscript, formatModelJson } from "./providers/convert.js";

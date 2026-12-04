@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,15 +13,20 @@ function home(t) {
 	return path;
 }
 
-test("desktop shows the upstream mode for a fresh home and preserves an existing installation", (t) => {
+test("desktop shows the upstream mode for fresh or upstream homes and preserves legacy TS installations", (t) => {
 	const fresh = home(t);
 	assert.equal(readDesktopSettings(fresh, null).sandbox, "host");
-	const old = home(t);
-	writeSettings({ model: "existing" }, old);
-	assert.equal(readDesktopSettings(old, null).sandbox, "native");
+	const upstream = home(t);
+	writeSettings({ model: "existing" }, upstream);
+	assert.equal(readDesktopSettings(upstream, null).sandbox, "host");
+	const legacyTs = home(t);
+	writeSettings({ model: "existing" }, legacyTs);
+	mkdirSync(join(legacyTs, "sandbox-policies"), { recursive: true });
+	writeFileSync(join(legacyTs, "sandbox-policies", "legacy.json"), JSON.stringify({ mode: "native" }));
+	assert.equal(readDesktopSettings(legacyTs, null).sandbox, "native");
 	for (const sandbox of ["host", "native", "docker"]) {
-		writeSettings({ sandbox }, old);
-		assert.equal(readDesktopSettings(old, null).sandbox, sandbox);
+		writeSettings({ sandbox }, legacyTs);
+		assert.equal(readDesktopSettings(legacyTs, null).sandbox, sandbox);
 	}
 });
 

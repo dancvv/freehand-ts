@@ -6,6 +6,8 @@ import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { downloadArtifact } from "@electron/get";
+import { stageRuntimeNotices } from "./stage-licenses.mjs";
+import { Data, NtExecutable, NtExecutableResource, Resource } from "resedit";
 
 const desktop = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(desktop, "../..");
@@ -14,6 +16,7 @@ const require = createRequire(import.meta.url);
 const tar = process.platform === "win32" ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
 const output = resolve(process.env.FREEHAND_DESKTOP_OUTPUT_DIR ?? join(repo, "dist", "desktop"));
 const slug = "freehand-ts";
+const shortCommand = "fht";
 const appId = "org.freehandts.desktop";
 const targets = new Map([["win32-x64", "zip"], ["darwin-arm64", "dmg"], ["darwin-x64", "dmg"], ["linux-x64", "deb"]]);
 const [platform = process.platform, arch = process.arch, ...extra] = process.argv.slice(2);
@@ -72,11 +75,13 @@ async function stageApp(resources) {
 	await rm(join(resources, "default_app.asar"), { force: true });
 	const app = join(resources, "app");
 	await mkdir(app, { recursive: true });
-	const { name, main, type, dependencies } = manifest;
-	await writeFile(join(app, "package.json"), JSON.stringify({ name, productName, version, main, type, dependencies }, null, 2));
+	const { name, main, type, dependencies, license } = manifest;
+	await writeFile(join(app, "package.json"), JSON.stringify({ name, productName, version, main, type, dependencies, license }, null, 2));
 	await copyDist(desktop, app);
 	await copyFile(join(repo, "LICENSE"), join(app, "LICENSE"));
 	await copyFile(join(repo, "THIRD_PARTY_NOTICES.md"), join(app, "THIRD_PARTY_NOTICES.md"));
+	const { version: electronVersion } = await readJson(require.resolve("electron/package.json"));
+	await stageRuntimeNotices({ app, cache: join(repo, "dist", "legal-cache"), platform, electronVersion });
 	const staged = new Set();
 	async function copyDependencies(dependencies) {
 		for (const name of Object.keys(dependencies ?? {})) {
@@ -93,6 +98,10 @@ async function stageApp(resources) {
 			const destination = join(app, "node_modules", name);
 			await mkdir(destination, { recursive: true });
 			await copyFile(join(source, "package.json"), join(destination, "package.json"));
+			await copyFile(join(source, "LICENSE"), join(destination, "LICENSE"));
+			if (name === "@freehand/core") {
+				await copyFile(join(source, "THIRD_PARTY_NOTICES.md"), join(destination, "THIRD_PARTY_NOTICES.md"));
+			}
 			await copyDist(source, destination);
 			staged.add(name);
 			await copyDependencies(dependency.dependencies);
@@ -152,12 +161,40 @@ async function copyDist(source, destination) {
 }
 
 async function zipWindows(runtime, artifact) {
-	await rename(join(runtime, "electron.exe"), join(runtime, `${productName}.exe`));
-	await writeFile(join(runtime, "freehand.cmd"), [
+	const original = join(runtime, "electron.exe");
+	const exe = NtExecutable.from(await readFile(original), { ignoreCert: true });
+	const resources = NtExecutableResource.from(exe);
+	const groups = Resource.IconGroupEntry.fromEntries(resources.entries);
+	if (!groups.length) throw new Error("Electron has no application icon group.");
+	const ico = Data.IconFile.from(await readFile(join(desktop, "assets", "app-icon.ico")));
+	for (const group of groups) {
+		Resource.IconGroupEntry.replaceIconsForResource(resources.entries, group.id, group.lang, ico.icons.map(({ data }) => data));
+	}
+	const executableName = `${productName}.exe`;
+	for (const info of Resource.VersionInfo.fromEntries(resources.entries)) {
+		for (const locale of info.getAllLanguagesForStringValues()) {
+			info.setProductVersion(version, locale.lang);
+			info.setStringValues(locale, {
+				ProductName: productName, FileDescription: productName, CompanyName: "FreeHand TS contributors",
+				OriginalFilename: executableName, InternalName: executableName,
+			});
+		}
+		info.outputToResourceEntries(resources.entries);
+	}
+	resources.outputResource(exe);
+	// The resource editor adjusts section sizes but leaves this PE aggregate at its original value.
+	const initializedData = 0x40; // IMAGE_SCN_CNT_INITIALIZED_DATA
+	exe.newHeader.optionalHeader.sizeOfInitializedData = exe.getAllSections()
+		.filter(({ info }) => (info.characteristics & initializedData) !== 0)
+		.reduce((size, { info }) => size + info.sizeOfRawData, 0);
+	await writeFile(join(runtime, executableName), Buffer.from(exe.generate()));
+	await rm(original);
+	const launcher = [
 		"@echo off", "setlocal DisableDelayedExpansion", 'set "ELECTRON_RUN_AS_NODE=1"', 'set "ELECTRON_NO_ATTACH_CONSOLE="',
 		`"%~dp0${productName}.exe" "%~dp0resources\\app\\node_modules\\@freehand\\cli\\dist\\bin.js" %*`,
 		"exit /b %errorlevel%", "",
-	].join("\r\n"));
+	].join("\r\n");
+	for (const command of [slug, shortCommand]) await writeFile(join(runtime, command + ".cmd"), launcher);
 	await rename(runtime, join(work, productName));
 	if (process.platform === "win32") run(tar, ["-a", "-cf", artifact, productName], work);
 	else run("zip", ["-q", "-r", artifact, productName], work);
@@ -171,12 +208,15 @@ async function makeDmg(runtime, bundle, artifact) {
 		CFBundleName: productName,
 		CFBundleIdentifier: appId,
 		CFBundleExecutable: productName,
+		CFBundleIconFile: "freehand-ts.icns",
 		CFBundleShortVersionString: version,
 		CFBundleVersion: version,
 	})) run("plutil", ["-replace", key, "-string", value, plist]);
 	run("plutil", ["-remove", "ElectronAsarIntegrity", plist]);
+	await copyFile(join(desktop, "assets", "app-icon.icns"), join(contents, "Resources", "freehand-ts.icns"));
 	await rename(join(contents, "MacOS", "Electron"), join(contents, "MacOS", productName));
 	await writeTerminalLauncher(join(contents, "MacOS"), productName, "../Resources");
+	await symlink(slug, join(contents, "MacOS", shortCommand));
 	for (const license of ["LICENSE", "LICENSES.chromium.html"]) {
 		await copyFile(join(runtime, license), join(contents, "Resources", license));
 	}
@@ -193,15 +233,32 @@ async function makeDeb(runtime, artifact) {
 	const installed = join(root, "opt", slug);
 	const bin = join(root, "usr", "bin");
 	const applications = join(root, "usr", "share", "applications");
+	const documentation = join(root, "usr", "share", "doc", slug);
+	await mkdir(documentation, { recursive: true });
+	const projectLicense = await readFile(join(repo, "LICENSE"), "utf8");
+	const thirdPartyNotices = await readFile(join(repo, "THIRD_PARTY_NOTICES.md"), "utf8");
+	await writeFile(join(documentation, "copyright"), [
+		"FreeHand TS — https://github.com/dancvv/freehand-ts",
+		"Upstream — https://github.com/microsoft/FreeHand",
+		projectLicense, thirdPartyNotices,
+		"Installed component licenses: /opt/freehand-ts/LICENSE, /opt/freehand-ts/LICENSES.chromium.html and /opt/freehand-ts/resources/app/licenses/",
+		"",
+	].join("\n\n"));
+	const icons = join(root, "usr", "share", "icons", "hicolor", "512x512", "apps");
+	await mkdir(icons, { recursive: true });
+	await copyFile(join(desktop, "assets", "app-icon.png"), join(icons, `${slug}.png`));
 	for (const path of [dirname(installed), debian, bin, applications]) await mkdir(path, { recursive: true });
 	await rename(runtime, installed);
-	await rename(join(installed, "electron"), join(installed, slug));
-	await writeTerminalLauncher(installed, slug, "resources");
+	const gui = slug + "-desktop";
+	await rename(join(installed, "electron"), join(installed, gui));
+	await writeTerminalLauncher(installed, gui, "resources");
 	await chmod(join(installed, "chrome-sandbox"), 0o4755);
 	await symlink(`/opt/${slug}/${slug}`, join(bin, slug));
-	await symlink(`/opt/${slug}/freehand`, join(bin, `${slug}-cli`));
+	await symlink(slug, join(bin, shortCommand));
+	await symlink(slug, join(bin, `${slug}-cli`));
+	await symlink(`/opt/${slug}/${gui}`, join(bin, gui));
 	await writeFile(join(applications, `${slug}.desktop`), [
-		"[Desktop Entry]", `Name=${productName}`, `Exec=/usr/bin/${slug}`, "Type=Application", "Terminal=false", "Categories=Development;", "",
+		"[Desktop Entry]", `Name=${productName}`, `Exec=/usr/bin/${gui}`, `Icon=${slug}`, "Type=Application", "Terminal=false", "Categories=Development;", "",
 	].join("\n"));
 	await writeFile(join(debian, "control"), [
 		`Package: ${slug}`, `Version: ${version}`, "Architecture: amd64", "Section: devel", "Priority: optional",
@@ -225,10 +282,17 @@ async function makeDeb(runtime, artifact) {
 }
 
 async function writeTerminalLauncher(directory, executable, resources) {
-	const scriptPath = platform === "linux" ? '"$(readlink -f -- "$0")"' : '"$0"';
-	await writeFile(join(directory, "freehand"), [
+	await writeFile(join(directory, slug), [
 		"#!/bin/sh",
-		`here=$(CDPATH= cd -- "$(dirname -- ${scriptPath})" && pwd) || exit 1`,
+		'launcher=$0',
+		'while [ -L "$launcher" ]; do',
+		'  target=$(readlink "$launcher") || exit 1',
+		'  case $target in',
+		'    /*) launcher=$target ;;',
+		'    *) launcher=$(dirname -- "$launcher")/$target ;;',
+		'  esac',
+		'done',
+		'here=$(CDPATH= cd -- "$(dirname -- "$launcher")" && pwd) || exit 1',
 		`ELECTRON_RUN_AS_NODE=1 exec "$here/${executable}" "$here/${resources}/app/node_modules/@freehand/cli/dist/bin.js" "$@"`, "",
 	].join("\n"), { mode: 0o755 });
 }

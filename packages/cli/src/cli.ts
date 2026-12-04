@@ -66,18 +66,20 @@ import {
 	sessionsRootDir,
 	skillDirs,
 	syncModelCatalog,
+	TRASHED_AT,
 	trashSession,
 	type McpServerSpec,
 	type SandboxMode,
 } from "@freehand/host";
 import { FreehandSession, observeSession, runJsonlRpcServer } from "@freehand/sdk";
+import { createPlainHeadlessRenderer, formatHeadlessJsonEvent, type PlainHeadlessRenderer } from "./headless-output.js";
 import { runInteractiveTui } from "./tui.js";
 
 export const JSON_EVENT_SCHEMA = 1;
 
 const UNTRUSTED_HEADLESS_NOTE =
 	"This folder is not trusted, so its AGENTS.md and project skills are left out. " +
-	"To load them, run `freehand` here once and trust the folder.";
+	"To load them, run `freehand-ts` here once and trust the folder.";
 
 export interface CliIo {
 	readonly stdin?: Readable;
@@ -206,13 +208,14 @@ function describeMcpSpec(spec: McpServerSpec): string {
 function printHelp(out: Writable): void {
 	out.write(
 		[
-			`freehand ${CORE_VERSION}`,
+			`freehand-ts ${CORE_VERSION}`,
 			"",
 			"Usage:",
-			"  freehand [options] [initial-message]",
-			"  freehand -p <task | -> [--json] [options]",
-			"  freehand --rpc [options]",
-			"  freehand <command> [args]",
+			"  freehand-ts [options] [initial-message]",
+			"  freehand-ts -p <task | -> [--json] [options]",
+			"  freehand-ts --rpc [options]",
+			"  freehand-ts <command> [args]",
+			"  fht is a short alias for freehand-ts.",
 			"",
 			"Options:",
 			"  -p, --print <TASK>       Run TASK headlessly (stderr logs, stdout summary; '-' reads stdin)",
@@ -428,7 +431,7 @@ function resumeSessionDir(
 	if (flags.resume) {
 		const found = findSession(flags.resume, io.homeDir);
 		if (!found) {
-			io.stderr.write(`No single session matches ${JSON.stringify(flags.resume)} (see \`freehand sessions --all\`).\n`);
+			io.stderr.write(`No single session matches ${JSON.stringify(flags.resume)} (see \`freehand-ts sessions --all\`).\n`);
 			return null;
 		}
 		sessionDir = found;
@@ -445,6 +448,8 @@ function warnBoundOverrides(overrides: JsonObject, stderr: Writable): void {
 		.map((key) => `--${key.replaceAll("_", "-")}`);
 	if (flags.length > 0) stderr.write(`Ignored for a resumed session: ${flags.join(", ")}.\n`);
 }
+
+class MissingSessionCredentials extends Error {}
 
 async function runHeadlessCli(options: {
 	readonly rawTask: string;
@@ -470,7 +475,7 @@ async function runHeadlessCli(options: {
 	const sessionDir = resumeSessionDir(options, io, false);
 	if (sessionDir === null) return 2;
 
-	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand mcp";
+	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand-ts mcp";
 
 	const emitJson = (obj: JsonObject) => {
 		io.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -513,6 +518,7 @@ async function runHeadlessCli(options: {
 			project: trusted,
 			homeDir: io.homeDir,
 			mcpCliCommand: mcpCmd,
+			sandbox: sessionSandboxConfig(activeDir, io.homeDir),
 		});
 		writeFileSync(join(activeDir, "task.md"), `${ctx}${task.trim()}\n`, "utf8");
 	} else {
@@ -525,13 +531,18 @@ async function runHeadlessCli(options: {
 		sessionDir: activeDir,
 		homeDir: io.homeDir,
 		bashExecutor: executor,
-		logToStderr: !options.asJson,
+		logToStderr: false,
 		steerable: false,
 		...(io.providerFactory ? { providerFactory: io.providerFactory } : {}),
 	});
 	agent.loadConfig();
 	const hooks = attachHooks(agent, activeDir, agent.cfg.workdir, io.homeDir, !isResumed);
 
+	if (isResumed) {
+		warnBoundOverrides(options.overrides, io.stderr);
+	}
+
+	let plainRenderer: PlainHeadlessRenderer | null = null;
 	if (options.asJson) {
 		emitJson({
 			type: "session",
@@ -542,41 +553,12 @@ async function runHeadlessCli(options: {
 			resumed: isResumed,
 		});
 		agent.observer = (ev: ObserverEvent) => {
-			if (ev.kind === "stream") {
-				if (ev.event.kind === "response.output_text.delta") {
-					emitJson({ type: "text", delta: ev.event.delta });
-				} else if (ev.event.kind === "response.reasoning_summary_text.delta") {
-					emitJson({ type: "reasoning", delta: ev.event.delta });
-				}
-			} else if (ev.kind === "model_call") {
-				emitJson({ type: "model_call", turn: ev.turn });
-			} else if (ev.kind === "tool_start") {
-				emitJson({ type: "tool_start", name: ev.name, args: ev.args });
-			} else if (ev.kind === "tool_end") {
-				emitJson({ type: "tool_end", name: ev.name, result: ev.result });
-			} else if (ev.kind === "transcript_edit") {
-				emitJson({
-					type: "context_edit",
-					when: ev.when,
-					before: ev.before,
-					after: ev.after,
-					bytes_before: ev.bytesBefore,
-					bytes_after: ev.bytesAfter,
-					tokens_before: ev.tokensBefore,
-					tokens_after_est: ev.tokensAfterEst,
-					images_before: ev.imagesBefore,
-					images_after: ev.imagesAfter,
-				});
-			} else if (
-				ev.kind === "retry" ||
-				ev.kind === "transport_fallback" ||
-				ev.kind === "compaction_start" ||
-				ev.kind === "compaction" ||
-				ev.kind === "compaction_failed"
-			) {
-				emitJson({ type: ev.kind });
-			}
+			const formatted = formatHeadlessJsonEvent(ev);
+			if (formatted) emitJson(formatted);
 		};
+	} else {
+		plainRenderer = createPlainHeadlessRenderer(io.stderr);
+		agent.observer = plainRenderer.observe;
 	}
 
 	let rc: number;
@@ -591,12 +573,17 @@ async function runHeadlessCli(options: {
 			status = agent.meta.status;
 			summary = agent.meta.finish_summary ?? "";
 		} else {
-			warnBoundOverrides(options.overrides, io.stderr);
 			const res = await agent.submit(task.trim(), [], false, {
 				headless: true,
 				onAccepted: hooks.notifySessionStart,
 				prepare: (text) => {
-					agent.cfg = resumeConfig(agent.cfg, options.overrides);
+					const cfg = resumeConfig(agent.cfg, options.overrides);
+					if (!io.providerFactory) {
+						const { provider, auth, api_base, api_key_env } = cfg;
+						const problem = credentialsProblem({ provider, auth, api_base, api_key_env }, io.homeDir);
+						if (problem) throw new MissingSessionCredentials(problem);
+					}
+					agent.cfg = cfg;
 					return text;
 				},
 			});
@@ -605,10 +592,14 @@ async function runHeadlessCli(options: {
 			rc = status === "error" || status === "stopped_usage_limit" ? 1 : 0;
 		}
 	} catch (error) {
+		if (error instanceof MissingSessionCredentials) {
+			io.stderr.write(`${error.message}\n`);
+			if (options.asJson) emitJson({ type: "result", status: "error", summary: error.message, session: activeDir });
+			return 2;
+		}
 		if (!(error instanceof CancelledError)) throw error;
-		rc = 130;
-		status = "interrupted";
-		summary = "interrupted by the user";
+		plainRenderer?.interrupt();
+		return 130;
 	} finally {
 		process.off("SIGINT", interrupt);
 		process.off("SIGTERM", interrupt);
@@ -637,6 +628,7 @@ async function runHeadlessCli(options: {
 		return rc;
 	}
 
+	plainRenderer?.finish(agent, status, activeDir);
 	if (summary) {
 		if (rc === 0) io.stdout.write(`${summary}\n`);
 		else io.stderr.write(`${summary}\n`);
@@ -713,7 +705,7 @@ async function handleLoginCommand(
 		});
 		io.stdout.write(`Signed in with ChatGPT as ${account.email ?? account.subject}.\n`);
 		if (!account.plan_usage) {
-			io.stderr.write("Plan usage was not granted. Run freehand login again and allow plan usage, or use freehand login openai for an API key.\n");
+			io.stderr.write("Plan usage was not granted. Run freehand-ts login again and allow plan usage, or use freehand-ts login openai for an API key.\n");
 			return 1;
 		}
 		io.stdout.write(`Using ChatGPT plan · Manage usage: ${USAGE_URL}\n`);
@@ -765,7 +757,7 @@ function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir">>): n
 		const leftMin = Math.floor(((acct.expires_at ?? 0) - Date.now() / 1000) / 60);
 		io.stdout.write(`Access token: ${leftMin > 0 ? `valid for ${leftMin} min` : "expired"} (auto-refreshed)\n`);
 	} else {
-		io.stdout.write("Not signed in with ChatGPT (`freehand login`).\n");
+		io.stdout.write("Not signed in with ChatGPT (`freehand-ts login`).\n");
 	}
 	const saved = store.apiKeys();
 	const allEnvNames = new Set<string>([
@@ -827,8 +819,8 @@ async function handleModelsCommand(
 	try {
 		if (provName === "openai-responses" && store.hasLogin()) {
 			const token = await store.accessToken();
-			const models = await listRemoteModels(token, base);
-			await refreshModelsCache({ token, apiBase: base, provider: provName, homeDir: io.homeDir });
+			const models = await listRemoteModels(token, base, 5_000);
+			await refreshModelsCache({ token, apiBase: base, provider: provName, homeDir: io.homeDir, timeoutMs: 5_000 });
 			for (const m of models) {
 				io.stdout.write(`${m.slug === m.name ? m.slug : `${m.slug}  (${m.name})`}\n`);
 			}
@@ -836,13 +828,13 @@ async function handleModelsCommand(
 		}
 		const key = store.resolveApiKey(envName);
 		if (provName === "anthropic") {
-			const models = await refreshModelsCache({ token: key, apiBase: base, provider: provName, homeDir: io.homeDir });
+			const models = await refreshModelsCache({ token: key, apiBase: base, provider: provName, homeDir: io.homeDir, timeoutMs: 5_000 });
 			for (const m of models) {
 				io.stdout.write(`${m.slug === m.display_name ? m.slug : `${m.slug}  (${m.display_name})`}\n`);
 			}
 			return 0;
 		}
-		const models = await listRemoteModels(key, base);
+		const models = await listRemoteModels(key, base, 5_000);
 		for (const m of models) {
 			io.stdout.write(`${m.slug === m.name ? m.slug : `${m.slug}  (${m.name})`}\n`);
 		}
@@ -861,7 +853,7 @@ async function handleSessionsCommand(
 	if (action === "export" || action === "rm" || action === "follow") {
 		const idPrefix = args[1];
 		if (!idPrefix) {
-			io.stderr.write(`Usage: freehand sessions ${action} <session-id-prefix>\n`);
+			io.stderr.write(`Usage: freehand-ts sessions ${action} <session-id-prefix>\n`);
 			return 2;
 		}
 		const found = findSession(idPrefix, io.homeDir);
@@ -1019,7 +1011,7 @@ async function ensurePersistentMcpRunning(
 	} catch {}
 	const entry = cliEntryPath ?? process.argv[1];
 	if (!entry) {
-		throw new McpError("cannot locate freehand CLI entrypoint for persistent MCP daemon");
+		throw new McpError("cannot locate the FreeHand TS CLI entrypoint for persistent MCP daemon");
 	}
 	const child = spawn(process.execPath, [entry, "mcp", "_daemon", name], {
 		env: { ...process.env, FREEHAND_HOME: homeDir },
@@ -1051,7 +1043,7 @@ async function handleMcpCommand(
 	if (action === "list") {
 		const entries = Object.entries(known);
 		if (entries.length === 0) {
-			io.stdout.write("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or `--url URL`.\n");
+			io.stdout.write("No MCP servers. Add one with `freehand-ts mcp add NAME -- COMMAND [ARGS...]` or `--url URL`.\n");
 			return 0;
 		}
 		for (const [name, spec] of entries) {
@@ -1193,7 +1185,7 @@ async function handleMcpCommand(
 		if (action === "call") {
 			const toolName = args[2];
 			if (!toolName) {
-				io.stderr.write("Usage: freehand mcp call <server> <tool> ['{\"k\":\"v\"}']\n");
+				io.stderr.write("Usage: freehand-ts mcp call <server> <tool> ['{\"k\":\"v\"}']\n");
 				return 2;
 			}
 			const rawJsonArg = args[3] && !args[3].startsWith("--") ? args[3] : "{}";
@@ -1277,7 +1269,7 @@ function handleDoctorCommand(io: Required<Pick<CliIo, "stdout" | "cwd" | "homeDi
 
 	const cfg = newSessionConfig(io.cwd, { interactive: true, homeDir: io.homeDir });
 	const prob = credentialsProblem(cfg, io.homeDir);
-	row(prob === null, "credentials", prob === null ? "configured" : "not configured (run `freehand login` or set API key)");
+	row(prob === null, "credentials", prob === null ? "configured" : "not configured (run `freehand-ts login` or set API key)");
 
 	for (const fname of ["auth.json", "web.json"]) {
 		const fp = join(io.homeDir, fname);
@@ -1323,28 +1315,114 @@ function handleGcCommand(
 		}
 	};
 
+	// 1. Trash entries older than --days
 	const trashDir = join(io.homeDir, "trash");
 	if (existsSync(trashDir) && statSync(trashDir).isDirectory()) {
 		for (const name of readdirSync(trashDir).sort()) {
 			const full = join(trashDir, name);
 			try {
-				if (statSync(full).mtimeMs < cutoffMs) removePath(full, `trash/${name}`);
+				let trashedAtMs: number;
+				try {
+					trashedAtMs = statSync(join(full, TRASHED_AT)).mtimeMs;
+				} catch (err) {
+					const code = err instanceof Error && "code" in err ? err.code : undefined;
+					if (code === "ENOENT" || code === "ENOTDIR") {
+						trashedAtMs = statSync(full).mtimeMs;
+					} else {
+						throw err;
+					}
+				}
+				if (trashedAtMs < cutoffMs) removePath(full, `trash/${name}`);
 			} catch {
 				continue;
 			}
 		}
 	}
 
+	// 2. Orphaned traces (session deleted)
 	const sRoot = sessionsRootDir(io.homeDir);
+	const sessionsDirExists = existsSync(sRoot) && statSync(sRoot).isDirectory();
 	const knownIds = new Set<string>(
-		existsSync(sRoot) && statSync(sRoot).isDirectory() ? readdirSync(sRoot) : [],
+		sessionsDirExists
+			? readdirSync(sRoot).filter((name) => {
+					try {
+						return statSync(join(sRoot, name)).isDirectory();
+					} catch {
+						return false;
+					}
+				})
+			: [],
 	);
 	const traceRoot = join(io.homeDir, "trace");
 	if (existsSync(traceRoot) && statSync(traceRoot).isDirectory()) {
 		for (const name of readdirSync(traceRoot).sort()) {
 			const full = join(traceRoot, name);
-			if (statSync(full).isDirectory() && !knownIds.has(name)) {
-				removePath(full, `trace/${name} (orphaned)`);
+			try {
+				if (statSync(full).isDirectory() && !knownIds.has(name)) {
+					removePath(full, `trace/${name} (orphaned)`);
+				}
+			} catch {
+				continue;
+			}
+		}
+	}
+
+	// 3. Large tool outputs in sessions older than --days
+	if (sessionsDirExists) {
+		for (const name of readdirSync(sRoot).sort()) {
+			const entry = join(sRoot, name);
+			try {
+				if (!statSync(entry).isDirectory()) continue;
+				const outDir = join(entry, "log", "outputs");
+				if (!existsSync(outDir) || !statSync(outDir).isDirectory()) continue;
+				const metaPath = join(entry, ".state", "meta.json");
+				const mtimeMs = existsSync(metaPath) ? statSync(metaPath).mtimeMs : statSync(entry).mtimeMs;
+				if (mtimeMs < cutoffMs && readdirSync(outDir).length > 0) {
+					removePath(outDir, `sessions/${name}/log/outputs`);
+				}
+			} catch {
+				continue;
+			}
+		}
+	}
+
+	// 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
+	const snapsRoot = join(io.homeDir, "snapshots");
+	if (existsSync(snapsRoot) && statSync(snapsRoot).isDirectory()) {
+		const gitBin = !dry ? whichBinary("git") : null;
+		for (const name of readdirSync(snapsRoot).sort()) {
+			const repo = join(snapsRoot, name);
+			try {
+				if (!statSync(repo).isDirectory()) continue;
+				const wf = join(repo, "workdir");
+				if (existsSync(wf) && statSync(wf).isFile()) {
+					const target = readFileSync(wf, "utf8").trim();
+					if (!existsSync(target)) {
+						removePath(repo, `snapshots/${name} (missing workdir)`);
+						continue;
+					}
+				}
+				if (!dry && gitBin && existsSync(join(repo, "HEAD"))) {
+					try {
+						execFileSync(gitBin, [`--git-dir=${repo}`, "gc", "--auto", "--quiet"], {
+							stdio: "ignore",
+							timeout: 60_000,
+						});
+					} catch {
+						// Ignore errors if git fails or times out.
+					}
+				}
+			} catch {
+				continue;
+			}
+		}
+	}
+
+	// 5. Rotated web.log.*
+	if (existsSync(io.homeDir) && statSync(io.homeDir).isDirectory()) {
+		for (const name of readdirSync(io.homeDir).sort()) {
+			if (name.startsWith("web.log.")) {
+				removePath(join(io.homeDir, name), name);
 			}
 		}
 	}
@@ -1381,7 +1459,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 		return 0;
 	}
 	if (parsed.version) {
-		io.stdout.write(`freehand ${CORE_VERSION}\n`);
+		io.stdout.write(`freehand-ts ${CORE_VERSION}\n`);
 		return 0;
 	}
 
@@ -1464,7 +1542,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 	if (resumeDir === null) return 2;
 	if (resumeDir) warnBoundOverrides(parsed.overrides, io.stderr);
 
-	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand mcp";
+	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand-ts mcp";
 	const openSession = (sessionDir?: string, cwd = io.cwd) =>
 		FreehandSession.open({
 			cwd,

@@ -79,6 +79,12 @@ try {
 	// Let Electron supply the color scheme.
 	await page.emulateMedia({ colorScheme: null });
 	await app.evaluate(({ nativeTheme }) => { nativeTheme.themeSource = "light"; });
+	await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+	await page.evaluate(() => {
+		const theme = document.querySelector("#theme");
+		theme.value = "system";
+		theme.dispatchEvent(new Event("change", { bubbles: true }));
+	});
 	const scheme = (value) => page.evaluate((value) => matchMedia(`(prefers-color-scheme: ${value})`).matches, value);
 	const canvas = () => page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
 	await expect.poll(() => scheme("light")).toBe(true);
@@ -108,6 +114,34 @@ try {
 	await expect(group.locator(".tool-state").nth(3)).toHaveText("Timed out");
 	await summary.press("Enter");
 	await expect(group).toHaveJSProperty("open", false);
+
+	await get("open-settings").click();
+	await expect(get("tool-visibility")).toBeVisible();
+	await get("tool-visibility").selectOption("hide_all");
+	await get("settings-close").click();
+	await expect(group).toBeHidden();
+	await get("open-settings").click();
+	await get("tool-visibility").selectOption("hide_successful");
+	await get("settings-close").click();
+	await expect(group).toBeVisible();
+	await summary.press("Enter");
+	await expect(group.locator('.tool[data-tool-state="ok"]').first()).toBeHidden();
+	await expect(group.locator('.tool[data-tool-state="failed"]')).toBeVisible();
+	await summary.press("Enter");
+	await get("open-settings").click();
+	await get("tool-visibility").selectOption("show_all");
+	await get("settings-close").click();
+	await expect(group).toBeVisible();
+
+	await get("view-terminal").click();
+	await expect(get("human-terminal-panel")).toBeVisible();
+	await expect(get("scroll")).toBeVisible();
+	await expect(get("workbench-resizer")).toBeVisible();
+	await get("toggle-split-pane").click();
+	await expect(get("scroll")).toBeHidden();
+	await get("toggle-split-pane").click();
+	await expect(get("scroll")).toBeVisible();
+	await page.getByRole("button", { name: "Conversation" }).click();
 
 	await app.evaluate(({ BrowserWindow, nativeTheme }) => {
 		nativeTheme.themeSource = "dark";

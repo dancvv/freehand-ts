@@ -1,0 +1,2 @@
+# Preserve the upstream patch's LF bytes and unified-diff context markers.
+licenses/ffmpeg/electron.patch -text whitespace=-blank-at-eol
