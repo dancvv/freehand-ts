@@ -1817,6 +1817,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			refresh();
 		}
 	};
+	let lastIdleSigIntMs = 0;
 	const onSigInt = () => {
 		if (terminal?.suspended) return;
 		if (inSubprompt) {
@@ -1824,10 +1825,24 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			return;
 		}
 		if (turnState !== "idle" || userShell) {
+			lastIdleSigIntMs = 0;
 			stopTurn();
-		} else {
-			rl.close();
+			return;
 		}
+		if (terminal) {
+			if (terminal.clearDraftIfNonEmpty()) {
+				lastIdleSigIntMs = 0;
+				terminal.flash("Cleared input · press Ctrl+C again to exit");
+				return;
+			}
+			const now = Date.now();
+			if (now - lastIdleSigIntMs > 2000) {
+				lastIdleSigIntMs = now;
+				terminal.flash("Press Ctrl+C again to exit (or /quit)");
+				return;
+			}
+		}
+		rl.close();
 	};
 	process.on("SIGINT", onSigInt);
 	rl.on("SIGINT", onSigInt);

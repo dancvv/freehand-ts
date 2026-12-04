@@ -11,6 +11,7 @@ import {
 	TerminalPrompt,
 	validateEditorCommand,
 } from "../../packages/cli/dist/terminal.js";
+import { parseDarwinSystemProxy } from "@freehand/core";
 import { listWorkspaceDirectory, previewWorkspaceFile, workspacesOverlap } from "@freehand/host";
 
 function createPrng(seed: number): () => number {
@@ -327,7 +328,54 @@ test("outer boundary: TerminalPrompt keeps 4-chunk unbracketed paste as draft, e
 			await new Promise((r) => setTimeout(r, 90));
 		});
 		assert.equal(escapedCount, 0, "Stale ESC callback must never fire while suspended in withTerminal");
+
+		// 6. clearDraftIfNonEmpty clears typed draft and pasted spans without closing prompt.
+		assert.equal(prompt.clearDraftIfNonEmpty(), false);
+		(input as unknown as PassThrough).write(Buffer.from("unsent draft text"));
+		assert.equal(prompt.reader.line, "unsent draft text");
+		assert.equal(prompt.clearDraftIfNonEmpty(), true);
+		assert.equal(prompt.reader.line, "");
+		assert.equal(prompt.clearDraftIfNonEmpty(), false);
 	} finally {
 		prompt.reader.close();
 	}
+});
+
+test("Property: parseDarwinSystemProxy extracts HTTP/HTTPS/NO_PROXY safely and always preserves loopback bypass", () => {
+	const parsed = parseDarwinSystemProxy(`
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : *.local
+    2 : <local>
+    3 : *.internal.example
+  }
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : ::1
+}
+`);
+	assert.equal(parsed.httpProxy, "http://127.0.0.1:7897");
+	assert.equal(parsed.httpsProxy, "http://[::1]:7897");
+	assert.ok(parsed.noProxy);
+	const noProxyEntries = parsed.noProxy.split(",");
+	assert.ok(noProxyEntries.includes("localhost"));
+	assert.ok(noProxyEntries.includes("127.0.0.1"));
+	assert.ok(noProxyEntries.includes("::1"));
+	assert.ok(noProxyEntries.includes("*.local"));
+	assert.ok(noProxyEntries.includes("*.internal.example"));
+	assert.equal(noProxyEntries.includes("<local>"), false);
+
+	const disabled = parseDarwinSystemProxy(`
+<dictionary> {
+  HTTPEnable : 0
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+}
+`);
+	assert.deepEqual(disabled, { httpProxy: null, httpsProxy: null, noProxy: null });
 });

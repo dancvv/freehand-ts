@@ -748,6 +748,19 @@ export class TerminalPrompt {
 		return this.history;
 	}
 
+	public clearDraftIfNonEmpty(): boolean {
+		if (!this.reader.line && this.plainRefs.length === 0 && this.pastedSpans.length === 0) {
+			return false;
+		}
+		this.plainRefs = [];
+		this.pastedSpans = [];
+		this.liveMenu = null;
+		this.showHelp = false;
+		Object.assign(this.reader, { line: "", cursor: 0 });
+		if (this.shown) this.redraw();
+		return true;
+	}
+
 	public start(): void {
 		this.started = true;
 		this.output.write("\x1b[?2004h");

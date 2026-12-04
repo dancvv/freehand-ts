@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import http from "node:http";
 import type { ToolSpec } from "../prompt.js";
 import {
@@ -11,11 +12,74 @@ import {
 	type UserInputPart,
 } from "../types.js";
 
+export interface SystemProxyConfig {
+	readonly httpProxy: string | null;
+	readonly httpsProxy: string | null;
+	readonly noProxy: string | null;
+}
+
+function formatProxyHost(host: string): string {
+	return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+export function parseDarwinSystemProxy(scutilOutput: string): SystemProxyConfig {
+	const field = (key: string): string | null => {
+		const match = new RegExp(`^\\s*${key}\\s*:\\s*(.+)$`, "m").exec(scutilOutput);
+		return match?.[1]?.trim() || null;
+	};
+	const makeUrl = (enableKey: string, hostKey: string, portKey: string): string | null => {
+		if (field(enableKey) !== "1") return null;
+		const host = field(hostKey);
+		const port = field(portKey);
+		if (!host || !port || !/^\d+$/.test(port)) return null;
+		return `http://${formatProxyHost(host)}:${port}`;
+	};
+	const httpProxy = makeUrl("HTTPEnable", "HTTPProxy", "HTTPPort");
+	const httpsProxy = makeUrl("HTTPSEnable", "HTTPSProxy", "HTTPSPort");
+	const exceptions = new Set<string>(["localhost", "127.0.0.1", "::1"]);
+	const excBlock = /ExceptionsList\s*:\s*<array>\s*\{([\s\S]*?)\}/m.exec(scutilOutput);
+	if (excBlock?.[1]) {
+		for (const line of excBlock[1].split(/\r?\n/)) {
+			const item = /^\s*\d+\s*:\s*(.+)$/.exec(line)?.[1]?.trim();
+			if (!item || item === "<local>") continue;
+			exceptions.add(item);
+		}
+	}
+	return {
+		httpProxy,
+		httpsProxy,
+		noProxy: httpProxy || httpsProxy ? [...exceptions].join(",") : null,
+	};
+}
+
 let envProxyApplied = false;
 
 export function ensureEnvProxy(): void {
 	if (envProxyApplied) return;
 	envProxyApplied = true;
+	const hasExplicitProxy = Boolean(
+		process.env["HTTP_PROXY"] ||
+		process.env["HTTPS_PROXY"] ||
+		process.env["http_proxy"] ||
+		process.env["https_proxy"],
+	);
+	if (!hasExplicitProxy && process.platform === "darwin" && process.env["FREEHAND_NO_SYSTEM_PROXY"] !== "1") {
+		try {
+			const raw = execFileSync("scutil", ["--proxy"], {
+				encoding: "utf8",
+				timeout: 500,
+				stdio: ["ignore", "pipe", "ignore"],
+			});
+			const sys = parseDarwinSystemProxy(raw);
+			if (sys.httpProxy) process.env["HTTP_PROXY"] = sys.httpProxy;
+			if (sys.httpsProxy) process.env["HTTPS_PROXY"] = sys.httpsProxy;
+			if (sys.noProxy && !process.env["NO_PROXY"] && !process.env["no_proxy"]) {
+				process.env["NO_PROXY"] = sys.noProxy;
+			}
+		} catch {
+			// Ignore if scutil is unavailable or times out.
+		}
+	}
 	if (
 		process.env["HTTP_PROXY"] ||
 		process.env["HTTPS_PROXY"] ||
