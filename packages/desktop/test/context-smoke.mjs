@@ -166,6 +166,7 @@ try {
 
 	// Open project and start genuine Session A
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect.poll(async () => (await getView()).project).toBe(project);
 	await page.locator("#new-session").click();
 	await expect.poll(async () => (await getView()).session?.meter.sessionId ?? null).not.toBeNull();
@@ -295,7 +296,7 @@ try {
 	await page.locator("#view-files").click();
 	await expect(page.locator("#project-files-panel")).toBeVisible();
 	await expect(page.locator("#project-files-panel")).toContainText("README.md");
-	await page.getByRole("button", { name: "Conversation", exact: true }).click();
+	await page.locator("#view-chat").click();
 	await expect(page.locator("#scroll")).toBeVisible();
 
 	// Create Session B -> test Empty state via Session details inspector button

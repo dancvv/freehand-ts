@@ -130,6 +130,7 @@ try {
 		dialog.showMessageBox = async () => ({ response: 0 });
 	}, project);
 	await pageA.locator("#pick-project").click();
+	await pageA.locator("#add-project-browse").click();
 	await expect(pageA.locator("#project-name")).toHaveText("project");
 	await pageA.locator("#new-session").click();
 	await expect(pageA.locator("#prompt")).toBeVisible();
@@ -250,7 +251,7 @@ try {
 	await bClosed;
 	await expect(pageA.locator("#prompt")).toHaveValue("Window A isolated unsent draft");
 	await expect(pageA.locator(".turn-queue")).toContainText("Window B isolated unsent draft");
-	await expect(pageA.locator(".turn-queue")).toContainText("Saved from closed window");
+	await expect(pageA.locator(".turn-queue")).toContainText("Saved from a closed window");
 
 	const staleReply = await pageA.evaluate(
 		(sid) => window.freehand.saveDraft({ sessionId: sid, version: 0, content: { text: "Late stale write", images: [], comments: [] } }),
@@ -286,7 +287,7 @@ try {
 	// Also queue one in-turn steering message that has NOT been journaled yet.
 	await pageA.locator("#prompt").fill("In-flight steering before crash");
 	await pageA.locator("#prompt").press("Enter");
-	await expect(pageA.locator(".turn-queue")).toContainText("Waiting to send in this turn");
+	await expect(pageA.locator(".turn-queue-badge", { hasText: "This turn" })).toBeVisible();
 
 	// Trigger explicit app.quit() while running and choose Cancel (index 2): verify buttons and app stays alive!
 	const quitButtons = await app.evaluate(async ({ app: electronApp, dialog }) => {
@@ -315,12 +316,24 @@ try {
 	assert.equal(requests.length, requestsBeforeCrash, "Relaunch after crash must never auto-resend");
 	await expect.poll(() => activeSessionId(pageA)).toBe(sessionOther);
 	await expect(pageA.locator("#timeline")).toContainText("Interrupted turn before reply completed");
-	await expect(pageA.locator('.turn-queue-item[data-follow-up-state="started"][data-follow-up-origin="next-turn"]')).toContainText("MARK_CHAIN");
-	await expect(pageA.locator('.turn-queue-item[data-follow-up-state="started"]')).toContainText("Started before exit (unsettled)");
-	await expect(pageA.locator('.turn-queue-item[data-follow-up-state="unconfirmed"][data-follow-up-origin="steering"]')).toContainText("In-flight steering before crash");
-	await expect(pageA.locator('.turn-queue-item[data-follow-up-state="unconfirmed"]')).toContainText("Delivery unconfirmed");
-	await expect(pageA.locator('.turn-queue-item[data-follow-up-state="draft"][data-follow-up-origin="next-turn"]')).toContainText("MARK_TAIL");
-	await expect(pageA.locator('.turn-queue-item[data-follow-up-state="draft"][data-follow-up-origin="next-turn"]')).toContainText("Not sent · Queued for next turn before exit");
+	const startedRow = pageA.locator('.turn-queue-item[data-follow-up-state="started"][data-follow-up-origin="next-turn"]');
+	const unconfirmedRow = pageA.locator('.turn-queue-item[data-follow-up-state="unconfirmed"][data-follow-up-origin="steering"]');
+	const pausedRow = pageA.locator('.turn-queue-item[data-follow-up-state="draft"][data-follow-up-origin="next-turn"]');
+	await expect(startedRow).toContainText("MARK_CHAIN");
+	await expect(startedRow.locator(".turn-queue-badge")).toHaveText("Needs check");
+	await expect(startedRow).toContainText("Started before exit; completion unknown");
+	await expect(startedRow.getByRole("button", { name: "Edit" })).toHaveCount(0);
+	await expect(startedRow.getByRole("button", { name: "Check history" })).toBeVisible();
+	await expect(unconfirmedRow).toContainText("In-flight steering before crash");
+	await expect(unconfirmedRow.locator(".turn-queue-badge")).toHaveText("Needs check");
+	await expect(unconfirmedRow).toContainText("Steering delivery unknown");
+	await expect(unconfirmedRow.getByRole("button", { name: "Edit" })).toHaveCount(0);
+	await expect(pausedRow).toContainText("MARK_TAIL");
+	await expect(pausedRow.locator(".turn-queue-badge")).toHaveText("Paused");
+	await expect(pausedRow).toContainText("Not sent · queued for next turn before stop");
+	// Check history focuses timeline without sending any model request.
+	await startedRow.getByRole("button", { name: "Check history" }).click();
+	assert.equal(requests.length, requestsBeforeCrash);
 
 	// Dismiss the started and unconfirmed records explicitly.
 	await pageA.locator('.turn-queue-item[data-follow-up-state="started"]').getByRole("button", { name: "Dismiss" }).click();

@@ -72,6 +72,7 @@ try {
 		dialog.showMessageBox = async () => ({ response: 0 });
 	}, project);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("project");
 	await page.locator("#new-session").click();
 	await expect(page.locator("#prompt")).toBeVisible();
@@ -82,6 +83,7 @@ try {
 		dialog.showMessageBox = async () => ({ response: 0 });
 	}, project);
 	await peer.page.locator("#pick-project").click();
+	await peer.page.locator("#add-project-browse").click();
 	await expect(peer.page.locator("#project-name")).toHaveText("project");
 	await peer.page.locator('[data-session-id="' + id + '"]').click();
 	await expect(peer.page.locator("#prompt")).toBeVisible();
@@ -138,11 +140,11 @@ try {
 	assert.ok(requests[0].input.some((i) => i.role === "user" && i.content.some((p) => p.type === "input_text" && p.text.endsWith(documentText)) && i.content.some((p) => p.image_url === "data:image/png;base64," + png.toString("base64"))));
 	await page.locator("#prompt").fill("发起下一轮");
 	await page.locator("#queue-next").click();
-	await expect(page.getByText("Queued for next turn", { exact: true })).toBeVisible();
-	await page.getByRole("button", { name: "Take back" }).click();
+	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
+	await page.getByRole("button", { name: "Move to draft" }).click();
 	await expect(page.locator("#prompt")).toHaveValue("发起下一轮");
 	await page.locator("#prompt").press("Control+Enter");
-	await expect(page.getByText("Queued for next turn", { exact: true })).toBeVisible();
+	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
 	assert.equal(requests.length, 1);
 	await page.screenshot({ path: join(shots, "next-turn-queued.png") });
 	release();
@@ -210,7 +212,7 @@ try {
 	}
 	await queueImage(0);
 	await queueImage(1);
-	await page.locator(".turn-queue-item").filter({ hasText: "follow-0.png" }).getByRole("button", { name: "Take back" }).click();
+	await page.locator(".turn-queue-item").filter({ hasText: "follow-0.png" }).getByRole("button", { name: "Move to draft" }).click();
 	await expect(page.locator("#composer-chips")).toContainText("follow-0.png");
 	await page.getByRole("button", { name: "Remove image: follow-0.png" }).click();
 	await queueImage(2);
@@ -242,7 +244,7 @@ try {
 	await expect(page.locator("#draft-warning")).toBeHidden();
 	const archived = (await readdir(draftDir)).find((item) => item.startsWith("ui-draft.unreadable-"));
 	assert.equal(await readFile(join(draftDir, archived), "utf8"), "{broken");
-	await page.locator(".turn-queue-item").filter({ hasText: "Surviving draft" }).getByRole("button", { name: "Restore draft" }).click();
+	await page.locator(".turn-queue-item").filter({ hasText: "Surviving draft" }).getByRole("button", { name: "Move to draft" }).click();
 	await expect(page.locator("#prompt")).toHaveValue("Surviving draft");
 	assert.deepEqual(errors, []);
 	process.stdout.write("Composer Electron smoke passed. Screenshots: " + shots + "\n");

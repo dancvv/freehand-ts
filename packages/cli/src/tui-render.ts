@@ -18,6 +18,7 @@ import {
 	formatToolEndLines,
 	formatToolStartLines,
 } from "./tui-tools.js";
+import { formatQueueHeaderHint, projectPendingItem } from "@freehand/host/client-ux";
 import type { JsonObject } from "@freehand/core";
 
 export const THREAD_DOT = "●";
@@ -399,6 +400,7 @@ export interface ActivityRenderState {
 	readonly commandStartedMs: number;
 	readonly tailLines: readonly string[];
 	readonly queued: readonly { readonly text: string; readonly kind: "steering" | "next" }[];
+	readonly editingBanner?: string | null;
 }
 
 export function renderActivityLines(
@@ -407,55 +409,75 @@ export function renderActivityLines(
 	width: number,
 	nowMs = Date.now(),
 ): string[] {
-	if (!state.busy) return [];
-	const nowSec = nowMs / 1000;
-	const pulse = 0.5 + 0.5 * Math.sin((nowSec * 2 * Math.PI) / 1.4);
-	const dotColor = blendHex(palette.dim, palette.accent, 0.35 + 0.65 * pulse);
-	const elapsedSec = Math.max(0, (nowMs - state.startedMs) / 1000);
-	const elapsedLabel = elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m ${Math.floor(elapsedSec % 60)}s` : `${elapsedSec.toFixed(1)}s`;
-	const approxTok = Math.round(state.streamChars / 4);
-	const parts: string[] = [elapsedLabel];
-	if (approxTok > 0) parts.push(`↓ ${approxTok >= 1000 ? `${(approxTok / 1000).toFixed(1)}k` : approxTok} tokens`);
-	if (!state.stopping) parts.push("esc to interrupt");
+	const lines: string[] = [];
+	if (state.busy) {
+		const nowSec = nowMs / 1000;
+		const pulse = 0.5 + 0.5 * Math.sin((nowSec * 2 * Math.PI) / 1.4);
+		const dotColor = blendHex(palette.dim, palette.accent, 0.35 + 0.65 * pulse);
+		const elapsedSec = Math.max(0, (nowMs - state.startedMs) / 1000);
+		const elapsedLabel = elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m ${Math.floor(elapsedSec % 60)}s` : `${elapsedSec.toFixed(1)}s`;
+		const approxTok = Math.round(state.streamChars / 4);
+		const parts: string[] = [elapsedLabel];
+		if (approxTok > 0) parts.push(`↓ ${approxTok >= 1000 ? `${(approxTok / 1000).toFixed(1)}k` : approxTok} tokens`);
+		if (!state.stopping) parts.push("esc to interrupt");
 
-	const doingRaw = state.stopping ? "Stopping" : (state.activityText || "Working");
-	const doing = doingRaw.endsWith("…") ? doingRaw : `${doingRaw}…`;
-	const tailStr = `  ${parts.join(" · ")}`;
-	const doingFit = fitCells(doing, Math.max(12, width - cellWidth(tailStr) - 5));
-	const lines: string[] = [
-		styleText(" ┆", { fg: palette.rule }),
-		`${styleText(` ${THREAD_DOT} `, { fg: dotColor })}${styleText(doingFit, { fg: palette.text, bold: pulse > 0.6 })}${styleText(tailStr, { fg: palette.dim })}`,
-	];
-
-	if (state.runningCommand) {
-		const cmdSec = Math.max(0, (nowMs - state.commandStartedMs) / 1000).toFixed(1);
-		const firstLine = (state.runningCommand.split("\n")[0] ?? "").trim();
-		const clock = ` · ${cmdSec}s`;
+		const doingRaw = state.stopping ? "Stopping" : (state.activityText || "Working");
+		const doing = doingRaw.endsWith("…") ? doingRaw : `${doingRaw}…`;
+		const tailStr = `  ${parts.join(" · ")}`;
+		const doingFit = fitCells(doing, Math.max(12, width - cellWidth(tailStr) - 5));
 		lines.push(
-			`${styleText(`${THREAD_PIPE}  `, { fg: palette.rule })}${styleText("$ ", { fg: palette.shell, bold: true })}${styleText(fitCells(firstLine, Math.max(12, width - 8 - cellWidth(clock))), { fg: palette.text })}${styleText(clock, { fg: palette.dim })}`,
+			styleText(" ┆", { fg: palette.rule }),
+			`${styleText(` ${THREAD_DOT} `, { fg: dotColor })}${styleText(doingFit, { fg: palette.text, bold: pulse > 0.6 })}${styleText(tailStr, { fg: palette.dim })}`,
 		);
-	}
-	for (const tl of state.tailLines.slice(-4)) {
-		lines.push(
-			`${styleText(`${THREAD_PIPE}    `, { fg: palette.rule })}${styleText(fitCells(stripVTControlCharacters(tl), Math.max(12, width - 8)), { fg: palette.dim })}`,
-		);
-	}
 
-	for (let i = 0; i < state.queued.length; i += 1) {
-		const q = state.queued[i]!;
-		const first = (q.text.split("\n")[0] ?? "").trim();
-		const isLast = i === state.queued.length - 1;
-		const kindNote = q.kind === "steering" ? " · at the next step" : " · queued for next turn";
-		const note = isLast ? `${kindNote} · ↑ takes it back` : kindNote;
-		lines.push(
-			`${styleText(`${THREAD_PIPE}  `, { fg: palette.rule })}${styleText("↳ ", { fg: palette.accent })}${styleText(fitCells(first, Math.max(12, width - 8 - cellWidth(note))) + note, { fg: palette.dim })}`,
-		);
-	}
+		if (state.runningCommand) {
+			const cmdSec = Math.max(0, (nowMs - state.commandStartedMs) / 1000).toFixed(1);
+			const firstLine = (state.runningCommand.split("\n")[0] ?? "").trim();
+			const clock = ` · ${cmdSec}s`;
+			lines.push(
+				`${styleText(`${THREAD_PIPE}  `, { fg: palette.rule })}${styleText("$ ", { fg: palette.shell, bold: true })}${styleText(fitCells(firstLine, Math.max(12, width - 8 - cellWidth(clock))), { fg: palette.text })}${styleText(clock, { fg: palette.dim })}`,
+			);
+		}
+		for (const tl of state.tailLines.slice(-4)) {
+			lines.push(
+				`${styleText(`${THREAD_PIPE}    `, { fg: palette.rule })}${styleText(fitCells(stripVTControlCharacters(tl), Math.max(12, width - 8)), { fg: palette.dim })}`,
+			);
+		}
 
-	if (!state.stopping) {
-		const targetGuide = `session ${state.sessionId} · Enter: steer current · Ctrl+Enter: next turn`;
+		for (let i = 0; i < state.queued.length; i += 1) {
+			const q = state.queued[i]!;
+			const first = (q.text.split("\n")[0] ?? "").trim();
+			const isLast = i === state.queued.length - 1;
+			const projection = projectPendingItem(
+				{ id: `tui-${i}`, state: q.kind === "steering" ? "queued" : "next" },
+				state.stopping ? "stopping" : "accepting",
+			);
+			const badge = `[${projection.label}] `;
+			const tail = isLast ? " · Alt+Up edit · ↑ move to draft" : "";
+			const bodyFit = fitCells(first, Math.max(12, width - 8 - cellWidth(badge) - cellWidth(tail)));
+			lines.push(
+				`${styleText(`${THREAD_PIPE}  `, { fg: palette.rule })}${styleText("↳ ", { fg: palette.accent })}${styleText(badge, { fg: q.kind === "steering" ? palette.accent : palette.dim, bold: q.kind === "steering" })}${styleText(bodyFit + tail, { fg: palette.dim })}`,
+			);
+		}
+
+		if (!state.stopping) {
+			const queueGuide = formatQueueHeaderHint({
+				active: true,
+				count: state.queued.length,
+				hasResumable: false,
+				hasNeedsCheck: false,
+				scheme: "freehand",
+				mac: false,
+			});
+			const targetGuide = `session ${state.sessionId} · ${queueGuide}`;
+			lines.push(
+				`${styleText(`${THREAD_PIPE}  `, { fg: palette.rule })}${styleText(fitCells(targetGuide, Math.max(16, width - 6)), { fg: palette.dim })}`,
+			);
+		}
+	}
+	if (state.editingBanner) {
 		lines.push(
-			`${styleText(`${THREAD_PIPE}  `, { fg: palette.rule })}${styleText(fitCells(targetGuide, Math.max(16, width - 6)), { fg: palette.dim })}`,
+			`${styleText(" ✎ ", { fg: palette.accent, bold: true })}${styleText(fitCells(state.editingBanner, Math.max(16, width - 5)), { fg: palette.text })}`,
 		);
 	}
 	return lines;

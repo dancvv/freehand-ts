@@ -38,6 +38,13 @@ import {
 	writeSessionConfig,
 	writeSettings,
 } from "@freehand/host";
+import {
+	CLIENT_COMMAND_CATALOG,
+	CORE_SLASH_COMMANDS,
+	parseToolMode,
+	projectPendingItem,
+	TOOL_LABELS,
+} from "@freehand/host/client-ux";
 import type { FreehandSession, SessionEvent } from "@freehand/sdk";
 import {
 	barWidth,
@@ -188,40 +195,44 @@ export class DifferentialRegion {
 interface SlashSpec {
 	readonly cmd: string;
 	readonly description: string;
-	readonly group: "Conversation" | "Session" | "Model" | "Workspace" | "Setup";
+	readonly group: "Core" | "Model" | "Workspace" | "Conversation" | "Session" | "Setup";
 	readonly autoSubmit?: boolean;
 }
 
 const SLASH_SPECS: readonly SlashSpec[] = [
-	{ cmd: "/model", description: "switch model (or Alt+P)", group: "Model", autoSubmit: true },
+	...CORE_SLASH_COMMANDS.map((spec): SlashSpec => ({
+		cmd: spec.cmd,
+		description:
+			spec.id === "model"
+				? `${spec.description} (Alt+P)`
+				: spec.id === "rewind"
+					? `${spec.description} (Esc Esc)`
+					: spec.description,
+		group: "Core",
+		autoSubmit: spec.selection === "open",
+	})),
 	{ cmd: "/effort", description: "reasoning effort: low, medium, high, xhigh, max", group: "Model", autoSubmit: true },
 	{ cmd: "/thinking", description: "show or hide reasoning summaries", group: "Model", autoSubmit: true },
-	{ cmd: "/files", description: "browse, preview workspace files and insert path", group: "Workspace", autoSubmit: true },
-	{ cmd: "/quote", description: "quote a past question or reply into draft (Alt+Q)", group: "Workspace", autoSubmit: true },
-	{ cmd: "/instructions", description: "inspect or edit project instructions", group: "Workspace", autoSubmit: true },
-	{ cmd: "/diff", description: "file changes since last message (/diff all for session)", group: "Conversation", autoSubmit: true },
-	{ cmd: "/rewind", description: "backtrack or fork from any past turn (Esc Esc)", group: "Conversation", autoSubmit: true },
+	{ cmd: "/quote", description: `${CLIENT_COMMAND_CATALOG.quote.description} (Alt+Q)`, group: "Workspace", autoSubmit: true },
+	{ cmd: "/instructions", description: CLIENT_COMMAND_CATALOG.instructions.description, group: "Workspace", autoSubmit: true },
 	{ cmd: "/undo", description: "restore files from previous turn checkpoint", group: "Conversation", autoSubmit: true },
 	{ cmd: "/copy", description: "interactive copy picker (/copy 2 or /copy code)", group: "Conversation", autoSubmit: true },
-	{ cmd: "/tools", description: "tool call visibility: show_all, hide_successful, hide_all, zen", group: "Setup", autoSubmit: true },
 	{ cmd: "/fork", description: "branch conversation into a new session", group: "Conversation", autoSubmit: true },
 	{ cmd: "/context", description: "open native transcript.json in $EDITOR", group: "Conversation", autoSubmit: true },
 	{ cmd: "/export", description: "export conversation as Markdown or .html", group: "Conversation", autoSubmit: false },
 	{ cmd: "/history", description: "show current conversation transcript", group: "Conversation", autoSubmit: true },
-	{ cmd: "/resume", description: "switch to an earlier session", group: "Session", autoSubmit: true },
 	{ cmd: "/sessions", description: "list saved conversations (--all for every folder)", group: "Session", autoSubmit: true },
-	{ cmd: "/new", description: "start a fresh session in this folder", group: "Session", autoSubmit: true },
 	{ cmd: "/status", description: "model, credentials, context, and cost", group: "Session", autoSubmit: true },
-	{ cmd: "/queue", description: "list or queue a follow-up for the next turn", group: "Session", autoSubmit: true },
-	{ cmd: "/steer", description: "steer the running turn immediately", group: "Session", autoSubmit: false },
-	{ cmd: "/promote", description: "promote oldest queued next-turn message to steer now", group: "Session", autoSubmit: true },
+	{ cmd: "/queue", description: CLIENT_COMMAND_CATALOG.queue.description, group: "Session", autoSubmit: true },
+	{ cmd: "/steer", description: CLIENT_COMMAND_CATALOG.steer.description, group: "Session", autoSubmit: false },
+	{ cmd: "/promote", description: CLIENT_COMMAND_CATALOG.promote.description, group: "Session", autoSubmit: true },
 	{ cmd: "/retract", description: "take back or drop a pending message (Alt+Up)", group: "Session", autoSubmit: true },
 	{ cmd: "/cancel", description: "stop the running turn (Esc)", group: "Session", autoSubmit: true },
 	{ cmd: "/login", description: "save an API key for a provider", group: "Setup", autoSubmit: true },
 	{ cmd: "/theme", description: "switch dark, light, or auto terminal theme", group: "Setup", autoSubmit: true },
 	{ cmd: "/skills", description: "list skills visible in this folder", group: "Setup", autoSubmit: true },
 	{ cmd: "/mcp", description: "list configured MCP servers", group: "Setup", autoSubmit: true },
-	{ cmd: "/help", description: "commands and keyboard shortcuts", group: "Setup", autoSubmit: true },
+	{ cmd: "/help", description: CLIENT_COMMAND_CATALOG.help.description, group: "Setup", autoSubmit: true },
 	{ cmd: "/quit", description: "exit FreeHand TS (Ctrl+D)", group: "Session", autoSubmit: true },
 ];
 
@@ -632,6 +643,11 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	let activeShellPromise: Promise<void> | null = null;
 	let fullToolOutput = false;
 	let activeTool: ActiveToolExecution | null = null;
+	let editingPending: {
+		readonly id: string;
+		readonly kind: "steering" | "next";
+		readonly stashed: DraftInput;
+	} | null = null;
 
 	type PendingEntry =
 		| { readonly kind: "steering"; readonly item: PendingPrompt }
@@ -662,16 +678,20 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		const lines: string[] = [`Pending queue (session ${snapId}):`];
 		for (let i = 0; i < pending.length; i += 1) {
 			const entry = pending[i]!;
+			const projection = projectPendingItem(
+				{ id: entry.item.id, state: entry.kind === "steering" ? "queued" : "next" },
+				turnState === "stopping" ? "stopping" : turnState !== "idle" ? "accepting" : "idle",
+			);
 			const badge =
 				entry.kind === "steering"
-					? "current turn · waiting"
-					: `next turn #${entry.nextPos} · waiting`;
+					? projection.label
+					: `${projection.label} #${entry.nextPos}`;
 			lines.push(`  ${i + 1}. [${badge}] ${shortPreview(entry.item.rawText ?? entry.item.text, 72)}`);
 		}
 		if (saved.length > 0) {
-			lines.push(`  Saved unsent drafts: ${saved.length} (use ↑ on empty input or /retract to retrieve)`);
+			lines.push(`  Paused drafts: ${saved.length} (↑ on empty input or /retract to move to draft)`);
 		}
-		lines.push("Actions: Enter steer current turn · /queue <text> queue next turn · /retract [n] edit · /retract drop [n] remove");
+		lines.push("Actions: Enter this turn · Ctrl+Enter or /queue <text> next turn · Alt+Up edit in place · /retract [n] move to draft · /retract drop [n] remove");
 		print(lines.join("\n"));
 	};
 
@@ -769,16 +789,19 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					kind: barKind,
 				}).map(cellsToAnsi),
 			);
-		} else if (turnState !== "idle" || userShell) {
+		} else if (turnState !== "idle" || userShell || editingPending) {
 			const pending = listPendingEntries().map((entry) => ({
 				text: entry.item.rawText ?? entry.item.text,
 				kind: entry.kind,
 			}));
 			const tailLines = preview ? preview.split("\n").filter(Boolean) : [];
+			const editLabel = editingPending
+				? `Editing pending (${editingPending.kind === "steering" ? "This turn" : "Next turn"}) · Enter saves · Esc restores your draft`
+				: null;
 			above.push(
 				...renderActivityLines(
 					{
-						busy: true,
+						busy: turnState !== "idle" || userShell !== null,
 						stopping: turnState === "stopping",
 						sessionId: session.statusSnapshot().sessionId,
 						activityText,
@@ -788,6 +811,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 						commandStartedMs: commandStartedMs || Date.now(),
 						tailLines,
 						queued: pending,
+						editingBanner: editLabel,
 					},
 					palette,
 					width,
@@ -795,11 +819,13 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			);
 		}
 		const pendingCount = steering.length + nextTurns.length;
-		const rightHint = pendingCount > 0
-			? `${pendingCount} queued · ↑ take back`
-			: fullToolOutput
-				? "Ctrl+O fold output · ? shortcuts"
-				: "? shortcuts · Alt+P model";
+		const rightHint = editingPending
+			? "Enter save edit · Esc restore draft"
+			: pendingCount > 0
+				? `${pendingCount} pending · Alt+Up edit · ↑ draft`
+				: fullToolOutput
+					? "Ctrl+O fold output · ? shortcuts"
+					: "? shortcuts · Alt+P model";
 		const footer = buildFooterLine(session, width, palette, barKind, rightHint);
 		terminal.setDock(above, footer);
 	};
@@ -1301,11 +1327,13 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			case "/quit":
 				return "quit";
 			case "/help": {
-				const groups = ["Model", "Workspace", "Conversation", "Session", "Setup"] as const;
+				const groups = ["Core", "Model", "Workspace", "Conversation", "Session", "Setup"] as const;
 				const lines: string[] = [];
 				for (const g of groups) {
-					lines.push(styleText(`  ${g}`, { fg: palette.accent, bold: true }));
-					for (const spec of SLASH_SPECS.filter((s) => s.group === g)) {
+					const items = SLASH_SPECS.filter((s) => s.group === g);
+					if (items.length === 0) continue;
+					lines.push(styleText(`  ${g === "Core" ? "Core (shared with Desktop)" : g}`, { fg: palette.accent, bold: true }));
+					for (const spec of items) {
 						lines.push(`    ${styleText(spec.cmd.padEnd(16), { fg: palette.text, bold: true })} ${styleText(spec.description, { fg: palette.dim })}`);
 					}
 				}
@@ -1514,19 +1542,40 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				await openInteractiveLogin();
 				return "continue";
 			}
+			case "/settings": {
+				const snap = session.statusSnapshot();
+				const savedTheme = String(loadSettings(session.homeDir)["theme"] ?? "auto");
+				if (!terminal) {
+					write(
+						`Settings · model: ${snap.model} (${snap.reasoningEffort}) · theme: ${savedTheme} · tools: ${toolVisibility} · sandbox: ${snap.sandboxMode}\n` +
+							"Configure via /model, /effort, /theme, /tools, /login, or /status.",
+					);
+					return "continue";
+				}
+				const picked = await terminal.pickOverlay({
+					title: "Settings",
+					items: [
+						{ id: "/model", label: "Model & effort", detail: `${snap.model} · ${snap.reasoningEffort}` },
+						{ id: "/tools", label: "Tool calls in chat", detail: TOOL_LABELS[toolVisibility] },
+						{ id: "/theme", label: "Theme", detail: `${savedTheme} (${palette.mode})` },
+						{ id: "/login", label: "Provider credentials", detail: snap.provider },
+						{ id: "/status", label: "Session status & usage", detail: snap.sessionId },
+					],
+				});
+				if (picked.kind === "selected") {
+					return await handleSlashCommand(picked.item.id);
+				}
+				return "continue";
+			}
 			case "/tools": {
 				const optionsList: readonly { readonly id: ToolVisibilityMode; readonly label: string; readonly detail: string }[] = [
-					{ id: "show_all", label: "Show all", detail: "show every tool step and result" },
-					{ id: "hide_successful", label: "Hide successful", detail: "keep running and failed commands only" },
-					{ id: "hide_all", label: "Hide all", detail: "fold tool execution into Worked for summary" },
-					{ id: "zen", label: "Zen", detail: "final replies and errors only" },
+					{ id: "show_all", label: TOOL_LABELS.show_all, detail: "show every tool step and result" },
+					{ id: "hide_successful", label: TOOL_LABELS.hide_successful, detail: "keep running and failed commands only" },
+					{ id: "hide_all", label: TOOL_LABELS.hide_all, detail: "fold tool execution into Worked for summary" },
+					{ id: "zen", label: TOOL_LABELS.zen, detail: "final replies and errors only" },
 				];
-				let chosen: ToolVisibilityMode | null = null;
-				if (arg === "show_all" || arg === "all") chosen = "show_all";
-				else if (arg === "hide_successful" || arg === "errors") chosen = "hide_successful";
-				else if (arg === "hide_all" || arg === "minimal") chosen = "hide_all";
-				else if (arg === "zen") chosen = "zen";
-				else if (terminal) {
+				let chosen: ToolVisibilityMode | null = arg ? parseToolMode(arg) : null;
+				if (!chosen && !arg && terminal) {
 					const picked = await terminal.pickOverlay({
 						title: "Tool calls in chat (shared with Desktop)",
 						items: optionsList.map((o) => ({ ...o, active: o.id === toolVisibility })),
@@ -1534,12 +1583,12 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					if (picked.kind === "selected") chosen = picked.item.id as ToolVisibilityMode;
 				}
 				if (!chosen) {
-					write(`Current tool visibility: ${toolVisibility} (options: show_all, hide_successful, hide_all, zen)`);
+					write(`Current tool visibility: ${toolVisibility} (${TOOL_LABELS[toolVisibility]}). Options: show_all, hide_successful, hide_all, zen`);
 					return "continue";
 				}
 				toolVisibility = chosen;
 				await saveSetting("tool_visibility", chosen, session.homeDir);
-				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Tool visibility set to ${chosen}.`, { fg: palette.accent, bold: true })}`);
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Tool visibility set to ${chosen} (${TOOL_LABELS[chosen]}).`, { fg: palette.accent, bold: true })}`);
 				return "continue";
 			}
 			case "/rewind": {
@@ -1855,6 +1904,10 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	});
 
 	const queueNext = (draft: DraftInput) => {
+		if (editingPending) {
+			processLine(draft);
+			return;
+		}
 		if (turnState === "stopping") { returnDraft(draft); return; }
 		if (turnState === "idle") {
 			const shiftedRefs = draft.plainRefs.map((span) => ({
@@ -1877,6 +1930,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	terminal?.setActions({
 		isBusy: () => turnState !== "idle" || userShell !== null,
 		withdraw: () => {
+			if (editingPending) return null;
 			const returned = getReturned();
 			if (returned.length) return returned.pop()!;
 			const last = nextTurns.at(-1);
@@ -1898,6 +1952,25 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				return "";
 			}
 			return null;
+		},
+		editPending: (currentDraft) => {
+			const target = listPendingEntries().at(-1);
+			if (!target) return null;
+			const stashed = editingPending ? editingPending.stashed : currentDraft;
+			editingPending = {
+				id: target.item.id,
+				kind: target.kind,
+				stashed,
+			};
+			refresh();
+			return plainDraft(target.item.rawText ?? target.item.text, target.item.plainRefs);
+		},
+		cancelEditPending: () => {
+			if (!editingPending) return null;
+			const stashed = editingPending.stashed;
+			editingPending = null;
+			refresh();
+			return stashed;
 		},
 		clipboard: () => attachments.fromClipboard(session.agent.cfg.image_max_bytes),
 		paste: (text) => attachments.fromPaste(text, session.workdir, session.agent.cfg.image_max_bytes),
@@ -2074,6 +2147,55 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				} else {
 					lineQueue.push(draft);
 				}
+				return;
+			}
+			if (editingPending) {
+				if (!draft.text.trim()) {
+					print("Pending message cannot be empty. Press Esc to cancel.");
+					terminal?.replaceDraft(draft);
+					refresh();
+					return;
+				}
+				const current = editingPending;
+				editingPending = null;
+				if (current.kind === "next") {
+					const idx = nextTurns.findIndex((item) => item.id === current.id);
+					if (idx < 0) {
+						print("That message already started; kept your edited text in the composer.");
+						if (current.stashed.text) getReturned().push(current.stashed);
+						terminal?.replaceDraft(draft);
+						refresh();
+						return;
+					}
+					const prev = nextTurns[idx]!;
+					const updated = makeMessage(draft);
+					nextTurns[idx] = { ...updated, id: prev.id, plainRefs: draft.plainRefs, sequence: prev.sequence };
+					terminal?.replaceDraft(current.stashed);
+					print("Updated next-turn message in place.");
+					refresh();
+					return;
+				}
+				const idx = steering.findIndex((item) => item.id === current.id);
+				const prev = idx >= 0 ? steering[idx] : undefined;
+				if (!prev || !session.agent.unqueueMessage(prev.text, prev.id)) {
+					print("That message was already delivered to the model; kept your edited text.");
+					if (current.stashed.text) getReturned().push(current.stashed);
+					terminal?.replaceDraft(draft);
+					refresh();
+					return;
+				}
+				try {
+					const updated = makeMessage(draft);
+					session.queueFollowUp(updated.text, updated.images, prev.id);
+					steering[idx] = { ...updated, id: prev.id, plainRefs: draft.plainRefs, sequence: prev.sequence };
+					terminal?.replaceDraft(current.stashed);
+					print("Updated pending message in place.");
+				} catch (error) {
+					session.queueFollowUp(prev.text, prev.images, prev.id);
+					print(String(error));
+					terminal?.replaceDraft(draft);
+				}
+				refresh();
 				return;
 			}
 			const line = draft.text;

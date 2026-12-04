@@ -470,11 +470,13 @@
 	font-size: 11.5px;
 	font-weight: 600;
 	color: var(--ink);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 #sidebar .rail-scope-controls {
 	display: flex;
-	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
 	gap: 4px;

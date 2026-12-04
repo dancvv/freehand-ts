@@ -88,6 +88,7 @@ export class ComposerEditor {
 	private files: ComposerFileAttachment[] = [];
 	private comments: ReviewComment[] = [];
 	private dirty = false;
+	private persistSuspended = false;
 	private saving: Promise<void> | null = null;
 	private conflict: ComposerDraft | null = null;
 	private reads: AttachmentRead[] = [];
@@ -164,6 +165,7 @@ export class ComposerEditor {
 
 	public select(id: string | null, draft?: ComposerDraft): void {
 		if (id === this.sessionId && (this.unsettled || this.version >= (draft?.version ?? 0))) return;
+		this.persistSuspended = false;
 		this.sessionId = id;
 		this.load(draft ?? { ...emptyContent, version: 0 });
 	}
@@ -237,14 +239,23 @@ export class ComposerEditor {
 		};
 	}
 
-	public applyContent(body: ComposerContent, expectedSessionId?: string): boolean {
+	public setPersistSuspended(suspended: boolean): void {
+		this.persistSuspended = suspended;
+	}
+
+	public applyContent(body: ComposerContent, expectedSessionId?: string, persist = true): boolean {
 		if (!this.canInsert(expectedSessionId)) return false;
 		this.prompt.value = body.text;
 		this.images = [...body.images];
 		this.files = [...(body.files ?? [])];
 		this.comments = [...body.comments];
 		this.paint();
-		this.changed();
+		if (persist) {
+			this.changed();
+		} else {
+			this.mutationSeq += 1;
+			this.onChange();
+		}
 		this.prompt.focus?.();
 		return true;
 	}
@@ -347,12 +358,17 @@ export class ComposerEditor {
 	}
 
 	private changed(): void {
+		if (this.persistSuspended) {
+			this.onChange();
+			return;
+		}
 		this.dirty = true;
 		this.onChange();
 		void this.save().catch(this.onError);
 	}
 
 	private save(): Promise<void> {
+		if (this.persistSuspended) return Promise.resolve();
 		if (this.saving) return this.saving;
 		if (!this.dirty || !this.sessionId) return Promise.resolve();
 		if (this.conflict) return Promise.reject(new Error("Resolve the draft conflict before leaving or sending."));

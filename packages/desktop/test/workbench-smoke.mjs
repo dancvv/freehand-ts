@@ -133,15 +133,24 @@ try {
 	await get("settings-close").click();
 	await expect(group).toBeVisible();
 
+	// Verify orthogonal bottom terminal drawer alongside chat + side-split toggle on Files panel.
+	await get("view-more-button").click();
 	await get("view-terminal").click();
 	await expect(get("human-terminal-panel")).toBeVisible();
+	await expect(get("terminal-drawer-resizer")).toBeVisible();
+	await expect(get("scroll")).toBeVisible();
+	await get("human-terminal-panel").getByRole("button", { name: "Hide terminal", exact: true }).click();
+	await expect(get("human-terminal-panel")).toBeHidden();
+
+	await get("view-files").click();
+	await expect(get("project-files-panel")).toBeVisible();
 	await expect(get("scroll")).toBeVisible();
 	await expect(get("workbench-resizer")).toBeVisible();
 	await get("toggle-split-pane").click();
 	await expect(get("scroll")).toBeHidden();
 	await get("toggle-split-pane").click();
 	await expect(get("scroll")).toBeVisible();
-	await page.getByRole("button", { name: "Conversation" }).click();
+	await get("view-chat").click();
 
 	await app.evaluate(({ BrowserWindow, nativeTheme }) => {
 		nativeTheme.themeSource = "dark";

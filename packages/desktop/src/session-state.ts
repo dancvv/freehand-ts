@@ -3,6 +3,7 @@ export interface PerSessionUiState {
 	followBottom: boolean;
 	anchorEntryIndex: number | null;
 	activeViewId: string;
+	terminalOpen: boolean;
 	promptSelection: readonly [number, number] | null;
 	unread: boolean;
 }
@@ -48,6 +49,7 @@ interface PersistedUi {
 		readonly scrollTop: number;
 		readonly followBottom: boolean;
 		readonly activeViewId: string;
+		readonly terminalOpen?: boolean;
 	}>;
 }
 
@@ -94,6 +96,7 @@ export class SessionUiStore {
 				followBottom: true,
 				anchorEntryIndex: null,
 				activeViewId: "scroll",
+				terminalOpen: false,
 				promptSelection: null,
 				unread: false,
 			};
@@ -198,11 +201,14 @@ export class SessionUiStore {
 						typeof entry["followBottom"] === "boolean"
 							? entry["followBottom"]
 							: scrollTop === 0;
+					const rawViewId = typeof entry["activeViewId"] === "string" ? entry["activeViewId"] : "scroll";
+					const migratedFromTerminalView = rawViewId === "human-terminal-panel";
 					this.states.set(id, {
 						scrollTop,
 						followBottom,
 						anchorEntryIndex: null,
-						activeViewId: typeof entry["activeViewId"] === "string" ? entry["activeViewId"] : "scroll",
+						activeViewId: migratedFromTerminalView ? "scroll" : rawViewId,
+						terminalOpen: typeof entry["terminalOpen"] === "boolean" ? entry["terminalOpen"] : migratedFromTerminalView,
 						promptSelection: null,
 						unread: false,
 					});
@@ -225,6 +231,7 @@ export class SessionUiStore {
 					scrollTop: state.scrollTop,
 					followBottom: state.followBottom,
 					activeViewId: state.activeViewId,
+					terminalOpen: state.terminalOpen,
 				};
 			}
 			const payload: PersistedUi = {

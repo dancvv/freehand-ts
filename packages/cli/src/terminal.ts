@@ -34,7 +34,8 @@ const SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
 	["enter", "send / steer"],
 	["ctrl+enter", "queue next turn"],
 	["shift/alt+↩", "new line (or ctrl+j)"],
-	["↑ ↓", "history / take back"],
+	["↑ ↓", "history / move to draft"],
+	["alt+↑", "edit pending in place"],
 	["ctrl+r", "search history"],
 	["ctrl+g", "edit in $EDITOR"],
 	["alt+p", "switch model"],
@@ -264,6 +265,8 @@ function rebaseSpans(
 
 export interface TerminalActions {
 	readonly withdraw: () => string | DraftInput | null;
+	readonly editPending?: (currentDraft: DraftInput) => DraftInput | null;
+	readonly cancelEditPending?: () => DraftInput | null;
 	readonly clipboard: () => string;
 	readonly paste: (text: string) => string;
 	readonly complete: (word: string) => readonly (string | MenuCandidate)[];
@@ -759,6 +762,15 @@ export class TerminalPrompt {
 		Object.assign(this.reader, { line: "", cursor: 0 });
 		if (this.shown) this.redraw();
 		return true;
+	}
+
+	public replaceDraft(draft: DraftInput): void {
+		this.plainRefs = draft.plainRefs.slice();
+		this.pastedSpans = [];
+		this.liveMenu = null;
+		this.showHelp = false;
+		Object.assign(this.reader, { line: draft.text, cursor: draft.text.length });
+		if (this.shown) this.redraw();
 	}
 
 	public start(): void {
@@ -1758,7 +1770,32 @@ export class TerminalPrompt {
 		}
 
 		if (
-			((key.name === "up" && !this.reader.line) || (key.name === "up" && key.meta && !key.ctrl) || key.sequence === "\x1b[1;3A") &&
+			((key.name === "up" && key.meta && !key.ctrl) || key.sequence === "\x1b[1;3A") &&
+			this.actions &&
+			this.subprompt === null
+		) {
+			if (this.actions.editPending) {
+				const loaded = this.actions.editPending({ text: this.reader.line, plainRefs: this.plainRefs.slice() });
+				if (loaded !== null) {
+					this.replaceDraft(loaded);
+					return;
+				}
+			}
+			if (!this.reader.line) {
+				const withdrawn = this.actions.withdraw();
+				if (withdrawn !== null) {
+					if (typeof withdrawn === "string") this.insert(withdrawn);
+					else this.insert(withdrawn.text, 0, { plainRefs: withdrawn.plainRefs });
+					return;
+				}
+			}
+		}
+
+		if (
+			key.name === "up" &&
+			!key.meta &&
+			!key.ctrl &&
+			!this.reader.line &&
 			this.actions &&
 			this.subprompt === null
 		) {
@@ -1798,6 +1835,15 @@ export class TerminalPrompt {
 		}
 
 		if (key.name === "escape") {
+			if (this.subprompt === null && this.actions?.cancelEditPending) {
+				const restored = this.actions.cancelEditPending();
+				if (restored !== null) {
+					this.lastEscMs = 0;
+					this.replaceDraft(restored);
+					this.flash("Edit cancelled · draft restored");
+					return;
+				}
+			}
 			const now = Date.now();
 			const isDoubleEsc = now - this.lastEscMs < 500;
 			this.lastEscMs = now;

@@ -922,3 +922,50 @@ test("background close preserves last-focused window nav and same-session privat
 		assert.equal(viewA.session?.draft?.text, "Session A draft");
 	}
 });
+
+test("updateFollowUp rejects editing started and unconfirmed recovery records while allowing paused drafts", async (t) => {
+	const root = makeTempDir(t, "freehand-needs-check-");
+	const home = withIsolatedHome(t, root);
+	const project = join(root, "proj");
+	mkdirSync(project);
+	const stateFile = join(root, "profile", "workspace.json");
+	const ws1 = new DesktopWorkspace(stateFile, () => {});
+	ws1.registerWindow();
+	ws1.runInWindow(DEFAULT_WINDOW_ID, () => ws1.setProject(project));
+	const created = ws1.runInWindow(DEFAULT_WINDOW_ID, () => ws1.newSession());
+	const sessionId = created.session.meter.sessionId;
+
+	// Seed persisted state with started, unconfirmed, and draft records.
+	const state = JSON.parse(readFileSync(stateFile, "utf8"));
+	state.drafts = [
+		{ sessionId, id: "rec-started", text: "Started before exit", state: "started", origin: "next-turn", reason: "stopped" },
+		{ sessionId, id: "rec-unconfirmed", text: "Unconfirmed steer", state: "unconfirmed", origin: "steering", reason: "stopped" },
+		{ sessionId, id: "rec-draft", text: "Paused draft", state: "draft", origin: "next-turn", reason: "stopped" },
+	];
+	writeFileSync(stateFile, JSON.stringify(state));
+
+	const ws2 = new DesktopWorkspace(stateFile, () => {});
+	ws2.registerWindow();
+	ws2.runInWindow(DEFAULT_WINDOW_ID, () => ws2.openSession(sessionId));
+
+	assert.throws(
+		() => ws2.updateFollowUp({ sessionId, id: "rec-started", text: "Try overwrite started" }),
+		/Recovered delivery records cannot be edited in place/,
+	);
+	assert.throws(
+		() => ws2.updateFollowUp({ sessionId, id: "rec-unconfirmed", text: "Try overwrite unconfirmed" }),
+		/Recovered delivery records cannot be edited in place/,
+	);
+	ws2.updateFollowUp({ sessionId, id: "rec-draft", text: "Edited paused draft" });
+	const after = ws2.view(DEFAULT_WINDOW_ID).followUps;
+	assert.equal(after.find((item) => item.id === "rec-started")?.text, "Started before exit");
+	assert.equal(after.find((item) => item.id === "rec-unconfirmed")?.text, "Unconfirmed steer");
+	assert.equal(after.find((item) => item.id === "rec-draft")?.text, "Edited paused draft");
+
+	// Dismissing the paused draft leaves only started/unconfirmed; resumeFollowUps must refuse to auto-resend them.
+	ws2.dismissFollowUp({ sessionId, id: "rec-draft" });
+	assert.throws(
+		() => ws2.resumeFollowUps({ sessionId }),
+		/No paused queued messages to resume/,
+	);
+});

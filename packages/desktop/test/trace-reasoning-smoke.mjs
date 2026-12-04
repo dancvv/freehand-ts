@@ -240,6 +240,7 @@ try {
 
 	// Open project and create a session via real UI buttons
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect.poll(async () => (await getView()).project).toBe(project);
 	await page.locator("#new-session").click();
 	await expect.poll(async () => (await getView()).session?.meter.sessionId ?? null).not.toBeNull();

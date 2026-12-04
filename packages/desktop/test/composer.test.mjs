@@ -129,4 +129,16 @@ test("late saves, image bytes and attachment replies cannot write into a newly s
 	await editor.flush();
 	assert.deepEqual(editor.value(), emptyContent);
 	assert.deepEqual(errors, []);
+
+	// Follow-up scratch editing with setPersistSuspended(true) must NOT overwrite persisted draft on disk.
+	const writesBeforeScratch = writes.length;
+	editor.setPersistSuspended(true);
+	editor.applyContent({ ...emptyContent, text: "Editing pending item" }, "b", false);
+	set("Editing pending item modified");
+	await editor.flushSave();
+	assert.equal(writes.length, writesBeforeScratch);
+	editor.setPersistSuspended(false);
+	editor.applyContent({ ...emptyContent, text: "Restored draft" }, "b", false);
+	assert.equal(writes.length, writesBeforeScratch);
+	assert.equal(editor.value().text, "Restored draft");
 });

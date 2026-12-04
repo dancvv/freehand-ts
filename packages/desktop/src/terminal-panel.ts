@@ -42,6 +42,7 @@ function loadTerminalRuntime(): Promise<TerminalRuntimeModules> {
 }
 
 export class TerminalPanel {
+	private readonly drawerBar = document.createElement("div");
 	private readonly tabsList = document.createElement("div");
 	private readonly host = document.createElement("div");
 	private readonly controls = document.createElement("div");
@@ -50,6 +51,7 @@ export class TerminalPanel {
 	private readonly newTab = document.createElement("button");
 	private readonly interrupt = document.createElement("button");
 	private readonly add = document.createElement("button");
+	private readonly hideBtn = document.createElement("button");
 	private readonly observer: ResizeObserver;
 	private readonly unsubscribe: () => void;
 	private readonly activeTabBySession = new Map<string, string>();
@@ -69,20 +71,23 @@ export class TerminalPanel {
 		private readonly bridge: WorkbenchBridge,
 		private readonly insertText: (text: string, sessionId: string) => void,
 		private readonly shouldPassKey?: (event: KeyboardEvent) => boolean,
+		private readonly onHide?: () => void,
 	) {
+		this.drawerBar.className = "terminal-drawer-bar";
 		this.tabsList.className = "terminal-tabs";
 		this.tabsList.setAttribute("role", "tablist");
 		this.tabsList.setAttribute("aria-label", "Terminal tabs");
 		this.tabsList.hidden = true;
 		this.tabsList.addEventListener("keydown", (event) => this.handleTabKeydown(event));
 
-		this.controls.className = "workbench-tools";
-		this.status.className = "workbench-status";
+		this.controls.className = "workbench-tools terminal-drawer-controls";
+		this.status.className = "workbench-status terminal-drawer-status";
 		this.status.setAttribute("role", "status");
 
 		this.start.className = this.newTab.className = this.add.className = "outline";
 		this.interrupt.className = "quiet";
-		this.start.type = this.newTab.type = this.interrupt.type = this.add.type = "button";
+		this.hideBtn.className = "quiet icon-button terminal-drawer-hide";
+		this.start.type = this.newTab.type = this.interrupt.type = this.add.type = this.hideBtn.type = "button";
 		this.start.textContent = "Start terminal";
 		this.newTab.textContent = "+ New terminal";
 		this.newTab.setAttribute("aria-label", "New terminal");
@@ -91,6 +96,10 @@ export class TerminalPanel {
 		this.interrupt.setAttribute("aria-label", "Send Ctrl-C");
 		this.interrupt.title = "Send Ctrl-C";
 		this.add.textContent = "Add selection to draft";
+		this.hideBtn.textContent = "×";
+		this.hideBtn.setAttribute("aria-label", "Hide terminal");
+		this.hideBtn.title = "Hide terminal (keeps running)";
+		this.hideBtn.hidden = !this.onHide;
 
 		this.start.addEventListener("click", () => {
 			if (this.attachment && this.attachment.exitCode !== null) void this.restartActive();
@@ -103,11 +112,13 @@ export class TerminalPanel {
 			const selection = this.terminal?.getSelection();
 			if (sessionId && selection) this.insertText(selection, sessionId);
 		});
+		this.hideBtn.addEventListener("click", () => this.onHide?.());
 
 		this.host.className = "human-terminal";
 		this.host.setAttribute("aria-label", "Worktree terminal");
-		this.controls.append(this.start, this.newTab, this.interrupt, this.add);
-		panel.append(this.tabsList, this.controls, this.status, this.host);
+		this.controls.append(this.start, this.newTab, this.interrupt, this.add, this.hideBtn);
+		this.drawerBar.append(this.tabsList, this.controls);
+		panel.append(this.drawerBar, this.status, this.host);
 
 		this.observer = new ResizeObserver(() => this.resize());
 		this.observer.observe(this.host);
@@ -165,8 +176,8 @@ export class TerminalPanel {
 		const { Terminal: TerminalCtor, FitAddon: FitAddonCtor } = await loadTerminalRuntime();
 		if (this.terminal) return this.terminal;
 		const terminal = new TerminalCtor({
-			fontFamily: "monospace",
-			fontSize: 12,
+			fontFamily: '"MesloLGS NF", "JetBrainsMono Nerd Font", "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+			fontSize: 12.5,
 			scrollback: 4_000,
 			cursorBlink: true,
 			allowProposedApi: false,

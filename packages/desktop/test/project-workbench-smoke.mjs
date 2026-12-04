@@ -108,6 +108,7 @@ try {
 	const pick = async (folder) => {
 		await app.evaluate((_electron, path) => { globalThis.fixtureFolder = path; }, folder);
 		await page.locator("#pick-project").click();
+		await page.locator("#add-project-browse").click();
 		await expect.poll(async () => (await view()).project).toBe(folder);
 	};
 	await pick(worktree);
@@ -136,7 +137,7 @@ try {
 	assert.ok(search.ok);
 	assert.deepEqual(search.data.entries.map((entry) => entry.path).sort(), ["archive/检查 note.txt", nested]);
 
-	await button("Conversation").click();
+	await page.locator("#view-chat").click();
 	await prompt.fill("Read placeholder next");
 	await prompt.evaluate((field) => field.setSelectionRange(5, 16));
 	await prompt.press("ControlOrMeta+p");
@@ -218,8 +219,12 @@ try {
 	await page.keyboard.press("Escape");
 	await expect(inspector).toBeHidden();
 	const instructionsTab = page.locator("#view-instructions");
+	const openInstructions = async () => {
+		await page.locator("#view-more-button").click();
+		await instructionsTab.click();
+	};
 	const instructions = page.getByRole("region", { name: "Project instructions", exact: true });
-	await instructionsTab.click();
+	await openInstructions();
 	await expect(instructions.getByText("Session instructions", { exact: true })).toBeVisible();
 	await expect(instructions.getByText("Folder trust", { exact: true })).toBeVisible();
 	await expect(instructions.getByText("Bash sandbox", { exact: true })).toBeVisible();
@@ -263,7 +268,7 @@ try {
 	await page.locator("#new-session").click();
 	await expect.poll(async () => (await view()).session?.meter.workdir).toBe(other);
 	const otherSession = (await view()).session.meter.sessionId;
-	await instructionsTab.click();
+	await openInstructions();
 	await expect(instructions.getByText("Untrusted", { exact: true })).toBeVisible();
 	await expect(ruleEditor).toBeHidden();
 	const otherConfig = join(home, "sessions", otherSession, "config.json");
@@ -282,9 +287,9 @@ try {
 	await page.locator(`#sessions button[data-session-id="${session}"]`).click();
 	await expect.poll(async () => (await view()).session?.meter.sessionId).toBe(session);
 	assert.equal((await page.evaluate((target) => window.freehand.workspaceList(target, ""), context.target)).ok, false);
-	await instructionsTab.click();
+	await openInstructions();
 	await expect(ruleEditor).toHaveValue("UNSAVED_WORKTREE_RULE_DRAFT");
-	await button("Conversation").click();
+	await page.locator("#view-chat").click();
 	await prompt.fill("Continue this session");
 	await prompt.press("Enter");
 	await expect.poll(() => requests.length).toBe(2);
@@ -295,7 +300,7 @@ try {
 	await expect(searchInput).toHaveValue("");
 	await searchInput.press("Escape");
 	assert.equal((await view()).running?.stopping, false);
-	await instructionsTab.click();
+	await openInstructions();
 	await ruleEditor.press("Escape");
 	await expect(ruleEditor).toHaveValue("UNSAVED_WORKTREE_RULE_DRAFT");
 	assert.equal((await view()).running?.stopping, false);
@@ -303,13 +308,14 @@ try {
 	await expect(page.locator("#phase")).toHaveText("Ready");
 	assert.ok(!JSON.stringify(requests[1]).includes("RULE_SAVED_FROM_DESKTOP"));
 	assert.ok(!JSON.stringify(requests[1]).includes("UNSAVED_WORKTREE_RULE_DRAFT"));
-	const terminalTab = button("Terminal");
+	await page.locator("#view-more-button").click();
+	const terminalTab = page.locator("#view-terminal");
 	await terminalTab.click();
-	await button("Start terminal").click();
 	const terminalInput = page.locator("#human-terminal-panel .xterm-helper-textarea");
 	await expect(terminalInput).toBeFocused();
 	await terminalInput.press("ControlOrMeta+p");
 	await expect(terminalTab).toHaveAttribute("aria-pressed", "true");
+	await expect(page.locator("#human-terminal-panel")).toBeVisible();
 	await page.keyboard.type("exit");
 	await terminalInput.press("Enter");
 	assert.deepEqual(problems, []);

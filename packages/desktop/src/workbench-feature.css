@@ -13,7 +13,52 @@
 .terminal-tab-exit.is-error { background: var(--danger-bg); color: inherit; }
 .terminal-tab-close { border: 0; border-left: 1px solid var(--line); background: transparent; color: var(--muted); padding: 4px 7px; font-size: 12px; line-height: 1; cursor: pointer; }
 .terminal-tab-close:hover { color: inherit; background: var(--raised); }
-.human-terminal { height: clamp(160px, 32vh, 425px); min-width: 0; background: #141916; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.terminal-drawer-resizer {
+	grid-column: 1 / -1;
+	grid-row: 6;
+	height: 5px;
+	cursor: row-resize;
+	background: transparent;
+	border-top: 1px solid var(--line);
+	transition: background 120ms ease;
+}
+.terminal-drawer-resizer[hidden] { display: none; }
+.terminal-drawer-resizer:hover,
+.terminal-drawer-resizer:focus-visible,
+.terminal-drawer-resizer.dragging {
+	background: color-mix(in srgb, var(--accent) 45%, transparent);
+	outline: none;
+}
+.terminal-drawer {
+	grid-column: 1 / -1;
+	grid-row: 7;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	min-width: 0;
+	min-height: 148px;
+	height: var(--terminal-drawer-height, clamp(195px, 30vh, 340px));
+	max-height: min(55vh, calc(100vh - 220px));
+	padding: 6px var(--gutter) 8px;
+	background: var(--surface);
+	overflow: hidden;
+}
+.terminal-drawer[hidden] { display: none; }
+.terminal-drawer-bar {
+	flex: 0 0 auto;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	min-width: 0;
+}
+.terminal-drawer-bar .terminal-tabs { margin-block: 0; }
+.terminal-drawer-controls { margin-block: 0; margin-inline-start: auto; }
+.terminal-drawer-controls button { padding: 3px 8px; font-size: 11.5px; min-height: 24px; }
+.terminal-drawer-hide { width: 24px; height: 24px; padding: 0; font-size: 15px; line-height: 1; }
+.terminal-drawer-status { flex: 0 0 auto; margin: 0; font-size: 11px; }
+.human-terminal { flex: 1 1 auto; min-height: 0; min-width: 0; background: #141916; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
 .human-terminal:empty { display: none; }
 .human-terminal .xterm { height: 100%; }
 .review-toolbar {

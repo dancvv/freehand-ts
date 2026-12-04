@@ -9,6 +9,10 @@
 		".": {
 			"types": "./dist/index.d.ts",
 			"default": "./dist/index.js"
+		},
+		"./client-ux": {
+			"types": "./dist/client-ux.d.ts",
+			"default": "./dist/client-ux.js"
 		}
 	},
 	"dependencies": {

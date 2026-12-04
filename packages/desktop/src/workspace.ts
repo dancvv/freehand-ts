@@ -1135,6 +1135,9 @@ export class DesktopWorkspace {
 		const idx = existing.findIndex((item) => item.id === key);
 		if (idx < 0) throw new Error("That queued message is no longer available.");
 		const prev = existing[idx]!;
+		if (prev.state === "started" || prev.state === "unconfirmed") {
+			throw new Error("Recovered delivery records cannot be edited in place. Check history or move to draft instead.");
+		}
 		const nextList = [...existing];
 		nextList[idx] = { ...prev, text, content };
 		this.drafts.set(id, nextList);

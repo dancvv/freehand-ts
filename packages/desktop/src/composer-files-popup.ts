@@ -1,16 +1,27 @@
+import { parseSlashInput, type CommandResult, type SlashSelectionMode } from "@freehand/host/client-ux";
 import type { ComposerSlashCommand } from "./composer-files-protocol.js";
+
+export interface UiSlashCall {
+	readonly token: string;
+	readonly rawArgs: string;
+	readonly argsOffset: number;
+}
 
 export interface UiSlashCommand {
 	readonly key: string;
+	readonly aliases?: readonly string[];
 	readonly detail: string;
-	readonly run: () => void;
+	readonly selection?: SlashSelectionMode;
+	readonly tier?: "core" | "extra";
+	readonly run: (call: UiSlashCall) => CommandResult | void;
 }
 
 interface PopupOption {
 	readonly key: string;
 	readonly detail: string;
 	readonly kind: "ui-command" | "message-command" | "file";
-	readonly run?: () => void;
+	readonly selection?: SlashSelectionMode;
+	readonly run?: (call: UiSlashCall) => CommandResult | void;
 }
 
 export interface ComposerFilesPopupOptions {
@@ -81,9 +92,22 @@ export class ComposerFilesPopup {
 
 		if (/^\/[\w-]*$/.test(before)) {
 			const word = before.toLowerCase();
-			const uiItems: PopupOption[] = this.options.uiCommands
-				.filter((cmd) => cmd.key.startsWith(word))
-				.map((cmd) => ({ key: cmd.key, detail: cmd.detail, kind: "ui-command", run: cmd.run }));
+			const isBare = word === "/";
+			const matchedUi = this.options.uiCommands.filter((cmd) => {
+				if (isBare) return (cmd.tier ?? "core") === "core";
+				return (
+					cmd.key.startsWith(word) ||
+					(cmd.aliases?.some((alias) => alias.startsWith(word)) ?? false) ||
+					(word.length > 1 && cmd.detail.toLowerCase().includes(word.slice(1)))
+				);
+			});
+			const uiItems: PopupOption[] = matchedUi.map((cmd) => ({
+				key: cmd.key,
+				detail: cmd.detail,
+				kind: "ui-command",
+				selection: cmd.selection ?? "open",
+				run: cmd.run,
+			}));
 			const messageItems: PopupOption[] = this.options
 				.getCommands()
 				.filter((cmd) => `/${cmd.name}`.startsWith(word))
@@ -99,13 +123,15 @@ export class ComposerFilesPopup {
 				if (!currentSession) return;
 				const currentCaret = this.options.prompt.selectionStart ?? this.options.prompt.value.length;
 				const rest = this.options.prompt.value.slice(currentCaret).replace(/^\s+/, "");
-				if (item.kind === "message-command") {
+				if (item.kind === "message-command" || item.selection === "insertWithSpace") {
 					const next = `${item.key} ${rest}`;
 					this.options.replaceText(next, item.key.length + 1, currentSession);
 					return;
 				}
-				this.options.replaceText(rest, 0, currentSession);
-				item.run?.();
+				const outcome = item.run?.({ token: item.key, rawArgs: rest, argsOffset: 0 }) ?? "handled";
+				if (outcome === "handled") {
+					this.options.replaceText(rest, 0, currentSession);
+				}
 			});
 			return;
 		}
@@ -195,28 +221,33 @@ export class ComposerFilesPopup {
 		return false;
 	}
 
-	public resolveSubmit(rawValue: string): "ran" | "message" | "unknown" {
+	public resolveSubmit(rawValue: string): "handled" | "retainDraft" | "message" | "unknown" {
 		if (!rawValue.startsWith("/")) return "message";
-		const trimmed = rawValue.trim();
-		const head = trimmed.split(/\s/)[0] ?? "";
-		const uiMatch = this.options.uiCommands.find((cmd) => cmd.key === head);
+		const parsed = parseSlashInput(rawValue);
+		if (!parsed) return "message";
+		const uiMatch = this.options.uiCommands.find(
+			(cmd) => cmd.key === parsed.token || (cmd.aliases?.includes(parsed.token) ?? false),
+		);
 		if (uiMatch) {
 			this.hide();
-			uiMatch.run();
-			return "ran";
+			const result = uiMatch.run({
+				token: parsed.token,
+				rawArgs: parsed.rawArgs,
+				argsOffset: parsed.argsOffset,
+			}) ?? "handled";
+			return result === "passToMessage" ? "message" : result;
 		}
-		const lowered = head.toLowerCase();
 		const discovered = this.options.getCommands();
-		if (discovered.some((cmd) => `/${cmd.name}` === lowered)) {
+		if (discovered.some((cmd) => `/${cmd.name}`.toLowerCase() === parsed.token)) {
 			return "message";
 		}
-		if (head === "/" || head.slice(1).includes("/")) {
-			return "message";
-		}
-		const allKeys = [...this.options.uiCommands.map((c) => c.key), ...discovered.map((c) => `/${c.name}`)];
-		const near = allKeys.find((candidate) => candidate.slice(1, 3) === lowered.slice(1, 3));
+		const allKeys = [
+			...this.options.uiCommands.flatMap((c) => [c.key, ...(c.aliases ?? [])]),
+			...discovered.map((c) => `/${c.name}`),
+		];
+		const near = allKeys.find((candidate) => candidate.slice(1, 3) === parsed.token.slice(1, 3));
 		this.options.onNotice(
-			`${head} is not a command here${near ? ` (${near}?)` : ""}. Type / to see them; start with a space to send it to the model as it is.`,
+			`${parsed.token} is not a command here${near ? ` (${near}?)` : ""}. Type / to see them; start with a space to send it to the model as it is.`,
 		);
 		return "unknown";
 	}

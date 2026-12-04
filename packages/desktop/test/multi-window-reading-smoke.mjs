@@ -84,6 +84,7 @@ try {
 		dialog.showMessageBox = async () => ({ response: 0 });
 	}, project);
 	await pageA.locator("#pick-project").click();
+	await pageA.locator("#add-project-browse").click();
 	await expect(pageA.locator("#project-name")).toHaveText("project");
 
 	// Create two sessions: longSession and otherSession.

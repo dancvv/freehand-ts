@@ -151,6 +151,7 @@ try {
 		dialog.showMessageBox = async () => ({ response: 0 });
 	}, project);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("project");
 
 	// Seed Session A with collapsed .tool-group + collapsed Bash steps + scrollable assistant reply.

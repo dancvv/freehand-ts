@@ -158,6 +158,7 @@ try {
 
 	// Create Session A in alpha/report and get reply with artifacts
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("report");
 	await page.locator("#new-session").click();
 	await page.locator("#prompt").fill("Show Alpha");
@@ -275,6 +276,7 @@ try {
 
 	await app.evaluate((_e, folder) => { globalThis.fixtureFolder = folder; }, projectB);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await page.locator("#new-session").click();
 	await page.locator("#prompt").fill("Show Beta");
 	await page.locator("#prompt").press("Enter");
@@ -425,6 +427,7 @@ try {
 	await writeFile(join(root, "root-public.txt"), "PUBLIC_IN_PARENT\n");
 	await app.evaluate((_e, folder) => { globalThis.fixtureFolder = folder; }, root);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await page.locator("#new-session").click();
 	const sessionRoot = await page.evaluate(async () => (await window.freehand.view()).data.session.meter.sessionId);
 	const nestedHomeChecks = await page.evaluate(async ({ sid, absAuth }) => {

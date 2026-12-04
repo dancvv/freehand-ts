@@ -179,6 +179,7 @@ try {
 		dialog.showMessageBox = async () => ({ response: 0 });
 	}, project);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("project");
 	await page.locator("#new-session").click();
 	await send(page, "Save a reference reply.");
@@ -204,10 +205,10 @@ try {
 	const badTarget = await page.evaluate(() => window.freehand.steer({ sessionId: "another-session", text: "Misroute this." }));
 	assert.equal(badTarget.ok, false);
 	await send(page, "Withdraw this before delivery.");
-	await page.getByRole("button", { name: "Take back" }).click();
+	await page.getByRole("button", { name: "Move to draft" }).click();
 	await expect(page.locator("#prompt")).toHaveValue("Withdraw this before delivery.");
 	await send(page, "Include the correction.");
-	await expect(page.locator(".turn-queue")).toContainText("Waiting to send");
+	await expect(page.locator(".turn-queue")).toContainText("This turn");
 	await page.screenshot({ path: join(output, "01-active-queued.png") });
 	await writeFile(join(project, "release"), "");
 	await expect(page.locator("#timeline")).toContainText("The correction was delivered after Bash.");
@@ -218,11 +219,11 @@ try {
 	await expect.poll(async () => readFile(join(project, "stop-started")).then(() => true).catch(() => false)).toBe(true);
 	await send(page, "Unsent correction.");
 	await page.keyboard.press("Escape");
-	await expect(page.locator(".turn-queue")).toContainText("Unsent draft");
+	await expect(page.locator(".turn-queue")).toContainText("Paused");
 	await app.close();
 	app = undefined;
 	({ app, page } = await launch());
-	await page.getByRole("button", { name: "Restore draft" }).click();
+	await page.getByRole("button", { name: "Move to draft" }).click();
 	await expect(page.locator("#prompt")).toHaveValue("Unsent correction.");
 	await assert.rejects(readFile(join(project, "not-stopped")), { code: "ENOENT" });
 
@@ -281,7 +282,7 @@ try {
 	assert.equal(requests.flat().some((item) => JSON.stringify(item).includes("Keep this desktop draft.")), false);
 	await release("cli");
 	assert.equal((await terminalExit)[0], 0);
-	await page.getByRole("button", { name: "Restore draft" }).click();
+	await page.getByRole("button", { name: "Move to draft" }).click();
 	await expect(page.locator("#prompt")).toHaveValue("Keep this desktop draft.");
 
 	await send(page, "Keep running in the background.");

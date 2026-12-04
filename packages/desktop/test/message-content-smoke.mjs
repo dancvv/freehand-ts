@@ -102,6 +102,7 @@ try {
 		clipboard.writeText = (text) => { globalThis.copiedFixture = text; };
 	}, project);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("cedar-report");
 	await page.locator("#new-session").click();
 	await page.locator("#prompt").fill("Read the cedar notes");

@@ -167,6 +167,7 @@ try {
 	const pick = async (folder) => {
 		await app.evaluate((_electron, next) => { globalThis.adeFolder = next; }, folder);
 		await page.locator("#pick-project").click();
+		await page.locator("#add-project-browse").click();
 		await expect.poll(() => page.evaluate(async () => (await window.freehand.view()).data.project)).toBe(folder);
 	};
 
@@ -436,10 +437,11 @@ try {
 
 	await page.locator("#prompt").fill("Official queued next");
 	await page.locator("#prompt").press("Control+Enter");
-	await expect(page.getByText("Queued for next turn", { exact: true })).toBeVisible();
+	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
+	await expect(page.locator(".turn-queue-header")).toContainText("Enter adds to this turn");
 	await page.locator("#prompt").fill("Official steered now");
 	await page.locator("#prompt").press("Enter");
-	await expect(page.getByText("Waiting to send in this turn", { exact: true })).toBeVisible();
+	await expect(page.locator(".turn-queue-badge", { hasText: "This turn" })).toBeVisible();
 
 	// Check 135% zoomed narrow layout while running!
 	await page.emulateMedia({ colorScheme: null });
@@ -488,10 +490,11 @@ try {
 	await expect(page.locator("#compose-shortcuts")).toContainText("Enter queue next");
 	await page.locator("#prompt").fill("Alternate queued via Enter");
 	await page.locator("#prompt").press("Enter");
-	await expect(page.getByText("Queued for next turn", { exact: true })).toBeVisible();
+	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
+	await expect(page.locator(".turn-queue-header")).toContainText("Enter queues next turn");
 	await page.locator("#prompt").fill("Alternate steered via Ctrl+Enter");
 	await page.locator("#prompt").press("Control+Enter");
-	await expect(page.getByText("Waiting to send in this turn", { exact: true })).toBeVisible();
+	await expect(page.locator(".turn-queue-badge", { hasText: "This turn" })).toBeVisible();
 	await page.keyboard.press("Escape");
 	await expect(page.locator("#phase")).toHaveText("Ready");
 

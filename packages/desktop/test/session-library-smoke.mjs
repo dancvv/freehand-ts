@@ -162,6 +162,7 @@ try {
 
 	// 1. Register both same-named projects (alpha/report & beta/report) and create one real conversation in each
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await page.locator("#new-session").click();
 	await page.locator("#prompt").fill("Record alpha archive phrase");
 	await page.locator("#prompt").press("Enter");
@@ -172,6 +173,7 @@ try {
 
 	await app.evaluate((_, folder) => { globalThis.libPickFolder = folder; }, projectBeta);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await page.locator("#new-session").click();
 	await page.locator("#prompt").fill("Record beta signal");
 	await page.locator("#prompt").press("Enter");

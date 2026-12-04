@@ -438,6 +438,7 @@ test("ComposerFilesPopup ignores stale async @ responses after Escape or session
 	const searches = [];
 	const notices = [];
 	let ranUi = false;
+	const calls = [];
 
 	const popup = new ComposerFilesPopup({
 		prompt,
@@ -449,7 +450,27 @@ test("ComposerFilesPopup ignores stale async @ responses after Escape or session
 			searches.push({ sessionId, query, deferred });
 			return deferred.promise;
 		},
-		uiCommands: [{ key: "/diff", detail: "Review diff", run: () => { ranUi = true; } }],
+		uiCommands: [
+			{
+				key: "/diff",
+				aliases: ["/review"],
+				tier: "core",
+				detail: "Review diff",
+				run: (call) => {
+					ranUi = true;
+					calls.push(call);
+				},
+			},
+			{
+				key: "/quote",
+				tier: "extra",
+				detail: "Quote latest",
+				run: (call) => {
+					calls.push(call);
+					return "retainDraft";
+				},
+			},
+		],
 		replaceText: (text) => { prompt.value = text; return true; },
 		onNotice: (msg) => notices.push(msg),
 	});
@@ -463,9 +484,30 @@ test("ComposerFilesPopup ignores stale async @ responses after Escape or session
 	assert.equal(popup.isOpen, false);
 	assert.equal(popupEl.hidden, true);
 
-	// Slash resolution: UI command runs, model command passes through, unknown command blocks with notice.
-	assert.equal(popup.resolveSubmit("/diff"), "ran");
+	// Bare `/` opens only core UI commands plus custom commands; typing `/qu` surfaces extra commands.
+	prompt.value = "/";
+	prompt.selectionStart = 1;
+	prompt.selectionEnd = 1;
+	await popup.suggest();
+	assert.equal(popup.isOpen, true);
+	assert.equal(popupEl.children.length, 2); // /diff (core) + /greet (custom), NOT /quote (extra)
+
+	prompt.value = "/qu";
+	prompt.selectionStart = 3;
+	prompt.selectionEnd = 3;
+	await popup.suggest();
+	assert.equal(popup.isOpen, true);
+	assert.equal(popupEl.children.length, 1); // /quote matches typed query
+
+	// Slash resolution: UI command runs (with aliases + preserved args), retainDraft preserves draft,
+	// model commands and literal paths pass through, unknown commands block with notice.
+	assert.equal(popup.resolveSubmit("/diff   HEAD~1  --stat"), "handled");
 	assert.equal(ranUi, true);
+	assert.equal(calls.at(-1)?.token, "/diff");
+	assert.equal(calls.at(-1)?.rawArgs, "HEAD~1  --stat");
+	assert.equal(popup.resolveSubmit("/review"), "handled");
+	assert.equal(calls.at(-1)?.token, "/review");
+	assert.equal(popup.resolveSubmit("/quote"), "retainDraft");
 	assert.equal(popup.resolveSubmit("/greet world"), "message");
 	assert.equal(popup.resolveSubmit("/usr/local/bin/tool"), "message");
 	assert.equal(popup.resolveSubmit(" /unknown"), "message");

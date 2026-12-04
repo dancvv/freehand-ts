@@ -67,6 +67,7 @@ try {
 		dialog.showMessageBox = async () => ({ response: 0 });
 	}, cwd);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("project with spaces");
 	await page.locator("#new-session").click();
 	const first = await currentId(page);
@@ -75,7 +76,7 @@ try {
 	await expect(page.locator(".assistant .message-text")).toHaveText("Verification command failed.", { timeout: 20_000 });
 	await expect(page.locator("#phase")).toHaveText("Ready");
 	assert.equal(await readFile(join(cwd, "one.txt"), "utf8"), "after\n");
-	await page.getByRole("button", { name: "Review changes", exact: true }).click();
+	await page.locator("#view-review").click();
 	const turns = page.getByRole("combobox", { name: "Turn to review" });
 	await expectCheckpoints(page, first, 2);
 	await expect(page.locator(".review-file[open] .review-line").first()).toBeVisible();
@@ -101,9 +102,11 @@ try {
 	await expect(page.locator("#composer-chips")).toContainText("two.txt:1-2");
 	assert.equal(requests.length, 2);
 
-	const terminalTab = page.getByRole("button", { name: "Terminal", exact: true });
-	await terminalTab.click();
-	await page.getByRole("button", { name: "Start terminal" }).click();
+	const openTerminal = async () => {
+		await page.locator("#view-more-button").click();
+		await page.locator("#view-terminal").click();
+	};
+	await openTerminal();
 	const terminal = page.locator("#human-terminal-panel");
 	const screen = terminal.locator(".xterm-rows");
 	await expect(terminal.locator(".workbench-status")).toHaveText(cwd);
@@ -139,17 +142,22 @@ try {
 		}).toMatch(new RegExp(`^tty:after (?!${before}$)\\d+ \\d+$`));
 	}
 
-	await page.getByRole("button", { name: "Conversation", exact: true }).click();
-	await terminalTab.click();
+	await terminal.getByRole("button", { name: "Hide terminal", exact: true }).click();
+	await expect(terminal).toBeHidden();
+	await openTerminal();
 	await expect(screen).toContainText(retainedOutput);
 	await page.locator("#new-session").click();
 	await expect.poll(() => currentId(page)).not.toBe(first);
-	await terminalTab.click();
+	await expect(terminal).toBeHidden();
+	await openTerminal();
+	await expect(terminal).toBeVisible();
+	await expect(screen).not.toContainText(retainedOutput);
+	await terminal.locator(".terminal-tab-close").first().click();
 	await expect(page.getByRole("button", { name: "Start terminal" })).toBeEnabled();
 	await expect(screen).toHaveCount(0);
 	await page.locator("#sessions").getByText("Run verification with Bash.", { exact: true }).click();
 	await expect.poll(() => currentId(page)).toBe(first);
-	await terminalTab.click();
+	await expect(terminal).toBeVisible();
 	await expect(screen).toContainText(retainedOutput);
 	await expect(terminal.locator(".workbench-status")).toHaveText(cwd);
 	await type(windows ? "echo %PTY_PROOF%-error-42" : "printf '%s%s\\n' 'pty-' 'error-42'");
@@ -172,13 +180,13 @@ try {
 	await expect(page.locator("#prompt")).toHaveValue(selectedOutput);
 	assert.equal(requests.length, 2);
 	await page.locator("#send").click();
-	await page.getByRole("button", { name: "Conversation", exact: true }).click();
+	await page.locator("#view-chat").click();
 	await expect(page.locator(".assistant .message-text").last()).toHaveText("Review notes received.", { timeout: 20_000 });
 	assert.equal(requests.length, 3);
 	const sent = JSON.stringify(requests[2]);
 	for (const text of [selectedOutput, "one.txt", "two.txt", "Inspect overwritten content.", "Inspect the added file."]) assert.ok(sent.includes(text), text);
 	assert.ok(!sent.includes(privateOutput) && !sent.includes(retainedOutput));
-	await page.getByRole("button", { name: "Review changes", exact: true }).click();
+	await page.locator("#view-review").click();
 	await expectCheckpoints(page, first, 3);
 	await turns.selectOption({ index: 1 });
 	await expect(page.locator("#turn-review")).toContainText("This turn did not run Bash.");

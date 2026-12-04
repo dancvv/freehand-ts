@@ -63,11 +63,10 @@
 						<span class="rail-jump-label">Jump</span>
 						<kbd id="jump-kbd">⌘K</kbd>
 					</button>
-					<button type="button" id="pick-project" class="rail-add-folder" title="Open project folder (Ctrl/⌘+O)" aria-label="Add project folder">
+					<button type="button" id="pick-project" class="rail-add-folder" title="Add project folder or clone repo · Ctrl/⌘+O opens folder directly" aria-label="Add project">
 						<span class="rail-add-plus" aria-hidden="true">+</span>
-						<span class="rail-add-label">Add folder</span>
+						<span class="rail-add-label">Add project</span>
 					</button>
-					<button type="button" id="open-add-project" class="quiet icon-button rail-add-more" title="Add folder by path or clone Git URL" aria-label="Add folder by path or clone">⋯</button>
 				</div>
 				<div class="rail-filter-wrap">
 					<input id="sidebar-filter" type="search" placeholder="Filter folders, paths, or tasks…" aria-label="Filter folders, paths, or tasks" autocomplete="off">
@@ -116,13 +115,19 @@
 					<p id="conversation-folder">No project</p>
 				</div>
 				<div class="workbench-views-tabs">
-					<button type="button" class="quiet" aria-controls="scroll" aria-pressed="true" aria-label="Conversation" title="Conversation"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v10H9l-4 3v-3H3z"/></svg><span>Conversation</span></button>
+					<button type="button" class="quiet" id="view-chat" aria-controls="scroll" aria-pressed="true" aria-label="Chat" title="Chat"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v10H9l-4 3v-3H3z"/></svg><span>Chat</span></button>
+					<button type="button" class="quiet" id="view-review" aria-controls="turn-review" aria-pressed="false" aria-label="Changes" title="Review changes"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v12H3z M9 4v12"/></svg><span>Changes</span></button>
 					<button type="button" class="quiet" id="view-files" aria-controls="project-files-panel" aria-pressed="false" aria-label="Files" title="Files"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h5l2 2h7v9H3z"/></svg><span>Files</span></button>
-					<button type="button" class="quiet" id="view-instructions" aria-controls="project-instructions-panel" aria-pressed="false" aria-label="Instructions" title="Instructions"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M5 3h10v14H5z M7 7h6 M7 10h5"/></svg><span>Instructions</span></button>
-					<button type="button" class="quiet" id="view-git" aria-controls="git-workbench-panel" aria-pressed="false" aria-label="Git" title="Git"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M6 5v9 M7 12c5 0 7-2 7-6 M6 3a1.5 1.5 0 1 0 .1 0 M6 14a1.5 1.5 0 1 0 .1 0 M14 3a1.5 1.5 0 1 0 .1 0"/></svg><span>Git</span></button>
-					<button type="button" class="quiet" id="view-review" aria-controls="turn-review" aria-pressed="false" aria-label="Review changes" title="Review changes"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v12H3z M9 4v12"/></svg><span>Changes</span></button>
-					<button type="button" class="quiet" id="view-terminal" aria-controls="human-terminal-panel" aria-pressed="false" aria-label="Terminal" title="Terminal"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5l5 5-5 5 M10 15h7"/></svg><span>Terminal</span></button>
-					<button type="button" class="quiet" id="view-web-preview" aria-controls="web-preview-panel" aria-pressed="false" aria-label="Web preview" title="Web preview"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h16v12H2z M2 8h16"/></svg><span>Web preview</span></button>
+					<div class="view-more-wrap" id="view-more-wrap">
+						<button type="button" class="quiet view-more-trigger" id="view-more-button" aria-haspopup="menu" aria-expanded="false" aria-controls="view-more-menu" aria-label="More workspace views" title="More workspace views"><span id="view-more-label">More</span><span class="menu-caret" aria-hidden="true">▾</span></button>
+						<div id="view-more-menu" class="view-more-menu" role="menu" aria-label="More workspace views" hidden>
+							<button type="button" class="view-more-item" id="view-instructions" role="menuitem" aria-controls="project-instructions-panel" aria-pressed="false" aria-label="Instructions" title="Instructions"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M5 3h10v14H5z M7 7h6 M7 10h5"/></svg><span>Instructions</span></button>
+							<button type="button" class="view-more-item" id="view-git" role="menuitem" aria-controls="git-workbench-panel" aria-pressed="false" aria-label="Git &amp; worktrees" title="Git &amp; worktrees"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M6 5v9 M7 12c5 0 7-2 7-6 M6 3a1.5 1.5 0 1 0 .1 0 M6 14a1.5 1.5 0 1 0 .1 0 M14 3a1.5 1.5 0 1 0 .1 0"/></svg><span>Git &amp; worktrees</span></button>
+							<button type="button" class="view-more-item" id="view-web-preview" role="menuitem" aria-controls="web-preview-panel" aria-pressed="false" aria-label="Web preview" title="Web preview"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h16v12H2z M2 8h16"/></svg><span>Web preview</span></button>
+							<div class="session-menu-sep" id="view-more-sep" role="separator"></div>
+							<button type="button" class="view-more-item" id="view-terminal" role="menuitem" aria-controls="human-terminal-panel" aria-pressed="false" aria-label="Terminal" title="Terminal"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5l5 5-5 5 M10 15h7"/></svg><span>Terminal</span><kbd id="view-terminal-kbd"></kbd></button>
+						</div>
+					</div>
 					<button type="button" class="quiet split-toggle-btn" id="toggle-split-pane" aria-pressed="true" aria-label="Split side panel" title="Dock workspace panel beside conversation (Ctrl/⌘+\)"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v12H3z M11 4v12"/></svg><span>Split</span></button>
 				</div>
 				<div class="workbench-views-actions" id="workbench-views-actions" data-slot="context-action"></div>
@@ -134,7 +139,6 @@
 			<section id="turn-review" class="session-panel" aria-label="Turn changes" hidden>
 				<header class="review-heading"><h2>Change review</h2><button id="review-back" class="quiet" type="button" aria-label="Back to chat" title="Back to chat">Back to chat <span aria-hidden="true">×</span></button></header>
 			</section>
-			<section id="human-terminal-panel" class="session-panel" aria-label="Worktree terminal" hidden></section>
 			<section id="web-preview-panel" class="session-panel" aria-label="Web preview" hidden></section>
 			<div class="scroll" id="scroll" tabindex="0" aria-label="Conversation">
 				<div class="empty" id="empty">
@@ -170,7 +174,6 @@
 					</form>
 					<div class="empty-actions">
 						<button type="button" class="outline" id="empty-action">Open project folder</button>
-						<button type="button" class="outline" id="empty-add-project">Path or clone…</button>
 						<button type="button" class="outline" id="empty-files" hidden>Project files</button>
 						<button type="button" class="outline" id="empty-instructions" hidden>Project instructions</button>
 						<button type="button" class="outline" id="empty-git" hidden>Git &amp; worktrees</button>
@@ -192,10 +195,10 @@
 					<button type="button" class="quiet" id="held-send-cancel">Cancel</button>
 				</div>
 				<div id="composer-edit-banner" class="composer-banner composer-edit-banner" role="status" hidden>
-					<span id="edit-queue-text">Editing queued message (your current draft is safely stashed)</span>
+					<span id="edit-queue-text">Editing pending message · Enter saves · Esc restores your draft</span>
 					<div class="composer-banner-actions">
 						<button type="button" class="quiet" id="edit-queue-cancel">Cancel</button>
-						<button type="button" class="primary" id="edit-queue-save">Update queued</button>
+						<button type="button" class="primary" id="edit-queue-save">Save edit</button>
 					</div>
 				</div>
 				<label class="sr-only" for="prompt">Message</label>
@@ -233,6 +236,8 @@
 					<span id="compose-shortcuts" class="key-guide"><kbd>Enter</kbd> to send <span aria-hidden="true">·</span> <kbd>Shift Enter</kbd> for a new line</span>
 				</div>
 			</form>
+			<div id="terminal-drawer-resizer" class="terminal-drawer-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize terminal drawer" tabindex="0" hidden></div>
+			<section id="human-terminal-panel" class="terminal-drawer" aria-label="Worktree terminal" hidden></section>
 		</main>
 		<div id="panel-scrim" class="panel-scrim" aria-hidden="true" hidden></div>
 		<aside id="preview-inspector" class="preview-inspector" aria-label="Document preview" hidden></aside>

@@ -120,6 +120,7 @@ try {
 		dialog.showMessageBox = async () => ({ response: 0 });
 	}, project);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("project");
 	await page.locator("#new-session").click();
 	await expect(page.locator("#prompt")).toBeVisible();
@@ -209,7 +210,7 @@ try {
 	await page.locator('#turn-review button[data-review-view="unified"]').click();
 	await page.locator('#turn-review button[data-review-wrap]').click();
 	assert.equal(requests.length, 2);
-	await page.getByRole("button", { name: "Conversation" }).click();
+	await page.locator("#view-chat").click();
 
 	// Discovered user slash command (/greet) expands via upstream rules; untrusted project command stays hidden.
 	await page.locator("#prompt").fill("");
@@ -334,7 +335,7 @@ try {
 	// Stop Session A and restore the unsent follow-up back into Session A's composer.
 	await page.locator("#stop").click();
 	await expect(page.locator("#phase")).toHaveText("Ready");
-	await page.locator(".turn-queue-item").filter({ hasText: "Follow-up with files" }).getByRole("button", { name: "Restore draft" }).click();
+	await page.locator(".turn-queue-item").filter({ hasText: "Follow-up with files" }).getByRole("button", { name: "Move to draft" }).click();
 	await expect(page.locator("#prompt")).toHaveValue("Follow-up with files");
 	await expect(page.locator("#composer-chips .file-card")).toContainText("quarterly report.pdf");
 	await expect(page.locator("#composer-chips")).toContainText("external-notes.txt");

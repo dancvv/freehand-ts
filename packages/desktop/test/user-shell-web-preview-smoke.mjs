@@ -335,6 +335,7 @@ try {
 	}, project);
 
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("demo-app");
 	await page.locator("#new-session").click();
 	await expect(page.locator("#prompt")).toBeVisible();
@@ -400,6 +401,7 @@ try {
 	await page.screenshot({ path: join(output, "01-user-shell.png") });
 
 	// --- Part 2: Local Web Preview across two local loopback endpoints, isolation, wide/narrow, open in browser ---
+	await page.locator("#view-more-button").click();
 	await page.locator("#view-web-preview").click();
 	const previewPanel = page.locator("#web-preview-panel");
 	await expect(previewPanel).toBeVisible();

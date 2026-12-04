@@ -560,7 +560,7 @@ test("running Enter steers current turn, /queue lists & targets next turn, /retr
 	live.send("Start long turn\r");
 	const req0 = await provider.request(0);
 	await live.see(`session ${created.id}`, runStart);
-	await live.see("Enter: steer current", runStart);
+	await live.see("Enter adds to this turn", runStart);
 
 	// Enter while running targets current turn (steer / next step).
 	live.send("steer-step-item\r");
@@ -576,9 +576,9 @@ test("running Enter steers current turn, /queue lists & targets next turn, /retr
 	const listStart = live.output().length;
 	live.send("/queue\r");
 	await live.see(`Pending queue (session ${created.id}):`, listStart);
-	await live.see("1. [current turn · waiting] steer-step-item", listStart);
-	await live.see("2. [next turn #1 · waiting] next-turn-one", listStart);
-	await live.see("3. [next turn #2 · waiting] next-turn-drop", listStart);
+	await live.see("1. [This turn] steer-step-item", listStart);
+	await live.see("2. [Next turn #1] next-turn-one", listStart);
+	await live.see("3. [Next turn #2] next-turn-drop", listStart);
 	assert.equal(provider.count(), 1);
 
 	// Drop #3 before delivery.
@@ -821,4 +821,92 @@ test("TUI handles unbracketed multi-line paste-burst collapse, /tools verbosity,
 	live.send("\x15/quit\r");
 	assert.equal(await live.done, 0);
 	assert.equal(provider.count(), 1);
+});
+
+test("TUI bare / shows 8 core commands first, /settings updates preferences, and Alt+Up edits pending in place with draft stash", {
+	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
+	timeout: 30000,
+}, async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "freehand-tui-ux-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	const cwd = join(root, "project");
+	mkdirSync(home);
+	mkdirSync(cwd);
+	const provider = await mockProvider(t);
+	writeSettings({ api_base: provider.url, auth: "none", sandbox: "host", model: "gpt-6.1-sol" }, home);
+	const created = createSession({ cwd, homeDir: home, interactive: true });
+
+	const live = terminal(t, ["--resume", created.id], cwd, home);
+	await live.see("\x1b[?2004h");
+
+	// 1. Bare `/` displays the exact 8 shared core commands first.
+	const slashStart = live.output().length;
+	live.send("/");
+	await live.see("/settings", slashStart);
+	const menuSlice = live.output().slice(slashStart);
+	const coreOrder = ["/new", "/resume", "/model", "/diff", "/files", "/rewind", "/tools", "/settings"];
+	let prevPos = -1;
+	for (const cmd of coreOrder) {
+		const pos = menuSlice.indexOf(cmd);
+		assert.ok(pos > prevPos, `Expected ${cmd} in bare / menu in exact core order`);
+		prevPos = pos;
+	}
+	live.send("\x1b\x15");
+
+	// 2. /settings opens settings picker cleanly and Esc returns to prompt.
+	const settingsStart = live.output().length;
+	live.send("/settings\r");
+	await live.see("Settings", settingsStart);
+	await live.see("Tool calls", settingsStart);
+	await live.see("Theme", settingsStart);
+	const afterSettingsEsc = live.output().length;
+	live.send("\x1b");
+	await live.see("Ask anything", afterSettingsEsc);
+
+	// 3. Alt+Up edits pending message in place by ID while stashing current draft; Esc restores draft; Enter updates in place.
+	const runStart = live.output().length;
+	live.send("Hold turn for Alt+Up edit\r");
+	const req0 = await provider.request(0);
+	await live.see("Enter adds to this turn", runStart);
+
+	live.send("/queue first queued item\r");
+	await live.see("Queued for next turn: first queued item", runStart);
+	live.send("my stashed draft");
+	await live.see("my stashed draft", runStart);
+
+	// Alt+Up opens edit mode, Esc cancels and restores stashed draft without withdrawing item.
+	const edit1Start = live.output().length;
+	live.send("\x1b[1;3A");
+	await live.see("Editing pending (Next turn)", edit1Start);
+	live.send(" temp-cancel");
+	live.send("\x1b");
+	await live.see("Edit cancelled", edit1Start);
+	await live.see("my stashed draft", edit1Start);
+
+	// Alt+Up again, edit in place, Enter saves and restores stashed draft.
+	const edit2Start = live.output().length;
+	live.send("\x1b[1;3A");
+	await live.see("Editing pending (Next turn)", edit2Start);
+	live.send(" edited\r");
+	await live.see("Updated next-turn message in place.", edit2Start);
+	await live.see("my stashed draft", edit2Start);
+
+	// Finish turn 1 -> Turn 2 automatically receives the updated next-turn message, and stashed draft stays untouched.
+	reply(req0.response, "Turn 1 done.");
+	const req1 = await provider.request(1);
+	assert.equal(lastUserText(req1.body), "first queued item edited");
+	reply(req1.response, "Turn 2 done.");
+	await live.see("Turn 2 done.", edit2Start);
+
+	// Stashed draft is still in the composer; sending it delivers "my stashed draft".
+	live.send("\r");
+	const req2 = await provider.request(2);
+	assert.equal(lastUserText(req2.body), "my stashed draft");
+	reply(req2.response, "Draft sent.");
+	await live.see("Draft sent.", edit2Start);
+
+	live.send("/quit\r");
+	assert.equal(await live.done, 0);
+	assert.equal(provider.count(), 3);
 });

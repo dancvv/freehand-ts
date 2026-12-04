@@ -1,4 +1,13 @@
+import { formatQueueHeaderHint, projectPendingItem, type PendingInput, type PendingPhase } from "@freehand/host/client-ux";
+import type { KeymapScheme } from "./composer-keymap.js";
 import type { Entry, FollowUp, HistoryPreview } from "./protocol.js";
+
+function toPendingInput(item: FollowUp): PendingInput {
+	if (item.state === "draft") {
+		return { id: item.id, state: "draft", origin: item.origin, reason: item.reason };
+	}
+	return { id: item.id, state: item.state, origin: item.origin };
+}
 
 export class TurnActivity {
 	private readonly queue = element("div", "", "turn-queue");
@@ -31,22 +40,28 @@ export class TurnActivity {
 			readonly promote?: (id: string) => void;
 			readonly edit?: (item: FollowUp) => void;
 			readonly resume?: () => void;
+			readonly checkHistory?: () => void;
+			readonly phase?: PendingPhase;
+			readonly scheme?: KeymapScheme;
+			readonly isMac?: boolean;
 		},
 	): void {
 		this.queue.hidden = !active && !items.length;
 		this.queue.replaceChildren();
 		const resumablePaused = !active && items.some((item) => item.state === "draft");
-		if (active || resumablePaused) {
+		const hasNeedsCheck = items.some((item) => item.state === "started" || item.state === "unconfirmed");
+		const phase: PendingPhase = extra?.phase ?? (active ? "accepting" : "idle");
+		const headerHint = formatQueueHeaderHint({
+			count: items.length,
+			active,
+			hasResumable: resumablePaused,
+			hasNeedsCheck,
+			scheme: extra?.scheme ?? "freehand",
+			mac: extra?.isMac ?? false,
+		});
+		if (active || resumablePaused || hasNeedsCheck) {
 			const header = element("div", "", "turn-queue-header");
-			const note = element(
-				"span",
-				active
-					? items.length > 0
-						? `${items.length} queued · Enter steers, ⌘/Ctrl+Enter queues`
-						: "Turn running · Enter steers, ⌘/Ctrl+Enter queues next turn"
-					: "Paused follow-up messages",
-				"note",
-			);
+			const note = element("span", headerHint, "note");
 			header.append(note);
 			if (resumablePaused && extra?.resume) {
 				const resumeBtn = element("button", "Resume queue", "primary");
@@ -57,57 +72,48 @@ export class TurnActivity {
 			}
 			this.queue.append(header);
 		}
-		let nextIdx = 0;
 		for (const item of items) {
+			const projection = projectPendingItem(toPendingInput(item), phase);
 			const row = element("div", "", "turn-queue-item");
 			row.dataset.followUpId = item.id;
 			row.dataset.followUpState = item.state;
+			row.dataset.followUpKind = projection.kind;
 			if (item.origin) row.dataset.followUpOrigin = item.origin;
-			const isActiveQueued = item.state === "queued" || item.state === "next";
-			const isStarted = item.state === "started";
-			const isUnconfirmed = item.state === "unconfirmed";
-			if (item.state === "next") nextIdx += 1;
-
-			const badgeLabel =
-				item.state === "next"
-					? "Queued for next turn"
-					: item.state === "queued"
-						? "Waiting to send in this turn"
-						: isStarted
-							? "Started before exit (unsettled) · Check history"
-							: isUnconfirmed
-								? "Delivery unconfirmed · Check history"
-								: item.reason === "paused"
-									? "Paused after failure"
-									: item.reason === "closed-window"
-										? "Saved from closed window"
-										: item.origin === "next-turn" && item.reason === "stopped"
-											? "Not sent · Queued for next turn before exit"
-											: item.reason === "stopped"
-												? "Paused · Unsent draft"
-												: "Unsent draft";
 
 			const head = element("div", "", "turn-queue-item-head");
-			head.append(element("span", badgeLabel, "turn-queue-badge"));
+			const meta = element("div", "", "turn-queue-meta");
+			meta.append(element("span", projection.label, `turn-queue-badge is-${projection.kind}`));
+			if (projection.detail) {
+				meta.append(element("span", projection.detail, "turn-queue-detail"));
+			}
+			head.append(meta);
+
 			const actions = element("div", "", "turn-queue-actions");
-			if (active && item.state === "next" && extra?.promote) {
-				actions.append(control("Send now", () => extra.promote?.(item.id), "outline"));
-			}
-			if ((isActiveQueued || item.state === "draft") && extra?.edit) {
-				actions.append(control("Edit", () => extra.edit?.(item), "quiet"));
-			}
-			const restoreLabel = isActiveQueued
-				? "Take back"
-				: isStarted || isUnconfirmed
-					? "Restore to draft"
-					: "Restore draft";
-			actions.append(control(restoreLabel, () => restore(item.id), "outline"));
-			if (dismiss) {
-				if (isStarted || isUnconfirmed) {
-					actions.append(control("Dismiss", () => dismiss(item.id), "outline"));
-				} else {
+			for (const action of projection.actions) {
+				if (action === "promote" && extra?.promote) {
+					const promoteBtn = control("Move to this turn", () => extra.promote?.(item.id), "outline");
+					promoteBtn.dataset.queueAction = "promote";
+					actions.append(promoteBtn);
+				} else if (action === "edit" && extra?.edit) {
+					const editBtn = control("Edit", () => extra.edit?.(item), "quiet");
+					editBtn.dataset.queueAction = "edit";
+					actions.append(editBtn);
+				} else if (action === "history" && extra?.checkHistory) {
+					const checkBtn = control("Check history", () => extra.checkHistory?.(), "outline");
+					checkBtn.dataset.queueAction = "check-history";
+					actions.append(checkBtn);
+				} else if (action === "moveToDraft") {
+					const withdrawBtn = control("Move to draft", () => restore(item.id), "outline");
+					withdrawBtn.dataset.queueAction = "withdraw";
+					actions.append(withdrawBtn);
+				} else if (action === "dismiss" && dismiss) {
+					const dismissBtn = control("Dismiss", () => dismiss(item.id), "outline");
+					dismissBtn.dataset.queueAction = "dismiss";
+					actions.append(dismissBtn);
+				} else if (action === "remove" && dismiss) {
 					const del = control("×", () => dismiss(item.id), "quiet icon-button");
-					del.setAttribute("aria-label", "Remove queued message");
+					del.dataset.queueAction = "dismiss";
+					del.setAttribute("aria-label", "Remove pending message");
 					del.title = "Remove";
 					actions.append(del);
 				}

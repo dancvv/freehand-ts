@@ -130,11 +130,13 @@ try {
 
 	// 1. Select project folder (no session yet) — must not run repo scripts or model requests.
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect.poll(async () => (await view()).project).toBe(repo);
 	assert.equal(existsSync(sentinel), false, "Selecting project must not execute repo scripts");
 	assert.equal(requests.length, 0);
 
-	// 2. Open Git workbench panel directly from selected project.
+	// 2. Open Git workbench panel via More menu from selected project.
+	await page.locator("#view-more-button").click();
 	await page.locator("#view-git").click();
 	const gitPanel = page.getByRole("region", { name: "Git workbench", exact: true });
 	await expect(gitPanel).toBeVisible();
@@ -211,6 +213,7 @@ try {
 	assert.deepEqual(requests[0].tools.map(({ name }) => name), ["bash"]);
 
 	// 8. Return to the main repository through Git. The linked session stays in its own folder.
+	await page.locator("#view-more-button").click();
 	await page.locator("#view-git").click();
 	await gitPanel.locator(".git-header").getByRole("button", { name: "Open main project", exact: true }).click();
 	await expect.poll(async () => (await view()).project).toBe(repo);
@@ -221,6 +224,7 @@ try {
 
 	// 9. Dirty worktree MUST be refused on remove; clean worktree removes safely.
 	await writeFile(join(wtPath, "dirty-untracked.txt"), "DO_NOT_FORCE_DELETE\n", "utf8");
+	await page.locator("#view-more-button").click();
 	await page.locator("#view-git").click();
 	await gitPanel.locator('[data-git-tab="worktrees"]').click();
 	const wtRow = gitPanel.locator(`[data-git-worktree="${wtPath}"]`);

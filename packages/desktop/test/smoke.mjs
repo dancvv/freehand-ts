@@ -256,6 +256,7 @@ try {
 		dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false });
 	}, project);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("cedar-notes");
 	await expect(page.locator("#project-trust")).toHaveText("Instructions off");
 	await app.evaluate(({ dialog }) => {

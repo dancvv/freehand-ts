@@ -159,8 +159,10 @@ try {
 		};
 	});
 
-	// 1. Add Project Dialog: local path (trust stays decoupled) + clone URL validation + real HTTP clone.
-	await page.locator("#open-add-project").click();
+	// 1. Unified Add Project Dialog via #pick-project (no duplicate ... button): local path + Browse (no recursion loop) + clone URL validation + real HTTP clone.
+	await expect(page.locator("#open-add-project")).toHaveCount(0);
+	await expect(page.locator("#empty-add-project")).toHaveCount(0);
+	await page.locator("#pick-project").click();
 	await expect(page.locator("#add-project-dialog")).toBeVisible();
 	await page.locator("#add-project-path-input").fill(projectLocal);
 	await page.locator("#add-project-local-submit").click();
@@ -171,7 +173,7 @@ try {
 	assert.equal(afterAdd.data.projectTrust, null);
 	assert.equal(await app.evaluate(() => globalThis.__trustPromptCount), 0);
 
-	await page.locator("#open-add-project").click();
+	await page.locator("#pick-project").click();
 	await page.locator("#add-project-tab-clone").click();
 	await page.locator("#add-project-url-input").fill("--upload-pack=evil");
 	await page.locator("#add-project-clone-submit").click();
@@ -260,11 +262,23 @@ try {
 	const queueTexts = await page.locator(".turn-queue-item .turn-queue-body").allTextContents();
 	assert.deepEqual(queueTexts, ["Queued alpha edited", "Queued beta"]);
 
-	// Promote first queued item via "Send now" -> switches state from next to queued (waiting to send in this turn).
-	await page.locator(".turn-queue-item").filter({ hasText: "Queued alpha edited" }).getByRole("button", { name: "Send now" }).click();
+	// Promote first queued item via "Move to this turn" -> switches state from next to queued (This turn).
+	await page.locator(".turn-queue-item").filter({ hasText: "Queued alpha edited" }).getByRole("button", { name: "Move to this turn" }).click();
 	await expect(
 		page.locator(".turn-queue-item").filter({ hasText: "Queued alpha edited" }).locator(".turn-queue-badge"),
-	).toHaveText("Waiting to send in this turn");
+	).toHaveText("This turn");
+
+	// Verify tab-switch safety while editing a pending message: stashed draft must survive tab switch!
+	const runningSessionId = await page.evaluate(async () => (await window.freehand.view()).data.session.meter.sessionId);
+	await page.locator("#prompt").fill("Safe draft across tab switch");
+	await page.locator(".turn-queue-item").filter({ hasText: "Queued beta" }).getByRole("button", { name: "Edit" }).click();
+	await expect(page.locator("#composer-edit-banner")).toBeVisible();
+	await expect(page.locator("#prompt")).toHaveValue("Queued beta");
+	await page.locator("#prompt").fill("Unsaved beta edit");
+	await page.locator("#new-session").click();
+	await expect(page.locator("#composer-edit-banner")).toBeHidden();
+	await page.locator(`.tab-unit[data-tab-session-id="${runningSessionId}"] [role="tab"]`).click();
+	await expect(page.locator("#prompt")).toHaveValue("Safe draft across tab switch");
 
 	// Stop the held turn -> queue pauses with "Resume queue", then resume dispatches cleanly.
 	await page.locator("#prompt").fill("");
@@ -274,6 +288,18 @@ try {
 	await page.getByRole("button", { name: "Resume queue" }).click();
 	await expect(page.locator("#timeline")).toContainText("Queued alpha edited");
 	await expect(page.locator("#phase")).toHaveText("Ready");
+
+	// Verify Alt+Q quotes the latest reply and idle Esc Esc opens rewind when composer is empty.
+	await page.locator("#prompt").focus();
+	await page.keyboard.press("Alt+q");
+	await expect(page.locator("#composer-quotes")).toBeVisible();
+	await page.locator("#prompt").fill("");
+	await expect(page.locator("#composer-quotes")).toBeHidden();
+	await page.keyboard.press("Escape");
+	await page.keyboard.press("Escape");
+	await expect(page.locator("dialog[open]")).toBeVisible();
+	await page.keyboard.press("Escape");
+	await expect(page.locator("dialog[open]")).toHaveCount(0);
 
 	// 5. Settings sidebar navigation + F6 landmark focus cycle + narrow viewport layout check.
 	await page.locator("#open-settings").click();

@@ -9,6 +9,7 @@ export function bindWorkbench(options: {
 	readonly insertText: (text: string, sessionId: string) => void;
 	readonly addComment: (comment: ReviewComment) => void;
 	readonly shouldPassTerminalKey?: (event: KeyboardEvent) => boolean;
+	readonly onHideTerminal?: () => void;
 }) {
 	for (const href of ["workbench-feature.css"]) {
 		const link = document.createElement("link");
@@ -16,7 +17,13 @@ export function bindWorkbench(options: {
 		link.href = href;
 		document.head.append(link);
 	}
-	const terminal = new TerminalPanel(options.terminal, options.bridge, options.insertText, options.shouldPassTerminalKey);
+	const terminal = new TerminalPanel(
+		options.terminal,
+		options.bridge,
+		options.insertText,
+		options.shouldPassTerminalKey,
+		options.onHideTerminal,
+	);
 	const review = new ReviewPanel(options.review, options.bridge, options.addComment);
 	return {
 		setContext(sessionId: string | null, running: boolean): void {

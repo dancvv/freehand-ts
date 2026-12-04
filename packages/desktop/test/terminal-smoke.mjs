@@ -93,12 +93,13 @@ try {
 	await expect(screen).toContainText("EMPTY_SESSION_OK");
 	assert.equal(requests.length, 0);
 
-	// 3. Pick a project (no session selected after pick), then open terminal from Quick Jump menu -> creates empty session in project cwd.
+	// 3. Pick a project via unified Add Project -> Browse (no session selected after pick), then open terminal from Quick Jump menu -> creates empty session in project cwd.
 	await app.evaluate(({ dialog }, folder) => {
 		dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] });
 		dialog.showMessageBox = async () => ({ response: 0 });
 	}, projectDir);
 	await page.locator("#pick-project").click();
+	await page.locator("#add-project-browse").click();
 	await expect(page.locator("#project-name")).toHaveText("terminal project");
 	assert.equal((await getView()).session, null);
 
@@ -196,27 +197,33 @@ try {
 	await expect(tabs.first()).toContainText("Terminal 2");
 	await expect(screen).toContainText("RESTARTED_TWO");
 
-	// 5. Session isolation: open Session B -> Terminal view shows Start terminal (0 PTYs), isolated from Session A.
+	// 5. Session isolation & unified auto-start: open Session B (drawer starts closed), explicitly open via More -> Terminal -> auto-starts 1 isolated PTY in Session B (zero Session A leakage), closing last tab leaves 0 PTYs and shows explicit Start terminal without auto-respawning!
 	await page.locator("#new-session").click();
 	await expect.poll(async () => (await getView()).session?.meter.sessionId).not.toBe(sessionA);
 	const sessionB = (await getView()).session.meter.sessionId;
-	await page.getByRole("button", { name: "Terminal", exact: true }).click();
-	await expect(panel.getByRole("button", { name: "Start terminal", exact: true })).toBeEnabled();
-	await expect(tabs).toHaveCount(0);
-	await expect(screen).toHaveCount(0);
+	await expect(panel).toBeHidden();
 	await expect(page.locator("#prompt")).toHaveValue("");
-
-	// Start terminal in Session B via legacy Start terminal button -> close it -> reopen it.
-	await panel.getByRole("button", { name: "Start terminal", exact: true }).click();
+	await page.locator("#view-more-button").click();
+	await page.locator("#view-terminal").click();
+	await expect(panel).toBeVisible();
+	await expect(page.locator("#scroll")).toBeVisible();
 	await expect(tabs).toHaveCount(1);
 	await typeCmd(windows ? "echo SESSION_B_PTY" : "printf 'SESSION_%s_PTY\\n' B");
 	await expect(screen).toContainText("SESSION_B_PTY");
+	await expect(screen).not.toContainText("RESTARTED_TWO");
 	await tabs.first().getByRole("button", { name: "Close Terminal 1", exact: true }).click();
 	await expect(tabs).toHaveCount(0);
 	await expect(screen).toHaveCount(0);
 	await expect(panel.getByRole("button", { name: "Start terminal", exact: true })).toBeEnabled();
 
-	// 6. Switch back to Session A -> Terminal 2 and Session A's draft are both intact!
+	// Explicit Start terminal works after intentional close, and Hide terminal preserves PTY while restoring view/focus.
+	await panel.getByRole("button", { name: "Start terminal", exact: true }).click();
+	await expect(tabs).toHaveCount(1);
+	await panel.getByRole("button", { name: "Hide terminal", exact: true }).click();
+	await expect(panel).toBeHidden();
+	await expect(page.locator("#scroll")).toBeVisible();
+
+	// 6. Switch back to Session A -> Session A's bottom terminal drawer & Terminal 2 and Session A's draft are all intact!
 	await page.locator(`#tabs .tab-unit[data-tab-session-id="${sessionA}"] [role="tab"]`).click();
 	await expect.poll(async () => (await getView()).session?.meter.sessionId).toBe(sessionA);
 	await expect(panel).toBeVisible();
@@ -229,7 +236,7 @@ try {
 	await page.reload();
 	await expect(page.locator("#phase")).toHaveText("Ready");
 	await expect.poll(async () => (await getView()).session?.meter.sessionId).toBe(sessionA);
-	await page.getByRole("button", { name: "Terminal", exact: true }).click();
+	await expect(panel).toBeVisible();
 	await expect(tabs).toHaveCount(1);
 	await expect(tabs.first()).toContainText("Terminal 2");
 	await expect(screen).toContainText("RESTARTED_TWO");
@@ -245,7 +252,8 @@ try {
 	// Open Session A in Window 2 so both windows observe the same session's PTYs.
 	await page2.locator(`#sessions button[data-session-id="${sessionA}"]`).click();
 	await expect.poll(() => page2.evaluate(async () => (await window.freehand.view()).data.session?.meter.sessionId)).toBe(sessionA);
-	await page2.getByRole("button", { name: "Terminal", exact: true }).click();
+	await page2.locator("#view-more-button").click();
+	await page2.locator("#view-terminal").click();
 	const panel2 = page2.locator("#human-terminal-panel");
 	const tabs2 = panel2.locator(".terminal-tab");
 	const screen2 = panel2.locator(".xterm-rows");
