@@ -81,6 +81,10 @@ test("Anthropic cache configuration defaults to auto and detects configured gate
 	assert.equal(parseAgentConfig({ api_base: "https://gateway.example.test/v1", gateway: null }).cache_control_mode, "auto");
 	assert.equal(parseAgentConfig({ cache_control_mode: "blocks" }).cache_control_mode, "blocks");
 	assert.equal(parseAgentConfig({ gateway: { api_base: "https://gateway.example.test/v1" } }).cache_control_mode, "blocks");
+	assert.equal(parseAgentConfig({ cache_control_mode: "auto", gateway: { api_base: "https://gateway.example.test/v1" } }).cache_control_mode, "auto");
+	assert.equal(parseAgentConfig({ gateway: {} }).cache_control_mode, "auto");
+	assert.equal(parseAgentConfig({ gateway: { api_base: "" } }).cache_control_mode, "auto");
+	assert.equal(parseAgentConfig({ cache_control_mode: "blocks", gateway: {} }).cache_control_mode, "blocks");
 	assert.equal(parseAgentConfig({ cache_control_mode: "invalid" }).cache_control_mode, "auto");
 });
 
