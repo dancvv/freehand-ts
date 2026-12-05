@@ -57,6 +57,7 @@ export function mcpFirstMessageNote(serverNames: readonly string[], cliCommand: 
 }
 
 interface McpTransport {
+	isAlive(): boolean;
 	send(msg: JsonObject): Promise<void>;
 	receive(timeoutMs: number): Promise<JsonObject>;
 	close(): Promise<void>;
@@ -67,6 +68,7 @@ class StdioMcpTransport implements McpTransport {
 	private readonly queue: Array<JsonObject | null> = [];
 	private readonly waiters: Array<(item: JsonObject | null) => void> = [];
 	private readonly stderrTail: string[] = [];
+	private closed = false;
 
 	public constructor(spec: McpServerSpec) {
 		const env: Record<string, string> = {};
@@ -102,10 +104,28 @@ class StdioMcpTransport implements McpTransport {
 				this.pushError(trimmed);
 			}
 		});
-		rlOut.on("close", () => this.enqueue(null));
+		rlOut.on("close", () => this.markClosed());
+		this.proc.on("exit", () => this.markClosed());
+		this.proc.on("error", (err) => {
+			this.pushError(err.message);
+			this.markClosed();
+		});
+		this.proc.stdin.on("error", () => this.markClosed());
+		rlOut.on("error", () => this.markClosed());
 
 		const rlErr = createInterface({ input: this.proc.stderr });
 		rlErr.on("line", (line) => this.pushError(line));
+		rlErr.on("error", () => this.markClosed());
+	}
+
+	public isAlive(): boolean {
+		return !this.closed && this.proc.exitCode === null && this.proc.signalCode === null;
+	}
+
+	private markClosed(): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.enqueue(null);
 	}
 
 	private pushError(line: string): void {
@@ -137,15 +157,17 @@ class StdioMcpTransport implements McpTransport {
 		const next =
 			this.queue.length > 0
 				? this.queue.shift()!
-				: await new Promise<JsonObject | null>((resolve, reject) => {
-						const timer = setTimeout(() => {
-							reject(new McpError(`no answer from the server in ${timeoutMs / 1000}s${this.saidSuffix()}`));
-						}, timeoutMs);
-						this.waiters.push((val) => {
-							clearTimeout(timer);
-							resolve(val);
+				: !this.isAlive()
+					? null
+					: await new Promise<JsonObject | null>((resolve, reject) => {
+							const timer = setTimeout(() => {
+								reject(new McpError(`no answer from the server in ${timeoutMs / 1000}s${this.saidSuffix()}`));
+							}, timeoutMs);
+							this.waiters.push((val) => {
+								clearTimeout(timer);
+								resolve(val);
+							});
 						});
-					});
 		if (next === null) {
 			if (this.proc.exitCode === null && this.proc.signalCode === null) {
 				await new Promise<void>((resolve) => {
@@ -172,6 +194,13 @@ class StdioMcpTransport implements McpTransport {
 	}
 
 	public async close(): Promise<void> {
+		this.markClosed();
+		if (this.proc.exitCode !== null || this.proc.signalCode !== null || this.proc.pid === undefined) {
+			this.proc.stdin.destroy();
+			this.proc.stdout.destroy();
+			this.proc.stderr.destroy();
+			return;
+		}
 		try {
 			this.proc.stdin.end();
 		} catch {
@@ -201,6 +230,7 @@ class HttpMcpTransport implements McpTransport {
 	public protocolVersion: string | null = null;
 	private readonly inbox: JsonObject[] = [];
 	private readonly timeoutMs: number;
+	private closed = false;
 
 	public constructor(spec: McpServerSpec, timeoutMs: number) {
 		this.url = spec.url ?? "";
@@ -286,7 +316,13 @@ class HttpMcpTransport implements McpTransport {
 		return msg;
 	}
 
-	public async close(): Promise<void> {}
+	public isAlive(): boolean {
+		return !this.closed;
+	}
+
+	public async close(): Promise<void> {
+		this.closed = true;
+	}
 }
 
 export class McpClient {
@@ -297,6 +333,10 @@ export class McpClient {
 	public constructor(spec: McpServerSpec, timeoutMs: number = DEFAULT_MCP_TIMEOUT_MS) {
 		this.timeoutMs = timeoutMs;
 		this.transport = spec.url ? new HttpMcpTransport(spec, timeoutMs) : new StdioMcpTransport(spec);
+	}
+
+	public isAlive(): boolean {
+		return this.transport.isAlive();
 	}
 
 	public async connect(): Promise<void> {
@@ -469,74 +509,81 @@ export async function servePersistentMcpDaemon(
 	if (process.platform !== "win32") {
 		rmSync(endpoint, { force: true });
 	}
-	const client = new McpClient({ ...spec, persistent: false });
+	let client = new McpClient({ ...spec, persistent: false });
 	await client.connect();
 
 	let lastActive = Date.now();
 	const idleMs = options?.idleMs ?? DAEMON_IDLE_MS;
 	let serialChain = Promise.resolve();
 
-	await new Promise<void>((resolveDone) => {
-		const srv = createServer({ allowHalfOpen: true }, (conn) => {
-			lastActive = Date.now();
-			let buf = "";
-			conn.on("data", (chunk: Buffer) => {
-				buf += chunk.toString("utf8");
-				if (buf.includes("\n")) {
-					const line = buf.split("\n", 1)[0] ?? "{}";
-					buf = "";
-					serialChain = serialChain.then(async () => {
-						lastActive = Date.now();
-						let reply: JsonObject;
-						try {
-							const req: unknown = JSON.parse(line);
-							const op = isJsonObject(req) ? req["op"] : null;
-							if (op === "ping") {
-								reply = { ok: true };
-							} else if (op === "tools") {
-								reply = { tools: await client.listTools() };
-							} else if (op === "call" && isJsonObject(req)) {
-								const toolName = String(req["tool"] ?? "");
-								const toolArgs = isJsonObject(req["arguments"]) ? req["arguments"] : {};
-								reply = { result: await client.callTool(toolName, toolArgs) };
-							} else if (op === "stop") {
-								conn.end('{"ok":true}\n');
-								clearInterval(idleTimer);
-								srv.close(() => resolveDone());
-								return;
-							} else {
-								reply = { error: `unknown op ${String(op)}` };
+	try {
+		await new Promise<void>((resolveDone) => {
+			const srv = createServer({ allowHalfOpen: true }, (conn) => {
+				lastActive = Date.now();
+				let buf = "";
+				conn.on("data", (chunk: Buffer) => {
+					buf += chunk.toString("utf8");
+					if (buf.includes("\n")) {
+						const line = buf.split("\n", 1)[0] ?? "{}";
+						buf = "";
+						serialChain = serialChain.then(async () => {
+							lastActive = Date.now();
+							let reply: JsonObject;
+							try {
+								const req: unknown = JSON.parse(line);
+								const op = isJsonObject(req) ? req["op"] : null;
+								if ((op === "tools" || op === "call") && !client.isAlive()) {
+									await client.close();
+									client = new McpClient({ ...spec, persistent: false });
+									await client.connect();
+								}
+								if (op === "ping") {
+									reply = { ok: true };
+								} else if (op === "tools") {
+									reply = { tools: await client.listTools() };
+								} else if (op === "call" && isJsonObject(req)) {
+									const toolName = String(req["tool"] ?? "");
+									const toolArgs = isJsonObject(req["arguments"]) ? req["arguments"] : {};
+									reply = { result: await client.callTool(toolName, toolArgs) };
+								} else if (op === "stop") {
+									conn.end('{"ok":true}\n');
+									clearInterval(idleTimer);
+									srv.close(() => resolveDone());
+									return;
+								} else {
+									reply = { error: `unknown op ${String(op)}` };
+								}
+							} catch (err) {
+								reply = { error: err instanceof Error ? err.message : String(err) };
 							}
-						} catch (err) {
-							reply = { error: err instanceof Error ? err.message : String(err) };
-						}
-						conn.end(`${JSON.stringify(reply)}\n`, "utf8");
-					});
+							conn.end(`${JSON.stringify(reply)}\n`, "utf8");
+						});
+					}
+				});
+			});
+
+			const idleTimer = setInterval(() => {
+				if (Date.now() - lastActive >= idleMs) {
+					clearInterval(idleTimer);
+					srv.close(() => resolveDone());
+				}
+			}, Math.min(5_000, Math.max(200, Math.floor(idleMs / 4))));
+
+			srv.listen(endpoint, () => {
+				if (process.platform !== "win32") {
+					try {
+						chmodSync(endpoint, 0o600);
+					} catch {
+						// Ignore chmod failures.
+					}
 				}
 			});
 		});
-
-		const idleTimer = setInterval(() => {
-			if (Date.now() - lastActive >= idleMs) {
-				clearInterval(idleTimer);
-				srv.close(() => resolveDone());
-			}
-		}, Math.min(5_000, Math.max(200, Math.floor(idleMs / 4))));
-
-		srv.listen(endpoint, () => {
-			if (process.platform !== "win32") {
-				try {
-					chmodSync(endpoint, 0o600);
-				} catch {
-					// Ignore chmod failures.
-				}
-			}
-		});
-	});
-
-	await client.close();
-	if (process.platform !== "win32") {
-		rmSync(endpoint, { force: true });
+	} finally {
+		await client.close();
+		if (process.platform !== "win32") {
+			rmSync(endpoint, { force: true });
+		}
 	}
 }
 

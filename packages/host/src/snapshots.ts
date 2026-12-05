@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
@@ -37,7 +37,7 @@ const ALWAYS_LEFT_OUT = [
 
 // Git for Windows maps this spelling to NUL in its own file APIs.
 const GIT_NULL_DEVICE = "/dev/null";
-const SAFE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", `core.hooksPath=${GIT_NULL_DEVICE}`] as const;
+const SAFE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", "advice.addEmbeddedRepo=false", "-c", `core.hooksPath=${GIT_NULL_DEVICE}`] as const;
 const GIT_IDENTITY_ARGS = [
 	"-c",
 	"user.name=freehand",
@@ -62,6 +62,7 @@ export interface SnapshotCheckpoint {
 	end?: string;
 	end_time?: number;
 	hadBash?: boolean;
+	nestedRepoAdded?: boolean;
 	workdir?: string;
 }
 
@@ -89,7 +90,8 @@ function isCheckpoint(entry: unknown): entry is SnapshotCheckpoint {
 		&& (entry["end"] === undefined || validHash(entry["end"]))
 		&& (entry["end_time"] === undefined || typeof entry["end_time"] === "number")
 		&& (entry["workdir"] === undefined || typeof entry["workdir"] === "string")
-		&& (entry["hadBash"] === undefined || typeof entry["hadBash"] === "boolean");
+		&& (entry["hadBash"] === undefined || typeof entry["hadBash"] === "boolean")
+		&& (entry["nestedRepoAdded"] === undefined || typeof entry["nestedRepoAdded"] === "boolean");
 }
 
 function readCheckpoints(file: string): SnapshotCheckpoint[] {
@@ -377,7 +379,8 @@ export class Snapshots {
 					: err instanceof Error
 						? err.message
 						: String(err);
-			throw new SnapshotError(msg.trim().slice(0, 500) || "git snapshot command failed");
+			const errors = msg.split(/\r?\n/).filter(line => /^(?:error|fatal):/.test(line));
+			throw new SnapshotError((errors.length ? errors.join("\n") : msg).trim().slice(0, 500) || "git snapshot command failed");
 		}
 	}
 
@@ -433,36 +436,109 @@ export class Snapshots {
 		}
 	}
 
-	private excludeLargeUntrackedFiles(): void {
-		const out = this.runGit(["ls-files", "--others", "--exclude-standard", "-z"]);
+	private appendExclusions(rules: readonly string[]): boolean {
+		const path = join(this.gitDir, "info", "exclude");
+		const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
+		const known = new Set(existing.split(/\r?\n/));
+		const missing = [...new Set(rules)].filter(rule => rule && !known.has(rule));
+		if (missing.length) {
+			appendFileSync(path, `${existing && !existing.endsWith("\n") ? "\n" : ""}${missing.join("\n")}\n`, "utf8");
+		}
+		return missing.length > 0;
+	}
+
+	private syncProjectExclusions(): boolean {
+		let output: string;
+		try {
+			output = execFileSync("git", [...SAFE_GIT_ARGS, "rev-parse", "--show-prefix", "--git-path", "info/exclude"], {
+				cwd: this.workdir, env: cleanGitEnv(), encoding: "utf8", timeout: 5_000,
+				stdio: ["ignore", "pipe", "ignore"],
+			});
+		} catch {
+			return false; // Standalone workspace.
+		}
+		const [prefix, path] = output.trimEnd().split("\n");
+		if (prefix) return true;
+		if (path) {
+			const source = resolve(this.workdir, path);
+			if (existsSync(source)) this.appendExclusions(readFileSync(source, "utf8").split(/\r?\n/));
+		}
+		return false;
+	}
+
+	private excludeProjectIgnoredPaths(paths: readonly string[]): Set<string> {
+		if (!paths.length) return new Set();
+		// When working in a subdirectory, root-relative patterns need Git's original
+		// worktree context. Ask Git which visible paths match instead of copying them.
+		const result = spawnSync("git", [...SAFE_GIT_ARGS, "check-ignore", "--no-index", "--stdin", "-z"], {
+			cwd: this.workdir, env: cleanGitEnv(), encoding: "utf8", timeout: 5_000,
+			input: `${paths.join("\0")}\0`, maxBuffer: 32 * 1024 * 1024,
+		});
+		if (result.status !== 0) return new Set();
+		const ignored = new Set(result.stdout.split("\0").filter(Boolean));
+		this.appendExclusions([...ignored].map(path => `/${escapeGitignoreLiteral(path)}`));
+		return ignored;
+	}
+
+	/** Git lists untracked checkouts as directories, and the index identifies previously tracked paths. */
+	private excludeNestedGitRepos(paths: readonly string[]): boolean {
+		const nestedPaths: string[] = [];
+		const checked = new Set<string>();
+		for (const path of paths) {
+			for (let candidate = path.replace(/\/$/, ""); candidate !== "."; candidate = dirname(candidate)) {
+				if (checked.has(candidate)) break;
+				checked.add(candidate);
+				try {
+					const directory = join(this.workdir, candidate);
+					if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) continue;
+					const marker = lstatSync(join(directory, ".git"), { throwIfNoEntry: false });
+					if (marker?.isDirectory() || marker?.isFile()) {
+						nestedPaths.push(candidate);
+					}
+				} catch {
+					// A tracked ancestor may have been replaced with a file.
+				}
+			}
+		}
+		return this.appendExclusions(nestedPaths.map(path => `/${escapeGitignoreLiteral(path)}/`));
+	}
+
+	private excludeUntrackedFiles(): boolean {
+		const projectSubdir = this.syncProjectExclusions();
+		let paths = this.runGit(["ls-files", "--cached", "--others", "--exclude-standard", "-t", "-z"]).split("\0").filter(Boolean);
+		if (projectSubdir) {
+			const ignored = this.excludeProjectIgnoredPaths(paths.filter(path => path.startsWith("? ")).map(path => path.slice(2)));
+			paths = paths.filter(path => !path.startsWith("? ") || !ignored.has(path.slice(2)));
+		}
+		const nestedRepoAdded = this.excludeNestedGitRepos(paths.map(path => path.slice(2)));
 		const big: string[] = [];
-		for (const relPath of out.split("\0")) {
-			if (!relPath) continue;
+		for (const path of paths) {
+			if (!path.startsWith("? ")) continue;
+			const relPath = path.slice(2);
+			if (relPath.endsWith("/")) continue;
 			try {
 				if (statSync(join(this.workdir, relPath)).size > MAX_FILE_BYTES) {
-					big.push(relPath);
+					big.push(`/${escapeGitignoreLiteral(relPath)}`);
 				}
 			} catch {
 				continue;
 			}
 		}
-		if (big.length > 0) {
-			const rules = big.map((p) => `/${escapeGitignoreLiteral(p)}\n`).join("");
-			appendFileSync(join(this.gitDir, "info", "exclude"), rules, "utf8");
-		}
+		this.appendExclusions(big);
+		return nestedRepoAdded;
 	}
 
 	private commitCurrentTree(message: string): string {
 		this.ensureRepoInitialized();
-		this.excludeLargeUntrackedFiles();
+		this.excludeUntrackedFiles();
 		this.runGit(["add", "-A"]);
 		this.runGit(["commit", "-q", "--allow-empty", "--no-verify", "-m", message]);
 		return this.runGit(["rev-parse", "HEAD"]).trim();
 	}
 
-	private snapshotReadOnlyTreeSha(): string {
+	private snapshotReadOnlyTreeSha(onNestedRepoAdded?: () => void): string {
 		this.ensureRepoInitialized();
-		this.excludeLargeUntrackedFiles();
+		if (this.excludeUntrackedFiles()) onNestedRepoAdded?.();
 		const tmpIdx = join(tmpdir(), `fh-idx-${process.pid}-${randomUUID().slice(0, 8)}`);
 		const mainIdx = join(this.gitDir, "index");
 		try {
@@ -516,11 +592,13 @@ export class Snapshots {
 	public async finishTurn(commit: string, hadBash?: boolean): Promise<string | null> {
 		if (this.disabledReason) return null;
 		return await this.withRepoLock(() => {
-			const endTree = this.snapshotReadOnlyTreeSha();
+			let nestedRepoAdded = false;
+			const endTree = this.snapshotReadOnlyTreeSha(() => { nestedRepoAdded = true; });
 			const list = this.entries();
 			for (const entry of list) {
 				if (entry.commit === commit) {
 					entry.end = endTree;
+					if (nestedRepoAdded) entry.nestedRepoAdded = true;
 					if (hadBash !== undefined) entry.hadBash = hadBash;
 					entry.end_time = Date.now() / 1000;
 				}
@@ -655,6 +733,11 @@ export class Snapshots {
 
 	private computeSafeChanges(entries: readonly SnapshotCheckpoint[]): FileChange[] | null {
 		if (!entries.length || entries.some(entry => !entry.end)) return null;
+		// A checkout created during a turn is outside the snapshot. Keep the entire
+		// restore plan intact rather than pretending we can undo that turn fully.
+		if (entries.some(entry => entry.nestedRepoAdded)) {
+			throw new SnapshotError("Cannot restore files: a nested Git repository appeared during the turn. No files were changed; checkpoints were kept.");
+		}
 		const first = entries[0]!;
 		const overlap = this.overlapReason(entries);
 		if (overlap) throw new SnapshotError(overlap);
