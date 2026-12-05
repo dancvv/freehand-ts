@@ -523,12 +523,14 @@ export type ObserverEvent =
 	| { readonly kind: "stream"; readonly event: StreamEvent }
 	| {
 			readonly kind: "tool_start";
+			readonly callId?: string;
 			readonly name: string;
 			readonly args: JsonObject;
 			readonly outputPath: string | null;
 	  }
 	| {
 			readonly kind: "tool_end";
+			readonly callId?: string;
 			readonly name: string;
 			readonly args: JsonObject;
 			readonly result: string;

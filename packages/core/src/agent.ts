@@ -2048,6 +2048,7 @@ export class Agent {
 				this.observe({
 					kind: "tool_start",
 					name: call.name,
+					callId: call.call_id,
 					args: parsedArgs,
 					outputPath: call.name === "bash" && toolResultText === null ? this.outPath(k) : null,
 				});
@@ -2070,6 +2071,7 @@ export class Agent {
 				this.observe({
 					kind: "tool_end",
 					name: call.name,
+					callId: call.call_id,
 					args: parsedArgs,
 					result: toolResultText,
 				});
