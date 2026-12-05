@@ -215,8 +215,11 @@ async function makeDmg(runtime, bundle, artifact) {
 	run("plutil", ["-remove", "ElectronAsarIntegrity", plist]);
 	await copyFile(join(desktop, "assets", "app-icon.icns"), join(contents, "Resources", "freehandts.icns"));
 	await rename(join(contents, "MacOS", "Electron"), join(contents, "MacOS", productName));
-	await writeTerminalLauncher(join(contents, "MacOS"), productName, "../Resources");
-	await symlink(slug, join(contents, "MacOS", shortCommand));
+	// Keep Contents/MacOS/FreeHandTS (Mach-O GUI binary) distinct from the CLI launcher on case-insensitive APFS.
+	await writeTerminalLauncher(join(contents, "MacOS"), productName, "../Resources", shortCommand);
+	await mkdir(join(contents, "Resources", "bin"), { recursive: true });
+	await symlink("../../MacOS/" + shortCommand, join(contents, "Resources", "bin", slug));
+	await symlink("../../MacOS/" + shortCommand, join(contents, "Resources", "bin", shortCommand));
 	for (const license of ["LICENSE", "LICENSES.chromium.html"]) {
 		await copyFile(join(runtime, license), join(contents, "Resources", license));
 	}
@@ -281,8 +284,11 @@ async function makeDeb(runtime, artifact) {
 	run("ar", ["-qcST", artifact, "debian-binary", "control.tar.gz", "data.tar.gz"], work);
 }
 
-async function writeTerminalLauncher(directory, executable, resources) {
-	await writeFile(join(directory, slug), [
+async function writeTerminalLauncher(directory, executable, resources, launcherName = slug) {
+	if (executable.toLowerCase() === launcherName.toLowerCase()) {
+		throw new Error(`CLI launcher ${launcherName} collides with GUI binary ${executable} on case-insensitive filesystems.`);
+	}
+	await writeFile(join(directory, launcherName), [
 		"#!/bin/sh",
 		'launcher=$0',
 		'while [ -L "$launcher" ]; do',

@@ -110,7 +110,7 @@ async function checkTerminal(app, page, executable, id) {
 	if (process.platform === "darwin") {
 		commandDirectory = join(root, "user bin");
 		await mkdir(commandDirectory);
-		await symlink(join(directory, "freehandts"), join(commandDirectory, "freehandts"));
+		await symlink(join(directory, "fht"), join(commandDirectory, "freehandts"));
 		await symlink(join(directory, "fht"), join(commandDirectory, "fht"));
 	} else if (process.platform === "linux") {
 		commandDirectory = "/usr/bin";

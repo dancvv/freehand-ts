@@ -9,7 +9,7 @@ export interface InstalledCli {
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 function launcherPath(installation: InstalledCli): string {
-	return join(dirname(installation.executable), "freehandts");
+	return join(dirname(installation.executable), process.platform === "darwin" ? "fht" : "freehandts");
 }
 
 export function installedMcpCommand(installation: InstalledCli): string {

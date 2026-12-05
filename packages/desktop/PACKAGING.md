@@ -46,14 +46,14 @@ The desktop reads the shared FreeHandTS settings from `~/.freehandts/config.json
 | Platform | Launcher and a first command |
 |---|---|
 | Windows | Open PowerShell in the extracted `FreeHandTS` folder and run `.\freehandts.cmd --help` or `.\fht.cmd --help`. To use either command from another project, add the extracted folder to your user `Path`, open a new terminal, and run `freehandts` or `fht`. |
-| macOS | Run `"/Applications/FreeHandTS.app/Contents/MacOS/freehandts" --help` or use the `fht` launcher in the same directory. |
+| macOS | Run `"/Applications/FreeHandTS.app/Contents/MacOS/fht" --help` or `"/Applications/FreeHandTS.app/Contents/Resources/bin/freehandts" --help`. |
 | Linux | Run `freehandts --help` or `fht --help` from any project. The DEB also provides the `freehandts-cli` command. |
 
 On macOS, install both commands for your own account after moving the app to Applications. Adjust the app path if you chose another location.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-ln -s "/Applications/FreeHandTS.app/Contents/MacOS/freehandts" "$HOME/.local/bin/freehandts"
+ln -s "/Applications/FreeHandTS.app/Contents/MacOS/fht" "$HOME/.local/bin/freehandts"
 ln -s "/Applications/FreeHandTS.app/Contents/MacOS/fht" "$HOME/.local/bin/fht"
 export PATH="$HOME/.local/bin:$PATH"
 fht --help
