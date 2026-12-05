@@ -51,6 +51,12 @@ async function fixture(t: TestContext) {
 		const input = array(raw.input);
 		const userIndex = input.findLastIndex((item) => item.role === "user");
 		const text = JSON.stringify(input[userIndex]?.content);
+		if (text.includes("MODEL_ERROR_FIXTURE") || text.includes("AUTH_ERROR_FIXTURE")) {
+			const auth = text.includes("AUTH_ERROR_FIXTURE");
+			res.writeHead(auth ? 401 : 400, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: { message: auth ? "Fixture credentials rejected" : "Fixture model rejected the request" } }));
+			return;
+		}
 		const tool = text.includes("TOOL_FIXTURE") && !input.slice(userIndex + 1).some((item) => item.type === "function_call_output");
 		const slow = text.includes("SLOW_FIXTURE");
 		res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -66,6 +72,10 @@ async function fixture(t: TestContext) {
 				command: slow ? `sleep 20 & child=$!; printf 'child=%s\\n' "$child"; wait "$child"` : "printf 'first\\n'; sleep 0.2; printf 'second\\n'; sleep 0.2; printf 'third\\n'",
 			}) }]
 			: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Fixture reply" }] }];
+		if (tool && !slow) output.push({
+			type: "function_call", call_id: `call_fixture_${++callSequence}`, name: "view_image",
+			arguments: JSON.stringify({ path: "relative.png" }),
+		});
 		if (!tool) send({ type: "response.output_text.delta", delta: "Fixture reply" });
 		for (const item of output) send({ type: "response.output_item.done", item });
 		send({ type: "response.completed", response: { id: "resp_fixture", model: raw.model, status: "completed", output,
@@ -202,14 +212,46 @@ test("ACP live bash output, usage, concurrent prompts, replay and close", { time
 	const responseAt = restored.frames.findIndex((frame) => frame.id === load.id);
 	assert.ok(restored.frames.slice(0, responseAt).some((frame) => update(frame)?.sessionUpdate === "user_message_chunk"));
 	assert.ok(restored.frames.slice(0, responseAt).some((frame) => update(frame)?.sessionUpdate === "agent_message_chunk"));
+	const imageCall = restored.frames.slice(0, responseAt).map(update).find((item) => item?.sessionUpdate === "tool_call" && item.kind === "read");
+	assert.ok(imageCall);
+	assert.deepEqual(imageCall.locations, [{ path: join(f.cwd, "relative.png") }]);
 	await delay(50);
 	assert.ok(!restored.frames.slice(responseAt + 1).some(history));
 	const resumeAt = restored.frames.length;
 	assert.ok((await restored.request("session/resume", { sessionId: id, cwd: f.cwd })).result);
 	assert.ok(!restored.frames.slice(resumeAt).some(history));
 	for (const sessionId of [id, id, "unknown"]) assert.deepEqual((await restored.request("session/close", { sessionId })).result, {});
+	const closedConfig = { sessionId: id, configId: "thought_level", value: "high" };
 	errorCode(await restored.prompt(id, "closed").result, -32002, id);
+	errorCode(await restored.request("session/set_config_option", closedConfig), -32002, id);
+	for (const method of ["session/load", "session/resume"]) {
+		errorCode(await restored.request(method, { sessionId: id, cwd: join(f.cwd, "missing"), mcpServers: [] }), -32602);
+		errorCode(await restored.prompt(id, "still closed").result, -32002, id);
+		const at = restored.frames.length;
+		const reopened = restored.send(method, { sessionId: id, cwd: f.cwd, mcpServers: [] });
+		assert.ok((await reopened.result).result);
+		const responseIndex = restored.frames.findIndex((frame) => frame.id === reopened.id);
+		assert.equal(restored.frames.slice(at, responseIndex).some(history), method === "session/load");
+		errorCode(await restored.request(method, { sessionId: id, cwd: join(f.cwd, "missing"), mcpServers: [] }), -32602);
+		assert.ok((await restored.request("session/set_config_option", closedConfig)).result);
+		assert.equal(object((await restored.prompt(id, "reopened").result).result).stopReason, "end_turn");
+		assert.deepEqual((await restored.request("session/close", { sessionId: id })).result, {});
+	}
 	await restored.stop();
+});
+
+test("ACP surfaces model errors and maps rejected credentials to authentication required", { timeout: 30000 }, async (t) => {
+	const f = await fixture(t);
+	const c = f.start();
+	await c.initialize();
+	const id = await c.newSession();
+	const model = await c.prompt(id, "MODEL_ERROR_FIXTURE").result;
+	errorCode(model, -32603);
+	assert.match(String(object(model.error).message), /Fixture model rejected the request/);
+	const auth = await c.prompt(id, "AUTH_ERROR_FIXTURE").result;
+	errorCode(auth, -32000);
+	assert.match(String(object(auth.error).message), /Fixture credentials rejected/);
+	await c.stop();
 });
 
 test("ACP cancels in-flight text and bash, closes tools, and exits on EOF", { timeout: 30000 }, async (t) => {

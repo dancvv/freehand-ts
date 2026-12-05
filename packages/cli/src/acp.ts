@@ -3,7 +3,7 @@ import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import { AuthError, CancelledError, CORE_VERSION, isJsonObject, type JsonObject, type ReasoningEffort, type TurnResult } from "@freehand/core";
+import { AuthError, CancelledError, CORE_VERSION, HTTPStatusError, isJsonObject, ModelError, type JsonObject, type ReasoningEffort, type TurnResult } from "@freehand/core";
 import { allSessions, discoverSlashCommands, expandSlashCommand, findSession, folderTrust, readModelsCache, readSessionConfig, sessionInfo } from "@freehand/host";
 import { CLIENT_COMMAND_CATALOG } from "@freehand/host/client-ux";
 import { FreehandSession, type OpenSessionOptions } from "@freehand/sdk";
@@ -54,9 +54,16 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 	const update = (id: string, value: JsonObject) => write(encodeSessionUpdate(id, value));
 	const reply = (id: AcpRequestId, result: JsonObject) => write(encodeJsonRpcResult(id, result));
 	const fail = (id: AcpRequestId, error: unknown) => {
-		if (error instanceof AcpError) write(encodeJsonRpcError(id, error.code, error.message, error.data));
-		else if (error instanceof AuthError) write(encodeJsonRpcError(id, ACP_AUTH_REQUIRED, "Authentication required"));
-		else write(encodeJsonRpcError(id, JSONRPC_INTERNAL_ERROR, "Session operation failed"));
+		if (error instanceof AcpError) {
+			write(encodeJsonRpcError(id, error.code, error.message, error.data));
+			return;
+		}
+		const message = error instanceof Error && error.message.trim() ? error.message.trim() : "Session operation failed";
+		const auth = error instanceof AuthError ||
+			((error instanceof ModelError || error instanceof HTTPStatusError) && (error.status === 401 || error.status === 403)) ||
+			/^not signed in\b/i.test(message) ||
+			/^[^\n]+? (?:did not accept the (?:ChatGPT sign-in|API key) \(HTTP 401\)|answered HTTP (?:401|403))[: ,]/.test(message);
+		write(encodeJsonRpcError(id, auth ? ACP_AUTH_REQUIRED : JSONRPC_INTERNAL_ERROR, message));
 	};
 	const get = (id: string): AcpSessionEntry => {
 		const entry = sessions.get(id);
@@ -185,14 +192,16 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 				case "session/load":
 				case "session/resume": {
 					const parsed = method === "session/load" ? parseLoadSessionParams(params) : parseResumeSessionParams(params);
-					if (closedIds.has(parsed.sessionId)) throw notFound(parsed.sessionId);
+					const cwd = directory(parsed.cwd, options.cwd);
 					let entry = sessions.get(parsed.sessionId);
+					if (entry && closedIds.has(parsed.sessionId)) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is closing");
 					if (!entry) {
 						const path = findSession(parsed.sessionId, options.homeDir);
 						if (!path || basename(path) !== parsed.sessionId) throw notFound(parsed.sessionId);
-						entry = attach(directory(parsed.cwd, options.cwd), path);
+						entry = attach(cwd, path);
 					}
 					if (entry.active) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is busy");
+					closedIds.delete(parsed.sessionId);
 					if (method === "session/load") {
 						const available = commands(entry);
 						replayHistory(entry.session, (value) => update(parsed.sessionId, value));
@@ -219,8 +228,10 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 					const entry = sessions.get(sessionId);
 					closedIds.add(sessionId);
 					if (entry) {
-						cancel(entry, "close");
-						await entry.active?.promise;
+						if (entry.active) {
+							cancel(entry, "close");
+							await entry.active.promise;
+						}
 						sessions.delete(sessionId);
 					}
 					reply(id, buildCloseSessionResponse());
@@ -340,7 +351,7 @@ function replayHistory(session: FreehandSession, emit: (value: JsonObject) => vo
 	let lines: string[];
 	try { lines = readFileSync(join(session.agent.logDir, "journal.jsonl"), "utf8").split("\n"); }
 	catch { return; }
-	const translator = new AcpTurnTranslator({ terminalOutput: false, sessionCompaction: false });
+	const translator = new AcpTurnTranslator({ terminalOutput: false, sessionCompaction: false, cwd: session.workdir });
 	const calls = new Map<string, { name: string; args: JsonObject }>();
 	for (const line of lines) {
 		let event: unknown;
@@ -374,7 +385,7 @@ function watchOutput(path: string, emit: (chunk: string) => void) {
 	const read = () => {
 		if (offset >= maxBytes) return;
 		try {
-			const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+			const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
 			try {
 				const stat = fstatSync(fd);
 				if (!stat.isFile()) return;
