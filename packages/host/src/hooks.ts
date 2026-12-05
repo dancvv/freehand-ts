@@ -106,7 +106,11 @@ async function runSingleHook(
 	} finally {
 		if (stdoutFd !== undefined) closeSync(stdoutFd);
 		if (stderrFd !== undefined) closeSync(stderrFd);
-		rmSync(directory, { recursive: true, force: true });
+		try {
+			rmSync(directory, { recursive: true, force: true });
+		} catch {
+			// Background grandchildren may still hold temp output descriptors open on Windows.
+		}
 	}
 }
 
