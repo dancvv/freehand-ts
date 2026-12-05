@@ -5,11 +5,13 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
+	closeSync,
 	copyFileSync,
 	cpSync,
 	lstatSync,
 	existsSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	realpathSync,
 	readFileSync,
@@ -349,11 +351,20 @@ export function settingsPath(homeDir: string = freehandHome()): string {
 	return join(homeDir, "config.json");
 }
 
-function atomicWriteJson(filePath: string, data: JsonValue): void {
+export function atomicWriteJson(filePath: string, data: JsonValue): void {
 	mkdirSync(dirname(filePath), { recursive: true });
-	const tmp = join(dirname(filePath), `.${basename(filePath)}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`);
-	writeFileSync(tmp, `${JSON.stringify(data, null, 1)}\n`, "utf8");
-	renameSync(tmp, filePath);
+	const tmp = join(dirname(filePath), `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
+	const fd = openSync(tmp, "wx", 0o600);
+	try {
+		try {
+			writeFileSync(fd, `${JSON.stringify(data, null, 1)}\n`, "utf8");
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(tmp, filePath);
+	} finally {
+		rmSync(tmp, { force: true });
+	}
 }
 
 export function readSettings(homeDir: string = freehandHome()): MutableJsonObject {
@@ -521,11 +532,17 @@ export async function listRemoteModels(
 	const isNativeGemini =
 		trimmedBase.includes("generativelanguage.googleapis.com") && !trimmedBase.endsWith("/openai");
 	const data = await fetchJsonObject(`${trimmedBase}/models`, token, timeoutMs, isNativeGemini);
-	const rawList = Array.isArray(data["models"])
-		? data["models"]
-		: Array.isArray(data["data"])
-			? data["data"]
-			: [];
+	const models = data["models"];
+	const rawList =
+		Array.isArray(models) && models.length > 0 &&
+		models.every((item) => isJsonObject(item) && typeof item["slug"] === "string")
+			? models
+			: Array.isArray(data["data"])
+				? data["data"]
+				// Native Gemini has its own name-based schema rather than an OpenAI data list.
+				: isNativeGemini && Array.isArray(models)
+					? models
+					: [];
 	const out: Array<{ slug: string; name: string; context_window?: number }> = [];
 	for (const item of rawList) {
 		if (!isJsonObject(item)) continue;
@@ -546,18 +563,17 @@ export async function listRemoteModels(
 					: typeof item["name"] === "string" && !isNativeGemini
 						? item["name"]
 						: slug;
-		const cw =
-			typeof item["context_window"] === "number"
-				? item["context_window"]
-				: typeof item["context_length"] === "number"
-					? item["context_length"]
-					: typeof item["max_model_len"] === "number"
-						? item["max_model_len"]
-						: typeof item["input_token_limit"] === "number"
-							? item["input_token_limit"]
-							: typeof item["inputTokenLimit"] === "number"
-								? item["inputTokenLimit"]
-								: undefined;
+		const topProvider = item["top_provider"];
+		const meta = item["meta"];
+		const cw = [
+			item["context_window"],
+			item["context_length"],
+			item["max_model_len"],
+			item["input_token_limit"],
+			item["inputTokenLimit"],
+			isJsonObject(topProvider) ? topProvider["context_length"] : undefined,
+			isJsonObject(meta) ? meta["n_ctx"] : undefined,
+		].find((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
 		out.push({ slug, name, ...(cw !== undefined ? { context_window: cw } : {}) });
 	}
 	return out;
@@ -1271,7 +1287,7 @@ export function createSession(options: {
 		config["workdir"] = effectiveCwd;
 		config["project_instructions"] = false;
 	}
-	writeFileSync(join(dir, "config.json"), `${JSON.stringify(config, null, 1)}\n`, "utf8");
+	writeSessionConfig(dir, config);
 
 	const policy = typeof options.sandbox === "object" ? options.sandbox : { mode: options.sandbox ?? defaultMode };
 	const deniedReadPaths = policy.homeDir && resolve(policy.homeDir) !== resolve(homeDir)
@@ -1287,7 +1303,7 @@ export function createSession(options: {
 		sandbox: saved.mode,
 		interactive,
 	};
-	writeFileSync(join(dir, "session.json"), `${JSON.stringify(info, null, 1)}\n`, "utf8");
+	atomicWriteJson(join(dir, "session.json"), info);
 	return { id: sid, dir, cwd: effectiveCwd };
 }
 
@@ -1443,7 +1459,7 @@ export function setSessionTitle(sessionDir: string, title: string): void {
 	const file = join(sessionDir, "session.json");
 	const data: unknown = JSON.parse(readFileSync(file, "utf8"));
 	if (!isJsonObject(data)) return;
-	writeFileSync(file, `${JSON.stringify({ ...data, title }, null, 1)}\n`, "utf8");
+	atomicWriteJson(file, { ...data, title });
 }
 
 export function forkSession(
@@ -1467,17 +1483,21 @@ export function forkSession(
 	});
 	const targetDir = created.dir;
 
-	for (const name of ["config.json", "prompt.md", "snapshots.json"]) {
+	if (existsSync(join(sourceDir, "config.json"))) writeSessionConfig(targetDir, readSessionConfig(sourceDir));
+	for (const name of ["prompt.md", "snapshots.json"]) {
 		const from = join(sourceDir, name);
 		if (existsSync(from)) copyFileSync(from, join(targetDir, name));
 	}
-	if (options?.messages !== undefined) {
-		writeFileSync(join(targetDir, "messages.json"), `${JSON.stringify(options.messages, null, 1)}\n`, "utf8");
-	} else {
+	let messages = options?.messages;
+	if (messages === undefined) {
 		const srcMessages = join(sourceDir, "messages.json");
-		if (existsSync(srcMessages)) copyFileSync(srcMessages, join(targetDir, "messages.json"));
-		else writeFileSync(join(targetDir, "messages.json"), "[]\n", "utf8");
+		const parsed: unknown = existsSync(srcMessages) ? JSON.parse(readFileSync(srcMessages, "utf8")) : [];
+		if (!Array.isArray(parsed) || !parsed.every(isJsonObject)) {
+			throw new Error("Session messages must be an array of JSON objects.");
+		}
+		messages = parsed;
 	}
+	atomicWriteJson(join(targetDir, "messages.json"), messages);
 	for (const folder of ["images", "snapshots.git"]) {
 		const from = join(sourceDir, folder);
 		if (existsSync(from) && statSync(from).isDirectory()) {
@@ -1511,11 +1531,7 @@ export function forkSession(
 		transcript_edit_pending: false,
 	};
 	delete childMeta["failed_request"];
-	writeFileSync(
-		join(targetDir, ".state", "meta.json"),
-		`${JSON.stringify(childMeta, null, 1)}\n`,
-		"utf8",
-	);
+	atomicWriteJson(join(targetDir, ".state", "meta.json"), childMeta);
 
 	let items: JsonObject[] = [];
 	if (options?.items !== undefined) {

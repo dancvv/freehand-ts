@@ -2,14 +2,13 @@
 // Microsoft FreeHand (control.py, export.py, ui.py at bbf24ccf).
 // Copyright (c) Microsoft Corporation. SPDX-License-Identifier: MIT
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
-	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -21,11 +20,10 @@ import {
 	isJsonObject,
 	parseSessionId,
 	type JsonObject,
-	type JsonValue,
 	type ResponseImagePart,
 	type SessionId,
 } from "@freehand/core";
-import { forkSession, SnapshotError, Snapshots, type SnapshotFileStat } from "@freehand/host";
+import { atomicWriteJson, forkSession, SnapshotError, Snapshots, type SnapshotFileStat } from "@freehand/host";
 
 export type RewindMode = "conversation" | "code" | "both";
 
@@ -153,16 +151,6 @@ export function normalizeUserSelectionText(text: string): string {
 
 function firstLine(text: string): string {
 	return text.trim().split(/\r?\n/, 1)[0] ?? "";
-}
-
-function atomicWriteJson(filePath: string, value: JsonValue): void {
-	const pending = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-	try {
-		writeFileSync(pending, `${JSON.stringify(value, null, 1)}\n`, "utf8");
-		renameSync(pending, filePath);
-	} finally {
-		rmSync(pending, { force: true });
-	}
 }
 
 export function readTranscriptSha(sessionDir: string): string {
@@ -377,7 +365,6 @@ function pendingNotesPath(sessionDir: string): string {
 
 export function appendPendingHarnessNote(sessionDir: string, note: string): void {
 	const file = pendingNotesPath(sessionDir);
-	mkdirSync(join(sessionDir, ".state"), { recursive: true });
 	const existing = readPendingHarnessNotes(sessionDir);
 	existing.push(note);
 	atomicWriteJson(file, existing);

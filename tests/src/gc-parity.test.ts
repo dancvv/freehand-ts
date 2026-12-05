@@ -77,6 +77,9 @@ test("TRASHED_AT is exported from @freehand/host and retention starts when a ses
 	setMtime(created.dir, oldMs);
 	const dest = await trashSession(created.dir, homeDir);
 	const marker = join(dest, TRASHED_AT);
+	const trace = join(homeDir, "trace", created.id);
+	mkdirSync(trace, { recursive: true });
+	writeFileSync(join(trace, "calls.jsonl"), "keep-until-expired", "utf8");
 	assert.equal(existsSync(marker), true, "trashSession must write .trashed-at before moving");
 	assert.ok(statSync(marker).mtimeMs > Date.now() - 60_000, ".trashed-at mtime must be fresh");
 
@@ -85,13 +88,19 @@ test("TRASHED_AT is exported from @freehand/host and retention starts when a ses
 	const firstGc = await runGc([], homeDir, cwd);
 	assert.equal(firstGc.code, 0, firstGc.stderr);
 	assert.equal(existsSync(dest), true, "freshly trashed session must survive gc");
+	assert.equal(existsSync(trace), true, "restorable session trace must survive gc");
 
 	// 2. Once .trashed-at is backdated to 45 days old (even if directory mtime is fresh), gc deletes it.
 	setMtime(marker, oldMs);
 	setMtime(dest, Date.now());
+	const expiredDry = await runGc(["--dry-run"], homeDir, cwd);
+	assert.equal(expiredDry.code, 0, expiredDry.stderr);
+	assert.ok(expiredDry.stdout.includes(`would remove trace/${created.id} (orphaned)`));
+	assert.equal(existsSync(trace), true);
 	const secondGc = await runGc([], homeDir, cwd);
 	assert.equal(secondGc.code, 0, secondGc.stderr);
 	assert.equal(existsSync(dest), false, "session with expired .trashed-at must be removed by gc");
+	assert.equal(existsSync(trace), false, "expired session trace must be removed by gc");
 	assert.match(secondGc.stdout, new RegExp(`^  removed trash/${basename(dest)} \\(`, "m"));
 
 	// 3. Re-trashing a session with an existing old .trashed-at refreshes its mtime before rename.
@@ -146,6 +155,13 @@ test("gc enforces full 5-category upstream parity in exact order for both --dry-
 	const keptTrashDest = await trashSession(keptTrash.dir, homeDir);
 	setMtime(keptTrashDest, oldMs);
 
+	const collision = createSession({ cwd, homeDir, surface: "tui" });
+	const collisionPlaceholder = join(homeDir, "trash", collision.id);
+	mkdirSync(collisionPlaceholder);
+	const collisionDest = await trashSession(collision.dir, homeDir);
+	assert.notEqual(basename(collisionDest), collision.id);
+	rmSync(collisionPlaceholder, { recursive: true });
+
 	// Sessions for Categories 2 & 3
 	const sRoot = sessionsRootDir(homeDir);
 	const activeSession = createSession({ cwd, homeDir, surface: "tui" });
@@ -183,11 +199,23 @@ test("gc enforces full 5-category upstream parity in exact order for both --dry-
 	mkdirSync(activeTrace, { recursive: true });
 	writeFileSync(join(activeTrace, "calls.jsonl"), "keep-trace", "utf8");
 
+	const keptTrace = join(homeDir, "trace", keptTrash.id);
+	const collisionTrace = join(homeDir, "trace", collision.id);
+	for (const trace of [keptTrace, collisionTrace]) {
+		mkdirSync(trace, { recursive: true });
+		writeFileSync(join(trace, "calls.jsonl"), "keep-trash-trace", "utf8");
+	}
+
 	// Category 4: snapshots/<name> (missing workdir) + active snapshot preserved
 	const staleSnap = join(homeDir, "snapshots", "a-stale-snap");
 	mkdirSync(staleSnap, { recursive: true });
 	writeFileSync(join(staleSnap, "workdir"), `${join(root, "does-not-exist-workdir")}\n`, "utf8");
 	writeFileSync(join(staleSnap, "payload.bin"), "s".repeat(250), "utf8");
+
+	setMtime(staleSnap, oldMs);
+	const freshSnap = join(homeDir, "snapshots", "c-fresh-snap");
+	mkdirSync(freshSnap, { recursive: true });
+	writeFileSync(join(freshSnap, "workdir"), `${join(root, "unmounted-workdir")}\n`, "utf8");
 
 	const activeSnap = join(homeDir, "snapshots", "b-active-snap");
 	mkdirSync(activeSnap, { recursive: true });
@@ -259,6 +287,10 @@ test("gc enforces full 5-category upstream parity in exact order for both --dry-
 	// Active/fresh entries and parent session directories preserved.
 	for (const p of [
 		keptTrashDest,
+		collisionDest,
+		keptTrace,
+		collisionTrace,
+		freshSnap,
 		activeTrace,
 		join(activeSession.dir, "log", "outputs", "keep.txt"),
 		join(oldMetaSessionDir, "session.json"),
@@ -290,6 +322,8 @@ test(
 		mkdirSync(staleSnap, { recursive: true });
 		writeFileSync(join(staleSnap, "HEAD"), "ref: refs/heads/main\n", "utf8");
 		writeFileSync(join(staleSnap, "workdir"), `${join(root, "gone")}\n`, "utf8");
+
+		setMtime(staleSnap, Date.now() - OLD_AGE_MS);
 
 		const fakeBin = join(root, "bin");
 		mkdirSync(fakeBin, { recursive: true });

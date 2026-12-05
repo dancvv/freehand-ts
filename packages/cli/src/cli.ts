@@ -1332,6 +1332,7 @@ function handleGcCommand(
 
 	// 1. Trash entries older than --days
 	const trashDir = join(io.homeDir, "trash");
+	const expiredTrash = new Set<string>();
 	if (existsSync(trashDir) && statSync(trashDir).isDirectory()) {
 		for (const name of readdirSync(trashDir).sort()) {
 			const full = join(trashDir, name);
@@ -1347,7 +1348,10 @@ function handleGcCommand(
 						throw err;
 					}
 				}
-				if (trashedAtMs < cutoffMs) removePath(full, `trash/${name}`);
+				if (trashedAtMs < cutoffMs) {
+					removePath(full, `trash/${name}`);
+					expiredTrash.add(name);
+				}
 			} catch {
 				continue;
 			}
@@ -1368,6 +1372,22 @@ function handleGcCommand(
 				})
 			: [],
 	);
+	if (existsSync(trashDir) && statSync(trashDir).isDirectory()) {
+		for (const name of readdirSync(trashDir)) {
+			if (expiredTrash.has(name)) continue;
+			const full = join(trashDir, name);
+			try {
+				if (!statSync(full).isDirectory()) continue;
+				knownIds.add(name);
+				// A collision suffix can outlive the metadata.
+				knownIds.add(name.replace(/-\d{10,}$/, ""));
+				const info: unknown = JSON.parse(readFileSync(join(full, "session.json"), "utf8"));
+				if (isJsonObject(info) && typeof info["id"] === "string") knownIds.add(info["id"]);
+			} catch {
+				// Keep the directory IDs even if metadata cannot be read.
+			}
+		}
+	}
 	const traceRoot = join(io.homeDir, "trace");
 	if (existsSync(traceRoot) && statSync(traceRoot).isDirectory()) {
 		for (const name of readdirSync(traceRoot).sort()) {
@@ -1413,7 +1433,7 @@ function handleGcCommand(
 				if (existsSync(wf) && statSync(wf).isFile()) {
 					const target = readFileSync(wf, "utf8").trim();
 					if (!existsSync(target)) {
-						removePath(repo, `snapshots/${name} (missing workdir)`);
+						if (statSync(repo).mtimeMs < cutoffMs) removePath(repo, `snapshots/${name} (missing workdir)`);
 						continue;
 					}
 				}
