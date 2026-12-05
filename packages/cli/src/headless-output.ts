@@ -33,9 +33,9 @@ export function formatHeadlessJsonEvent(ev: ObserverEvent): JsonObject | null {
 		case "model_call":
 			return { type: "model_call", turn: ev.turn };
 		case "tool_start":
-			return { type: "tool_start", name: ev.name, args: ev.args };
+			return { type: "tool_start", name: ev.name, args: ev.args, ...(ev.callId ? { call_id: ev.callId } : {}) };
 		case "tool_end":
-			return { type: "tool_end", name: ev.name, result: ev.result };
+			return { type: "tool_end", name: ev.name, result: ev.result, ...(ev.callId ? { call_id: ev.callId } : {}) };
 		case "transcript_edit":
 			return {
 				type: "context_edit",

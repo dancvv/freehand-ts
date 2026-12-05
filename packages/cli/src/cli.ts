@@ -471,10 +471,25 @@ async function runHeadlessCli(options: {
 	if (task.trim() === "-") {
 		task = await readAllStream(io.stdin);
 	}
-	if (!task.trim()) {
+	const trimmedTask = task.trim();
+	if (!trimmedTask) {
 		io.stderr.write("No task: pass it after -p, or use `-p -` and pipe it on standard input.\n");
 		return 2;
 	}
+
+	const expandTask = async (cwd: string, trusted: () => boolean): Promise<string> => {
+		if (!trimmedTask.startsWith("/")) return trimmedTask;
+		const { expandSlashCommand } = await import("@freehand/host");
+		const { CLIENT_COMMAND_CATALOG } = await import("@freehand/host/client-ux");
+		// Reserve shared, TUI-only, and Desktop-only UI commands and aliases.
+		const taken = [
+			...Object.values(CLIENT_COMMAND_CATALOG).flatMap((spec) => [spec.cmd, ...spec.aliases]),
+			"effort", "thinking", "undo", "copy", "fork", "export", "history", "sessions",
+			"status", "retract", "cancel", "login", "theme", "skills", "mcp", "quit",
+			"exit", "branch", "terminal",
+		];
+		return expandSlashCommand({ cwd, text: trimmedTask, project: trusted(), homeDir: io.homeDir, taken }) ?? trimmedTask;
+	};
 
 	const sessionDir = resumeSessionDir(options, io, false);
 	if (sessionDir === null) return 2;
@@ -518,13 +533,14 @@ async function runHeadlessCli(options: {
 				return 2;
 			}
 		}
+		const expandedTask = await expandTask(io.cwd, () => trusted);
 		const ctx = buildContextBlock(io.cwd, {
 			project: trusted,
 			homeDir: io.homeDir,
 			mcpCliCommand: mcpCmd,
 			sandbox: sessionSandboxConfig(activeDir, io.homeDir),
 		});
-		writeFileSync(join(activeDir, "task.md"), `${ctx}${task.trim()}\n`, "utf8");
+		writeFileSync(join(activeDir, "task.md"), `${ctx}${expandedTask}\n`, "utf8");
 	} else {
 		activeDir = sessionDir;
 	}
@@ -577,7 +593,17 @@ async function runHeadlessCli(options: {
 			status = agent.meta.status;
 			summary = agent.meta.finish_summary ?? "";
 		} else {
-			const res = await agent.submit(task.trim(), [], false, {
+			const expandedTask = await expandTask(agent.cfg.workdir, () => {
+				let cfg: unknown;
+				try {
+					cfg = JSON.parse(readFileSync(join(activeDir, "config.json"), "utf8"));
+				} catch {
+					return false;
+				}
+				return isJsonObject(cfg) && cfg["project_instructions"] !== false
+					&& folderTrust(agent.cfg.workdir, io.homeDir) === true;
+			});
+			const res = await agent.submit(expandedTask, [], false, {
 				headless: true,
 				onAccepted: hooks.notifySessionStart,
 				prepare: (text) => {

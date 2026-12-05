@@ -95,12 +95,14 @@ export type SessionEvent =
 	| { readonly type: "assistant_part"; readonly text: string }
 	| {
 			readonly type: "tool_start";
+			readonly callId?: string;
 			readonly name: string;
 			readonly args: JsonObject;
 			readonly outputPath: string | null;
 	  }
 	| {
 			readonly type: "tool_end";
+			readonly callId?: string;
 			readonly name: string;
 			readonly args: JsonObject;
 			readonly result: string;
@@ -273,9 +275,9 @@ function mapObserverEvent(ev: ObserverEvent): SessionEvent | null {
 		case "assistant_part":
 			return { type: "assistant_part", text: ev.text };
 		case "tool_start":
-			return { type: "tool_start", name: ev.name, args: ev.args, outputPath: ev.outputPath };
+			return { type: "tool_start", name: ev.name, args: ev.args, outputPath: ev.outputPath, ...(ev.callId ? { callId: ev.callId } : {}) };
 		case "tool_end":
-			return { type: "tool_end", name: ev.name, args: ev.args, result: ev.result };
+			return { type: "tool_end", name: ev.name, args: ev.args, result: ev.result, ...(ev.callId ? { callId: ev.callId } : {}) };
 		case "transcript_edit":
 			return {
 				type: "context_edit",
