@@ -54,6 +54,10 @@ button:disabled { cursor: default; opacity: .55; }
 h1, h2, h3, p, dl { margin: 0; }
 button { -webkit-app-region: no-drag; }
 
+:root[data-freehand-client="web"] #add-project-browse {
+	display: none;
+}
+
 .windowbar {
 	height: var(--bar);
 	display: flex;
@@ -2562,6 +2566,16 @@ button.compose-env-chip:hover:enabled {
 }
 .settings-actions {
 	border-top: 1px solid var(--line);
+}
+.settings-probe-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+	margin-top: 4px;
+}
+.settings-probe-row .field-hint {
+	margin: 0;
 }
 
 /* Streamlined workspace header & unified segmented view tabs */

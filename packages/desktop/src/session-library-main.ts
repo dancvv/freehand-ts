@@ -1,4 +1,3 @@
-import { dialog, type BrowserWindow } from "electron";
 import { isJsonObject, type SessionId } from "@freehand/core";
 import { atomicWrite } from "./composer-store.js";
 import { desktopSessionId } from "./paths.js";
@@ -25,8 +24,14 @@ import {
 	type SessionSearchResponse,
 } from "./session-library-protocol.js";
 
+export interface SessionSaveFileOptions {
+	readonly title: string;
+	readonly defaultPath: string;
+	readonly filters?: ReadonlyArray<{ readonly name: string; readonly extensions: string[] }>;
+}
+
 export interface SessionLibraryHost {
-	readonly getWindow: () => BrowserWindow | null;
+	readonly saveFile: (options: SessionSaveFileOptions) => Promise<string | null>;
 	readonly context: () => SessionLibraryContext;
 	readonly isRunning: (id: SessionId) => boolean;
 	readonly hasRunningTerminal: (id: SessionId) => boolean;
@@ -170,22 +175,20 @@ export function registerSessionLibrary({
 			sessionId: id,
 			format,
 		});
-		const win = host.getWindow();
-		if (!win) return { kind: "canceled" };
 		const filters =
 			format === "md"
 				? [{ name: "Markdown", extensions: ["md"] }]
 				: [{ name: "Web Page", extensions: ["html"] }];
-		const choice = await dialog.showSaveDialog(win, {
+		const filePath = await host.saveFile({
 			title: format === "md" ? "Export session as Markdown" : "Export session as HTML",
 			defaultPath: rendered.defaultFilename,
 			filters,
 		});
-		if (choice.canceled || !choice.filePath) return { kind: "canceled" };
-		atomicWrite(choice.filePath, rendered.content);
+		if (!filePath) return { kind: "canceled" };
+		atomicWrite(filePath, rendered.content);
 		return {
 			kind: "saved",
-			path: choice.filePath,
+			path: filePath,
 			format,
 			sessionId: rendered.sessionId,
 			bytes: rendered.bytes,

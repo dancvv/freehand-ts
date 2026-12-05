@@ -212,7 +212,15 @@ try {
 	assert.equal(requests.length, 1);
 	assert.deepEqual(requests[0].tools.map(({ name }) => name), ["bash"]);
 
-	// 8. Return to the main repository through Git. The linked session stays in its own folder.
+	// 8. Verify direct Review diff and Merge back… actions on the current worktree row, then return to main.
+	await page.locator("#view-more-button").click();
+	await page.locator("#view-git").click();
+	await gitPanel.locator('[data-git-tab="worktrees"]').click();
+	const activeWtRow = gitPanel.locator(`[data-git-worktree="${wtPath}"]`);
+	await expect(activeWtRow.locator('[data-git-action="worktree-merge-back"]')).toBeVisible();
+	await activeWtRow.locator('[data-git-action="worktree-review"]').click();
+	await expect(page.locator("#turn-review")).toBeVisible();
+
 	await page.locator("#view-more-button").click();
 	await page.locator("#view-git").click();
 	await gitPanel.locator(".git-header").getByRole("button", { name: "Open main project", exact: true }).click();

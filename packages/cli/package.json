@@ -1,6 +1,6 @@
 {
 	"name": "@freehand/cli",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"license": "MIT",
 	"type": "module",
 	"bin": {
@@ -16,9 +16,9 @@
 		}
 	},
 	"dependencies": {
-		"@freehand/core": "0.1.1",
-		"@freehand/host": "0.1.1",
-		"@freehand/sdk": "0.1.1"
+		"@freehand/core": "0.1.2",
+		"@freehand/host": "0.1.2",
+		"@freehand/sdk": "0.1.2"
 	},
 	"files": ["dist"]
 }

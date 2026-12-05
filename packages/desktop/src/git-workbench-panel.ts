@@ -29,6 +29,7 @@ export interface GitWorkbenchPanelOptions {
 	readonly insertPath: (path: string, target: ProjectWorkbenchTarget) => boolean;
 	readonly onNewSession: () => void;
 	readonly onBackToDraft: () => void;
+	readonly onReviewChanges?: () => void;
 	readonly onWorkspaceChanged: (workspace: Workspace) => void;
 }
 
@@ -97,6 +98,7 @@ export class GitWorkbenchPanel {
 	private readonly insertPath: GitWorkbenchPanelOptions["insertPath"];
 	private readonly onNewSession: () => void;
 	private readonly onBackToDraft: () => void;
+	private readonly onReviewChanges?: () => void;
 	private readonly onWorkspaceChanged: (workspace: Workspace) => void;
 
 	private readonly root = el("div", undefined, "git-panel");
@@ -144,6 +146,7 @@ export class GitWorkbenchPanel {
 		this.insertPath = options.insertPath;
 		this.onNewSession = options.onNewSession;
 		this.onBackToDraft = options.onBackToDraft;
+		this.onReviewChanges = options.onReviewChanges;
 		this.onWorkspaceChanged = options.onWorkspaceChanged;
 
 		this.panel.tabIndex = -1;
@@ -1015,6 +1018,44 @@ export class GitWorkbenchPanel {
 			info.append(title, el("span", wt.path, "git-item-sub"));
 
 			const actions = el("div", undefined, "git-row-actions");
+			if (wt.isCurrent) {
+				const reviewBtn = btn("Review diff", "git-mini-btn");
+				reviewBtn.dataset.gitAction = "worktree-review";
+				reviewBtn.disabled = this.acting;
+				reviewBtn.addEventListener("click", () => {
+					if (this.state.hasSession && this.onReviewChanges) {
+						this.onReviewChanges();
+					} else {
+						this.subTab = "changes";
+						if (this.snapshot?.repo && !this.activeDiffFile && this.snapshot.files.length > 0) {
+							const first = this.snapshot.files[0]!;
+							void this.loadFileDiff(first, first.staged && !first.unstaged && !first.untracked);
+							return;
+						}
+						this.paint();
+					}
+				});
+				actions.append(reviewBtn);
+
+				if (!wt.isMain && snap.isLinkedWorktree && snap.branch) {
+					const branchName = snap.branch;
+					const mergeBtn = btn("Merge back…", "git-mini-btn");
+					mergeBtn.dataset.gitAction = "worktree-merge-back";
+					mergeBtn.disabled = this.acting || this.state.busy;
+					mergeBtn.addEventListener("click", () => {
+						this.requestConfirm({
+							title: `Merge ${branchName} into main worktree?`,
+							detail: `Runs a non-fast-forward merge in ${snap.mainWorktree}. Conflicts abort cleanly leaving the main folder unchanged.`,
+							confirmLabel: "Merge back",
+							run: async () => {
+								await this.executeAction({ action: "merge-back", confirm: true }, `Merged ${branchName} into main worktree.`);
+							},
+						});
+					});
+					actions.append(mergeBtn);
+				}
+			}
+
 			const openBtn = btn(wt.isMain ? "Open main project" : "Open worktree", "git-mini-btn");
 			openBtn.disabled = wt.isCurrent || this.acting || this.state.busy;
 			openBtn.addEventListener("click", () => {

@@ -55,6 +55,8 @@ export class SettingsPanel {
 	private readonly keyName = field("settings-key-name", HTMLInputElement);
 	private readonly key = field("settings-key", HTMLInputElement);
 	private readonly keyHint = field("settings-key-hint", HTMLElement);
+	private readonly testConnection = field("settings-test-connection", HTMLButtonElement);
+	private readonly probeStatus = field("settings-probe-status", HTMLElement);
 	private readonly tierWrap = field("settings-tier-wrap", HTMLElement);
 	private readonly serviceTier = field("settings-service-tier", HTMLSelectElement);
 	private readonly modelTiersWrap = field("settings-model-tiers-wrap", HTMLElement);
@@ -107,6 +109,7 @@ export class SettingsPanel {
 		});
 		this.close.addEventListener("click", () => this.dialog.close());
 		this.cancel.addEventListener("click", () => this.dialog.close());
+		this.testConnection.addEventListener("click", () => { void this.runConnectionProbe(); });
 		this.dialog.addEventListener("cancel", (event) => {
 			if (this.saving) {
 				event.preventDefault();
@@ -761,6 +764,25 @@ export class SettingsPanel {
 		} finally {
 			this.saving = false;
 			for (const control of [this.controls, this.save, this.close, this.cancel]) control.disabled = false;
+		}
+	}
+
+	private async runConnectionProbe(): Promise<void> {
+		this.testConnection.disabled = true;
+		this.probeStatus.textContent = "Checking model list…";
+		try {
+			const res = await this.api.probeConnection();
+			if (!res.ok) {
+				this.probeStatus.textContent = `Check failed: ${res.error}`;
+				return;
+			}
+			this.probeStatus.textContent = res.data.ok
+				? `Connected · ${res.data.count} model(s) discovered`
+				: `Connection check failed: ${res.data.error ?? "unreachable"}`;
+		} catch (error) {
+			this.probeStatus.textContent = `Check failed: ${error instanceof Error ? error.message : String(error)}`;
+		} finally {
+			this.testConnection.disabled = false;
 		}
 	}
 

@@ -21,7 +21,7 @@ import {
 } from "@freehand/core";
 import { buildContextBlock, createSession, modelChanges, newSessionConfig, readSessionConfig, SERVICES, CONTEXT_WINDOWS, TRASHED_AT } from "@freehand/host";
 
-const revision = "6d09ca72f4cf954d5481a33acbbbbed53ac6b76e";
+const revision = "a60d2bf0c0f1d26d81b2767942be0ee86b394fa9";
 const referencePaths = [
 	"src/freehand/runtime",
 	"src/freehand/prompt.md",

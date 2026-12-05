@@ -1,7 +1,7 @@
 import type { IpcRenderer } from "electron";
 import { workspaceDataChannels as channels, type WorkspaceDataBridge } from "./workspace-data-protocol.js";
 
-export function createWorkspaceDataBridge(ipcRenderer: IpcRenderer): WorkspaceDataBridge {
+export function createWorkspaceDataBridge(ipcRenderer: Pick<IpcRenderer, "invoke">): WorkspaceDataBridge {
 	return {
 		workspaceDataSnapshot: () => ipcRenderer.invoke(channels.snapshot),
 		workspaceDataPickDestination: (defaultPath) => ipcRenderer.invoke(channels.pickDestination, defaultPath),

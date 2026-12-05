@@ -577,12 +577,18 @@ export class PreviewPanel {
 			case "text": {
 				const nodes: HTMLElement[] = [];
 				if (data.sourceOnly && isHtmlFile(data.name) && tab.mode === "rendered") {
-					nodes.push(el("p", "Isolated sandboxed preview. Scripts and network requests are blocked.", "preview-source-note"));
 					const frame = el("iframe", undefined, "preview-html-frame");
 					frame.title = `${data.name} (sandboxed preview)`;
-					frame.setAttribute("sandbox", "");
 					frame.setAttribute("referrerpolicy", "no-referrer");
-					frame.srcdoc = buildSandboxedHtmlSrcdoc(data.text);
+					if (data.previewUrl) {
+						nodes.push(el("p", "Isolated sandboxed preview with local relative assets.", "preview-source-note"));
+						frame.setAttribute("sandbox", "allow-scripts");
+						frame.src = data.previewUrl;
+					} else {
+						nodes.push(el("p", "Isolated sandboxed preview. Scripts and network requests are blocked.", "preview-source-note"));
+						frame.setAttribute("sandbox", "");
+						frame.srcdoc = buildSandboxedHtmlSrcdoc(data.text);
+					}
 					nodes.push(frame);
 					tab.panel.replaceChildren(...nodes);
 					return;

@@ -15,6 +15,13 @@ await build({
 	outfile: here("dist/preload.cjs"),
 });
 await build({
+	entryPoints: [here("src/web-bridge.ts")],
+	bundle: true,
+	platform: "browser",
+	format: "iife",
+	outfile: here("dist/web-bridge.js"),
+});
+await build({
 	entryPoints: { "renderer.bundle": here("src/renderer.ts") },
 	bundle: true,
 	splitting: true,

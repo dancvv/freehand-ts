@@ -7,6 +7,7 @@ import {
 	TOOL_LABELS,
 } from "@freehand/host/client-ux";
 import { AttentionStore } from "./attention.js";
+import { applyUiLanguage, localizePhrase, parseUiLanguage, type UiLanguage } from "./i18n.js";
 import { bindWorkbench } from "./workbench-renderer.js";
 import { bindHistoryActions } from "./history-actions-renderer.js";
 import { ContextDrawer } from "./context-drawer.js";
@@ -119,6 +120,7 @@ const layout = {
 	settings: element("open-settings", HTMLButtonElement),
 	keymapSelect: element("keymap-scheme", HTMLSelectElement),
 	toolVisibilitySelect: element("tool-visibility", HTMLSelectElement),
+	languageSelect: element("ui-language", HTMLSelectElement),
 	activityStrip: element("activity-strip", HTMLElement),
 	activityToggle: element("activity-toggle", HTMLButtonElement),
 	activitySummary: element("activity-summary", HTMLElement),
@@ -331,10 +333,34 @@ layout.toolVisibilitySelect.addEventListener("change", () => {
 	applyToolVisibility(mode);
 	void api.saveSettings({ scope: "defaults", model: "", toolVisibility: mode }).catch(() => {});
 });
+let lastPhaseEnglish = "Loading workspace";
+function applyLanguage(lang: UiLanguage): void {
+	applyUiLanguage(lang);
+	layout.languageSelect.value = lang;
+	try { localStorage.setItem("freehand:language", lang); } catch {}
+	phase(lastPhaseEnglish);
+	const hasSession = Boolean(view.session);
+	const hasWorkspace = Boolean(view.project);
+	const rawTitle = hasSession ? "What are you working on?" : hasWorkspace ? "Start a session" : "Choose a working folder";
+	const rawCopy = hasSession
+		? (hasWorkspace ? "Send a message to begin, or inspect project files and instructions." : "Send a message to begin.")
+		: hasWorkspace ? "Start a conversation in this folder, resume a saved session, or open project files and instructions."
+		: "Start a session in a local folder, or pick a saved session from the sidebar.";
+	layout.emptyTitle.textContent = localizePhrase(rawTitle);
+	layout.emptyCopy.textContent = localizePhrase(rawCopy);
+	const hints = composerHints({ running, externalLocked: external.locked, scheme: keymapScheme, mac: isMac });
+	layout.prompt.placeholder = localizePhrase(hints.placeholder);
+}
+layout.languageSelect.addEventListener("change", () => {
+	const lang = parseUiLanguage(layout.languageSelect.value);
+	applyLanguage(lang);
+	void api.saveSettings({ scope: "defaults", model: "", language: lang }).catch(() => {});
+});
 void api.settings().then((reply) => {
 	if (!reply.ok) return;
 	if (reply.data.theme) applyAppearance(reply.data.theme);
 	if (reply.data.toolVisibility) applyToolVisibility(reply.data.toolVisibility);
+	if (reply.data.language) applyLanguage(reply.data.language);
 }).catch(() => {});
 
 const attention = new AttentionStore(() => renderAttentionUi());
@@ -632,6 +658,9 @@ const gitWorkbench = new GitWorkbenchPanel({
 		selectView("scroll");
 		if (view.session) layout.prompt.focus();
 		else if (!layout.emptyAction.hidden) layout.emptyAction.focus();
+	},
+	onReviewChanges: () => {
+		if (view.session) selectView("turn-review");
 	},
 	onWorkspaceChanged: (next) => {
 		notice();
@@ -1038,7 +1067,7 @@ for (const button of views.querySelectorAll(".workbench-views-tabs button[aria-c
 		if (id === "git-workbench-panel" && view.projectWorkbench) gitWorkbench.focus();
 	});
 }
-window.addEventListener("unload", () => {
+window.addEventListener("pagehide", () => {
 	captureCurrentSessionState();
 	workbench.dispose();
 	projectWorkbench.dispose();
@@ -1107,8 +1136,10 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, clas
 }
 
 function phase(text: string) {
-	layout.phase.textContent = text;
-	layout.phase.title = text;
+	lastPhaseEnglish = text;
+	const localized = localizePhrase(text);
+	layout.phase.textContent = localized;
+	layout.phase.title = localized;
 	layout.phase.classList.toggle("active", running);
 }
 
@@ -1646,11 +1677,11 @@ function render(next: Workspace) {
 	}
 
 	layout.empty.hidden = Boolean(session?.entries.length);
-	layout.emptyTitle.textContent = session ? "What are you working on?" : (wb || project) ? "Start a session" : "Choose a working folder";
-	layout.emptyCopy.textContent = session
+	layout.emptyTitle.textContent = localizePhrase(session ? "What are you working on?" : (wb || project) ? "Start a session" : "Choose a working folder");
+	layout.emptyCopy.textContent = localizePhrase(session
 		? (wb ? "Send a message to begin, or inspect project files and instructions." : "Send a message to begin.")
 		: (wb || project) ? "Start a conversation in this folder, resume a saved session, or open project files and instructions."
-		: "Start a session in a local folder, or pick a saved session from the sidebar.";
+		: "Start a session in a local folder, or pick a saved session from the sidebar.");
 	const composeEnvBtn = element("compose-env", HTMLButtonElement);
 	const startEnvEl = element("start-env", HTMLElement);
 	const envText = wb?.checkoutRef
@@ -2178,6 +2209,7 @@ function onUpdate(payload: DesktopUpdate) {
 		return;
 	}
 	if (update.kind === "follow-ups") {
+		view = { ...view, followUps: update.items };
 		showFollowUps(update.items);
 		return;
 	}
@@ -2343,7 +2375,7 @@ function syncControls() {
 	layout.pick.title = `Add project folder or clone repo · ${isMac ? "⌘O" : "Ctrl+O"} opens folder directly`;
 	layout.viewTerminal.title = hints.terminalShortcut ? `Terminal (${hints.terminalShortcut})` : "Terminal";
 	viewTerminalKbd.textContent = hints.terminalShortcut ?? "";
-	layout.prompt.placeholder = hints.placeholder;
+	layout.prompt.placeholder = localizePhrase(hints.placeholder);
 	renderShortcutGuide(hints.shortcutParts);
 
 	layout.form.classList.toggle("is-running", running);

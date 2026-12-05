@@ -95,7 +95,7 @@ export function ensureEnvProxy(): void {
 
 ensureEnvProxy();
 
-export const CORE_VERSION = "0.1.1";
+export const CORE_VERSION = "0.1.2";
 export const USER_AGENT = `freehand/${CORE_VERSION}`;
 
 export const IMAGE_REMOVED_NOTE =

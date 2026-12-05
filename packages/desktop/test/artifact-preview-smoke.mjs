@@ -103,7 +103,12 @@ try {
 		writeFile(join(projectA, "notes.md"), longMarkdown),
 		writeFile(join(projectA, "metrics.csv"), "metric,value\nlatency_ms,42\nerrors,0\n"),
 		writeFile(join(projectA, "brief.pdf"), SAMPLE_PDF),
-		writeFile(join(projectA, "page.html"), "<script>window.__htmlExecuted = true;</script><h1>Raw HTML</h1>"),
+		writeFile(
+			join(projectA, "page.html"),
+			"<!doctype html><html><head><link rel='stylesheet' href='page-style.css'></head><body><script>try{window.parent.__htmlExecuted = true;}catch{}</script><h1 id='title'>Raw HTML</h1><p id='js-badge'>pending</p><script src='page-script.js'></script></body></html>",
+		),
+		writeFile(join(projectA, "page-style.css"), "#title { color: rgb(18, 52, 86); }\n"),
+		writeFile(join(projectA, "page-script.js"), "document.getElementById('js-badge').textContent = 'relative-js-loaded';\n"),
 		writeFile(join(projectA, "diagram.svg"), "<svg onload='window.__svgExecuted = true'><circle r='5'/></svg>"),
 		writeFile(join(projectA, "budget.xlsx"), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x02])),
 		writeFile(join(projectA, "same.txt"), "ALPHA_SAME_FILE_CONTENT"),
@@ -133,7 +138,9 @@ try {
 	const page = await app.firstWindow();
 	page.on("pageerror", (error) => problems.push(error));
 	page.on("request", (request) => {
-		if (/^https?:/i.test(request.url())) remoteRequests.push(request.url());
+		if (/^https?:/i.test(request.url()) && !/^http:\/\/127\.0\.0\.1:\d+\//i.test(request.url())) {
+			remoteRequests.push(request.url());
+		}
 	});
 	await expect(page.locator("#phase")).toHaveText("Ready");
 
@@ -228,18 +235,22 @@ try {
 	await page.locator('.assistant .message-text button[data-artifact-path="page.html"]').click();
 	const htmlPanel = inspector.locator('[data-preview-panel="page.html"]');
 	await expect(htmlPanel.locator(".preview-source-note")).toContainText("inert source text");
-	await expect(htmlPanel.locator(".preview-source")).toContainText("<script>window.__htmlExecuted = true;</script>");
+	await expect(htmlPanel.locator(".preview-source")).toContainText("window.parent.__htmlExecuted = true");
 	await expect(inspector.locator('button[data-preview-tab="page.html"] .preview-type-badge')).toHaveText("HTML");
 	await expect(inspector.locator('button[data-preview-tab="notes.md"] .preview-type-badge')).toHaveText("MD");
 	await expect(inspector.locator('button[data-preview-tab="brief.pdf"] .preview-type-badge')).toHaveText("PDF");
 	await inspector.locator('[data-preview-action="toggle-mode"]').click();
 	const htmlFrame = htmlPanel.locator("iframe.preview-html-frame");
 	await expect(htmlFrame).toBeVisible();
-	assert.equal(await htmlFrame.getAttribute("sandbox"), "");
-	assert.match(await htmlFrame.getAttribute("srcdoc"), /default-src 'none'/);
+	assert.equal(await htmlFrame.getAttribute("sandbox"), "allow-scripts");
+	assert.match((await htmlFrame.getAttribute("src")) ?? "", /^http:\/\/127\.0\.0\.1:\d+\/[^/]+\/page\.html$/);
+	const htmlInner = htmlPanel.frameLocator("iframe.preview-html-frame");
+	await expect(htmlInner.locator("#js-badge")).toHaveText("relative-js-loaded");
+	const titleColor = await htmlInner.locator("#title").evaluate((el) => getComputedStyle(el).color);
+	assert.equal(titleColor, "rgb(18, 52, 86)");
 	assert.equal(await page.evaluate(() => Boolean(window.__htmlExecuted)), false);
 	await inspector.locator('[data-preview-action="toggle-mode"]').click();
-	await expect(htmlPanel.locator(".preview-source")).toContainText("<script>window.__htmlExecuted = true;</script>");
+	await expect(htmlPanel.locator(".preview-source")).toContainText("window.parent.__htmlExecuted = true");
 	await page.locator('.assistant .message-text button[data-artifact-path="diagram.svg"]').click();
 	const svgPanel = inspector.locator('[data-preview-panel="diagram.svg"]');
 	await expect(svgPanel.locator(".preview-source")).toContainText("<svg onload='window.__svgExecuted = true'>");

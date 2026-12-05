@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { freehandHome, isJsonObject, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehand/core";
-import { configuredSandboxMode, createSession, folderTrust, readSessionConfig, readSettings, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehand/host";
+import { configuredSandboxMode, createSession, folderTrust, probeConnectionModels, readSessionConfig, readSettings, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehand/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehand/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
@@ -647,6 +647,10 @@ export class DesktopWorkspace {
 			}
 			return this.view();
 		});
+	}
+
+	public async probeConnection(): Promise<{ readonly ok: boolean; readonly count: number; readonly error?: string }> {
+		return await probeConnectionModels({ homeDir: this.home, timeoutMs: 5_000 });
 	}
 
 	public suggest(value: unknown): SuggestionResult {

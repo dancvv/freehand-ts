@@ -147,8 +147,25 @@ class StdioMcpTransport implements McpTransport {
 						});
 					});
 		if (next === null) {
+			if (this.proc.exitCode === null && this.proc.signalCode === null) {
+				await new Promise<void>((resolve) => {
+					const waitMs = Math.min(timeoutMs, 100);
+					const timer = setTimeout(() => {
+						this.proc.off("exit", onExit);
+						resolve();
+					}, waitMs);
+					const onExit = () => {
+						clearTimeout(timer);
+						resolve();
+					};
+					this.proc.once("exit", onExit);
+				});
+			}
+			if (this.proc.exitCode === null && this.proc.signalCode === null) {
+				throw new McpError(`the server closed its output before replying${this.saidSuffix()}`);
+			}
 			throw new McpError(
-				`the server stopped (exit status ${this.proc.exitCode ?? "unknown"})${this.saidSuffix()}`,
+				`the server stopped (exit status ${this.proc.exitCode ?? this.proc.signalCode ?? "unknown"})${this.saidSuffix()}`,
 			);
 		}
 		return next;
@@ -206,11 +223,13 @@ class HttpMcpTransport implements McpTransport {
 		if (this.sessionId) headers["Mcp-Session-Id"] = this.sessionId;
 		if (this.protocolVersion) headers["MCP-Protocol-Version"] = this.protocolVersion;
 
+		const sseAbort = new AbortController();
+		const signal = AbortSignal.any([sseAbort.signal, AbortSignal.timeout(this.timeoutMs)]);
 		const resp = await fetch(this.url, {
 			method: "POST",
 			headers,
 			body: JSON.stringify(msg),
-			signal: AbortSignal.timeout(this.timeoutMs),
+			signal,
 		});
 		if (!resp.ok) {
 			const detail = (await resp.text()).slice(0, 500).trim();
@@ -218,9 +237,28 @@ class HttpMcpTransport implements McpTransport {
 		}
 		this.sessionId = resp.headers.get("mcp-session-id") ?? this.sessionId;
 		const ctype = (resp.headers.get("content-type") ?? "").split(";", 1)[0]?.trim();
+		const wantedId = "method" in msg && "id" in msg ? msg["id"] : undefined;
 		if (ctype === "text/event-stream" && resp.body) {
-			for await (const { data } of iterSse(resp.body, new AbortController().signal, this.timeoutMs)) {
-				this.ingestJsonText(data);
+			try {
+				for await (const { data } of iterSse(resp.body, sseAbort.signal, this.timeoutMs)) {
+					this.ingestJsonText(data);
+					if (
+						wantedId !== undefined &&
+						this.inbox.some(
+							(m) => m["id"] === wantedId && !("method" in m) && ("result" in m || "error" in m),
+						)
+					) {
+						sseAbort.abort();
+						try {
+							await resp.body.cancel();
+						} catch {
+							// Ignore cancel errors on already-closed SSE body.
+						}
+						break;
+					}
+				}
+			} catch (err) {
+				if (!sseAbort.signal.aborted) throw err;
 			}
 		} else {
 			const text = await resp.text();
@@ -312,19 +350,27 @@ export class McpClient {
 	public async listTools(): Promise<JsonObject[]> {
 		const found: JsonObject[] = [];
 		let cursor: string | null = null;
+		const seenCursors = new Set<string>();
 		for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
 			const page = await this.request("tools/list", cursor ? { cursor } : undefined);
 			if (Array.isArray(page["tools"])) {
 				for (const t of page["tools"]) {
-					if (isJsonObject(t) && typeof t["name"] === "string") {
+					if (isJsonObject(t) && typeof t["name"] === "string" && t["name"]) {
 						found.push(t);
 					}
 				}
 			}
-			cursor = typeof page["nextCursor"] === "string" && page["nextCursor"] ? page["nextCursor"] : null;
-			if (!cursor) break;
+			const rawNext = page["nextCursor"];
+			if (rawNext === undefined || rawNext === null || rawNext === "") {
+				return found;
+			}
+			if (typeof rawNext !== "string" || seenCursors.has(rawNext)) {
+				throw new McpError("the server returned an invalid or repeated tools/list cursor");
+			}
+			seenCursors.add(rawNext);
+			cursor = rawNext;
 		}
-		return found;
+		throw new McpError("the server's tool list exceeded 50 pages; the list is incomplete");
 	}
 
 	public async callTool(name: string, args: JsonObject): Promise<JsonObject> {
@@ -361,7 +407,7 @@ export function mcpEndpointAddress(name: string, spec: McpServerSpec, homeDir: s
 	const root = join(homeDir, "mcp");
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	const sockPath = join(root, `${shortName}-${sig}.sock`);
-	if (sockPath.length > 96) {
+	if (Buffer.byteLength(sockPath, "utf8") > 96) {
 		return join(tmpdir(), `fh-mcp-${process.getuid?.() ?? 0}-${sig}.sock`);
 	}
 	return sockPath;

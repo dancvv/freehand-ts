@@ -49,6 +49,7 @@ import {
 } from "@freehand/core";
 import { linkedWorktree } from "./linked-worktree.js";
 import { configuredMcpServers, mcpFirstMessageNote } from "./mcp.js";
+import { lookupModelMetadata } from "./model-metadata.js";
 import {
 	defaultDeniedReadPaths,
 	dockerBindMounts,
@@ -487,7 +488,9 @@ export function contextWindowForModel(model: string, homeDir: string = freehandH
 		if (typeof cw === "number" && cw > 0) return cw;
 	}
 	const bm = baseModel(model);
-	return CONTEXT_WINDOWS[model] ?? CONTEXT_WINDOWS[bm] ?? CONTEXT_WINDOWS[bm.toLowerCase()] ?? null;
+	const curated = CONTEXT_WINDOWS[model] ?? CONTEXT_WINDOWS[bm] ?? CONTEXT_WINDOWS[bm.toLowerCase()];
+	if (curated !== undefined) return curated;
+	return lookupModelMetadata(model)?.context_window ?? null;
 }
 
 async function fetchJsonObject(
@@ -612,10 +615,18 @@ export async function refreshModelsCache(options: {
 		for (const item of fetchedList) {
 			const prevVal = known[item.slug];
 			const prev: JsonObject = isJsonObject(prevVal) ? prevVal : {};
+			const offline = lookupModelMetadata(item.slug);
+			const cw = item.context_window ?? (typeof prev["context_window"] === "number" ? prev["context_window"] : offline?.context_window);
+			const maxOut = typeof prev["max_output_tokens"] === "number" ? prev["max_output_tokens"] : offline?.max_output_tokens;
+			const modalities = Array.isArray(prev["input_modalities"]) ? prev["input_modalities"] : offline?.input_modalities;
+			const reasoning = typeof prev["reasoning"] === "boolean" ? prev["reasoning"] : offline?.reasoning;
 			known[item.slug] = {
 				...prev,
 				display_name: item.display_name,
-				...(item.context_window !== undefined ? { context_window: item.context_window } : {}),
+				...(cw !== undefined ? { context_window: cw } : {}),
+				...(maxOut !== undefined ? { max_output_tokens: maxOut } : {}),
+				...(modalities !== undefined ? { input_modalities: [...modalities] } : {}),
+				...(reasoning !== undefined ? { reasoning } : {}),
 			};
 		}
 		atomicWriteJson(join(homeDir, "models.json"), {
@@ -625,6 +636,62 @@ export async function refreshModelsCache(options: {
 	}, homeDir);
 
 	return fetchedList;
+}
+
+export interface ConnectionProbeResult {
+	readonly ok: boolean;
+	readonly count: number;
+	readonly error?: string;
+}
+
+function safeProbeError(err: unknown): string {
+	const raw = err instanceof Error ? err.message : String(err);
+	const single = raw.replace(/\s+/g, " ").trim();
+	if (/abort|timeout/i.test(single)) return "Request timed out while listing models.";
+	const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(single);
+	if (httpMatch) {
+		const code = Number(httpMatch[1]);
+		if (code === 401 || code === 403) return `Authentication rejected (HTTP ${code}).`;
+		if (code === 404) return "Model list endpoint not found (HTTP 404).";
+		return `Service returned HTTP ${code}.`;
+	}
+	return single.length > 140 ? `${single.slice(0, 139)}…` : (single || "Connection check failed.");
+}
+
+export async function probeConnectionModels(options?: {
+	readonly homeDir?: string;
+	readonly timeoutMs?: number;
+}): Promise<ConnectionProbeResult> {
+	const homeDir = options?.homeDir ?? freehandHome();
+	const timeoutMs = options?.timeoutMs ?? 5_000;
+	const cfg = loadSettings(homeDir);
+	const rawProv = cfg["provider"];
+	const provName: ProviderName = isProviderName(rawProv) ? rawProv : "openai-responses";
+	const prov = getProvider(provName);
+	const apiBase = typeof cfg["api_base"] === "string" && cfg["api_base"] ? cfg["api_base"] : prov.defaultApiBase;
+	const authMode = typeof cfg["auth"] === "string" ? cfg["auth"] : "auto";
+	const envName = typeof cfg["api_key_env"] === "string" && cfg["api_key_env"] ? cfg["api_key_env"] : prov.defaultApiKeyEnv;
+	const store = new AuthStore(homeDir);
+	let token: string | null = null;
+	try {
+		if (authMode === "none") {
+			token = null;
+		} else if (authMode === "chatgpt" || (authMode === "auto" && provName === "openai-responses" && store.hasLogin())) {
+			token = await store.accessToken();
+		} else {
+			token = store.resolveApiKey(envName);
+		}
+		const listed = await refreshModelsCache({
+			token,
+			apiBase,
+			provider: provName,
+			homeDir,
+			timeoutMs,
+		});
+		return { ok: true, count: listed.length };
+	} catch (err) {
+		return { ok: false, count: 0, error: safeProbeError(err) };
+	}
 }
 
 export async function syncModelCatalog(options?: {
@@ -1523,6 +1590,7 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 	];
 
 	const fence = "````";
+	let openConsole = false;
 	const journalPath = join(sessionDir, "log", "journal.jsonl");
 	const lines = existsSync(journalPath) ? readFileSync(journalPath, "utf8").split(/\r?\n/) : [];
 
@@ -1536,6 +1604,17 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 		}
 		if (!isJsonObject(ev)) continue;
 		const kind = ev["kind"];
+		if (
+			openConsole &&
+			(kind === "user" ||
+				kind === "assistant" ||
+				kind === "tool_call" ||
+				kind === "transcript_edit" ||
+				kind === "interrupt")
+		) {
+			out.push(fence, "");
+			openConsole = false;
+		}
 		if (kind === "user" && !ev["context_only"]) {
 			const text = stripContextFromUserText(String(ev["text"] ?? ""));
 			out.push(`## You${ev["queued"] ? " (queued while the model worked)" : ""}`, "", text, "");
@@ -1551,10 +1630,14 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 			} catch {}
 			if (ev["tool"] === "bash") {
 				out.push(`${fence}console`, `$ ${String(args["command"] ?? "")}`);
+				openConsole = true;
 			} else {
 				out.push(`\`${String(ev["tool"] ?? "")}\` ${JSON.stringify(args)}`, "");
 			}
 		} else if (kind === "tool_result" && ev["tool"] === "bash") {
+			if (!openConsole) {
+				out.push(`${fence}console`);
+			}
 			let text = "";
 			if (typeof ev["output"] === "string" && existsSync(ev["output"])) {
 				const full = readFileSync(ev["output"], "utf8");
@@ -1572,12 +1655,16 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 			}
 			const status = ev["killed"] ? "killed (timeout)" : `exit ${String(ev["exit_code"] ?? 0)}`;
 			out.push(...body, `[${status}, ${String(ev["duration_s"] ?? 0)}s]`, fence, "");
+			openConsole = false;
 		} else if (kind === "transcript_edit") {
 			const who = ev["when"] === "between turns" ? "You edited" : "The model edited";
 			out.push(`> ↺ ${who} the context (${String(ev["items_before"] ?? 0)} → ${String(ev["items_after"] ?? 0)} items)`, "");
 		} else if (kind === "interrupt") {
 			out.push("> ⏹ interrupted", "");
 		}
+	}
+	if (openConsole) {
+		out.push(fence, "");
 	}
 
 	if (Object.keys(meta).length > 0) {

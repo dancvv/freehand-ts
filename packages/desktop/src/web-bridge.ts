@@ -1,0 +1,315 @@
+import type { IpcRenderer, IpcRendererEvent } from "electron";
+import { createComposerFilesBridge } from "./composer-files-preload.js";
+import { classifyAttachment, IMAGE_FILE_MAX_BYTES, TEXT_FILE_MAX_BYTES } from "./composer-files-format.js";
+import type { PickedComposerFile } from "./composer-files-protocol.js";
+import { createGitWorkbenchBridge } from "./git-workbench-preload.js";
+import { createHistoryActionsBridge } from "./history-actions-preload.js";
+import { subscribeChannel } from "./ipc-schema.js";
+import { channels, type DesktopBridge, type DesktopUpdate, type ExternalUpdate, type Reply } from "./protocol.js";
+import { decodeRpcValue, encodeRpcValue } from "./rpc-wire.js";
+import { createSessionLibraryBridge } from "./session-library-preload.js";
+import { createUserShellBridge } from "./user-shell-preload.js";
+import { createWebPreviewBridge } from "./web-preview-preload.js";
+import { createWindowBridge } from "./window-preload.js";
+import { createWorkbenchBridge } from "./workbench-preload.js";
+import { createWorkspaceDataBridge } from "./workspace-data-preload.js";
+
+type Listener = (event: IpcRendererEvent, payload: unknown) => void;
+
+function resolveWindowId(): string {
+	const key = "freehand_web_window_id";
+	try {
+		const existing = window.sessionStorage.getItem(key);
+		if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) return existing;
+	} catch {
+		/* storage unavailable */
+	}
+	const generated =
+		typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+			? `web_${crypto.randomUUID().replace(/-/g, "")}`
+			: `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
+	try {
+		window.sessionStorage.setItem(key, generated);
+	} catch {
+		/* ignore */
+	}
+	return generated;
+}
+
+class HttpIpcRenderer {
+	private readonly listeners = new Map<string, Set<Listener>>();
+	private eventSource: EventSource | null = null;
+	private readonly windowId: string;
+
+	public constructor(windowId: string) {
+		this.windowId = windowId;
+		this.connectEvents();
+	}
+
+	private connectEvents(): void {
+		if (this.eventSource) return;
+		const es = new EventSource(`/api/events?windowId=${encodeURIComponent(this.windowId)}`);
+		es.onmessage = (event) => {
+			try {
+				const parsed = JSON.parse(event.data) as { channel?: string; payload?: unknown };
+				if (!parsed || typeof parsed.channel !== "string") return;
+				const set = this.listeners.get(parsed.channel);
+				if (!set || set.size === 0) return;
+				const decoded = decodeRpcValue(parsed.payload);
+				const fakeEvent = {} as IpcRendererEvent;
+				for (const listener of [...set]) {
+					listener(fakeEvent, decoded);
+				}
+			} catch {
+				/* ignore malformed event frames */
+			}
+		};
+		this.eventSource = es;
+	}
+
+	public async invoke(channel: string, value?: unknown): Promise<Reply<unknown>> {
+		try {
+			const response = await fetch(`/api/rpc/${encodeURIComponent(channel)}`, {
+				method: "POST",
+				credentials: "same-origin",
+				headers: {
+					"Content-Type": "application/json",
+					"X-Freehand-Window-Id": this.windowId,
+				},
+				body: JSON.stringify(value === undefined ? {} : { value: encodeRpcValue(value) }),
+			});
+			const copiedHeader = response.headers.get("X-Freehand-Copied");
+			if (copiedHeader) {
+				try {
+					await navigator.clipboard?.writeText(decodeURIComponent(copiedHeader));
+				} catch {
+					/* clipboard permission denied or unavailable */
+				}
+			}
+			const raw = (await response.json()) as Reply<unknown>;
+			if (raw && typeof raw === "object" && "ok" in raw) {
+				if (raw.ok) {
+					return { ok: true, data: decodeRpcValue(raw.data) };
+				}
+				return raw;
+			}
+			return { ok: false, error: `Unexpected server response (${response.status}).` };
+		} catch (error) {
+			return { ok: false, error: error instanceof Error ? error.message : "Could not reach local Freehand web server." };
+		}
+	}
+
+	public on(channel: string, listener: Listener): this {
+		let set = this.listeners.get(channel);
+		if (!set) {
+			set = new Set();
+			this.listeners.set(channel, set);
+		}
+		set.add(listener);
+		return this;
+	}
+
+	public off(channel: string, listener: Listener): this {
+		this.listeners.get(channel)?.delete(listener);
+		return this;
+	}
+}
+
+async function pickBrowserFiles(
+	sessionId: string,
+	addImage: DesktopBridge["addImage"],
+): Promise<Reply<readonly PickedComposerFile[] | null>> {
+	const files = await new Promise<FileList | null>((resolveFiles) => {
+		const input = document.createElement("input");
+		input.type = "file";
+		input.multiple = true;
+		input.style.display = "none";
+		let settled = false;
+		const finish = (list: FileList | null) => {
+			if (settled) return;
+			settled = true;
+			input.remove();
+			resolveFiles(list);
+		};
+		input.addEventListener("change", () => finish(input.files), { once: true });
+		input.addEventListener("cancel", () => finish(null), { once: true });
+		document.body.append(input);
+		input.click();
+	});
+	if (!files || files.length === 0) return { ok: true, data: null };
+	const items: PickedComposerFile[] = [];
+	for (const file of Array.from(files)) {
+		const kind = classifyAttachment({ name: file.name, type: file.type });
+		if (kind === "image") {
+			if (file.size > IMAGE_FILE_MAX_BYTES) {
+				items.push({ kind: "error", name: file.name, error: "Image is too large." });
+				continue;
+			}
+			const bytes = new Uint8Array(await file.arrayBuffer());
+			const stored = await addImage({ sessionId, name: file.name, bytes });
+			if (!stored.ok) {
+				items.push({ kind: "error", name: file.name, error: stored.error });
+				continue;
+			}
+			const preview = await new Promise<string>((resolveUrl) => {
+				const reader = new FileReader();
+				reader.onload = () => resolveUrl(typeof reader.result === "string" ? reader.result : "");
+				reader.onerror = () => resolveUrl("");
+				reader.readAsDataURL(file);
+			});
+			items.push({ kind: "image", name: file.name, size: file.size, path: file.name, image: stored.data, preview });
+			continue;
+		}
+		if (kind === "text") {
+			if (file.size > TEXT_FILE_MAX_BYTES) {
+				items.push({ kind: "error", name: file.name, error: "Text file is too large." });
+				continue;
+			}
+			const buf = new Uint8Array(await file.arrayBuffer());
+			if (buf.includes(0)) {
+				items.push({ kind: "error", name: file.name, error: "Not a text file." });
+				continue;
+			}
+			const text = new TextDecoder("utf-8").decode(buf);
+			items.push({ kind: "text", name: file.name, size: file.size, path: file.name, text });
+			continue;
+		}
+		items.push({
+			kind: "error",
+			name: file.name,
+			error: "In browser mode, attach images or text files, or reference workspace files with @.",
+		});
+	}
+	return { ok: true, data: items };
+}
+
+function installWebBridge(): void {
+	if (typeof window === "undefined" || "freehand" in window) return;
+	document.documentElement.dataset.freehandClient = "web";
+	const windowId = resolveWindowId();
+	const httpIpc = new HttpIpcRenderer(windowId);
+	const ipc = httpIpc as unknown as Pick<IpcRenderer, "invoke" | "on" | "off">;
+
+	const baseWindow = createWindowBridge(ipc);
+	const baseComposerFiles = createComposerFilesBridge(ipc, { getPathForFile: () => "" });
+	const baseWebPreview = createWebPreviewBridge(ipc);
+	const baseGit = createGitWorkbenchBridge(ipc);
+
+	const addImage: DesktopBridge["addImage"] = (request) =>
+		ipc.invoke(channels.addImage, request) as ReturnType<DesktopBridge["addImage"]>;
+
+	const bridge: DesktopBridge = {
+		...createWorkbenchBridge(ipc),
+		...baseWindow,
+		...baseGit,
+		...createSessionLibraryBridge(ipc),
+		...createHistoryActionsBridge(ipc),
+		...baseComposerFiles,
+		...createUserShellBridge(ipc),
+		...baseWebPreview,
+		...createWorkspaceDataBridge(ipc),
+		newWindow: async () => {
+			window.open(window.location.href, "_blank");
+			return { ok: true, data: undefined };
+		},
+		composerPickFiles: (sessionId) => pickBrowserFiles(sessionId, addImage),
+		gitOpenExternalUrl: async (url) => {
+			const res = await baseGit.gitOpenExternalUrl(url);
+			if (res.ok) window.open(url, "_blank", "noopener,noreferrer");
+			return res;
+		},
+		webPreviewOpenExternal: async (url) => {
+			const res = await baseWebPreview.webPreviewOpenExternal(url);
+			if (res.ok) window.open(url, "_blank", "noopener,noreferrer");
+			return res;
+		},
+		externalOwner: (id) => ipc.invoke(channels.externalOwner, id),
+		watchExternal: (target) => ipc.invoke(channels.watchExternal, target),
+		onExternalUpdate: (listener) => subscribeChannel<ExternalUpdate>(ipc, channels.externalUpdate, listener),
+		view: () => ipc.invoke(channels.view),
+		pickProject: async () => {
+			const dialogEl = document.getElementById("add-project-dialog");
+			if (dialogEl instanceof HTMLDialogElement && !dialogEl.open) {
+				dialogEl.showModal();
+				const pathInput = document.getElementById("add-project-path");
+				if (pathInput instanceof HTMLInputElement) pathInput.focus();
+			}
+			return { ok: true, data: null };
+		},
+		addProjectPath: (path) => ipc.invoke(channels.addProjectPath, path),
+		cloneProject: (options) => ipc.invoke(channels.cloneProject, options),
+		selectProject: (path) => ipc.invoke(channels.selectProject, path),
+		removeProject: (path) => ipc.invoke(channels.removeProject, path),
+		projectTrust: async () => {
+			const trust = window.confirm(
+				"Allow Freehand to use this folder's instructions (AGENTS.md and project skills)?\n\nOK = Trust instructions\nCancel = Open without instructions",
+			);
+			return ipc.invoke(channels.projectTrust, { trust });
+		},
+		clearProject: () => ipc.invoke(channels.clearProject),
+		newSession: () => ipc.invoke(channels.newSession),
+		newSessionForTarget: (target) => ipc.invoke(channels.newSessionForTarget, target),
+		openSession: (id) => ipc.invoke(channels.openSession, id),
+		closeTab: (id) => ipc.invoke(channels.closeTab, id),
+		reorderTabs: (ids) => ipc.invoke(channels.reorderTabs, ids),
+		previewSession: (id) => ipc.invoke(channels.previewSession, id),
+		recoverDraft: (id) => ipc.invoke(channels.recoverDraft, id),
+		saveDraft: (request) => ipc.invoke(channels.saveDraft, request),
+		addImage,
+		submit: (text) => ipc.invoke(channels.submit, text),
+		steer: (options) => ipc.invoke(channels.steer, options),
+		promoteFollowUp: (options) => ipc.invoke(channels.promoteFollowUp, options),
+		updateFollowUp: (options) => ipc.invoke(channels.updateFollowUp, options),
+		resumeFollowUps: (options) => ipc.invoke(channels.resumeFollowUps, options),
+		restoreDraft: (options) => ipc.invoke(channels.restoreDraft, options),
+		retryReply: (options) => ipc.invoke(channels.retryReply, options),
+		stop: (sessionId) => ipc.invoke(channels.stop, sessionId),
+		copyResume: () => ipc.invoke(channels.copyResume),
+		copyCode: async (text) => {
+			try {
+				await navigator.clipboard?.writeText(text);
+			} catch {
+				/* fallback to server response */
+			}
+			return ipc.invoke(channels.copyCode, text);
+		},
+		projectPreview: (sessionId, path) => ipc.invoke(channels.projectPreview, { sessionId, path }),
+		artifactImage: (sessionId, path) => ipc.invoke(channels.artifactImage, { sessionId, path }),
+		artifactPreview: (sessionId, path) => ipc.invoke(channels.artifactPreview, { sessionId, path }),
+		artifactAction: async (sessionId, path, action) => {
+			if (action === "save-as") {
+				const url = `/api/artifact-download?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path)}&windowId=${encodeURIComponent(windowId)}`;
+				const link = document.createElement("a");
+				link.href = url;
+				link.download = "";
+				document.body.append(link);
+				link.click();
+				link.remove();
+				return { ok: true, data: { kind: "done", detail: "Download started" } };
+			}
+			return ipc.invoke(channels.artifactAction, { sessionId, path, action });
+		},
+		workspaceList: (target, directory) => ipc.invoke(channels.workspaceList, { target, directory }),
+		workspaceSearch: (target, query) => ipc.invoke(channels.workspaceSearch, { target, query }),
+		workspacePreview: (target, path) => ipc.invoke(channels.workspacePreview, { target, path }),
+		workspaceInstructions: (target) => ipc.invoke(channels.workspaceInstructions, { target }),
+		workspaceReadRule: (target) => ipc.invoke(channels.workspaceReadRule, { target }),
+		workspaceSaveRule: (target, expected, text) => ipc.invoke(channels.workspaceSaveRule, { target, expected, text }),
+		modelContext: (sessionId) => ipc.invoke(channels.modelContext, sessionId),
+		toolOutput: (sessionId, file) => ipc.invoke(channels.toolOutput, { sessionId, file }),
+		settings: () => ipc.invoke(channels.settings),
+		saveSettings: (change) => ipc.invoke(channels.saveSettings, change),
+		probeConnection: () => ipc.invoke(channels.probeConnection),
+		suggest: (request) => ipc.invoke(channels.suggest, request),
+		onUpdate: (listener) => subscribeChannel<DesktopUpdate>(ipc, channels.update, listener),
+	};
+
+	Object.defineProperty(window, "freehand", {
+		value: bridge,
+		configurable: false,
+		enumerable: true,
+		writable: false,
+	});
+}
+
+installWebBridge();

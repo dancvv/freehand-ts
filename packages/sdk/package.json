@@ -1,6 +1,6 @@
 {
 	"name": "@freehand/sdk",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"license": "MIT",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -12,8 +12,8 @@
 		}
 	},
 	"dependencies": {
-		"@freehand/core": "0.1.1",
-		"@freehand/host": "0.1.1"
+		"@freehand/core": "0.1.2",
+		"@freehand/host": "0.1.2"
 	},
 	"files": ["dist"]
 }

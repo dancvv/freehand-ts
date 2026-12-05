@@ -1544,10 +1544,12 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			}
 			case "/settings": {
 				const snap = session.statusSnapshot();
-				const savedTheme = String(loadSettings(session.homeDir)["theme"] ?? "auto");
+				const saved = loadSettings(session.homeDir);
+				const savedTheme = String(saved["theme"] ?? "auto");
+				const savedLang = saved["language"] === "zh-CN" ? "zh-CN" : "en";
 				if (!terminal) {
 					write(
-						`Settings · model: ${snap.model} (${snap.reasoningEffort}) · theme: ${savedTheme} · tools: ${toolVisibility} · sandbox: ${snap.sandboxMode}\n` +
+						`Settings · model: ${snap.model} (${snap.reasoningEffort}) · theme: ${savedTheme} · language: ${savedLang} · tools: ${toolVisibility} · sandbox: ${snap.sandboxMode}\n` +
 							"Configure via /model, /effort, /theme, /tools, /login, or /status.",
 					);
 					return "continue";
@@ -1558,11 +1560,26 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 						{ id: "/model", label: "Model & effort", detail: `${snap.model} · ${snap.reasoningEffort}` },
 						{ id: "/tools", label: "Tool calls in chat", detail: TOOL_LABELS[toolVisibility] },
 						{ id: "/theme", label: "Theme", detail: `${savedTheme} (${palette.mode})` },
+						{ id: "__language__", label: "Language (shared with Desktop & Web)", detail: savedLang === "zh-CN" ? "简体中文 (zh-CN)" : "English (en)" },
 						{ id: "/login", label: "Provider credentials", detail: snap.provider },
 						{ id: "/status", label: "Session status & usage", detail: snap.sessionId },
 					],
 				});
 				if (picked.kind === "selected") {
+					if (picked.item.id === "__language__") {
+						const langPick = await terminal.pickOverlay({
+							title: "Interface language (shared with Desktop & Web)",
+							items: [
+								{ id: "en", label: "English", detail: "en", active: savedLang === "en" },
+								{ id: "zh-CN", label: "简体中文", detail: "zh-CN", active: savedLang === "zh-CN" },
+							],
+						});
+						if (langPick.kind === "selected") {
+							await saveSetting("language", langPick.item.id, session.homeDir);
+							printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Language set to ${langPick.item.label} (${langPick.item.id}).`);
+						}
+						return "continue";
+					}
 					return await handleSlashCommand(picked.item.id);
 				}
 				return "continue";
@@ -1684,13 +1701,66 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			}
 			case "/diff": {
 				try {
-					const d = arg === "all" ? await session.diffScope({ kind: "session" }) : await session.diff(arg || undefined);
+					const wantsPicker = arg === "pick";
+					const d = arg === "all" ? await session.diffScope({ kind: "session" }) : await session.diff(wantsPicker ? undefined : (arg || undefined));
 					if (!d || d.files.length === 0) {
 						write(arg === "all" ? "No file changes since session start." : "No file changes since the last message.");
-					} else if (terminal) {
-						printRaw(`${styleText(`${d.files.length} file(s) changed:`, { fg: palette.accent, bold: true })}\n${renderColoredDiff(d.patch, palette, cols())}`);
+					} else if (!terminal || (!wantsPicker && (Boolean(arg) || d.files.length === 1))) {
+						if (terminal) {
+							printRaw(`${styleText(`${d.files.length} file(s) changed:`, { fg: palette.accent, bold: true })}\n${renderColoredDiff(d.patch, palette, cols())}`);
+						} else {
+							write(`${d.files.length} file(s) changed:\n${d.patch}`);
+						}
 					} else {
-						write(`${d.files.length} file(s) changed:\n${d.patch}`);
+						let activeDiff = d;
+						let reviewing = true;
+						while (reviewing) {
+							const items = [
+								...activeDiff.files.map((f) => ({
+									id: `file:${f.path}`,
+									label: `[${f.status}] ${f.path}`,
+									detail: f.binary ? "binary" : `+${f.added} -${f.deleted}`,
+								})),
+								{ id: "all", label: "Show full combined diff", detail: `${activeDiff.files.length} file(s)` },
+								{ id: "session", label: "Show all changes since session start", detail: "session scope" },
+								{ id: "undo", label: "Undo last turn changes", detail: "restore checkpoint" },
+							];
+							const picked = await terminal.pickOverlay({
+								title: `Changed files (${activeDiff.files.length}) · Enter inspects · Esc returns`,
+								items,
+							});
+							if (picked.kind !== "selected") {
+								reviewing = false;
+								break;
+							}
+							const id = picked.item.id;
+							if (id === "all") {
+								printRaw(`${styleText(`${activeDiff.files.length} file(s) changed:`, { fg: palette.accent, bold: true })}\n${renderColoredDiff(activeDiff.patch, palette, cols())}`);
+								continue;
+							}
+							if (id === "session") {
+								const full = await session.diffScope({ kind: "session" });
+								if (!full || full.files.length === 0) {
+									write("No file changes since session start.");
+								} else {
+									activeDiff = full;
+									printRaw(`${styleText(`${full.files.length} file(s) changed since session start:`, { fg: palette.accent, bold: true })}\n${renderColoredDiff(full.patch, palette, cols())}`);
+								}
+								continue;
+							}
+							if (id === "undo") {
+								return await handleSlashCommand("/undo");
+							}
+							if (id.startsWith("file:")) {
+								const targetPath = id.slice(5);
+								const single = await session.diff(targetPath);
+								if (!single || !single.patch.trim()) {
+									write(`No textual diff for ${targetPath}.`);
+								} else {
+									printRaw(`${styleText(targetPath, { fg: palette.accent, bold: true })}\n${renderColoredDiff(single.patch, palette, cols())}`);
+								}
+							}
+						}
 					}
 				} catch (err) {
 					write(`Diff failed: ${err instanceof Error ? err.message : String(err)}`);

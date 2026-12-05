@@ -45,6 +45,7 @@ import type {
 	SettingsChange,
 	SkillMutation,
 	ToolVisibilityMode,
+	UiLanguage,
 } from "./protocol.js";
 
 const providers: readonly ProviderName[] = ["openai-responses", "openai-chat", "anthropic", "gemini"];
@@ -223,6 +224,8 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 		rawToolVis === "hide_successful" || rawToolVis === "hide_all" || rawToolVis === "zen"
 			? rawToolVis
 			: "show_all";
+	const rawLang = rawSettings["language"];
+	const language: UiLanguage = rawLang === "zh-CN" ? "zh-CN" : "en";
 	return {
 		defaults: connectionView(defaultsConfig, store, rawSettings),
 		session: session && connectionView(session, store, session),
@@ -240,6 +243,7 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 		signedIn: store.hasLogin(),
 		knownModels: collectKnownModels(home),
 		toolVisibility,
+		language,
 		...(theme !== undefined ? { theme } : {}),
 		providers: providers.map((name) => {
 			const provider = getProvider(name);
@@ -331,6 +335,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		reasoningEffort,
 		theme,
 		toolVisibility,
+		language,
 		syncDefaults,
 		provider,
 		endpoint,
@@ -382,6 +387,11 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 	if (parsedToolVisibility === null) {
 		throw new Error("Choose a supported tool visibility mode.");
 	}
+	const parsedLanguage: UiLanguage | undefined | null =
+		language === undefined ? undefined : language === "en" || language === "zh-CN" ? language : null;
+	if (parsedLanguage === null) {
+		throw new Error("Choose English (en) or Simplified Chinese (zh-CN).");
+	}
 	const parsedCompaction = compaction === undefined ? undefined : parseCompactionSettings(compaction);
 	const parsedSkill = parseSkillMutation(skill);
 	const parsedMcp = parseMcpMutation(mcp);
@@ -430,7 +440,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		throw new Error("Choose a supported reasoning effort.");
 	}
 	const featureOnly = (model === undefined || model === "")
-		&& (parsedCompaction !== undefined || nextQuestion !== undefined || parsedEffort !== undefined || parsedTheme !== undefined || parsedToolVisibility !== undefined)
+		&& (parsedCompaction !== undefined || nextQuestion !== undefined || parsedEffort !== undefined || parsedTheme !== undefined || parsedToolVisibility !== undefined || parsedLanguage !== undefined)
 		&& [provider, endpoint, keyName, auth, apiKey, serviceTier, modelTierOverrides, sandbox, connectionId, connectionName, makeDefault].every(
 			(part) => part === undefined,
 		);
@@ -441,6 +451,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 			...(parsedEffort !== undefined ? { reasoningEffort: parsedEffort } : {}),
 			...(parsedTheme !== undefined ? { theme: parsedTheme } : {}),
 			...(parsedToolVisibility !== undefined ? { toolVisibility: parsedToolVisibility } : {}),
+			...(parsedLanguage !== undefined ? { language: parsedLanguage } : {}),
 			...(syncDefaults !== undefined ? { syncDefaults } : {}),
 			...(parsedCompaction !== undefined ? { compaction: parsedCompaction } : {}),
 			...(nextQuestion !== undefined ? { nextQuestion } : {}),
@@ -474,6 +485,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		...(parsedEffort !== undefined ? { reasoningEffort: parsedEffort } : {}),
 		...(parsedTheme !== undefined ? { theme: parsedTheme } : {}),
 		...(parsedToolVisibility !== undefined ? { toolVisibility: parsedToolVisibility } : {}),
+		...(parsedLanguage !== undefined ? { language: parsedLanguage } : {}),
 		...(syncDefaults !== undefined ? { syncDefaults } : {}),
 		provider,
 		endpoint,
@@ -563,6 +575,9 @@ function applyExtraDefaults(target: MutableJsonObject, change: SettingsChange): 
 	if (change.toolVisibility !== undefined) {
 		target["tool_visibility"] = change.toolVisibility;
 	}
+	if (change.language !== undefined) {
+		target["language"] = change.language;
+	}
 	if (change.compaction !== undefined) {
 		target["compaction"] = structuredClone(change.compaction) as unknown as MutableJsonObject;
 	}
@@ -618,7 +633,7 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 	}
 	await withSettingsLock(async () => {
 		const settings = readSettings(home);
-		if (!change.model && change.operation === undefined && (change.compaction !== undefined || change.nextQuestion !== undefined || change.reasoningEffort !== undefined || change.theme !== undefined || change.toolVisibility !== undefined)) {
+		if (!change.model && change.operation === undefined && (change.compaction !== undefined || change.nextQuestion !== undefined || change.reasoningEffort !== undefined || change.theme !== undefined || change.toolVisibility !== undefined || change.language !== undefined)) {
 			const nextSettings: MutableJsonObject = { ...settings };
 			applyExtraDefaults(nextSettings, change);
 			writeSettings(nextSettings, home);

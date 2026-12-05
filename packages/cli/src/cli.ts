@@ -1,8 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable, type Readable } from "node:stream";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	Agent,
 	AuthError,
@@ -49,6 +50,7 @@ import {
 	gatewaySetting,
 	listRemoteModels,
 	loadSettings,
+	lookupModelMetadata,
 	McpClient,
 	McpError,
 	mcpEndpointAddress,
@@ -92,6 +94,7 @@ export interface CliIo {
 }
 
 const SUBCOMMANDS = new Set([
+	"web",
 	"login",
 	"logout",
 	"status",
@@ -238,6 +241,7 @@ function printHelp(out: Writable): void {
 			"  -h, --help               Show this help",
 			"",
 			"Commands:",
+			"  web [dir] [--port N] [--host ADDR] [--no-open]  Launch local browser workspace (no Python required)",
 			"  login [service]          Sign in with ChatGPT or save an API key (openai, anthropic, gemini-native, ...)",
 			"  logout [service]         Remove saved credentials",
 			"  status                   Show configured sign-in and API keys",
@@ -803,6 +807,7 @@ async function handleModelsCommand(
 			return 1;
 		}
 	}
+	const syncOnly = args.includes("--sync");
 	const provIdx = args.indexOf("--provider");
 	const explicitProv = provIdx >= 0 ? args[provIdx + 1] : undefined;
 	const settings = loadSettings(io.homeDir);
@@ -816,27 +821,37 @@ async function handleModelsCommand(
 			? settings["api_key_env"]
 			: prov.defaultApiKeyEnv;
 	const store = new AuthStore(io.homeDir);
+	const formatCaps = (slug: string, cw?: number): string => {
+		const meta = lookupModelMetadata(slug);
+		const ctx = cw ?? meta?.context_window;
+		const parts: string[] = [];
+		if (ctx) parts.push(`${Math.round(ctx / 1000)}k ctx`);
+		if (meta?.max_output_tokens) parts.push(`${Math.round(meta.max_output_tokens / 1000)}k out`);
+		if (meta?.reasoning) parts.push("reasoning");
+		if (meta?.input_modalities?.includes("image")) parts.push("vision");
+		return parts.length > 0 ? `  [${parts.join(", ")}]` : "";
+	};
 	try {
-		if (provName === "openai-responses" && store.hasLogin()) {
-			const token = await store.accessToken();
-			const models = await listRemoteModels(token, base, 5_000);
-			await refreshModelsCache({ token, apiBase: base, provider: provName, homeDir: io.homeDir, timeoutMs: 5_000 });
+		const token =
+			provName === "openai-responses" && store.hasLogin()
+				? await store.accessToken()
+				: store.resolveApiKey(envName);
+		if (syncOnly || provName === "anthropic" || (provName === "openai-responses" && store.hasLogin())) {
+			const models = await refreshModelsCache({ token, apiBase: base, provider: provName, homeDir: io.homeDir, timeoutMs: 5_000 });
+			if (syncOnly) {
+				io.stdout.write(`Synced ${models.length} model(s) from ${base} into models.json.\n`);
+				return 0;
+			}
 			for (const m of models) {
-				io.stdout.write(`${m.slug === m.name ? m.slug : `${m.slug}  (${m.name})`}\n`);
+				const label = m.slug === m.display_name ? m.slug : `${m.slug}  (${m.display_name})`;
+				io.stdout.write(`${label}${formatCaps(m.slug, m.context_window)}\n`);
 			}
 			return 0;
 		}
-		const key = store.resolveApiKey(envName);
-		if (provName === "anthropic") {
-			const models = await refreshModelsCache({ token: key, apiBase: base, provider: provName, homeDir: io.homeDir, timeoutMs: 5_000 });
-			for (const m of models) {
-				io.stdout.write(`${m.slug === m.display_name ? m.slug : `${m.slug}  (${m.display_name})`}\n`);
-			}
-			return 0;
-		}
-		const models = await listRemoteModels(key, base, 5_000);
+		const models = await listRemoteModels(token, base, 5_000);
 		for (const m of models) {
-			io.stdout.write(`${m.slug === m.name ? m.slug : `${m.slug}  (${m.name})`}\n`);
+			const label = m.slug === m.name ? m.slug : `${m.slug}  (${m.name})`;
+			io.stdout.write(`${label}${formatCaps(m.slug, m.context_window)}\n`);
 		}
 		return 0;
 	} catch (err) {
@@ -1435,6 +1450,160 @@ function handleGcCommand(
 	return 0;
 }
 
+interface WebServerModule {
+	startWebServer(options: {
+		readonly port?: number;
+		readonly host?: string;
+		readonly projectDir?: string;
+		readonly appVersion?: string;
+	}): Promise<{
+		readonly port: number;
+		readonly host: string;
+		readonly baseUrl: string;
+		readonly launchUrl: string;
+		readonly close: () => Promise<void>;
+	}>;
+}
+
+async function handleWebCommand(
+	subArgs: readonly string[],
+	io: { stdout: Writable; stderr: Writable; cwd: string; homeDir: string },
+): Promise<number> {
+	let explicitPort: number | undefined;
+	let host = "127.0.0.1";
+	let noOpen = false;
+	let projectDir: string | undefined;
+
+	for (let i = 0; i < subArgs.length; i += 1) {
+		const arg = subArgs[i]!;
+		if (arg === "-h" || arg === "--help") {
+			io.stdout.write(
+				[
+					`freehand-ts web (${CORE_VERSION})`,
+					"",
+					"Usage:",
+					"  freehand-ts web [dir] [--port N] [--host ADDR] [--no-open]",
+					"",
+					"Options:",
+					"  -p, --port <N>     Port to bind (default: 4173, falls back to an available port)",
+					"  --host <ADDR>      Host address to bind (default: 127.0.0.1)",
+					"  --no-open          Do not automatically open the browser",
+					"  -h, --help         Show this help",
+					"",
+				].join("\n"),
+			);
+			return 0;
+		}
+		if (arg === "--no-open") {
+			noOpen = true;
+			continue;
+		}
+		if (arg === "--port" || arg === "-p") {
+			const raw = subArgs[++i];
+			const parsed = Number(raw);
+			if (!raw || !Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+				io.stderr.write(`Invalid --port value: ${raw ?? ""}\n`);
+				return 2;
+			}
+			explicitPort = parsed;
+			continue;
+		}
+		if (arg === "--host") {
+			const raw = subArgs[++i];
+			if (!raw) {
+				io.stderr.write("Missing value for --host.\n");
+				return 2;
+			}
+			host = raw.trim();
+			continue;
+		}
+		if (arg.startsWith("-")) {
+			io.stderr.write(`Unknown option for web: ${arg}\n`);
+			return 2;
+		}
+		if (projectDir !== undefined) {
+			io.stderr.write(`Unexpected extra argument: ${arg}\n`);
+			return 2;
+		}
+		projectDir = resolve(io.cwd, arg);
+	}
+
+	const cliDir = dirname(fileURLToPath(import.meta.url));
+	const candidates = [
+		resolve(cliDir, "../../desktop/dist/web-server.js"),
+		resolve(cliDir, "../../../../dist/web-server.js"),
+	];
+	const serverEntry = candidates.find((candidate) => existsSync(candidate));
+	if (!serverEntry) {
+		io.stderr.write("Web UI assets were not found in this installation. Run `npm run build` first or install the desktop package.\n");
+		return 1;
+	}
+
+	const prevHome = process.env["FREEHAND_HOME"];
+	process.env["FREEHAND_HOME"] = io.homeDir;
+	try {
+		const mod = (await import(pathToFileURL(serverEntry).href)) as WebServerModule;
+		const targetProject = projectDir ?? io.cwd;
+		let running;
+		try {
+			running = await mod.startWebServer({
+				port: explicitPort ?? 4173,
+				host,
+				projectDir: targetProject,
+				appVersion: CORE_VERSION,
+			});
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | null)?.code;
+			if (explicitPort === undefined && code === "EADDRINUSE") {
+				running = await mod.startWebServer({
+					port: 0,
+					host,
+					projectDir: targetProject,
+					appVersion: CORE_VERSION,
+				});
+			} else {
+				throw error;
+			}
+		}
+
+		let stopping = false;
+		let resolveStop!: () => void;
+		const stopped = new Promise<void>((resolvePromise) => {
+			resolveStop = resolvePromise;
+		});
+		const shutdown = () => {
+			if (stopping) return;
+			stopping = true;
+			process.off("SIGINT", shutdown);
+			process.off("SIGTERM", shutdown);
+			void running.close().finally(resolveStop);
+		};
+		process.on("SIGINT", shutdown);
+		process.on("SIGTERM", shutdown);
+
+		io.stdout.write(`Freehand TS Web running at ${running.baseUrl}\n`);
+		io.stdout.write(`Open: ${running.launchUrl}\n`);
+		io.stdout.write("Press Ctrl+C to stop.\n");
+
+		if (!noOpen) {
+			try {
+				const openCmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+				const openArgs = process.platform === "win32" ? ["/c", "start", "", running.launchUrl] : [running.launchUrl];
+				const child = spawn(openCmd, openArgs, { stdio: "ignore", detached: true });
+				child.unref();
+			} catch {
+				/* ignore browser launch failure */
+			}
+		}
+
+		await stopped;
+		return 0;
+	} finally {
+		if (prevHome === undefined) delete process.env["FREEHAND_HOME"];
+		else process.env["FREEHAND_HOME"] = prevHome;
+	}
+}
+
 export async function runCli(argv: readonly string[], customIo?: CliIo): Promise<number> {
 	const io = {
 		stdin: customIo?.stdin ?? process.stdin,
@@ -1475,6 +1644,8 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 
 	if (parsed.subcommand) {
 		switch (parsed.subcommand) {
+			case "web":
+				return await handleWebCommand(parsed.subArgs, io);
 			case "login":
 				return await handleLoginCommand(parsed.subArgs, io);
 			case "logout":

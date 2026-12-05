@@ -1,4 +1,3 @@
-import { dialog, shell, type BrowserWindow } from "electron";
 import { existsSync, lstatSync } from "node:fs";
 import { isJsonObject } from "@freehand/core";
 import { atomicWrite } from "./composer-store.js";
@@ -22,7 +21,13 @@ import {
 } from "./workspace-data-protocol.js";
 
 export interface WorkspaceDataHost {
-	readonly getWindow: () => BrowserWindow | null;
+	readonly pickDirectory: (defaultPath?: string) => Promise<string | null>;
+	readonly saveFile: (options: {
+		readonly title: string;
+		readonly defaultPath: string;
+		readonly filters?: ReadonlyArray<{ readonly name: string; readonly extensions: string[] }>;
+	}) => Promise<string | null>;
+	readonly openPath: (path: string) => Promise<string>;
 	readonly context: () => WorkspaceDataContext;
 }
 
@@ -46,16 +51,8 @@ export function registerWorkspaceData({
 	handle<WorkspaceDataSnapshot>(channels.snapshot, () => buildWorkspaceDataSnapshot(host.context()));
 
 	handle<string | null>(channels.pickDestination, async (value) => {
-		const win = host.getWindow();
-		if (!win) return null;
 		const defaultPath = typeof value === "string" && value.trim() ? value.trim() : undefined;
-		const choice = await dialog.showOpenDialog(win, {
-			title: "Choose destination parent folder",
-			...(defaultPath ? { defaultPath } : {}),
-			properties: ["openDirectory", "createDirectory"],
-		});
-		const picked = choice.filePaths[0];
-		return choice.canceled || !picked ? null : picked;
+		return await host.pickDirectory(defaultPath);
 	});
 
 	handle<PromoteWorkspaceResult>(channels.promote, (value) => {
@@ -82,7 +79,7 @@ export function registerWorkspaceData({
 	handle<string>(channels.openFolder, async (value) => {
 		const workspaceId = typeof value === "string" ? value : "";
 		const dir = resolveWorkspacePath(host.context().homeDir, workspaceId);
-		const errorMessage = await shell.openPath(dir);
+		const errorMessage = await host.openPath(dir);
 		if (errorMessage) {
 			throw new Error(`Could not open workspace folder in file manager: ${errorMessage}`);
 		}
@@ -90,26 +87,24 @@ export function registerWorkspaceData({
 	});
 
 	handle<DraftExportResult>(channels.exportDrafts, async () => {
-		const win = host.getWindow();
-		if (!win) return { kind: "canceled" };
 		const bundle = buildDraftExportBundle(host.context());
 		const stamp = new Date().toISOString().slice(0, 10);
-		const choice = await dialog.showSaveDialog(win, {
+		const filePath = await host.saveFile({
 			title: "Export saved drafts",
 			defaultPath: `freehand-drafts-${stamp}.json`,
 			filters: [{ name: "JSON", extensions: ["json"] }],
 		});
-		if (choice.canceled || !choice.filePath) return { kind: "canceled" };
-		if (existsSync(choice.filePath)) {
-			const st = lstatSync(choice.filePath);
+		if (!filePath) return { kind: "canceled" };
+		if (existsSync(filePath)) {
+			const st = lstatSync(filePath);
 			if (st.isSymbolicLink() || st.isDirectory()) {
 				throw new Error("Cannot export drafts over a directory or symlink.");
 			}
 		}
-		atomicWrite(choice.filePath, `${JSON.stringify(bundle, null, 2)}\n`);
+		atomicWrite(filePath, `${JSON.stringify(bundle, null, 2)}\n`);
 		return {
 			kind: "saved",
-			path: choice.filePath,
+			path: filePath,
 			draftsCount: bundle.drafts.length,
 			unreadableCount: bundle.unreadableDrafts.length,
 		};

@@ -63,6 +63,7 @@ export const channels = {
 	toolOutput: "freehand:tool-output",
 	settings: "freehand:settings",
 	saveSettings: "freehand:save-settings",
+	probeConnection: "freehand:probe-connection",
 	suggest: "freehand:suggest",
 	update: "freehand:update",
 };
@@ -104,7 +105,7 @@ export type ArtifactPreview =
 			readonly text: string;
 	  })
 	| (ArtifactMeta & { readonly kind: "pdf"; readonly bytes: Uint8Array })
-	| (ArtifactMeta & { readonly kind: "text"; readonly text: string; readonly sourceOnly: boolean })
+	| (ArtifactMeta & { readonly kind: "text"; readonly text: string; readonly sourceOnly: boolean; readonly previewUrl?: string })
 	| (ArtifactMeta & { readonly kind: "unsupported"; readonly reason: string });
 
 export type ArtifactAction = "open" | "reveal" | "save-as" | "copy-path";
@@ -202,6 +203,7 @@ export interface SuggestionRequest {
 }
 
 export type ToolVisibilityMode = "show_all" | "hide_successful" | "hide_all" | "zen";
+export type UiLanguage = "en" | "zh-CN";
 
 export interface Settings {
 	readonly defaults: Connection;
@@ -226,6 +228,7 @@ export interface Settings {
 	readonly knownModels?: readonly string[];
 	readonly theme?: "dark" | "light" | "system";
 	readonly toolVisibility?: ToolVisibilityMode;
+	readonly language?: UiLanguage;
 }
 
 export type SettingsChange = {
@@ -239,6 +242,7 @@ export type SettingsChange = {
 	readonly reasoningEffort?: ReasoningEffort;
 	readonly theme?: "dark" | "light" | "system";
 	readonly toolVisibility?: ToolVisibilityMode;
+	readonly language?: UiLanguage;
 	readonly syncDefaults?: boolean;
 	readonly provider?: ProviderName;
 	readonly endpoint?: string;
@@ -447,6 +451,7 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 	toolOutput(sessionId: string, file: string): Promise<Reply<ToolOutputLog>>;
 	settings(): Promise<Reply<Settings>>;
 	saveSettings(change: SettingsChange): Promise<Reply<Workspace>>;
+	probeConnection(): Promise<Reply<{ readonly ok: boolean; readonly count: number; readonly error?: string }>>;
 	suggest(request: SuggestionRequest): Promise<Reply<SuggestionResult>>;
 	onUpdate(listener: (update: DesktopUpdate) => void): () => void;
 }

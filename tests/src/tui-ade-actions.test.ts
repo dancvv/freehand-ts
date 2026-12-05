@@ -910,3 +910,52 @@ test("TUI bare / shows 8 core commands first, /settings updates preferences, and
 	assert.equal(await live.done, 0);
 	assert.equal(provider.count(), 3);
 });
+
+test("interactive TTY /diff opens changed-file picker, inspects single-file patch, and returns on Esc", {
+	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
+	timeout: 30000,
+}, async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "freehand-tui-diff-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	const cwd = join(root, "project");
+	mkdirSync(home);
+	mkdirSync(cwd);
+	writeFileSync(join(cwd, "a.txt"), "before-a\n");
+	const provider = await mockProvider(t);
+	writeSettings({ api_base: provider.url, auth: "none", sandbox: "host" }, home);
+	const created = createSession({ cwd, homeDir: home, interactive: true });
+
+	const live = terminal(t, ["--resume", created.id], cwd, home);
+	await live.see("\x1b[?2004h");
+
+	const turnStart = live.output().length;
+	live.send("Edit two files\r");
+	const req0 = await provider.request(0);
+	bash(req0.response, "edit_two", "printf 'after-a\\n' > a.txt && printf 'brand-new-b\\n' > b.txt", 10, "Modify a.txt and add b.txt");
+	const req1 = await provider.request(1);
+	reply(req1.response, "Updated both files.");
+	await live.see("Updated both files.", turnStart);
+	assert.equal(provider.count(), 2);
+
+	const diffStart = live.output().length;
+	live.send("/diff\r");
+	await live.see("Changed files (2)", diffStart);
+	await live.see("a.txt", diffStart);
+	await live.see("b.txt", diffStart);
+
+	// Enter inspects the first changed file (a.txt) and re-opens the picker cleanly
+	const inspectStart = live.output().length;
+	live.send("\r");
+	await live.see("after-a", inspectStart);
+	await live.see("Changed files (2)", inspectStart);
+
+	// Esc exits back to prompt with zero extra model requests
+	const afterEsc = live.output().length;
+	live.send("\x1b");
+	await live.see("› ", afterEsc);
+	assert.equal(provider.count(), 2);
+
+	live.send("/quit\r");
+	assert.equal(await live.done, 0);
+});

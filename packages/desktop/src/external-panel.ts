@@ -24,7 +24,7 @@ export class ExternalPanel {
 			else this.receive(update.frame);
 		});
 		const timer = window.setInterval(() => void this.refresh(), 900);
-		window.addEventListener("unload", () => { clearInterval(timer); this.detach(); });
+		window.addEventListener("pagehide", () => { clearInterval(timer); this.detach(); });
 	}
 
 	public get locked(): boolean { return this.owner !== null; }

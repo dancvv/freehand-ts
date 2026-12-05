@@ -1,6 +1,6 @@
 {
 	"name": "freehand-ts",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"private": true,
 	"description": "TypeScript agent runtime faithful to Microsoft FreeHand: ~200-word prompt, one bash tool, editable native transcript, and meter.",
 	"license": "MIT",
