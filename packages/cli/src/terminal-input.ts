@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, win32 } from "node:path";
-import { imagePart, type ResponseImagePart } from "@freehand/core";
+import { imagePart, type ResponseImagePart } from "@freehandts/core";
 
 export interface PromptMessage {
 	readonly text: string;

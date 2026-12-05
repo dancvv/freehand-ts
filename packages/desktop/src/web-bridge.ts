@@ -95,7 +95,7 @@ class HttpIpcRenderer {
 			}
 			return { ok: false, error: `Unexpected server response (${response.status}).` };
 		} catch (error) {
-			return { ok: false, error: error instanceof Error ? error.message : "Could not reach local Freehand web server." };
+			return { ok: false, error: error instanceof Error ? error.message : "Could not reach local FreeHandTS web server." };
 		}
 	}
 
@@ -242,7 +242,7 @@ function installWebBridge(): void {
 		removeProject: (path) => ipc.invoke(channels.removeProject, path),
 		projectTrust: async () => {
 			const trust = window.confirm(
-				"Allow Freehand to use this folder's instructions (AGENTS.md and project skills)?\n\nOK = Trust instructions\nCancel = Open without instructions",
+				"Allow FreeHandTS to use this folder's instructions (AGENTS.md and project skills)?\n\nOK = Trust instructions\nCancel = Open without instructions",
 			);
 			return ipc.invoke(channels.projectTrust, { trust });
 		},

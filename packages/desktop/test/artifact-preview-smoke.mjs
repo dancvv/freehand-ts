@@ -133,7 +133,7 @@ try {
 	app = await electron.launch({
 		executablePath: electronPath,
 		args: [appDir, `--user-data-dir=${join(root, "profile")}`],
-		env: { ...process.env, FREEHAND_HOME: home },
+		env: { ...process.env, FREEHANDTS_HOME: home },
 	});
 	const page = await app.firstWindow();
 	page.on("pageerror", (error) => problems.push(error));
@@ -316,7 +316,7 @@ try {
 	await page.evaluate(async (sidB) => { await window.freehand.openSession(sidB); }, sessionB);
 
 	// Delayed / mismatched session switch and unauthorized path rejections (including temp-root sibling project isolation,
-	// private session files, Electron profile dir, and FreeHand home inside a selected project)
+	// private session files, Electron profile dir, and FreeHandTS home inside a selected project)
 	const sessionBOutput = join(home, "sessions", sessionB, "log", "outputs", "synth-out.txt");
 	await mkdir(join(home, "sessions", sessionB, "log", "outputs"), { recursive: true });
 	await writeFile(sessionBOutput, "SESSION_B_EXPLICIT_ARTIFACT\n");
@@ -433,7 +433,7 @@ try {
 	await expect(inspector.locator('[data-preview-action="toggle-mode"]')).toBeEnabled();
 	await expect(inspector.locator('[data-preview-action="save-as"]')).toBeEnabled();
 
-	// 10. Real Electron check: when a selected project CONTAINS FREEHAND_HOME (root contains root/home),
+	// 10. Real Electron check: when a selected project CONTAINS FREEHANDTS_HOME (root contains root/home),
 	//     home/auth.json and home/config.json are rejected as protected app data, not ordinary project files.
 	await writeFile(join(root, "root-public.txt"), "PUBLIC_IN_PARENT\n");
 	await app.evaluate((_e, folder) => { globalThis.fixtureFolder = folder; }, root);

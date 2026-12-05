@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { isJsonObject } from "@freehand/core";
+import { isJsonObject } from "@freehandts/core";
 import { atomicWrite } from "./composer-store.js";
 import { invalidateComposerFileIndex, registerComposerFiles, type NativeThumbnailProvider } from "./composer-files-main.js";
 import { registerGitWorkbench } from "./git-workbench-main.js";

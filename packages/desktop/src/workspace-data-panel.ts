@@ -132,7 +132,7 @@ export class WorkspaceDataPanel {
 			node("h4", "No-project workspaces & ownership", "wd-heading"),
 			node(
 				"p",
-				"Each No-project conversation keeps a persistent folder under ~/.freehand/workspaces/. Deleting a chat does not delete its files; only unowned folders with zero active, archived, forked, or Trash references can be cleaned up.",
+				"Each No-project conversation keeps a persistent folder under ~/.freehandts/workspaces/. Deleting a chat does not delete its files; only unowned folders with zero active, archived, forked, or Trash references can be cleaned up.",
 				"field-hint",
 			),
 		);
@@ -446,7 +446,7 @@ export class WorkspaceDataPanel {
 		const dl = node("dl", undefined, "readings wd-readings");
 		const pairs: readonly (readonly [string, string])[] = [
 			["Version", `${health.appVersion} (Node ${health.nodeVersion})`],
-			["FreeHand home", health.homeDir],
+			["FreeHandTS home", health.homeDir],
 			["Disk free", formatBytes(health.diskFreeBytes)],
 			["Git available", health.gitAvailable ? "Yes" : "No"],
 			["Sessions", `${health.sessionsCount} active · ${health.archivedCount} archived · ${health.trashCount} Trash`],

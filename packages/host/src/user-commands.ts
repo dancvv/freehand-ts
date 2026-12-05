@@ -3,7 +3,7 @@
 
 import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { freehandHome } from "@freehand/core";
+import { freehandHome } from "@freehandts/core";
 import { discoverSkills, gitRoot, parseSkillFrontMatter } from "./session.js";
 
 const COMMAND_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
@@ -104,7 +104,7 @@ export function commandDirs(
 		const resolved = resolve(cwd);
 		const bases = [...new Set([gitRoot(resolved) ?? resolved, resolved])];
 		for (const base of bases) {
-			dirs.push(join(base, ".freehand", "commands"));
+			dirs.push(join(base, ".freehandts", "commands"));
 		}
 	}
 	return dirs;

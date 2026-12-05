@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { createSession } from "@freehand/host";
+import { createSession } from "@freehandts/host";
 import { emptyContent } from "../dist/composer-types.js";
 import { ExternalTurn } from "../dist/external-turn.js";
 import { projectPath } from "../dist/paths.js";
@@ -26,11 +26,11 @@ function withIsolatedHome(t, root, config = { sandbox: "host" }) {
 	const home = join(root, "home");
 	mkdirSync(home, { recursive: true });
 	writeFileSync(join(home, "config.json"), JSON.stringify(config));
-	const previous = process.env.FREEHAND_HOME;
-	process.env.FREEHAND_HOME = home;
+	const previous = process.env.FREEHANDTS_HOME;
+	process.env.FREEHANDTS_HOME = home;
 	t.after(() => {
-		if (previous === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = previous;
+		if (previous === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = previous;
 	});
 	return home;
 }

@@ -1,5 +1,5 @@
-import { isJsonObject } from "@freehand/core";
-import { observationOwner, observeSession, type ObservationCursor, type ObservationOwner } from "@freehand/sdk";
+import { isJsonObject } from "@freehandts/core";
+import { observationOwner, observeSession, type ObservationCursor, type ObservationOwner } from "@freehandts/sdk";
 import type { ExternalUpdate } from "./protocol.js";
 
 export class ExternalTurn {

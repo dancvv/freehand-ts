@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CORE_VERSION, freehandHome, isJsonObject } from "@freehand/core";
+import { CORE_VERSION, freehandHome, isJsonObject } from "@freehandts/core";
 import { ExternalTurn } from "./external-turn.js";
 import { registerHostChannels, type HostTransport, type HostWindowContext } from "./host-runtime.js";
 import { projectPath } from "./paths.js";
@@ -399,7 +399,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			const queryToken = url.searchParams.get("token");
 			if (queryToken !== null) {
 				if (!safeTokenEqual(queryToken, token)) {
-					sendText(res, 401, "Invalid Freehand web token.");
+					sendText(res, 401, "Invalid FreeHandTS web token.");
 					return;
 				}
 				res.writeHead(302, {
@@ -414,7 +414,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 				sendText(
 					res,
 					401,
-					"<!doctype html><meta charset='utf-8'><title>Freehand TS Web</title><body style='font-family:system-ui,sans-serif;padding:40px'><h2>Authentication required</h2><p>Open the tokenized URL printed by <code>fht web</code> to sign in to this local workspace.</p></body>",
+					"<!doctype html><meta charset='utf-8'><title>FreeHandTS Web</title><body style='font-family:system-ui,sans-serif;padding:40px'><h2>Authentication required</h2><p>Open the tokenized URL printed by <code>fht web</code> to sign in to this local workspace.</p></body>",
 					"text/html; charset=utf-8",
 				);
 				return;

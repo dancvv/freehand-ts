@@ -18,8 +18,8 @@ import {
 	rejectsTranscriptEdit,
 	toolSpecs,
 	USER_AGENT,
-} from "@freehand/core";
-import { buildContextBlock, createSession, modelChanges, newSessionConfig, readSessionConfig, SERVICES, CONTEXT_WINDOWS, TRASHED_AT } from "@freehand/host";
+} from "@freehandts/core";
+import { buildContextBlock, createSession, modelChanges, newSessionConfig, readSessionConfig, SERVICES, CONTEXT_WINDOWS, TRASHED_AT } from "@freehandts/host";
 
 const revision = "a60d2bf0c0f1d26d81b2767942be0ee86b394fa9";
 const referencePaths = [
@@ -35,9 +35,9 @@ const checkout = process.argv[2];
 const treeFlag = process.argv.indexOf("--tree");
 const treePath = treeFlag >= 0 ? process.argv[treeFlag + 1] : null;
 if (!checkout) throw new Error("Pass the path to a Microsoft/FreeHand Git checkout, or a source directory with --tree <github-tree.json>.");
-const bundle = fileURLToPath(new URL("../dist/freehand-runtime.mjs", import.meta.url));
+const bundle = fileURLToPath(new URL("../dist/freehandts-runtime.mjs", import.meta.url));
 const runFile = promisify(execFile);
-const root = realpathSync(mkdtempSync(join(tmpdir(), "freehand-compare-")));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "freehandts-compare-")));
 const runDir = join(root, "run");
 const session = join(runDir, "session");
 const workdir = join(runDir, "work");
@@ -57,7 +57,7 @@ function message(text) {
 	return { type: "message", role: "assistant", content: [{ type: "output_text", text }] };
 }
 const turns = [
-	{ output: [bash("first", "cp edited.json \"$FREEHAND_SESSION/transcript.json\" && printf ready > marker"),
+	{ output: [bash("first", "cp edited.json \"${FREEHANDTS_SESSION:-$FREEHAND_SESSION}/transcript.json\" && printf ready > marker"),
 		bash("second", "test \"$(cat marker)\" = ready && cat output.txt")] },
 	{ output: [bash("timeout", "sleep 5", 1)] },
 	{ status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [message("Part one.")] },
@@ -117,7 +117,8 @@ async function run(binary, args, upstreamPrompt) {
 		writeFileSync(join(workdir, "output.txt"), fullOutput);
 		await runFile(binary, args, { cwd: workdir, timeout: 20000, env: {
 			PATH: process.env.PATH, HOME: childHome, LANG: "en_US.UTF-8", PYTHONDONTWRITEBYTECODE: "1",
-			FREEHAND_SESSION: session, FREEHAND_HOME: join(childHome, ".freehand"),
+			...(upstreamPrompt ? { FREEHAND_SESSION: session, FREEHAND_HOME: join(childHome, ".freehand") }
+				: { FREEHANDTS_SESSION: session, FREEHANDTS_HOME: join(childHome, ".freehandts") }),
 		} });
 		const read = (path) => readFileSync(join(session, path), "utf8");
 		const meta = JSON.parse(read(".state/meta.json"));

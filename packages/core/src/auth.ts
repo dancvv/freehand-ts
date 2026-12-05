@@ -18,7 +18,7 @@ import { freehandHome } from "./pricing.js";
 import { extractErrorCode } from "./providers/base.js";
 import { isJsonObject, type JsonObject, type MutableJsonObject } from "./types.js";
 
-export const AGENT_NAME = "Freehand";
+export const AGENT_NAME = "FreeHandTS";
 export const DYNAMIC_CLIENT_ID = "dynamic_agent_client";
 export const OPENAI_RESOURCE = "https://api.openai.com/v1";
 export const PLAN_SCOPE = "chatgpt.tokens.use.direct";
@@ -52,7 +52,7 @@ export class NeedLoginError extends AuthError {
 }
 
 export function authBase(): string {
-	return (process.env["FREEHAND_AUTH_BASE"] || "https://auth.openai.com").replace(/\/+$/, "");
+	return (process.env["FREEHANDTS_AUTH_BASE"] || "https://auth.openai.com").replace(/\/+$/, "");
 }
 
 function base64Url(buf: Uint8Array): string {
@@ -287,7 +287,7 @@ export class AuthStore {
 	public async accessToken(forceRefresh: boolean = false): Promise<string> {
 		const acct = this.activeAccount();
 		if (!acct || !acct.refresh_token) {
-			throw new NeedLoginError("not signed in with ChatGPT; run `freehand-ts login`");
+			throw new NeedLoginError("not signed in with ChatGPT; run `freehandts login`");
 		}
 		const nowSec = Date.now() / 1000;
 		if (!forceRefresh && acct.access_token && (acct.expires_at ?? 0) - REFRESH_MARGIN_SEC > nowSec) {
@@ -298,7 +298,7 @@ export class AuthStore {
 			const data = this.load();
 			const latest = data.active ? (data.accounts[data.active] ?? null) : null;
 			if (!latest || !latest.refresh_token) {
-				throw new NeedLoginError("not signed in with ChatGPT; run `freehand-ts login`");
+				throw new NeedLoginError("not signed in with ChatGPT; run `freehandts login`");
 			}
 			const freshNow = (latest.expires_at ?? 0) - REFRESH_MARGIN_SEC > Date.now() / 1000;
 			if (freshNow && latest.access_token && (!forceRefresh || latest.access_token !== seenToken)) {
@@ -331,7 +331,7 @@ export class AuthStore {
 					clearTokens(latest);
 					this.save(data);
 					throw new NeedLoginError(
-						`the ChatGPT sign-in is no longer valid (${code}); run \`freehand-ts login\``,
+						`the ChatGPT sign-in is no longer valid (${code}); run \`freehandts login\``,
 					);
 				}
 				throw new AuthError(`token refresh failed (HTTP ${resp.status}, ${code ?? "no error code"})`);
@@ -430,7 +430,7 @@ export async function loginWithChatGpt(
 			const srv = createServer((req, res) => {
 				const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
 				const replyHtml = (status: number, msg: string) => {
-					const body = `<!doctype html><meta charset=utf-8><title>FreeHand TS</title><body style='font-family:system-ui;padding:3em'><p>${msg}</p></body>`;
+					const body = `<!doctype html><meta charset=utf-8><title>FreeHandTS</title><body style='font-family:system-ui;padding:3em'><p>${msg}</p></body>`;
 					res.writeHead(status, {
 						"Content-Type": "text/html; charset=utf-8",
 						"Content-Length": Buffer.byteLength(body),
@@ -443,7 +443,7 @@ export async function loginWithChatGpt(
 				}
 				const q = Object.fromEntries(parsedUrl.searchParams.entries());
 				if (q["state"] !== state) {
-					replyHtml(400, "This sign-in link does not match the pending FreeHand TS sign-in.");
+					replyHtml(400, "This sign-in link does not match the pending FreeHandTS sign-in.");
 					return;
 				}
 				if (q["error"]) {
@@ -550,7 +550,7 @@ export async function loginWithChatGpt(
 	if (!tokenResp.ok) {
 		const code = extractErrorCode(tokenRaw);
 		throw new AuthError(
-			`code exchange failed (HTTP ${tokenResp.status}, ${code ?? "no error code"}); run \`freehand-ts login\` again`,
+			`code exchange failed (HTTP ${tokenResp.status}, ${code ?? "no error code"}); run \`freehandts login\` again`,
 		);
 	}
 	const tokenJson: unknown = JSON.parse(tokenRaw);
@@ -560,7 +560,7 @@ export async function loginWithChatGpt(
 	const claims = verifyIdTokenClaims(tokenJson["id_token"], issued, nonce);
 	const sub = String(claims["sub"]);
 	if (reauth && existing?.subject && sub !== existing.subject) {
-		throw new AuthError("signed in as a different account; use `freehand-ts login --new-account` to add it");
+		throw new AuthError("signed in as a different account; use `freehandts login --new-account` to add it");
 	}
 	const data = store.load();
 	const prev = data.accounts[sub];

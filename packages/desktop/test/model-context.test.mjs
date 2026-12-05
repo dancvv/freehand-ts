@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { FreehandSession } from "@freehand/sdk";
+import { FreehandSession } from "@freehandts/sdk";
 import { MAX_FILE_ATTACHMENTS, TEXT_FILE_MAX_BYTES } from "../dist/composer-files-format.js";
 import { maxImageBytes, maxImages } from "../dist/composer-types.js";
 import { MAX_SINGLE_ITEM_BYTES, pythonRound, readModelContext, summarizeContextItems } from "../dist/model-context.js";
@@ -23,11 +23,11 @@ function withHome(t, root, extraConfig = {}) {
 	const home = join(root, "home");
 	mkdirSync(home, { recursive: true });
 	writeFileSync(join(home, "config.json"), JSON.stringify({ sandbox: "host", context_window: 500_000, ...extraConfig }));
-	const previous = process.env.FREEHAND_HOME;
-	process.env.FREEHAND_HOME = home;
+	const previous = process.env.FREEHANDTS_HOME;
+	process.env.FREEHANDTS_HOME = home;
 	t.after(() => {
-		if (previous === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = previous;
+		if (previous === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = previous;
 	});
 	return home;
 }

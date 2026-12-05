@@ -21,7 +21,7 @@ import {
 	type JsonObject,
 	type NormalizedModelResponse,
 	type ProviderSendContext,
-} from "@freehand/core";
+} from "@freehandts/core";
 
 function setup(
 	t: TestContext,
@@ -117,7 +117,7 @@ test("rolling back a rejected mid-turn edit keeps the completed Bash call and re
 		if (count === 1) {
 			return complete([bash(
 				"edit-test",
-				`printf result > marker.txt; printf '%s' '{"items":[{"bad_schema":true}]}' > "$FREEHAND_SESSION/transcript.json"`,
+				`printf result > marker.txt; printf '%s' '{"items":[{"bad_schema":true}]}' > "$FREEHANDTS_SESSION/transcript.json"`,
 			)]);
 		}
 		rejectBadEdit(request);
@@ -261,17 +261,17 @@ test("a bundled runner denied the session lock leaves active session files intac
 	const meta = join(fixture.sessionDir, ".state", "meta.json");
 	const lastError = join(fixture.sessionDir, ".state", "last_error.txt");
 	const before = [readFileSync(transcript), readFileSync(meta)];
-	const bundle = fileURLToPath(new URL("../../dist/freehand-runtime.mjs", import.meta.url));
+	const bundle = fileURLToPath(new URL("../../dist/freehandts-runtime.mjs", import.meta.url));
 	await withFileLock(join(fixture.sessionDir, ".state", "session.lock"), async () => {
 		const child = spawn(process.execPath, [bundle], {
-			env: { ...process.env, FREEHAND_SESSION: fixture.sessionDir },
+			env: { ...process.env, FREEHANDTS_SESSION: fixture.sessionDir },
 			stdio: ["ignore", "ignore", "pipe"],
 		});
 		let stderr = "";
 		child.stderr.setEncoding("utf8");
 		child.stderr.on("data", (chunk: string) => { stderr += chunk; });
 		assert.deepEqual(await once(child, "close"), [1, null]);
-		assert.match(stderr, /already running in another Freehand process/);
+		assert.match(stderr, /already running in another FreeHandTS process/);
 		assert.deepEqual([readFileSync(transcript), readFileSync(meta)], before);
 		assert.equal(existsSync(lastError), false);
 	});
@@ -422,7 +422,7 @@ test("422 recovery reverts only content-schema errors, strips rejected images ac
 			if (calls === 1) {
 				return complete([bash(
 					"edit-422",
-					`node -e 'const fs=require("fs");const p=process.env.FREEHAND_SESSION+"/transcript.json";const d=JSON.parse(fs.readFileSync(p,"utf8"));d.items.push({extra_edit:true});fs.writeFileSync(p,JSON.stringify(d));'`,
+					`node -e 'const fs=require("fs");const p=process.env.FREEHANDTS_SESSION+"/transcript.json";const d=JSON.parse(fs.readFileSync(p,"utf8"));d.items.push({extra_edit:true});fs.writeFileSync(p,JSON.stringify(d));'`,
 				)]);
 			}
 			throw new HTTPStatusError(422, JSON.stringify({ error: { message: errMsg } }));

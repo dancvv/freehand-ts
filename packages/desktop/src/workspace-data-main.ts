@@ -1,5 +1,5 @@
 import { existsSync, lstatSync } from "node:fs";
-import { isJsonObject } from "@freehand/core";
+import { isJsonObject } from "@freehandts/core";
 import { atomicWrite } from "./composer-store.js";
 import {
 	buildDraftExportBundle,
@@ -91,7 +91,7 @@ export function registerWorkspaceData({
 		const stamp = new Date().toISOString().slice(0, 10);
 		const filePath = await host.saveFile({
 			title: "Export saved drafts",
-			defaultPath: `freehand-drafts-${stamp}.json`,
+			defaultPath: `freehandts-drafts-${stamp}.json`,
 			filters: [{ name: "JSON", extensions: ["json"] }],
 		});
 		if (!filePath) return { kind: "canceled" };

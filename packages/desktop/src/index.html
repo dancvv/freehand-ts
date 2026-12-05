@@ -4,7 +4,7 @@
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-src blob: http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*">
-	<title>Freehand TS</title>
+	<title>FreeHandTS</title>
 	<link rel="stylesheet" href="style.css">
 	<link rel="stylesheet" href="message-content.css">
 	<link rel="stylesheet" href="session-library.css">
@@ -17,8 +17,8 @@
 			<button type="button" id="toggle-sidebar" class="quiet icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Sessions sidebar" title="Sessions sidebar">
 				<span class="panel-icon" aria-hidden="true"></span>
 			</button>
-			<button type="button" class="product" commandfor="about-dialog" command="show-modal" aria-label="About FreeHand TS" title="About FreeHand TS">
-				<span class="product-mark" aria-hidden="true"></span><span class="product-name">FreeHand TS</span>
+			<button type="button" class="product" commandfor="about-dialog" command="show-modal" aria-label="About FreeHandTS" title="About FreeHandTS">
+				<span class="product-mark" aria-hidden="true"></span><span class="product-name">FreeHandTS</span>
 			</button>
 		</div>
 		<div class="tabbar" id="tabbar" hidden>
@@ -157,7 +157,7 @@
 								<path d="M12 38c9-4 18-6 27-5 7 .6 13-1.5 17-5M22 50c3-14 7-28 11-35 2.5-4.3 6.2-6 9-4.5 2.6 1.4 2.2 5.4-1 8.5-3.4 3.2-9.5 4.8-16.5 4.2M18 52c3.2 2.4 8.2 1.2 10.6-3.2" stroke="url(#fh-spectrum)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
 							</svg>
 						</span>
-						<span class="empty-brand-name">FreeHand TS</span>
+						<span class="empty-brand-name">FreeHandTS</span>
 						<span class="empty-tagline">Give the model a freehand!</span>
 					</div>
 					<h2 id="empty-title">Choose a working folder</h2>
@@ -206,7 +206,7 @@
 				<div class="composer-chips" id="composer-chips" aria-label="Attachments and comments" hidden></div>
 				<div class="composer-popup" id="composer-popup" role="listbox" aria-label="File and command suggestions" hidden></div>
 				<div class="prompt-box">
-					<textarea id="prompt" rows="2" maxlength="1000000" placeholder="Message FreeHand TS…" aria-describedby="compose-shortcuts"></textarea>
+					<textarea id="prompt" rows="2" maxlength="1000000" placeholder="Message FreeHandTS…" aria-describedby="compose-shortcuts"></textarea>
 					<div id="next-question" class="next-question" tabindex="-1" hidden>
 						<span id="next-question-text" class="next-question-text"></span>
 						<span class="next-question-hint" aria-hidden="true"><kbd>Tab</kbd> to fill draft</span>
@@ -260,7 +260,7 @@
 			</section>
 			<section id="handoff" hidden>
 				<h2 class="section-label">Continue in terminal</h2>
-				<p class="aside-copy">Open this session in the Freehand CLI with its existing context.</p>
+				<p class="aside-copy">Open this session in the FreeHandTS CLI with its existing context.</p>
 				<button type="button" id="copy-resume" class="outline">Copy resume command</button>
 			</section>
 		</aside>
@@ -278,13 +278,13 @@
 	</div>
 	<dialog id="about-dialog" class="settings-dialog about-dialog" aria-labelledby="about-title">
 		<header class="settings-header">
-			<h2 id="about-title">About FreeHand TS</h2>
+			<h2 id="about-title">About FreeHandTS</h2>
 			<button type="button" class="quiet icon-button" commandfor="about-dialog" command="close" aria-label="Close about">×</button>
 		</header>
 		<div class="about-body">
 			<div class="about-product">
 				<span class="product-mark" aria-hidden="true"></span>
-				<div><strong>FreeHand TS</strong><p>Version {{VERSION}}</p></div>
+				<div><strong>FreeHandTS</strong><p>Version {{VERSION}}</p></div>
 			</div>
 			<p>An unofficial, community-maintained TypeScript port of Microsoft FreeHand. Microsoft maintains the original Python project and does not sponsor or endorse this port.</p>
 			<p>The agent design comes from <cite>Freehand: The Bitter Lesson Comes to Agent Harnesses</cite> by Zezi Zeng and coauthors (2026). This port targets upstream commit <code>6d09ca7</code>.</p>
@@ -436,7 +436,7 @@
 						<div class="appearance">
 							<label for="keymap-scheme">Running Enter key</label>
 							<select id="keymap-scheme" aria-label="Running Enter key">
-								<option value="freehand">FreeHand default (Enter steers · ⌘/Ctrl+Enter queues)</option>
+								<option value="freehand">FreeHandTS default (Enter steers · ⌘/Ctrl+Enter queues)</option>
 								<option value="orca">Alternate (Enter queues · ⌘/Ctrl+Enter steers)</option>
 							</select>
 						</div>
@@ -562,7 +562,7 @@
 							<h3 class="section-label">User skills</h3>
 							<button type="button" class="outline" id="settings-skill-new">New skill</button>
 						</div>
-						<p class="field-hint">Stored under ~/.freehand/skills/&lt;name&gt;/SKILL.md. Never runs project scripts automatically.</p>
+						<p class="field-hint">Stored under ~/.freehandts/skills/&lt;name&gt;/SKILL.md. Never runs project scripts automatically.</p>
 						<div id="settings-skills-list" class="settings-item-list"></div>
 						<div id="settings-skill-editor" class="settings-subform" hidden>
 							<label>Skill name<input id="settings-skill-name" maxlength="81" spellcheck="false" placeholder="release-notes" aria-label="Skill name"></label>
@@ -578,7 +578,7 @@
 							<h3 class="section-label">MCP servers</h3>
 							<button type="button" class="outline" id="settings-mcp-new">Add server</button>
 						</div>
-						<p class="field-hint">Saved in ~/.freehand/config.json (mcp_servers) and reached from Bash via freehand-ts mcp. Configuring here does not launch servers or run project scripts.</p>
+						<p class="field-hint">Saved in ~/.freehandts/config.json (mcp_servers) and reached from Bash via freehandts mcp. Configuring here does not launch servers or run project scripts.</p>
 						<div id="settings-mcp-list" class="settings-item-list"></div>
 						<div id="settings-mcp-editor" class="settings-subform" hidden>
 							<label>Server name<input id="settings-mcp-name" maxlength="81" spellcheck="false" placeholder="files" aria-label="MCP server name"></label>

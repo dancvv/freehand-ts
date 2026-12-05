@@ -21,7 +21,7 @@ import {
 	type AgentConfig,
 	type JsonObject,
 	type ProviderSendContext,
-} from "@freehand/core";
+} from "@freehandts/core";
 import {
 	createSession,
 	newSessionConfig,
@@ -29,8 +29,8 @@ import {
 	readSettings,
 	saveSetting,
 	writeSettings,
-} from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+} from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 const sessionId = "1234567890abcdef1234567890abcdef";
 const validTiers = [null, "auto", "default", "priority", "flex", "fast", "scale", "ultrafast", "future-tier"] as const;

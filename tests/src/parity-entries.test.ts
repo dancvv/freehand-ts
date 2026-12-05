@@ -9,10 +9,10 @@ import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { runInteractiveTui } from "@freehand/cli";
-import { isJsonObject, renderPrompt, SessionBusyError, VERBATIM_PROMPT, type JsonObject } from "@freehand/core";
-import { createBashExecutor, DockerBashExecutor, dockerBindMounts, nativeSandbox, readSessionConfig, removeDockerSession, trashSession, writeSettings } from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+import { runInteractiveTui } from "@freehandts/cli";
+import { isJsonObject, renderPrompt, SessionBusyError, VERBATIM_PROMPT, type JsonObject } from "@freehandts/core";
+import { createBashExecutor, DockerBashExecutor, dockerBindMounts, nativeSandbox, readSessionConfig, removeDockerSession, trashSession, writeSettings } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
 
@@ -57,7 +57,7 @@ async function model(t: TestContext, send: (res: ServerResponse, body: JsonObjec
 function run(args: string[], root: ReturnType<typeof workdir>, input: string = "") {
 	const child = spawn(process.execPath, [cli, ...args, "--sandbox", "host"], {
 		cwd: root.cwd,
-		env: { ...process.env, FREEHAND_HOME: root.homeDir, OPENAI_API_KEY: "test-key" },
+		env: { ...process.env, FREEHANDTS_HOME: root.homeDir, OPENAI_API_KEY: "test-key" },
 		stdio: ["pipe", "pipe", "pipe"],
 	});
 	let stdout = "";
@@ -305,7 +305,7 @@ test("host and native Bash let a background job outlive its original call", asyn
 			const executor = createBashExecutor({ mode, homeDir: root.homeDir });
 			const req = {
 				cwd: root.cwd,
-				env: { FREEHAND_SESSION: sessionDir },
+				env: { FREEHANDTS_SESSION: sessionDir },
 				signal: new AbortController().signal,
 				timeoutSec: 3,
 				outputFilePath: join(sessionDir, "out.log"),
@@ -324,27 +324,27 @@ test("host and native Bash let a background job outlive its original call", asyn
 	}
 });
 
-const dockerImage = process.env["FREEHAND_TEST_DOCKER_IMAGE"];
-const dockerSkip = dockerImage ? false : "set FREEHAND_TEST_DOCKER_IMAGE to a local Linux image with bash and setsid";
+const dockerImage = process.env["FREEHANDTS_TEST_DOCKER_IMAGE"];
+const dockerSkip = dockerImage ? false : "set FREEHANDTS_TEST_DOCKER_IMAGE to a local Linux image with bash and setsid";
 
 function sessionContainers(sessionDir: string): string {
 	const owner = createHash("sha256").update(sessionDir).digest("hex");
 	return execFileSync(
-		"docker", ["container", "ls", "--all", "--quiet", "--filter", `label=org.freehand.session=${owner}`],
+		"docker", ["container", "ls", "--all", "--quiet", "--filter", `label=org.freehandts.session=${owner}`],
 		{ encoding: "utf8" },
 	).trim();
 }
 
 test("Docker bind mounts keep Windows sources and use absolute POSIX targets", () => {
 	const cwd = String.raw`C:\Users\Someone\My work, demo`;
-	const session = String.raw`D:\Freehand data\sessions\s1`;
+	const session = String.raw`D:\FreeHandTS data\sessions\s1`;
 	const mounts = dockerBindMounts(cwd, session, "win32");
 	assert.equal(mounts.workdir, "/work");
-	assert.equal(mounts.sessionDir, "/freehand-session");
+	assert.equal(mounts.sessionDir, "/freehandts-session");
 	assert.ok(posix.isAbsolute(mounts.sessionDir));
 	assert.deepEqual(mounts.args, [
 		"--mount", `"type=bind","source=${cwd}","target=/work"`,
-		"--mount", `"type=bind","source=${session}","target=/freehand-session"`,
+		"--mount", `"type=bind","source=${session}","target=/freehandts-session"`,
 	]);
 });
 
@@ -355,9 +355,9 @@ test("Docker updates the explicit environment for each direct Bash execution", {
 	const executor = new DockerBashExecutor({ mode: "docker", dockerImage, allowNetwork: false });
 	const outputFilePath = join(sessionDir, "out.log");
 	const command = [
-		'printf "%s\\n" "$FREEHAND_TEST_VALUE" > value.txt',
+		'printf "%s\\n" "$FREEHANDTS_TEST_VALUE" > value.txt',
 		'printf "%s\\n" "$HOSTNAME" > hostname.txt',
-		'printf "%s\\n" "$FREEHAND_SESSION" > "$FREEHAND_SESSION/mount.txt"',
+		'printf "%s\\n" "$FREEHANDTS_SESSION" > "$FREEHANDTS_SESSION/mount.txt"',
 		'command -v node > tool.txt',
 	].join(" && ");
 	let hostname: string | undefined;
@@ -365,7 +365,7 @@ test("Docker updates the explicit environment for each direct Bash execution", {
 		for (const value of ["first value ='quoted'\nsecond line", "updated value"]) {
 			const result = await executor.execute({
 				command, cwd, outputFilePath, timeoutSec: 10, signal: new AbortController().signal,
-				env: { FREEHAND_SESSION: sessionDir, FREEHAND_TEST_VALUE: value },
+				env: { FREEHANDTS_SESSION: sessionDir, FREEHANDTS_TEST_VALUE: value },
 			});
 			assert.equal(result.exitCode, 0, readFileSync(outputFilePath, "utf8"));
 			assert.equal(readFileSync(join(cwd, "value.txt"), "utf8"), `${value}\n`);
@@ -374,7 +374,7 @@ test("Docker updates the explicit environment for each direct Bash execution", {
 			if (hostname !== undefined) assert.equal(currentHost, hostname);
 			hostname = currentHost;
 			const mount = readFileSync(join(sessionDir, "mount.txt"), "utf8").trim();
-			assert.equal(mount, process.platform === "win32" ? "/freehand-session" : sessionDir);
+			assert.equal(mount, process.platform === "win32" ? "/freehandts-session" : sessionDir);
 			assert.match(readFileSync(join(cwd, "tool.txt"), "utf8"), /\/node\n$/);
 		}
 	} finally {
@@ -385,7 +385,7 @@ test("Docker updates the explicit environment for each direct Bash execution", {
 test("Docker applies the Agent shell policy to the container environment", { skip: dockerSkip }, async (t) => {
 	const root = workdir(t);
 	const keys = [
-		"HOME", "PATH", "NODE_VERSION", "FREEHAND_SESSION", "FREEHAND_TEST_VALUE", "FREEHAND_HOST_ONLY",
+		"HOME", "PATH", "NODE_VERSION", "FREEHANDTS_SESSION", "FREEHANDTS_TEST_VALUE", "FREEHANDTS_HOST_ONLY",
 		"OPENAI_API_KEY", "DOCKER_HOST", "DOCKER_CONTEXT",
 	];
 	const command = `node -e 'const env = Object.fromEntries(${JSON.stringify(keys)}.map((key) => [key, process.env[key]]));
@@ -399,7 +399,7 @@ test("Docker applies the Agent shell policy to the container environment", { ski
 		}
 	});
 	const configured = {
-		FREEHAND_TEST_VALUE: "container fixture",
+		FREEHANDTS_TEST_VALUE: "container fixture",
 		DOCKER_HOST: "unix:///nonexistent-freehand-test.sock",
 		DOCKER_CONTEXT: "nonexistent-freehand-test-context",
 	};
@@ -408,11 +408,11 @@ test("Docker applies the Agent shell policy to the container environment", { ski
 		sandbox: { mode: "docker", dockerImage, allowNetwork: false },
 		overrides: {
 			api_base: api, auth: "none",
-			shell_environment_policy: { exclude: ["NODE_*"], set: { ...configured, FREEHAND_SESSION: String.raw`C:\fake-session` } },
+			shell_environment_policy: { exclude: ["NODE_*"], set: { ...configured, FREEHANDTS_SESSION: String.raw`C:\fake-session` } },
 		},
 	});
-	const previous = { FREEHAND_HOST_ONLY: process.env["FREEHAND_HOST_ONLY"], OPENAI_API_KEY: process.env["OPENAI_API_KEY"] };
-	process.env["FREEHAND_HOST_ONLY"] = "host-only fixture";
+	const previous = { FREEHANDTS_HOST_ONLY: process.env["FREEHANDTS_HOST_ONLY"], OPENAI_API_KEY: process.env["OPENAI_API_KEY"] };
+	process.env["FREEHANDTS_HOST_ONLY"] = "host-only fixture";
 	process.env["OPENAI_API_KEY"] = "host-only fake credential";
 	try {
 		assert.equal((await session.submit("Capture the container environment.")).status, "replied");
@@ -425,7 +425,7 @@ test("Docker applies the Agent shell policy to the container environment", { ski
 		assert.ok(isJsonObject(baseline));
 		assert.deepEqual(JSON.parse(readFileSync(join(root.cwd, "env.json"), "utf8")), {
 			...baseline, ...configured,
-			FREEHAND_SESSION: process.platform === "win32" ? "/freehand-session" : session.sessionDir,
+			FREEHANDTS_SESSION: process.platform === "win32" ? "/freehandts-session" : session.sessionDir,
 		});
 	} finally {
 		for (const [key, value] of Object.entries(previous)) {
@@ -444,7 +444,7 @@ test("Docker preserves detached jobs across executor reopen, stops current comma
 	const config = { mode: "docker", dockerImage, allowNetwork: false } as const;
 	const req = {
 		cwd: root.cwd,
-		env: { FREEHAND_SESSION: sessionDir },
+		env: { FREEHANDTS_SESSION: sessionDir },
 		signal: new AbortController().signal,
 		timeoutSec: 5,
 		outputFilePath: join(sessionDir, "out.log"),

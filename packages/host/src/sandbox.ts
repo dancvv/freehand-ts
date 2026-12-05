@@ -15,7 +15,7 @@ import {
 	type BashExecutionRequest,
 	type BashExecutionResult,
 	type BashExecutor,
-} from "@freehand/core";
+} from "@freehandts/core";
 
 export type SandboxMode = "host" | "native" | "docker";
 export type NativeSandbox = "seatbelt" | "bubblewrap";
@@ -128,8 +128,8 @@ export function nativeSandboxAccessPaths(
 	const effectiveHome = homeDir ?? freehandHome();
 	const mcpConfigured = Object.keys(configuredMcpServers(loadSettings(effectiveHome))).length > 0;
 	const configPath = join(effectiveHome, "config.json");
-	// When MCP servers are configured, `<cli> mcp` reads FREEHAND_HOME/config.json and stores
-	// persistent daemon sockets in FREEHAND_HOME/mcp (upstream mcp.py:259); auth files stay denied.
+	// When MCP servers are configured, `<cli> mcp` reads FREEHANDTS_HOME/config.json and stores
+	// persistent daemon sockets in FREEHANDTS_HOME/mcp (upstream mcp.py:259); auth files stay denied.
 	const defaultDenied = defaultDeniedReadPaths(effectiveHome).filter(
 		(path) => !(mcpConfigured && path === configPath),
 	);
@@ -170,7 +170,7 @@ export class SeatbeltBashExecutor implements BashExecutor {
 		mkdirSync(req.cwd, { recursive: true });
 		mkdirSync(dirname(req.outputFilePath), { recursive: true });
 
-		const sessionEnv = req.env["FREEHAND_SESSION"];
+		const sessionEnv = req.env["FREEHANDTS_SESSION"];
 		const sandboxTmp = join(sessionEnv ?? req.cwd, ".tmp");
 		mkdirSync(sandboxTmp, { recursive: true });
 		const worktree = trustedLinkedWorktree(req.cwd, this.homeDir);
@@ -264,7 +264,7 @@ export class BubblewrapBashExecutor implements BashExecutor {
 	public async execute(req: BashExecutionRequest): Promise<BashExecutionResult> {
 		mkdirSync(req.cwd, { recursive: true });
 		mkdirSync(dirname(req.outputFilePath), { recursive: true });
-		const sessionEnv = req.env["FREEHAND_SESSION"];
+		const sessionEnv = req.env["FREEHANDTS_SESSION"];
 		const sandboxTmp = join(sessionEnv ?? req.cwd, ".tmp");
 		mkdirSync(sandboxTmp, { recursive: true });
 		const worktree = trustedLinkedWorktree(req.cwd, this.homeDir);
@@ -375,20 +375,20 @@ export class DockerBashExecutor implements BashExecutor {
 
 	public async execute(req: BashExecutionRequest): Promise<BashExecutionResult> {
 		const cwd = resolve(req.cwd);
-		const sessionPath = req.env["FREEHAND_SESSION"];
+		const sessionPath = req.env["FREEHANDTS_SESSION"];
 		const session = sessionPath ? resolve(sessionPath) : null;
 		const registered = trustedLinkedWorktree(cwd, this.homeDir);
 		const tree = registered?.root === safeRealpath(cwd) ? registered : null;
 		const mounts = dockerBindMounts(cwd, session);
 		const baseArgs = mounts.args.length;
-		const target = tree && (process.platform === "win32" ? "/freehand-git" : tree.common);
+		const target = tree && (process.platform === "win32" ? "/freehandts-git" : tree.common);
 		if (tree && target) {
 			mounts.args.push("--mount", dockerBind(tree.common, target) + ",readonly");
 			for (const dir of writableGitMetadata(tree)) {
 				mounts.args.push("--mount", dockerBind(dir, target + "/" + relative(tree.common, dir).split(sep).join("/")));
 			}
 		}
-		// A workspace may contain FREEHAND_HOME (or the home folder itself). Mask private files in every visible bind.
+		// A workspace may contain FREEHANDTS_HOME (or the home folder itself). Mask private files in every visible bind.
 		const binds: Array<readonly [string, string]> = [[cwd, mounts.workdir]];
 		if (session && mounts.sessionDir && mounts.sessionDir !== mounts.workdir) binds.push([session, mounts.sessionDir]);
 		const masks = new Set<string>();
@@ -406,8 +406,8 @@ export class DockerBashExecutor implements BashExecutor {
 		}
 		const owner = dockerSessionKey(session ?? this.standaloneId);
 		const spec = dockerSessionKey(JSON.stringify([cwd, this.image, this.allowNetwork, ...(mounts.args.length !== baseArgs ? [mounts.args] : [])])).slice(0, 16);
-		const name = `freehand-${owner.slice(0, 24)}-${spec}`;
-		const marker = `/tmp/freehand-job-${randomUUID()}`;
+		const name = `freehandts-${owner.slice(0, 24)}-${spec}`;
+		const marker = `/tmp/freehandts-job-${randomUUID()}`;
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(dirname(req.outputFilePath), { recursive: true });
 		if (session) {
@@ -456,7 +456,7 @@ export class DockerBashExecutor implements BashExecutor {
 			if (!dockerContainerMissing(error)) throw error;
 		}
 		await exec("docker", [
-			"run", "--detach", "--init", "--name", name, "--label", `org.freehand.session=${owner}`,
+			"run", "--detach", "--init", "--name", name, "--label", `org.freehandts.session=${owner}`,
 			...(this.allowNetwork ? [] : ["--network", "none"]),
 			...mounts.args, "--workdir", mounts.workdir,
 			this.image, "sleep", "infinity",
@@ -471,7 +471,7 @@ export class DockerBashExecutor implements BashExecutor {
 export function dockerBindMounts(cwd: string, session: string | null, platform = process.platform) {
 	const windows = platform === "win32";
 	const workdir = windows ? "/work" : cwd;
-	const sessionMount = session === null ? null : { source: session, target: windows ? "/freehand-session" : session };
+	const sessionMount = session === null ? null : { source: session, target: windows ? "/freehandts-session" : session };
 	const args = ["--mount", dockerBind(cwd, workdir)];
 	if (sessionMount && sessionMount.target !== workdir) {
 		args.push("--mount", dockerBind(sessionMount.source, sessionMount.target));
@@ -512,8 +512,8 @@ const CONTAINER_INTRINSIC_ENV = new Set([
 	"USERPROFILE",
 	"SYSTEMROOT",
 	"COMSPEC",
-	"FREEHAND_HOME",
-	"FREEHAND_SESSION",
+	"FREEHANDTS_HOME",
+	"FREEHANDTS_SESSION",
 	"SSH_AUTH_SOCK",
 	"DOCKER_HOST",
 	"DOCKER_CONTEXT",
@@ -541,8 +541,8 @@ export function resolveDockerShellEnvironment(
 	} else {
 		env = filterEnv(containerEnv, req.shellEnvironmentPolicy);
 	}
-	if (sessionDir === null) delete env["FREEHAND_SESSION"];
-	else env["FREEHAND_SESSION"] = sessionDir;
+	if (sessionDir === null) delete env["FREEHANDTS_SESSION"];
+	else env["FREEHANDTS_SESSION"] = sessionDir;
 	return env;
 }
 
@@ -639,7 +639,7 @@ const DOCKER_BASH = [
 	'  test ! -e "$1.stop" || exit 128',
 	'  shift',
 	'  exec "$@"',
-	"' freehand-bash \"$@\"",
+	"' freehandts-bash \"$@\"",
 	"status=$?",
 	'rm -f "$1.pid"',
 	'exit "$status"',
@@ -660,7 +660,7 @@ export function dockerBashExecArgs(
 ): string[] {
 	const variables = Object.entries(env).map(([key, value]) => `${key}=${value}`);
 	return [
-		"exec", name, "bash", "-c", DOCKER_BASH, "freehand", marker,
+		"exec", name, "bash", "-c", DOCKER_BASH, "freehandts", marker,
 		// Match upstream runtime/agent.py:303,1513 ("bash -lc").
 		"/usr/bin/env", "-i", "--", ...variables, "/bin/bash", "-lc", command,
 	];
@@ -685,7 +685,7 @@ async function runDockerBash(
 		let stop: Promise<void> | undefined;
 		let closed = false;
 		const onAbort = () => {
-			stop = exec("docker", ["exec", name, "bash", "-c", STOP_DOCKER_BASH, "freehand", marker], {
+			stop = exec("docker", ["exec", name, "bash", "-c", STOP_DOCKER_BASH, "freehandts", marker], {
 				timeout: 10_000,
 			}).then(() => undefined).finally(() => {
 				if (!closed) killProcessTree(child.pid);
@@ -714,7 +714,7 @@ async function runDockerBash(
 
 async function removeDockerContainers(owner: string): Promise<void> {
 	const { stdout } = await exec("docker", [
-		"container", "ls", "--all", "--quiet", "--filter", `label=org.freehand.session=${owner}`,
+		"container", "ls", "--all", "--quiet", "--filter", `label=org.freehandts.session=${owner}`,
 	], { timeout: 10_000 });
 	const ids = stdout.trim().split(/\s+/).filter(Boolean);
 	if (ids.length > 0) await exec("docker", ["rm", "--force", ...ids], { timeout: 10_000 });

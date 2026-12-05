@@ -1,5 +1,5 @@
 {
-	"name": "@freehand/sdk",
+	"name": "@freehandts/sdk",
 	"version": "0.1.2",
 	"license": "MIT",
 	"type": "module",
@@ -12,8 +12,8 @@
 		}
 	},
 	"dependencies": {
-		"@freehand/core": "0.1.2",
-		"@freehand/host": "0.1.2"
+		"@freehandts/core": "0.1.2",
+		"@freehandts/host": "0.1.2"
 	},
 	"files": ["dist"]
 }

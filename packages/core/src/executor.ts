@@ -33,7 +33,7 @@ function whichPosix(command: string, pathEnv: string | undefined): string | null
 export function resolveShellBinary(): { readonly bin: string; readonly argsPrefix: readonly string[] } {
 	if (process.platform === "win32") {
 		const gitBashCandidates = [
-			process.env["FREEHAND_BASH_PATH"],
+			process.env["FREEHANDTS_BASH_PATH"],
 			"C:\\Program Files\\Git\\bin\\bash.exe",
 			"C:\\Program Files (x86)\\Git\\bin\\bash.exe",
 		];

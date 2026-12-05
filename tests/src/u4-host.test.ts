@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { Agent, getProvider, isJsonObject } from "@freehand/core";
+import { Agent, getProvider, isJsonObject } from "@freehandts/core";
 import {
 	attachHooks,
 	buildContextBlock,
@@ -27,7 +27,7 @@ import {
 	SnapshotError,
 	Snapshots,
 	writeSettings,
-} from "@freehand/host";
+} from "@freehandts/host";
 
 test("SeatbeltBashExecutor allows workspace writes while blocking auth.json reads and outside writes", async (t) => {
 	if (process.platform !== "darwin" || !existsSync("/usr/bin/sandbox-exec")) {
@@ -60,7 +60,7 @@ test("SeatbeltBashExecutor allows workspace writes while blocking auth.json read
 			command: 'echo "hello-inside" > inside.txt && cat inside.txt',
 			cwd: workdir,
 			timeoutSec: 10,
-			env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", FREEHAND_SESSION: sessionDir },
+			env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", FREEHANDTS_SESSION: sessionDir },
 			outputFilePath: out1,
 			signal: new AbortController().signal,
 		});
@@ -72,7 +72,7 @@ test("SeatbeltBashExecutor allows workspace writes while blocking auth.json read
 			command: `cat "${authPath}" "${draftPath}"; echo changed > "${draftPath}"`,
 			cwd: workdir,
 			timeoutSec: 10,
-			env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", FREEHAND_SESSION: sessionDir },
+			env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", FREEHANDTS_SESSION: sessionDir },
 			outputFilePath: out2,
 			signal: new AbortController().signal,
 		});
@@ -87,7 +87,7 @@ test("SeatbeltBashExecutor allows workspace writes while blocking auth.json read
 			command: `echo "escaped" > "${outsideTarget}"`,
 			cwd: workdir,
 			timeoutSec: 10,
-			env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", FREEHAND_SESSION: sessionDir },
+			env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", FREEHANDTS_SESSION: sessionDir },
 			outputFilePath: out3,
 			signal: new AbortController().signal,
 		});
@@ -361,7 +361,7 @@ test("folder trust gates repo AGENTS.md and skills, hooks block forbidden bash, 
 			claudeProjectsDir: join(root, "empty-claude"),
 		});
 		const lines = formatUsageStatsReport(stats, false);
-		assert.ok(lines.some((l) => l.startsWith("Freehand")));
+		assert.ok(lines.some((l) => l.startsWith("FreeHandTS")));
 		assert.ok(lines.some((l) => l.startsWith("Codex")));
 	} finally {
 		rmSync(root, { recursive: true, force: true });

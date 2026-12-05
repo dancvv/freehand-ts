@@ -6,9 +6,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { saveSetting, setFolderTrust } from "@freehand/host";
-import { withFileLock } from "@freehand/core";
-import { listStoredImages } from "@freehand/sdk";
+import { saveSetting, setFolderTrust } from "@freehandts/host";
+import { withFileLock } from "@freehandts/core";
+import { listStoredImages } from "@freehandts/sdk";
 import { attachedImages, readDraft, saveDraft, storeImage } from "../dist/composer-store.js";
 import { readHistory, readHistoryReplay } from "../dist/history.js";
 import { HistoryActionsService } from "../dist/history-actions-main.js";
@@ -127,13 +127,13 @@ function createHostForWorkspace(workspace, homeDir, overrides = {}) {
 }
 
 async function setupWorkspace(t, env, url) {
-	const prevHome = process.env.FREEHAND_HOME;
+	const prevHome = process.env.FREEHANDTS_HOME;
 	const prevKey = process.env.FH_LOCAL_TEST_KEY;
-	process.env.FREEHAND_HOME = env.home;
+	process.env.FREEHANDTS_HOME = env.home;
 	process.env.FH_LOCAL_TEST_KEY = "local-test-only";
 	t.after(() => {
-		if (prevHome === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = prevHome;
+		if (prevHome === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = prevHome;
 		if (prevKey === undefined) delete process.env.FH_LOCAL_TEST_KEY;
 		else process.env.FH_LOCAL_TEST_KEY = prevKey;
 	});
@@ -420,7 +420,7 @@ test("workspace.historyActionsHost tryAgain awaits real admission and restores o
 	});
 
 	assert.equal(res.kind, "send_failed");
-	assert.match(res.error, /already running|another Freehand process/i);
+	assert.match(res.error, /already running|another FreeHandTS process/i);
 	assert.equal(fake.requests.length, 3);
 	assert.equal(readFileSync(join(env.cwd, MARKER), "utf8"), "one tool effect\n");
 	assert.deepEqual(res.view.followUps ?? [], []);

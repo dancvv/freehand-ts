@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { sessionUiDirectory } from "@freehand/host";
+import { sessionUiDirectory } from "@freehandts/host";
 import { dirname, join } from "node:path";
-import { imageMime, imagePart, isJsonObject, withFileLock, type ResponseImagePart } from "@freehand/core";
+import { imageMime, imagePart, isJsonObject, withFileLock, type ResponseImagePart } from "@freehandts/core";
 import { MAX_FILE_ATTACHMENTS, parseFileAttachment } from "./composer-files-format.js";
 import { emptyContent, maxImages, maxImageBytes, type ComposerContent, type ComposerDraft, type DraftSaved, type ImageReference, type ReviewComment } from "./composer-types.js";
 

@@ -9,8 +9,8 @@ import electronPath from "electron";
 import { build } from "esbuild";
 import { _electron as electron } from "playwright-core";
 import { expect } from "@playwright/test";
-import { saveSetting, setFolderTrust } from "@freehand/host";
-import { listStoredImages } from "@freehand/sdk";
+import { saveSetting, setFolderTrust } from "@freehandts/host";
+import { listStoredImages } from "@freehandts/sdk";
 
 const desktopDir = fileURLToPath(new URL("..", import.meta.url));
 const root = realpathSync(mkdtempSync(join(tmpdir(), "freehand-history-electron-smoke-")));
@@ -145,7 +145,7 @@ writeFileSync(
 	`import { bindHistoryActions } from ${JSON.stringify(distPath("history-actions-renderer.js"))};
 import { TurnActivity } from ${JSON.stringify(distPath("turn-activity.js"))};
 
-const api = (window as unknown as { freehand: Record<string, (...args: unknown[]) => unknown> }).freehand;
+const api = (window as unknown as { freehand: Record<string, (...args: unknown[]) => unknown> }).freehandts;
 const timeline = document.getElementById("timeline") as HTMLElement;
 const form = document.getElementById("composer") as HTMLFormElement;
 const prompt = document.getElementById("prompt") as HTMLTextAreaElement;
@@ -362,7 +362,7 @@ if (userData && isAbsolute(userData)) {
 	app.setPath("userData", userData);
 }
 
-const home = process.env.FREEHAND_HOME;
+const home = process.env.FREEHANDTS_HOME;
 const project = process.env.SMOKE_PROJECT;
 let win = null;
 
@@ -434,7 +434,7 @@ const electronApp = await electron.launch({
 	executablePath: String(electronPath),
 	args: [harnessDir, `--user-data-dir=${profile}`],
 	timeout: 30_000,
-	env: { ...process.env, FREEHAND_HOME: home, FH_LOCAL_TEST_KEY: "local-test-only", SMOKE_PROJECT: cwd },
+	env: { ...process.env, FREEHANDTS_HOME: home, FH_LOCAL_TEST_KEY: "local-test-only", SMOKE_PROJECT: cwd },
 });
 
 try {

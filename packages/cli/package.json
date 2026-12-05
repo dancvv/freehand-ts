@@ -1,10 +1,10 @@
 {
-	"name": "@freehand/cli",
+	"name": "@freehandts/cli",
 	"version": "0.1.2",
 	"license": "MIT",
 	"type": "module",
 	"bin": {
-		"freehand-ts": "./dist/bin.js",
+		"freehandts": "./dist/bin.js",
 		"fht": "./dist/bin.js"
 	},
 	"main": "./dist/index.js",
@@ -16,9 +16,9 @@
 		}
 	},
 	"dependencies": {
-		"@freehand/core": "0.1.2",
-		"@freehand/host": "0.1.2",
-		"@freehand/sdk": "0.1.2"
+		"@freehandts/core": "0.1.2",
+		"@freehandts/host": "0.1.2",
+		"@freehandts/sdk": "0.1.2"
 	},
 	"files": ["dist"]
 }

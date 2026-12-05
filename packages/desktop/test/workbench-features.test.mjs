@@ -3,8 +3,8 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createSession } from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+import { createSession } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 import { parseReviewPatch } from "../dist/review-patch.js";
 import { registerWorkbench } from "../dist/workbench-main.js";
 import { workbenchChannels as channels } from "../dist/workbench-protocol.js";

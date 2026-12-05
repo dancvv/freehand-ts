@@ -26,7 +26,7 @@ import {
 	type AgentConfig,
 	type JsonObject,
 	type ProviderSendContext,
-} from "@freehand/core";
+} from "@freehandts/core";
 
 const sessionId = "1234567890abcdef1234567890abcdef";
 

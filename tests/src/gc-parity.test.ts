@@ -16,8 +16,8 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Writable } from "node:stream";
 import test, { type TestContext } from "node:test";
-import { runCli } from "@freehand/cli";
-import { createSession, sessionsRootDir, TRASHED_AT, trashSession } from "@freehand/host";
+import { runCli } from "@freehandts/cli";
+import { createSession, sessionsRootDir, TRASHED_AT, trashSession } from "@freehandts/host";
 
 const OLD_AGE_MS = 45 * 86_400_000;
 
@@ -66,7 +66,7 @@ function setMtime(path: string, ms: number): void {
 	utimesSync(path, ts, ts);
 }
 
-test("TRASHED_AT is exported from @freehand/host and retention starts when a session moves to Trash", async (t) => {
+test("TRASHED_AT is exported from @freehandts/host and retention starts when a session moves to Trash", async (t) => {
 	assert.equal(TRASHED_AT, ".trashed-at");
 
 	const { homeDir, cwd } = makeFixture(t);

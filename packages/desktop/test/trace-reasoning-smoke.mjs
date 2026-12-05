@@ -199,10 +199,10 @@ async function launchApp() {
 		args: [desktopDir, `--user-data-dir=${profile}`],
 		env: {
 			...process.env,
-			FREEHAND_HOME: home,
+			FREEHANDTS_HOME: home,
 			SHELL: "/bin/sh",
 			ENV: "",
-			FREEHAND_DESKTOP_NO_RESTORE_FOCUS: "1",
+			FREEHANDTS_DESKTOP_NO_RESTORE_FOCUS: "1",
 		},
 	});
 	await launched.evaluate(({ BrowserWindow, dialog }, folder) => {

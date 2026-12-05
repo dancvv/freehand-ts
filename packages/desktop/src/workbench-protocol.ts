@@ -1,4 +1,4 @@
-import type { SnapshotDiffResult } from "@freehand/host";
+import type { SnapshotDiffResult } from "@freehandts/host";
 import type { Reply } from "./protocol.js";
 
 export const workbenchChannels = {

@@ -53,7 +53,7 @@ try {
 	app = await electron.launch({
 		executablePath: executable ? resolve(executable) : electronPath, cwd,
 		args: [...(executable ? [] : [appDir]), `--user-data-dir=${join(root, "profile")}`],
-		chromiumSandbox: true, env: { ...process.env, FREEHAND_HOME: home, ...(windows ? {}
+		chromiumSandbox: true, env: { ...process.env, FREEHANDTS_HOME: home, ...(windows ? {}
 			: { SHELL: "/bin/sh", ENV: "" }) },
 	});
 	const page = await app.firstWindow();

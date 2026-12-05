@@ -7,9 +7,9 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { isJsonObject, type JsonObject, type JsonValue } from "@freehand/core";
-import { allSessions, configuredSandboxMode, createSession, listWorkspaceDirectory, readSessionConfig, setFolderTrust, writeSessionConfig, writeSettings } from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+import { isJsonObject, type JsonObject, type JsonValue } from "@freehandts/core";
+import { allSessions, configuredSandboxMode, createSession, listWorkspaceDirectory, readSessionConfig, setFolderTrust, writeSessionConfig, writeSettings } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 import { resolveSessionWorkspace } from "../../packages/cli/dist/workbench.js";
 
 const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
@@ -56,7 +56,7 @@ async function until(predicate: () => boolean, message: () => string): Promise<v
 function terminal(t: TestContext, args: string[], cwd: string, home: string, env: NodeJS.ProcessEnv = {}) {
 	const child = spawn("python3", ["-u", "-c", ptyHarness, process.execPath, cli, ...args], {
 		cwd,
-		env: { ...process.env, FREEHAND_HOME: home, TERM: "xterm-256color", OPENAI_API_KEY: "local-test-only", ...env },
+		env: { ...process.env, FREEHANDTS_HOME: home, TERM: "xterm-256color", OPENAI_API_KEY: "local-test-only", ...env },
 		stdio: ["pipe", "pipe", "pipe"],
 	});
 	let output = "";
@@ -150,7 +150,7 @@ test("terminal entry streams replies, steers Bash, cancels and continues on a re
 	writeSettings({ api_base: provider.url, auth: "none", sandbox: "host" }, home);
 	writeFileSync(join(cwd, "edit-context.cjs"), [
 		'const fs = require("node:fs");',
-		'const file = process.env.FREEHAND_SESSION + "/transcript.json";',
+		'const file = process.env.FREEHANDTS_SESSION + "/transcript.json";',
 		'const transcript = JSON.parse(fs.readFileSync(file, "utf8"));',
 		'transcript.items.push({ type: "message", role: "user", content: [{ type: "input_text", text: "Context edit marker" }] });',
 		'fs.writeFileSync(file, JSON.stringify(transcript));',
@@ -259,11 +259,11 @@ test("a resident terminal refreshes before control commands and restores the PTY
 	const otherTurn = session.submit("Sent by the other client.");
 	const first = await provider.request(0);
 	live.send("/model gpt-6-astra\r");
-	await live.see("is already running in another Freehand process");
+	await live.see("is already running in another FreeHandTS process");
 	assert.equal(readSessionConfig(session.sessionDir)["model"], "gpt-6.1-sol");
 	const blockedShell = live.output().length;
 	live.send("!touch must-not-run\r");
-	await live.see("is already running in another Freehand process", blockedShell);
+	await live.see("is already running in another FreeHandTS process", blockedShell);
 	assert.equal(existsSync(join(cwd, "must-not-run")), false);
 	reply(first.response, "Reply from the other client.");
 	await otherTurn;
@@ -509,7 +509,7 @@ test("CLI OAuth returns failure on missing plan usage and success for a scoped a
 	issuer = "http://127.0.0.1:" + address.port;
 	for (const granted of [false, true]) {
 		if (granted) scope += " chatgpt.tokens.use.direct";
-		const live = terminal(t, ["login", "--no-browser", "--port", "0"], root, root, { FREEHAND_AUTH_BASE: issuer });
+		const live = terminal(t, ["login", "--no-browser", "--port", "0"], root, root, { FREEHANDTS_AUTH_BASE: issuer });
 		await live.see("code_challenge_method=S256");
 		const link = live.output().match(/http:\/\/127\.0\.0\.1:\d+\/api\/accounts\/authorize\?[^\s]+/)?.[0];
 		assert.ok(link);
@@ -538,7 +538,7 @@ test("CLI setup preserves fresh, upgraded and explicitly configured Bash modes",
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-first-run-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const run = (home: string, args: string[], input = "") => spawnSync(process.execPath, [cli, ...args], {
-		env: { ...process.env, FREEHAND_HOME: home }, input, encoding: "utf8",
+		env: { ...process.env, FREEHANDTS_HOME: home }, input, encoding: "utf8",
 	});
 	const fresh = join(root, "fresh");
 	const help = run(fresh, ["--help"]);
@@ -780,7 +780,7 @@ test("terminal browses the resumed workspace and sends picked paths as editable 
 
 	const pipe = spawn(process.execPath, [cli, "--resume", session.id], {
 		cwd: alpha,
-		env: { ...process.env, FREEHAND_HOME: home, TERM: "dumb", OPENAI_API_KEY: "local-test-only" },
+		env: { ...process.env, FREEHANDTS_HOME: home, TERM: "dumb", OPENAI_API_KEY: "local-test-only" },
 		stdio: ["pipe", "pipe", "pipe"],
 	});
 	t.after(() => { if (pipe.exitCode === null) pipe.kill(); });

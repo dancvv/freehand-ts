@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
-import { killProcessTree, resolveShellBinary } from "@freehand/core";
+import { killProcessTree, resolveShellBinary } from "@freehandts/core";
 
 /** Run the user's shell and keep a bounded head and tail, including stderr. */
 export function runUserShell(

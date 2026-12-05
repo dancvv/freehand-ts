@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { link, lstat, open, opendir, realpath, rename, stat, unlink, type FileHandle } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
-import { withFileLock } from "@freehand/core";
+import { withFileLock } from "@freehandts/core";
 import {
 	discoverSkills,
 	folderTrust,
@@ -1211,7 +1211,7 @@ async function stageRuleTempFile(
 	let tempPath = "";
 	let handle: FileHandle | null = null;
 	for (let attempt = 0; attempt < 4; attempt += 1) {
-		tempPath = join(realCwd, `.freehand-rule-${process.pid}-${randomBytes(8).toString("hex")}.tmp`);
+		tempPath = join(realCwd, `.freehandts-rule-${process.pid}-${randomBytes(8).toString("hex")}.tmp`);
 		try {
 			handle = await open(tempPath, flags, 0o600);
 			break;

@@ -510,7 +510,7 @@ export class Agent {
 	public interruptedReply: (() => { readonly text: string; readonly item: JsonObject } | null) | null = null;
 	public logToStderr: boolean;
 	public steerable: boolean;
-	public loginHint = "`freehand-ts login`";
+	public loginHint = "`freehandts login`";
 
 	private readonly bashExecutor: BashExecutor;
 	private readonly providerFactory: (name: ProviderName) => ModelProvider;
@@ -541,7 +541,7 @@ export class Agent {
 	private savedMeta: string | null = null;
 
 	public constructor(options?: AgentOptions) {
-		this.sessionDir = options?.sessionDir ?? process.env["FREEHAND_SESSION"] ?? "/freehand";
+		this.sessionDir = options?.sessionDir ?? process.env["FREEHANDTS_SESSION"] ?? "/freehandts";
 		this.logDir = join(this.sessionDir, "log");
 		this.stateDir = join(this.sessionDir, ".state");
 		this.outDir = join(this.logDir, "outputs");
@@ -1676,7 +1676,7 @@ export class Agent {
 		this.checkCancel();
 
 		const env = filterEnv(process.env, this.cfg.shell_environment_policy);
-		env["FREEHAND_SESSION"] = this.sessionDir;
+		env["FREEHANDTS_SESSION"] = this.sessionDir;
 		const outputFilePath = this.outPath(callIndex);
 
 		this.onBashStart?.();
@@ -1939,7 +1939,7 @@ export class Agent {
 				if (err.code === USAGE_LIMIT_CODE) {
 					return {
 						status: "stopped_usage_limit",
-						summary: `Usage limit reached on your ChatGPT plan (or on Freehand's share of it). Manage usage: ${USAGE_URL}`,
+						summary: `Usage limit reached on your ChatGPT plan (or on FreeHandTS's share of it). Manage usage: ${USAGE_URL}`,
 					};
 				}
 				if (isContextOverflowError(err.status, err.code, err.body)) {
@@ -2118,7 +2118,7 @@ export class Agent {
 		} catch (err) {
 			if (err instanceof Error && err.message.startsWith("LOCK_HELD:")) {
 				throw new SessionBusyError(
-					`session ${basename(this.sessionDir)} is already running in another Freehand process`,
+					`session ${basename(this.sessionDir)} is already running in another FreeHandTS process`,
 				);
 			}
 			throw err;

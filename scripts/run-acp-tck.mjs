@@ -14,7 +14,7 @@ if (args.length && (args.length !== 2 || args[0] !== "--cli-bin")) {
 const cli = args[1] ? resolve(args[1]) : fileURLToPath(new URL("../packages/cli/dist/bin.js", import.meta.url));
 const command = /\.[cm]?js$/.test(cli) ? [process.execPath, cli] : [cli];
 const root = mkdtempSync(join(tmpdir(), "fht-acp-tck-"));
-const home = join(root, "freehand");
+const home = join(root, "freehandts");
 const cwd = join(root, "agent-cwd");
 const reportPath = join(root, "report.json");
 const marker = "SLOW_CANCEL_PROMPT";
@@ -74,7 +74,7 @@ try {
 	const uvx = existsSync("/opt/homebrew/bin/uvx") ? "/opt/homebrew/bin/uvx" : "uvx";
 	const child = spawn(uvx, [
 		"--from", "git+https://github.com/agentclientprotocol/acp-tck@v0.5.0", "acp-tck",
-		"--protocol-version", "1", "--agent-cwd", cwd, "--agent-env", `FREEHAND_HOME=${home}`,
+		"--protocol-version", "1", "--agent-cwd", cwd, "--agent-env", `FREEHANDTS_HOME=${home}`,
 		"--agent-env", `HOME=${root}`, "--cancel-prompt", marker, "--report-json", reportPath,
 		"--", ...command, "acp",
 	], { stdio: "inherit" });

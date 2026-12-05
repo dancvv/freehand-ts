@@ -5,10 +5,10 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { isJsonObject, withFileLock } from "@freehand/core";
+import { isJsonObject, withFileLock } from "@freehandts/core";
 import { buildContextBlock, configuredSandboxMode, createBashExecutor, createSession, folderTrust, forkSession, nativeSandbox,
-	readSessionConfig, sessionSandboxConfig, setFolderTrust, Snapshots, snapshotStoreForWorkdir, writeSettings } from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+	readSessionConfig, sessionSandboxConfig, setFolderTrust, Snapshots, snapshotStoreForWorkdir, writeSettings } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 function fixture(t: TestContext) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "freehand-port-")));
@@ -101,7 +101,7 @@ test("registered worktrees inherit project trust, support a native commit, and k
 		const shell = createBashExecutor(sessionSandboxConfig(dir, homeDir));
 		const file = join(dir, "command.log");
 		const run = (command: string) => shell.execute({ cwd: tree, command, timeoutSec: 12, outputFilePath: file,
-			signal: new AbortController().signal, env: { PATH: process.env["PATH"] ?? "", FREEHAND_SESSION: dir,
+			signal: new AbortController().signal, env: { PATH: process.env["PATH"] ?? "", FREEHANDTS_SESSION: dir,
 				MAIN_CHECKOUT: cwd, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
 		const result = await run("echo topic > topic-file && git add topic-file && git -c user.name=Fixture -c user.email=fixture@localhost commit -qm topic");
 		assert.equal(result.exitCode, 0, readFileSync(file, "utf8"));
@@ -221,7 +221,7 @@ test("a worktree's ref directories cannot grant access through a symlink", async
 	const shell = createBashExecutor(sessionSandboxConfig(session.dir, homeDir));
 	const file = join(session.dir, "command.log");
 	const result = await shell.execute({ cwd: tree, command: 'touch "$OUTSIDE_MARKER"', timeoutSec: 8, outputFilePath: file,
-		signal: new AbortController().signal, env: { PATH: process.env["PATH"] ?? "", FREEHAND_SESSION: session.dir,
+		signal: new AbortController().signal, env: { PATH: process.env["PATH"] ?? "", FREEHANDTS_SESSION: session.dir,
 			OUTSIDE_MARKER: join(outside, "marker") } });
 	assert.notEqual(result.exitCode, 0);
 	assert.equal(existsSync(join(outside, "marker")), false);

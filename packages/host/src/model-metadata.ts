@@ -1,5 +1,5 @@
 import { gunzipSync } from "node:zlib";
-import { isJsonObject, type JsonObject } from "@freehand/core";
+import { isJsonObject, type JsonObject } from "@freehandts/core";
 import { MODEL_METADATA_GZ_B64 } from "./model-metadata-data.js";
 
 export interface ModelCapabilities {

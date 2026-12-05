@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_CONFIG, PROGRESS_PROMPT, VERBATIM_PROMPT, toolSpecs } from "@freehand/core";
+import { DEFAULT_CONFIG, PROGRESS_PROMPT, VERBATIM_PROMPT, toolSpecs } from "@freehandts/core";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -25,7 +25,7 @@ const errors = [];
 
 const corePkg = JSON.parse(readFileSync(join(ROOT, "packages/core/package.json"), "utf8"));
 if (corePkg.dependencies && Object.keys(corePkg.dependencies).length > 0) {
-	errors.push("@freehand/core must have zero runtime dependencies for container portability.");
+	errors.push("@freehandts/core must have zero runtime dependencies for container portability.");
 }
 
 // Generated from prompt.md, runtime/progress.py and runtime/agent.py at the check-reference revision.

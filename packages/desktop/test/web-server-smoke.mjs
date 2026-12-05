@@ -94,7 +94,7 @@ const fakeApi = createServer(async (req, res) => {
 
 let webServer;
 let browser;
-const prevHome = process.env["FREEHAND_HOME"];
+const prevHome = process.env["FREEHANDTS_HOME"];
 
 try {
 	await mkdir(home, { recursive: true });
@@ -116,7 +116,7 @@ try {
 		progress_updates: false,
 	}));
 
-	process.env["FREEHAND_HOME"] = home;
+	process.env["FREEHANDTS_HOME"] = home;
 	webServer = await startWebServer({ port: 0, host: "127.0.0.1", projectDir: project });
 
 	// 1. Security checks: unauthenticated requests, bad Host, cross-origin CSRF
@@ -250,7 +250,7 @@ try {
 	// 3. Test real CLI `fht web --port 0 --no-open` launch & clean SIGTERM shutdown
 	await new Promise((resolveCli, rejectCli) => {
 		const child = spawn(process.execPath, [cliBin, "web", "--port", "0", "--no-open", project], {
-			env: { ...process.env, FREEHAND_HOME: home },
+			env: { ...process.env, FREEHANDTS_HOME: home },
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		let stdout = "";
@@ -274,7 +274,7 @@ try {
 			clearTimeout(timer);
 			try {
 				assert.equal(code, 0, `Expected clean exit 0 from fht web, got ${code}. stderr=${stderr}`);
-				assert.match(stdout, /Freehand TS Web running at http:\/\/127\.0\.0\.1:\d+/);
+				assert.match(stdout, /FreeHandTS Web running at http:\/\/127\.0\.0\.1:\d+/);
 				assert.match(stdout, /Open: http:\/\/127\.0\.0\.1:\d+\/\?token=/);
 				resolveCli();
 			} catch (err) {
@@ -290,8 +290,8 @@ try {
 	if (holdSecondTurn) holdSecondTurn();
 	await browser?.close();
 	await webServer?.close();
-	if (prevHome === undefined) delete process.env["FREEHAND_HOME"];
-	else process.env["FREEHAND_HOME"] = prevHome;
+	if (prevHome === undefined) delete process.env["FREEHANDTS_HOME"];
+	else process.env["FREEHANDTS_HOME"] = prevHome;
 	fakeApi.closeAllConnections();
 	await new Promise((done) => fakeApi.close(done));
 	await rm(root, { recursive: true, force: true });

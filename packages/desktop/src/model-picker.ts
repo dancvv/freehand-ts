@@ -1,4 +1,4 @@
-import type { ReasoningEffort } from "@freehand/core";
+import type { ReasoningEffort } from "@freehandts/core";
 import type { DesktopBridge, Meter, Settings, Workspace } from "./protocol.js";
 
 const FAVORITES_KEY = "freehand.modelPicker.favorites";

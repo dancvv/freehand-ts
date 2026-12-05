@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { isJsonObject } from "@freehand/core";
+import { isJsonObject } from "@freehandts/core";
 import {
 	buildContextBlock,
 	callMcpProxyEndpoint,
@@ -22,13 +22,13 @@ import {
 	resolveDockerShellEnvironment,
 	SeatbeltBashExecutor,
 	writeSettings,
-} from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+} from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 const ROOT_DIR = fileURLToPath(new URL("../..", import.meta.url));
 const CLI_BIN = join(ROOT_DIR, "packages/cli/dist/bin.js");
-const dockerImage = process.env["FREEHAND_TEST_DOCKER_IMAGE"];
-const dockerSkip = dockerImage ? false : "set FREEHAND_TEST_DOCKER_IMAGE to a local Linux image with bash and setsid";
+const dockerImage = process.env["FREEHANDTS_TEST_DOCKER_IMAGE"];
+const dockerSkip = dockerImage ? false : "set FREEHANDTS_TEST_DOCKER_IMAGE to a local Linux image with bash and setsid";
 
 function makeFixture(t: TestContext): { readonly root: string; readonly homeDir: string; readonly cwd: string } {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "fh-sbx-par-")));
@@ -121,7 +121,7 @@ test("configuredSandboxMode defaults to host for upstream FreeHand homes (sessio
 	assert.equal(configuredSandboxMode(upstreamHome), "host");
 	assert.equal(existsSync(join(upstreamHome, "sandbox-policies", "new-install-host")), true);
 
-	// FreeHand TS-only markers without new-install-host retain the legacy native default.
+	// FreeHandTS-only markers without new-install-host retain the legacy native default.
 	const tsPoliciesHome = join(root, "ts-policies");
 	mkdirSync(join(tsPoliciesHome, "sandbox-policies"), { recursive: true });
 	writeFileSync(join(tsPoliciesHome, "sandbox-policies", "deadbeef.json"), JSON.stringify({ mode: "native" }));
@@ -150,7 +150,7 @@ test("DockerBashExecutor runs a login shell (bash -lc) matching upstream runtime
 			command: "shopt -q login_shell && echo LOGIN_SHELL_OK",
 			cwd,
 			timeoutSec: 10,
-			env: { FREEHAND_SESSION: sessionDir },
+			env: { FREEHANDTS_SESSION: sessionDir },
 			outputFilePath,
 			signal: new AbortController().signal,
 		});
@@ -172,11 +172,11 @@ test("DockerBashExecutor preserves container PATH/HOME and filters host-only var
 			HOME: process.env.HOME,
 			SHELL: process.env.SHELL,
 			TMPDIR: process.env.TMPDIR,
-			FREEHAND_HOME: process.env.FREEHAND_HOME,
-			FREEHAND_SESSION: process.env.FREEHAND_SESSION,
+			FREEHANDTS_HOME: process.env.FREEHANDTS_HOME,
+			FREEHANDTS_SESSION: process.env.FREEHANDTS_SESSION,
 			OPENAI_API_KEY: process.env.OPENAI_API_KEY,
 			GITHUB_TOKEN: process.env.GITHUB_TOKEN,
-			FREEHAND_TEST_VALUE: process.env.FREEHAND_TEST_VALUE
+			FREEHANDTS_TEST_VALUE: process.env.FREEHANDTS_TEST_VALUE
 		}))'`;
 		const res = await executor.execute({
 			command,
@@ -187,11 +187,11 @@ test("DockerBashExecutor preserves container PATH/HOME and filters host-only var
 				HOME: "/Users/host-only",
 				SHELL: "/bin/zsh",
 				TMPDIR: "/var/folders/host-only",
-				FREEHAND_HOME: "/Users/host-only/.freehand",
-				FREEHAND_SESSION: sessionDir,
+				FREEHANDTS_HOME: "/Users/host-only/.freehandts",
+				FREEHANDTS_SESSION: sessionDir,
 				OPENAI_API_KEY: "sk-passthrough-fixture",
 				GITHUB_TOKEN: "ghp-passthrough-fixture",
-				FREEHAND_TEST_VALUE: "safe-passthrough",
+				FREEHANDTS_TEST_VALUE: "safe-passthrough",
 			},
 			outputFilePath,
 			signal: new AbortController().signal,
@@ -203,11 +203,11 @@ test("DockerBashExecutor preserves container PATH/HOME and filters host-only var
 		assert.notEqual(captured["HOME"], "/Users/host-only");
 		assert.notEqual(captured["SHELL"], "/bin/zsh");
 		assert.equal(captured["TMPDIR"], undefined);
-		assert.equal(captured["FREEHAND_HOME"], undefined);
+		assert.equal(captured["FREEHANDTS_HOME"], undefined);
 		assert.equal(captured["OPENAI_API_KEY"], "sk-passthrough-fixture");
 		assert.equal(captured["GITHUB_TOKEN"], "ghp-passthrough-fixture");
-		assert.equal(captured["FREEHAND_TEST_VALUE"], "safe-passthrough");
-		assert.equal(captured["FREEHAND_SESSION"], process.platform === "win32" ? "/freehand-session" : sessionDir);
+		assert.equal(captured["FREEHANDTS_TEST_VALUE"], "safe-passthrough");
+		assert.equal(captured["FREEHANDTS_SESSION"], process.platform === "win32" ? "/freehandts-session" : sessionDir);
 	} finally {
 		await removeDockerSession(sessionDir);
 	}
@@ -283,7 +283,7 @@ test("Native sandbox allows advertised MCP command while protecting auth.json an
 	const configPath = join(homeDir, "config.json");
 	writeFileSync(authPath, JSON.stringify({ api_keys: { OPENAI_API_KEY: secret } }), { mode: 0o600 });
 
-	// Without configured MCP servers, config.json remains read-denied and FREEHAND_HOME/mcp is not writable.
+	// Without configured MCP servers, config.json remains read-denied and FREEHANDTS_HOME/mcp is not writable.
 	writeSettings({ model: "gpt-6.1-sol" }, homeDir);
 	const noMcpExec = createBashExecutor({ mode: "native", homeDir });
 	assert.ok(noMcpExec instanceof SeatbeltBashExecutor);
@@ -292,7 +292,7 @@ test("Native sandbox allows advertised MCP command while protecting auth.json an
 		command: `cat "${configPath}"`,
 		cwd,
 		timeoutSec: 10,
-		env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", FREEHAND_HOME: homeDir, FREEHAND_SESSION: sessionDir },
+		env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", FREEHANDTS_HOME: homeDir, FREEHANDTS_SESSION: sessionDir },
 		outputFilePath: blockedOut,
 		signal: new AbortController().signal,
 	});
@@ -313,8 +313,8 @@ test("Native sandbox allows advertised MCP command while protecting auth.json an
 	const executor = createBashExecutor({ mode: "native", homeDir });
 	const baseEnv = {
 		PATH: process.env["PATH"] ?? "/usr/bin:/bin",
-		FREEHAND_HOME: homeDir,
-		FREEHAND_SESSION: sessionDir,
+		FREEHANDTS_HOME: homeDir,
+		FREEHANDTS_SESSION: sessionDir,
 	};
 
 	const persistentEndpoint = mcpEndpointAddress("sticky", persistentSpec, homeDir);
@@ -410,7 +410,7 @@ test("resolveDockerShellEnvironment keeps container PATH/HOME and applies shell_
 				HOME: "/Users/alice",
 				SHELL: "/bin/zsh",
 				TMPDIR: "/var/folders/xx",
-				FREEHAND_HOME: "/Users/alice/.freehand",
+				FREEHANDTS_HOME: "/Users/alice/.freehandts",
 				NODE_VERSION: "host-node",
 				OPENAI_API_KEY: "sk-secret",
 				AWS_SECRET_ACCESS_KEY: "aws-secret",
@@ -426,12 +426,12 @@ test("resolveDockerShellEnvironment keeps container PATH/HOME and applies shell_
 	assert.equal(direct["NODE_VERSION"], containerEnv.NODE_VERSION);
 	assert.equal(direct["SHELL"], undefined);
 	assert.equal(direct["TMPDIR"], undefined);
-	assert.equal(direct["FREEHAND_HOME"], undefined);
+	assert.equal(direct["FREEHANDTS_HOME"], undefined);
 	assert.equal(direct["OPENAI_API_KEY"], "sk-secret");
 	assert.equal(direct["AWS_SECRET_ACCESS_KEY"], "aws-secret");
 	assert.equal(direct["GITHUB_TOKEN"], "ghp-secret");
 	assert.equal(direct["CUSTOM_FLAG"], "keep-me");
-	assert.equal(direct["FREEHAND_SESSION"], "/work/.session");
+	assert.equal(direct["FREEHANDTS_SESSION"], "/work/.session");
 
 	const withPolicy = resolveDockerShellEnvironment(
 		containerEnv,
@@ -475,7 +475,7 @@ test("parseDockerImageMetadata and buildContextBlock describe Docker containers 
 	assert.equal(environmentSummary(cwd, { sandbox: "native" }), environmentSummary(cwd));
 });
 
-test("nativeSandboxAccessPaths unlocks only config.json read and FREEHAND_HOME/mcp write when MCP servers exist", (t) => {
+test("nativeSandboxAccessPaths unlocks only config.json read and FREEHANDTS_HOME/mcp write when MCP servers exist", (t) => {
 	const { homeDir } = makeFixture(t);
 	writeSettings({ model: "gpt-6.1-sol" }, homeDir);
 

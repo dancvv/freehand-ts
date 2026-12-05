@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { isJsonObject } from "@freehand/core";
+import { isJsonObject } from "@freehandts/core";
 
 const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
 const answer = "The fixture answer.";
@@ -40,7 +40,7 @@ async function fixture(t: TestContext, respond: (res: ServerResponse, count: num
 			cwd, timeout: 15_000, killSignal: "SIGKILL",
 			env: {
 				PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, USERPROFILE: root,
-				FREEHAND_HOME: home, ...options.env,
+				FREEHANDTS_HOME: home, ...options.env,
 			},
 			stdio: ["pipe", "pipe", "pipe"],
 		});
@@ -86,8 +86,8 @@ globalThis.fetch = (url, options) => {
 	return request(${JSON.stringify(f.api + "/responses")}, options);
 };
 `);
-	const flags = ["-p", "-", "--json", "--api-key-env", "FREEHAND_PARITY_KEY"];
-	const first = await f.run(flags, { require: preload, env: { FREEHAND_PARITY_KEY: "fixture" } }).done;
+	const flags = ["-p", "-", "--json", "--api-key-env", "FREEHANDTS_PARITY_KEY"];
+	const first = await f.run(flags, { require: preload, env: { FREEHANDTS_PARITY_KEY: "fixture" } }).done;
 	assert.equal(first.code, 0, first.stderr);
 	const path = events(first.stdout)[0]?.["path"];
 	assert.ok(typeof path === "string");
@@ -99,7 +99,7 @@ globalThis.fetch = (url, options) => {
 	const [header, error, ...extra] = events(result.stdout);
 	assert.equal(header?.["type"], "session");
 	assert.equal(header?.["resumed"], true);
-	assert.match(result.stderr, /freehand-ts login/);
+	assert.match(result.stderr, /freehandts login/);
 	assert.deepEqual(error, { type: "result", status: "error", session: path, summary: result.stderr.trimEnd() });
 	assert.deepEqual(extra, []);
 	assert.equal(readFileSync(transcript, "utf8"), before);

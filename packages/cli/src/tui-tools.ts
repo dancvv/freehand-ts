@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { isJsonObject, readOutputWithMiddleCap, type JsonObject } from "@freehand/core";
+import { isJsonObject, readOutputWithMiddleCap, type JsonObject } from "@freehandts/core";
 import { terminalText } from "./terminal.js";
 import { safeInlineText } from "./workbench.js";
 

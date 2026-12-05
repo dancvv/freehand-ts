@@ -63,7 +63,7 @@ export function ensureEnvProxy(): void {
 		process.env["http_proxy"] ||
 		process.env["https_proxy"],
 	);
-	if (!hasExplicitProxy && process.platform === "darwin" && process.env["FREEHAND_NO_SYSTEM_PROXY"] !== "1") {
+	if (!hasExplicitProxy && process.platform === "darwin" && process.env["FREEHANDTS_NO_SYSTEM_PROXY"] !== "1") {
 		try {
 			const raw = execFileSync("scutil", ["--proxy"], {
 				encoding: "utf8",

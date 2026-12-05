@@ -42,7 +42,7 @@ const appDir = fileURLToPath(new URL("..", import.meta.url));
 const root = await mkdtemp(join(tmpdir(), "freehand-shell-web-smoke-"));
 const home = join(root, "home");
 const project = join(root, "demo-app");
-const output = resolve(process.env.FREEHAND_SHELL_PREVIEW_OUTPUT ?? join(tmpdir(), "freehand-shell-web-shots"));
+const output = resolve(process.env.FREEHANDTS_SHELL_PREVIEW_OUTPUT ?? join(tmpdir(), "freehandts-shell-web-shots"));
 const model = "gpt-6.1-sol";
 
 const modelRequests = [];
@@ -296,8 +296,8 @@ try {
 		args: [appDir, `--user-data-dir=${join(root, "profile")}`],
 		env: {
 			...process.env,
-			FREEHAND_HOME: home,
-			FREEHAND_SERVICE_PORT: String(blockedServicePort),
+			FREEHANDTS_HOME: home,
+			FREEHANDTS_SERVICE_PORT: String(blockedServicePort),
 		},
 	});
 	const page = await app.firstWindow();
@@ -405,14 +405,14 @@ try {
 	await page.locator("#view-web-preview").click();
 	const previewPanel = page.locator("#web-preview-panel");
 	await expect(previewPanel).toBeVisible();
-	// FreeHand never auto-starts or pre-connects servers
+	// FreeHandTS never auto-starts or pre-connects servers
 	assert.equal(dev1Headers.length, 0);
 	assert.equal(dev2Headers.length, 0);
 
 	const urlInput = page.locator("#web-preview-url");
 	const statusLine = page.locator("#web-preview-status");
 
-	// Reject FreeHand's own blocked service port
+	// Reject FreeHandTS's own blocked service port
 	await urlInput.fill(`http://127.0.0.1:${blockedServicePort}/`);
 	await urlInput.press("Enter");
 	await expect(statusLine).toContainText("own service port");

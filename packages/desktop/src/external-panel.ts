@@ -1,4 +1,4 @@
-import type { ObservationCursor, ObservationFrame, ObservationOwner } from "@freehand/sdk";
+import type { ObservationCursor, ObservationFrame, ObservationOwner } from "@freehandts/sdk";
 import type { DesktopBridge } from "./protocol.js";
 
 export class ExternalPanel {

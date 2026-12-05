@@ -26,7 +26,7 @@ import {
 	type ObserverEvent,
 	type ProviderName,
 	type ReasoningEffort,
-} from "@freehand/core";
+} from "@freehandts/core";
 import {
 	allSessions,
 	attachHooks,
@@ -72,8 +72,8 @@ import {
 	trashSession,
 	type McpServerSpec,
 	type SandboxMode,
-} from "@freehand/host";
-import { FreehandSession, observeSession, runJsonlRpcServer } from "@freehand/sdk";
+} from "@freehandts/host";
+import { FreehandSession, observeSession, runJsonlRpcServer } from "@freehandts/sdk";
 import { createPlainHeadlessRenderer, formatHeadlessJsonEvent, type PlainHeadlessRenderer } from "./headless-output.js";
 import { runInteractiveTui } from "./tui.js";
 
@@ -81,7 +81,7 @@ export const JSON_EVENT_SCHEMA = 1;
 
 const UNTRUSTED_HEADLESS_NOTE =
 	"This folder is not trusted, so its AGENTS.md and project skills are left out. " +
-	"To load them, run `freehand-ts` here once and trust the folder.";
+	"To load them, run `freehandts` here once and trust the folder.";
 
 export interface CliIo {
 	readonly stdin?: Readable;
@@ -212,14 +212,14 @@ function describeMcpSpec(spec: McpServerSpec): string {
 function printHelp(out: Writable): void {
 	out.write(
 		[
-			`freehand-ts ${CORE_VERSION}`,
+			`freehandts ${CORE_VERSION}`,
 			"",
 			"Usage:",
-			"  freehand-ts [options] [initial-message]",
-			"  freehand-ts -p <task | -> [--json] [options]",
-			"  freehand-ts --rpc [options]",
-			"  freehand-ts <command> [args]",
-			"  fht is a short alias for freehand-ts.",
+			"  freehandts [options] [initial-message]",
+			"  freehandts -p <task | -> [--json] [options]",
+			"  freehandts --rpc [options]",
+			"  freehandts <command> [args]",
+			"  fht is a short alias for freehandts.",
 			"",
 			"Options:",
 			"  -p, --print <TASK>       Run TASK headlessly (stderr logs, stdout summary; '-' reads stdin)",
@@ -253,9 +253,9 @@ function printHelp(out: Writable): void {
 			"  trace [id] [--verify]    Inspect or verify content-addressed CallTrace requests",
 			"  skills                   List skills visible in this folder",
 			"  mcp [list|add|remove|tools|call] Manage or invoke MCP servers",
-			"  stats [--days N]         Compare token usage across Freehand, Codex, and Claude Code",
+			"  stats [--days N]         Compare token usage across FreeHandTS, Codex, and Claude Code",
 			"  doctor                   Offline environment and sandbox security self-check",
-			"  gc [--days N] [--dry-run] Reclaim disk space under ~/.freehand",
+			"  gc [--days N] [--dry-run] Reclaim disk space under ~/.freehandts",
 			"",
 		].join("\n"),
 	);
@@ -437,7 +437,7 @@ function resumeSessionDir(
 	if (flags.resume) {
 		const found = findSession(flags.resume, io.homeDir);
 		if (!found) {
-			io.stderr.write(`No single session matches ${JSON.stringify(flags.resume)} (see \`freehand-ts sessions --all\`).\n`);
+			io.stderr.write(`No single session matches ${JSON.stringify(flags.resume)} (see \`freehandts sessions --all\`).\n`);
 			return null;
 		}
 		sessionDir = found;
@@ -481,8 +481,8 @@ async function runHeadlessCli(options: {
 
 	const expandTask = async (cwd: string, trusted: () => boolean): Promise<string> => {
 		if (!trimmedTask.startsWith("/")) return trimmedTask;
-		const { expandSlashCommand } = await import("@freehand/host");
-		const { CLIENT_COMMAND_CATALOG } = await import("@freehand/host/client-ux");
+		const { expandSlashCommand } = await import("@freehandts/host");
+		const { CLIENT_COMMAND_CATALOG } = await import("@freehandts/host/client-ux");
 		// Reserve shared, TUI-only, and Desktop-only UI commands and aliases.
 		const taken = [
 			...Object.values(CLIENT_COMMAND_CATALOG).flatMap((spec) => [spec.cmd, ...spec.aliases]),
@@ -496,7 +496,7 @@ async function runHeadlessCli(options: {
 	const sessionDir = resumeSessionDir(options, io, false);
 	if (sessionDir === null) return 2;
 
-	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand-ts mcp";
+	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehandts mcp";
 
 	const emitJson = (obj: JsonObject) => {
 		io.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -737,7 +737,7 @@ async function handleLoginCommand(
 		});
 		io.stdout.write(`Signed in with ChatGPT as ${account.email ?? account.subject}.\n`);
 		if (!account.plan_usage) {
-			io.stderr.write("Plan usage was not granted. Run freehand-ts login again and allow plan usage, or use freehand-ts login openai for an API key.\n");
+			io.stderr.write("Plan usage was not granted. Run freehandts login again and allow plan usage, or use freehandts login openai for an API key.\n");
 			return 1;
 		}
 		io.stdout.write(`Using ChatGPT plan · Manage usage: ${USAGE_URL}\n`);
@@ -789,7 +789,7 @@ function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir">>): n
 		const leftMin = Math.floor(((acct.expires_at ?? 0) - Date.now() / 1000) / 60);
 		io.stdout.write(`Access token: ${leftMin > 0 ? `valid for ${leftMin} min` : "expired"} (auto-refreshed)\n`);
 	} else {
-		io.stdout.write("Not signed in with ChatGPT (`freehand-ts login`).\n");
+		io.stdout.write("Not signed in with ChatGPT (`freehandts login`).\n");
 	}
 	const saved = store.apiKeys();
 	const allEnvNames = new Set<string>([
@@ -896,7 +896,7 @@ async function handleSessionsCommand(
 	if (action === "export" || action === "rm" || action === "follow") {
 		const idPrefix = args[1];
 		if (!idPrefix) {
-			io.stderr.write(`Usage: freehand-ts sessions ${action} <session-id-prefix>\n`);
+			io.stderr.write(`Usage: freehandts sessions ${action} <session-id-prefix>\n`);
 			return 2;
 		}
 		const found = findSession(idPrefix, io.homeDir);
@@ -1054,10 +1054,10 @@ async function ensurePersistentMcpRunning(
 	} catch {}
 	const entry = cliEntryPath ?? process.argv[1];
 	if (!entry) {
-		throw new McpError("cannot locate the FreeHand TS CLI entrypoint for persistent MCP daemon");
+		throw new McpError("cannot locate the FreeHandTS CLI entrypoint for persistent MCP daemon");
 	}
 	const child = spawn(process.execPath, [entry, "mcp", "_daemon", name], {
-		env: { ...process.env, FREEHAND_HOME: homeDir },
+		env: { ...process.env, FREEHANDTS_HOME: homeDir },
 		stdio: "ignore",
 		detached: true,
 	});
@@ -1086,7 +1086,7 @@ async function handleMcpCommand(
 	if (action === "list") {
 		const entries = Object.entries(known);
 		if (entries.length === 0) {
-			io.stdout.write("No MCP servers. Add one with `freehand-ts mcp add NAME -- COMMAND [ARGS...]` or `--url URL`.\n");
+			io.stdout.write("No MCP servers. Add one with `freehandts mcp add NAME -- COMMAND [ARGS...]` or `--url URL`.\n");
 			return 0;
 		}
 		for (const [name, spec] of entries) {
@@ -1228,7 +1228,7 @@ async function handleMcpCommand(
 		if (action === "call") {
 			const toolName = args[2];
 			if (!toolName) {
-				io.stderr.write("Usage: freehand-ts mcp call <server> <tool> ['{\"k\":\"v\"}']\n");
+				io.stderr.write("Usage: freehandts mcp call <server> <tool> ['{\"k\":\"v\"}']\n");
 				return 2;
 			}
 			const rawJsonArg = args[3] && !args[3].startsWith("--") ? args[3] : "{}";
@@ -1283,7 +1283,7 @@ function handleDoctorCommand(io: Required<Pick<CliIo, "stdout" | "cwd" | "homeDi
 		io.stdout.write(`  ${mark} ${label.padEnd(16)} ${detail}\n`);
 	};
 
-	io.stdout.write(`freehand-ts ${CORE_VERSION} doctor (${process.platform}, Node ${process.version})\n`);
+	io.stdout.write(`freehandts ${CORE_VERSION} doctor (${process.platform}, Node ${process.version})\n`);
 
 	const gitBin = whichBinary("git");
 	if (gitBin) {
@@ -1312,7 +1312,7 @@ function handleDoctorCommand(io: Required<Pick<CliIo, "stdout" | "cwd" | "homeDi
 
 	const cfg = newSessionConfig(io.cwd, { interactive: true, homeDir: io.homeDir });
 	const prob = credentialsProblem(cfg, io.homeDir);
-	row(prob === null, "credentials", prob === null ? "configured" : "not configured (run `freehand-ts login` or set API key)");
+	row(prob === null, "credentials", prob === null ? "configured" : "not configured (run `freehandts login` or set API key)");
 
 	for (const fname of ["auth.json", "web.json"]) {
 		const fp = join(io.homeDir, fname);
@@ -1527,10 +1527,10 @@ async function handleWebCommand(
 		if (arg === "-h" || arg === "--help") {
 			io.stdout.write(
 				[
-					`freehand-ts web (${CORE_VERSION})`,
+					`freehandts web (${CORE_VERSION})`,
 					"",
 					"Usage:",
-					"  freehand-ts web [dir] [--port N] [--host ADDR] [--no-open]",
+					"  freehandts web [dir] [--port N] [--host ADDR] [--no-open]",
 					"",
 					"Options:",
 					"  -p, --port <N>     Port to bind (default: 4173, falls back to an available port)",
@@ -1587,8 +1587,8 @@ async function handleWebCommand(
 		return 1;
 	}
 
-	const prevHome = process.env["FREEHAND_HOME"];
-	process.env["FREEHAND_HOME"] = io.homeDir;
+	const prevHome = process.env["FREEHANDTS_HOME"];
+	process.env["FREEHANDTS_HOME"] = io.homeDir;
 	try {
 		const mod = (await import(pathToFileURL(serverEntry).href)) as WebServerModule;
 		const targetProject = projectDir ?? io.cwd;
@@ -1629,7 +1629,7 @@ async function handleWebCommand(
 		process.on("SIGINT", shutdown);
 		process.on("SIGTERM", shutdown);
 
-		io.stdout.write(`Freehand TS Web running at ${running.baseUrl}\n`);
+		io.stdout.write(`FreeHandTS Web running at ${running.baseUrl}\n`);
 		io.stdout.write(`Open: ${running.launchUrl}\n`);
 		io.stdout.write("Press Ctrl+C to stop.\n");
 
@@ -1647,8 +1647,8 @@ async function handleWebCommand(
 		await stopped;
 		return 0;
 	} finally {
-		if (prevHome === undefined) delete process.env["FREEHAND_HOME"];
-		else process.env["FREEHAND_HOME"] = prevHome;
+		if (prevHome === undefined) delete process.env["FREEHANDTS_HOME"];
+		else process.env["FREEHANDTS_HOME"] = prevHome;
 	}
 }
 
@@ -1702,7 +1702,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 		return 0;
 	}
 	if (parsed.version) {
-		io.stdout.write(`freehand-ts ${CORE_VERSION}\n`);
+		io.stdout.write(`freehandts ${CORE_VERSION}\n`);
 		return 0;
 	}
 
@@ -1755,7 +1755,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 				const days = daysIdx >= 0 && parsed.subArgs[daysIdx + 1] ? Number(parsed.subArgs[daysIdx + 1]) : 7;
 				const byModel = parsed.subArgs.includes("--by-model");
 				const buckets = collectUsageStats({ days, homeDir: io.homeDir });
-				io.stdout.write(`Token use in the last ${days} days (Freehand, Codex, and Claude Code)\n`);
+				io.stdout.write(`Token use in the last ${days} days (FreeHandTS, Codex, and Claude Code)\n`);
 				if (buckets.size === 0) {
 					io.stdout.write("Nothing recorded in this period.\n");
 				} else {
@@ -1789,7 +1789,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 	if (resumeDir === null) return 2;
 	if (resumeDir) warnBoundOverrides(parsed.overrides, io.stderr);
 
-	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehand-ts mcp";
+	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehandts mcp";
 	const openSession = (sessionDir?: string, cwd = io.cwd) =>
 		FreehandSession.open({
 			cwd,

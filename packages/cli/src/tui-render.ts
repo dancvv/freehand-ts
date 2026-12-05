@@ -18,8 +18,8 @@ import {
 	formatToolEndLines,
 	formatToolStartLines,
 } from "./tui-tools.js";
-import { formatQueueHeaderHint, projectPendingItem } from "@freehand/host/client-ux";
-import type { JsonObject } from "@freehand/core";
+import { formatQueueHeaderHint, projectPendingItem } from "@freehandts/host/client-ux";
+import type { JsonObject } from "@freehandts/core";
 
 export const THREAD_DOT = "●";
 export const THREAD_PIPE = " │";

@@ -1,7 +1,7 @@
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { freehandHome, isJsonObject } from "@freehand/core";
-import { sessionsRootDir } from "@freehand/host";
+import { freehandHome, isJsonObject } from "@freehandts/core";
+import { sessionsRootDir } from "@freehandts/host";
 import { liveOwner } from "./history.js";
 import { desktopSessionId, projectPath, sessionPath } from "./paths.js";
 import { canonicalExistingDirectory, resolveSessionRoot } from "./project-workbench-main.js";
@@ -275,10 +275,10 @@ function assertIdleDirectory(
 			if (owner === null || owner === process.pid) continue;
 			const resolved = resolveSessionRoot(dirPath, homeDir);
 			if (resolved && directoriesOverlap(canonicalTarget, resolved.cwd)) {
-				throw new Error("Another FreeHand process is currently running in this folder.");
+				throw new Error("Another FreeHandTS process is currently running in this folder.");
 			}
 		} catch (error) {
-			if (error instanceof Error && error.message.includes("Another FreeHand process")) throw error;
+			if (error instanceof Error && error.message.includes("Another FreeHandTS process")) throw error;
 		}
 	}
 }

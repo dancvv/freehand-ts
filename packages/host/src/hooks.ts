@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { isJsonObject, killProcessTree, type Agent, type JsonObject } from "@freehand/core";
+import { isJsonObject, killProcessTree, type Agent, type JsonObject } from "@freehandts/core";
 import { loadSettings } from "./session.js";
 
 export type HookEventName = "on_session_start" | "pre_bash" | "post_bash" | "post_turn";

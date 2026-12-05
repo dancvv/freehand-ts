@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test } from "node:test";
-import { createSession } from "@freehand/host";
+import { createSession } from "@freehandts/host";
 import { projectPath } from "../dist/paths.js";
 import { DesktopWorkspace } from "../dist/workspace.js";
 
@@ -18,11 +18,11 @@ function withIsolatedHome(t, root, config = { sandbox: "host" }) {
 	const home = join(root, "home");
 	mkdirSync(home, { recursive: true });
 	writeFileSync(join(home, "config.json"), JSON.stringify(config));
-	const previous = process.env.FREEHAND_HOME;
-	process.env.FREEHAND_HOME = home;
+	const previous = process.env.FREEHANDTS_HOME;
+	process.env.FREEHANDTS_HOME = home;
 	t.after(() => {
-		if (previous === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = previous;
+		if (previous === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = previous;
 	});
 	return home;
 }

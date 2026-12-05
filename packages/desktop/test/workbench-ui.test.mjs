@@ -28,7 +28,7 @@ function memoryStorage() {
 	};
 }
 
-test("composer keymap defaults to FreeHand semantics and supports optional Orca alternate", () => {
+test("composer keymap defaults to FreeHandTS semantics and supports optional Orca alternate", () => {
 	const storage = memoryStorage();
 	assert.equal(loadKeymapScheme(storage), "freehand");
 	saveKeymapScheme("orca", storage);

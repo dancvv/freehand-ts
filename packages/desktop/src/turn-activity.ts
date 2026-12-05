@@ -1,4 +1,4 @@
-import { formatQueueHeaderHint, projectPendingItem, type PendingInput, type PendingPhase } from "@freehand/host/client-ux";
+import { formatQueueHeaderHint, projectPendingItem, type PendingInput, type PendingPhase } from "@freehandts/host/client-ux";
 import type { KeymapScheme } from "./composer-keymap.js";
 import type { Entry, FollowUp, HistoryPreview } from "./protocol.js";
 

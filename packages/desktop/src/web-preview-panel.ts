@@ -192,7 +192,7 @@ export class WebPreviewPanel {
 			el("h3", "Preview a local web server"),
 			el(
 				"p",
-				"Start your dev server in the Terminal tab or your own shell, then enter its loopback URL above. FreeHand never starts a server automatically and only connects to local loopback addresses (127.0.0.1 or localhost; use localhost or Open in browser for [::1]).",
+				"Start your dev server in the Terminal tab or your own shell, then enter its loopback URL above. FreeHandTS never starts a server automatically and only connects to local loopback addresses (127.0.0.1 or localhost; use localhost or Open in browser for [::1]).",
 			),
 		);
 		const row = el("div", undefined, "web-preview-empty-actions");

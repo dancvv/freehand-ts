@@ -415,7 +415,7 @@ export function renderBrandBanner(
 	columns: number,
 	drawn = true,
 ): string[] {
-	const head = `${styleText("FreeHand TS", { fg: palette.text, bold: true })}  ${styleText(`v${version}`, { fg: palette.dim })}`;
+	const head = `${styleText("FreeHandTS", { fg: palette.text, bold: true })}  ${styleText(`v${version}`, { fg: palette.dim })}`;
 	const slogan = styleText("Give the model a freehand!", { fg: palette.dim, italic: true });
 	const useMark = drawn && columns >= BRAND_WIDTH + 28;
 	const room = Math.max(20, columns - (useMark ? BRAND_WIDTH + 6 : 4));

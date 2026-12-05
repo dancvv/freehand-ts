@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { parseSessionId, type SessionId } from "@freehand/core";
+import { parseSessionId, type SessionId } from "@freehandts/core";
 
 export function desktopSessionId(value: unknown): SessionId {
 	if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value)) {

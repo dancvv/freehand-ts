@@ -10,7 +10,7 @@ import {
 	planSignsConfig,
 	type JsonObject,
 	type ProviderSendContext,
-} from "@freehand/core";
+} from "@freehandts/core";
 import type { Entry, SuggestionResult } from "./protocol.js";
 
 const SUGGESTION_TIMEOUT_MS = 15_000;

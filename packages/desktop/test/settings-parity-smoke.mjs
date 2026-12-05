@@ -15,7 +15,7 @@ const root = await mkdtemp(join(tmpdir(), "freehand-desktop-settings-parity-smok
 const home = join(root, "home");
 const profile = join(root, "profile");
 const project = join(root, "project");
-const env = { ...process.env, FREEHAND_HOME: home, OPENAI_API_KEY: "" };
+const env = { ...process.env, FREEHANDTS_HOME: home, OPENAI_API_KEY: "" };
 const electronArgs = [appDir, `--user-data-dir=${profile}`];
 if (process.platform === "linux" && process.env.CI) electronArgs.unshift("--no-sandbox");
 const problems = [];

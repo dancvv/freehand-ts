@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { SandboxUnavailableError } from "@freehand/host";
+import { SandboxUnavailableError } from "@freehandts/host";
 import { runCli } from "./cli.js";
 
 try {

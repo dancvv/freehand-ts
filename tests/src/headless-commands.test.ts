@@ -8,9 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { isJsonObject, type JsonObject } from "@freehand/core";
-import { BUILTIN_SLASH_COMMANDS, expandSlashCommand, setFolderTrust } from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+import { isJsonObject, type JsonObject } from "@freehandts/core";
+import { BUILTIN_SLASH_COMMANDS, expandSlashCommand, setFolderTrust } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
 const callIds = ["call_check_1", "call_check_2"];
@@ -34,7 +34,7 @@ function latestUserText(body: JsonObject): string {
 async function fixture(t: TestContext, withTools = false) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "freehand-headless-commands-")));
 	const cwd = join(root, "work");
-	const homeDir = join(root, ".freehand");
+	const homeDir = join(root, ".freehandts");
 	mkdirSync(cwd);
 	mkdirSync(join(homeDir, "commands"), { recursive: true });
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -75,7 +75,7 @@ async function fixture(t: TestContext, withTools = false) {
 			...(args.includes("--resume") || args.includes("-c") ? [] : ["--api-base", api]),
 		], {
 			cwd: workdir, timeout: 15_000, killSignal: "SIGKILL",
-			env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, USERPROFILE: root, FREEHAND_HOME: homeDir },
+			env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, USERPROFILE: root, FREEHANDTS_HOME: homeDir },
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		let stdout = "";
@@ -98,7 +98,7 @@ async function fixture(t: TestContext, withTools = false) {
 		writeFileSync(join(homeDir, "commands", `${name}.md`), body);
 	}
 	function projectCommand(name: string, body: string) {
-		const dir = join(cwd, ".freehand", "commands");
+		const dir = join(cwd, ".freehandts", "commands");
 		mkdirSync(dir, { recursive: true });
 		writeFileSync(join(dir, `${name}.md`), body);
 	}

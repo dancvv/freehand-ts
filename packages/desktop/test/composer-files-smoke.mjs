@@ -64,7 +64,7 @@ try {
 	await Promise.all([
 		mkdir(join(home, "commands"), { recursive: true }),
 		mkdir(join(project, "src"), { recursive: true }),
-		mkdir(join(project, ".freehand", "commands"), { recursive: true }),
+		mkdir(join(project, ".freehandts", "commands"), { recursive: true }),
 		mkdir(externalDir, { recursive: true }),
 	]);
 	execFileSync("git", ["init", "-q"], { cwd: project });
@@ -78,7 +78,7 @@ try {
 		"---\ndescription: greet someone warmly\n---\nSay hello to $ARGUMENTS carefully.\n",
 	);
 	await writeFile(
-		join(project, ".freehand", "commands", "untrusted-only.md"),
+		join(project, ".freehandts", "commands", "untrusted-only.md"),
 		"---\ndescription: untrusted project cmd\n---\nShould stay hidden while untrusted.\n",
 	);
 
@@ -108,7 +108,7 @@ try {
 	app = await electron.launch({
 		executablePath: electronPath,
 		args: [appDir, `--user-data-dir=${join(temp, "profile")}`],
-		env: { ...process.env, FREEHAND_HOME: home },
+		env: { ...process.env, FREEHANDTS_HOME: home },
 	});
 	const page = await app.firstWindow();
 	page.on("pageerror", (err) => errors.push(err.message));

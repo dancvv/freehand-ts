@@ -16,7 +16,7 @@ import {
 	type PendingInput,
 	type PendingPhase,
 	type ToolMode,
-} from "@freehand/host/client-ux";
+} from "@freehandts/host/client-ux";
 
 test("CORE_ORDER defines the exact eight launch commands and preserves non-aliased commands", () => {
 	assert.deepEqual(CORE_ORDER, [

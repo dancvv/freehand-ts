@@ -68,7 +68,7 @@ function geminiThinking(model: string, effort: ReasoningEffort, includeThoughts:
 	const supported = levels ? levels.map((value) => value.toLowerCase()).concat("max").join(", ")
 		: budget ? (budget.canDisable ? "off, none, high (dynamic), max" : "high (dynamic), max") : "";
 	const detail = supported ? " Supported values: " + supported + "."
-		: ` This model has no verified GenerateContent thinking mapping in Freehand. The default ${DEFAULT_CONFIG.reasoning_effort} leaves effort to the model.`;
+		: ` This model has no verified GenerateContent thinking mapping in FreeHandTS. The default ${DEFAULT_CONFIG.reasoning_effort} leaves effort to the model.`;
 	throw new HTTPStatusError(400, JSON.stringify({ error: {
 		message: "Gemini model " + model + " does not support reasoning_effort " + effort + "." + detail,
 	} }));

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createSession, sessionsRootDir } from "@freehand/host";
+import { createSession, sessionsRootDir } from "@freehandts/host";
 import {
 	buildSessionLibrarySnapshot,
 	disambiguateProjectNames,
@@ -292,19 +292,19 @@ test("active owner rules restrict mutations while allowing read/search/export, a
 
 		assert.throws(
 			() => renameSessionInLibrary({ homeDir, sessionId: s.id, title: "Blocked rename", owner: { localRunning: false } }),
-			/another Freehand process/,
+			/another FreeHandTS process/,
 		);
 		assert.throws(
 			() => setSessionFlagInLibrary({ homeDir, sessionId: s.id, flag: "pinned", on: true, owner: { localRunning: false } }),
-			/another Freehand process/,
+			/another FreeHandTS process/,
 		);
 		assert.throws(
 			() => setSessionFlagInLibrary({ homeDir, sessionId: s.id, flag: "archived", on: true, owner: { localRunning: false } }),
-			/another Freehand process/,
+			/another FreeHandTS process/,
 		);
 		await assert.rejects(
 			() => trashSessionInLibrary({ homeDir, sessionId: s.id, owner: { localRunning: false } }),
-			/another Freehand process/,
+			/another FreeHandTS process/,
 		);
 
 		// 3. Read, search, and HTML/Markdown export remain available while externally owned, and omit rewound turns!
@@ -351,7 +351,7 @@ test("active owner rules restrict mutations while allowing read/search/export, a
 
 test("trash, restore, purge, and empty trash isolate data directories and preserve project files and no-project artifacts", async () => {
 	const root = makeTempRoot("freehand-session-lib-trash-");
-	const prevHome = process.env["FREEHAND_HOME"];
+	const prevHome = process.env["FREEHANDTS_HOME"];
 	try {
 		const homeDir = join(root, "home");
 		const project = join(root, "user-project");
@@ -361,7 +361,7 @@ test("trash, restore, purge, and empty trash isolate data directories and preser
 		const projectFile = join(project, "important-source.ts");
 		writeFileSync(projectFile, "export const untouched = true;\n", "utf8");
 
-		process.env["FREEHAND_HOME"] = homeDir;
+		process.env["FREEHANDTS_HOME"] = homeDir;
 		const workspace = new DesktopWorkspace(stateFile);
 
 		// Create a project session & a no-project session
@@ -429,8 +429,8 @@ test("trash, restore, purge, and empty trash isolate data directories and preser
 		assert.equal(readFileSync(looseArtifact, "utf8"), "NO_PROJECT_ARTIFACT_DATA\n");
 		assert.equal(existsSync(join(trashRootDir(homeDir), looseId)), false);
 	} finally {
-		if (prevHome === undefined) delete process.env["FREEHAND_HOME"];
-		else process.env["FREEHAND_HOME"] = prevHome;
+		if (prevHome === undefined) delete process.env["FREEHANDTS_HOME"];
+		else process.env["FREEHANDTS_HOME"] = prevHome;
 		rmSync(root, { recursive: true, force: true });
 	}
 });

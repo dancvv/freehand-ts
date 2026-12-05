@@ -1,6 +1,6 @@
-import { isJsonObject, type SessionId } from "@freehand/core";
-import type { SnapshotCheckpoint } from "@freehand/host";
-import type { FreehandSession } from "@freehand/sdk";
+import { isJsonObject, type SessionId } from "@freehandts/core";
+import type { SnapshotCheckpoint } from "@freehandts/host";
+import type { FreehandSession } from "@freehandts/sdk";
 import { HumanTerminals } from "./human-pty.js";
 import { desktopSessionId, projectPath } from "./paths.js";
 import { workbenchChannels as channels, type ReviewTurn, type TerminalEvent, type TerminalSize, type TurnReview } from "./workbench-protocol.js";

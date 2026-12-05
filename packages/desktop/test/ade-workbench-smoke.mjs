@@ -11,7 +11,7 @@ import { _electron as electron } from "playwright-core";
 const appDir = fileURLToPath(new URL("..", import.meta.url));
 const installedExecutable = process.env.FHT_TEST_EXECUTABLE;
 const root = await realpath(await mkdtemp(join(tmpdir(), "freehand-ade-smoke-")));
-const output = resolve(process.env.FREEHAND_ADE_SMOKE_OUTPUT ?? join(tmpdir(), "freehand-ade-shots"));
+const output = resolve(process.env.FREEHANDTS_ADE_SMOKE_OUTPUT ?? join(tmpdir(), "freehandts-ade-shots"));
 const home = join(root, "home");
 const profile = join(root, "profile");
 const projectA = join(root, "alpha", "report");
@@ -87,10 +87,10 @@ async function launch() {
 	const instance = await electron.launch({
 		executablePath: installedExecutable || electronPath,
 		args: [...(installedExecutable ? [] : [appDir]), `--user-data-dir=${profile}`],
-		env: { ...process.env, FREEHAND_HOME: home, FREEHAND_DESKTOP_NO_FOCUS: "1" },
+		env: { ...process.env, FREEHANDTS_HOME: home, FREEHANDTS_DESKTOP_NO_FOCUS: "1" },
 	});
 	const page = await instance.firstWindow();
-	assert.deepEqual(await instance.evaluate(({ app }) => [app.getPath("userData"), process.env.FREEHAND_HOME]), [profile, home]);
+	assert.deepEqual(await instance.evaluate(({ app }) => [app.getPath("userData"), process.env.FREEHANDTS_HOME]), [profile, home]);
 	page.on("pageerror", (error) => problems.push(error));
 	await instance.evaluate(({ BrowserWindow }) => {
 		const win = BrowserWindow.getAllWindows()[0];

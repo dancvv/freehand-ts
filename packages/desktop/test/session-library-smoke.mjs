@@ -142,7 +142,7 @@ try {
 	app = await electron.launch({
 		executablePath: electronPath,
 		args: [appDir, `--user-data-dir=${profile}`],
-		env: { ...process.env, FREEHAND_HOME: home },
+		env: { ...process.env, FREEHANDTS_HOME: home },
 	});
 	const page = await app.firstWindow();
 	page.on("pageerror", (error) => problems.push(error));

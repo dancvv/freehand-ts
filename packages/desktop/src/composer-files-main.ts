@@ -3,12 +3,12 @@ import { constants, realpathSync, watch, type FSWatcher } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { imageMime, isJsonObject } from "@freehand/core";
+import { imageMime, isJsonObject } from "@freehandts/core";
 import {
 	commandDirs,
 	discoverSlashCommands as hostDiscoverSlashCommands,
 	expandSlashCommand as hostExpandSlashCommand,
-} from "@freehand/host";
+} from "@freehandts/host";
 import { storeImage } from "./composer-store.js";
 import {
 	classifyAttachment,

@@ -1,9 +1,9 @@
-import type { SnapshotFileStat } from "@freehand/host";
-import type { RewindMode } from "@freehand/sdk";
+import type { SnapshotFileStat } from "@freehandts/host";
+import type { RewindMode } from "@freehandts/sdk";
 import type { ComposerDraft } from "./composer-types.js";
 import type { Reply, SettingsChange, Workspace } from "./protocol.js";
 
-export type { RewindMode } from "@freehand/sdk";
+export type { RewindMode } from "@freehandts/sdk";
 
 export const historyActionChannels = {
 	inspect: "freehand:history-inspect",

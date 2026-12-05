@@ -8,10 +8,10 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const license = readFileSync(join(root, "LICENSE"), "utf8");
 const notice = readFileSync(join(root, "packages/core/THIRD_PARTY_NOTICES.md"), "utf8");
-const bundle = readFileSync(join(root, "dist/freehand-runtime.mjs"), "utf8");
+const bundle = readFileSync(join(root, "dist/freehandts-runtime.mjs"), "utf8");
 for (const text of [license, notice]) assert.ok(bundle.includes(text.trim()), "Missing runtime license");
 
-const dest = mkdtempSync(join(tmpdir(), "freehand-npm-licenses-"));
+const dest = mkdtempSync(join(tmpdir(), "freehandts-npm-licenses-"));
 try {
 	const args = ["pack", "--workspaces", "--json", "--pack-destination", dest];
 	const npmCli = process.env.npm_execpath || (process.platform === "win32"
@@ -26,7 +26,7 @@ try {
 		assert.equal(manifest.license, "MIT", name);
 		if (!manifest.private) assert.ok(extract(manifest.main.replace(/^\.\//, "")).length, name);
 		assert.equal(extract("LICENSE"), license, name);
-		if (name === "@freehand/core") assert.equal(extract("THIRD_PARTY_NOTICES.md"), notice, name);
+		if (name === "@freehandts/core") assert.equal(extract("THIRD_PARTY_NOTICES.md"), notice, name);
 		console.log(`${filename}: verified`);
 	}
 } finally {

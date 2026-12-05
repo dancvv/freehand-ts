@@ -6,9 +6,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { freehandHome, isJsonObject, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehand/core";
-import { configuredSandboxMode, createSession, folderTrust, probeConnectionModels, readSessionConfig, readSettings, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehand/host";
-import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehand/sdk";
+import { freehandHome, isJsonObject, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
+import { configuredSandboxMode, createSession, folderTrust, probeConnectionModels, readSessionConfig, readSettings, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehandts/host";
+import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
 	TOOL_OUTPUT_PREVIEW_LIMIT,
@@ -67,7 +67,7 @@ import { checkoutRef, ProjectFolderScope } from "./workspace-project-group.js";
 import { NavigationSessionCache, type ScannedSession } from "./navigation-session-cache.js";
 import type { DesktopUpdate, Entry, FollowUp, HistoryPreview, Meter, ProjectGroup, ProjectPreview, ProjectRule, ProjectWorkbenchTarget, RecentSession, Settings, SuggestionResult, ToolOutputLog, ToolState, Update, Workspace, WorkspaceInstructions } from "./protocol.js";
 
-const externalDraftNotice = "This session is already running in another Freehand process. Your message is saved as a draft.";
+const externalDraftNotice = "This session is already running in another FreeHandTS process. Your message is saved as a draft.";
 
 type LiveUpdate = Exclude<Update, { kind: "settled" }>;
 
@@ -837,7 +837,7 @@ export class DesktopWorkspace {
 	public resumeCommand(): string {
 		if (!this.selected) throw new Error("Open a session first.");
 		if (this.installation) return installedResumeCommand(this.installation, this.home, this.selected);
-		return `freehand-ts --resume ${this.selected}`;
+		return `freehandts --resume ${this.selected}`;
 	}
 
 	public previewSession(value: unknown): HistoryPreview {

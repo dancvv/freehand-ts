@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { isJsonObject, type SessionId } from "@freehand/core";
+import { isJsonObject, type SessionId } from "@freehandts/core";
 import {
 	folderTrust,
 	inspectWorkspaceInstructions,
@@ -12,7 +12,7 @@ import {
 	searchWorkspaceFiles,
 	type InstructionScope,
 	type WorkspaceFileResults,
-} from "@freehand/host";
+} from "@freehandts/host";
 import { desktopSessionId, projectPath, sessionPath } from "./paths.js";
 import type {
 	ProjectPreview,

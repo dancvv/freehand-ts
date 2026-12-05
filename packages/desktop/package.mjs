@@ -14,8 +14,8 @@ const repo = resolve(desktop, "../..");
 const require = createRequire(import.meta.url);
 // Git Bash also ships a GNU tar.exe, which treats a Windows drive letter as a remote archive.
 const tar = process.platform === "win32" ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
-const output = resolve(process.env.FREEHAND_DESKTOP_OUTPUT_DIR ?? join(repo, "dist", "desktop"));
-const slug = "freehand-ts";
+const output = resolve(process.env.FREEHANDTS_DESKTOP_OUTPUT_DIR ?? join(repo, "dist", "desktop"));
+const slug = "freehandts";
 const shortCommand = "fht";
 const appId = "org.freehandts.desktop";
 const targets = new Map([["win32-x64", "zip"], ["darwin-arm64", "dmg"], ["darwin-x64", "dmg"], ["linux-x64", "deb"]]);
@@ -62,7 +62,7 @@ async function electronArchive() {
 	const { version: electronVersion } = await readJson(join(electron, "package.json"));
 	const checksums = await readJson(join(electron, "checksums.json"));
 	const filename = `electron-v${electronVersion}-${target}.zip`;
-	const override = process.env.FREEHAND_ELECTRON_ARCHIVE;
+	const override = process.env.FREEHANDTS_ELECTRON_ARCHIVE;
 	const archive = override ? resolve(override) : await downloadArtifact({
 		version: electronVersion, artifactName: "electron", platform, arch, checksums,
 		cacheRoot: process.env.electron_config_cache, tempDirectory: work,
@@ -91,7 +91,7 @@ async function stageApp(resources) {
 				staged.add(name);
 				continue;
 			}
-			if (!/^@freehand\/[a-z-]+$/.test(name)) throw new Error(`Desktop packaging needs a runtime copy rule for ${name}.`);
+			if (!/^@freehandts\/[a-z-]+$/.test(name)) throw new Error(`Desktop packaging needs a runtime copy rule for ${name}.`);
 			const source = join(repo, "packages", basename(name));
 			const dependency = await readJson(join(source, "package.json"));
 			if (dependency.name !== name) throw new Error(`Workspace package name mismatch for ${name}.`);
@@ -99,7 +99,7 @@ async function stageApp(resources) {
 			await mkdir(destination, { recursive: true });
 			await copyFile(join(source, "package.json"), join(destination, "package.json"));
 			await copyFile(join(source, "LICENSE"), join(destination, "LICENSE"));
-			if (name === "@freehand/core") {
+			if (name === "@freehandts/core") {
 				await copyFile(join(source, "THIRD_PARTY_NOTICES.md"), join(destination, "THIRD_PARTY_NOTICES.md"));
 			}
 			await copyDist(source, destination);
@@ -175,7 +175,7 @@ async function zipWindows(runtime, artifact) {
 		for (const locale of info.getAllLanguagesForStringValues()) {
 			info.setProductVersion(version, locale.lang);
 			info.setStringValues(locale, {
-				ProductName: productName, FileDescription: productName, CompanyName: "FreeHand TS contributors",
+				ProductName: productName, FileDescription: productName, CompanyName: "FreeHandTS contributors",
 				OriginalFilename: executableName, InternalName: executableName,
 			});
 		}
@@ -191,7 +191,7 @@ async function zipWindows(runtime, artifact) {
 	await rm(original);
 	const launcher = [
 		"@echo off", "setlocal DisableDelayedExpansion", 'set "ELECTRON_RUN_AS_NODE=1"', 'set "ELECTRON_NO_ATTACH_CONSOLE="',
-		`"%~dp0${productName}.exe" "%~dp0resources\\app\\node_modules\\@freehand\\cli\\dist\\bin.js" %*`,
+		`"%~dp0${productName}.exe" "%~dp0resources\\app\\node_modules\\@freehandts\\cli\\dist\\bin.js" %*`,
 		"exit /b %errorlevel%", "",
 	].join("\r\n");
 	for (const command of [slug, shortCommand]) await writeFile(join(runtime, command + ".cmd"), launcher);
@@ -208,12 +208,12 @@ async function makeDmg(runtime, bundle, artifact) {
 		CFBundleName: productName,
 		CFBundleIdentifier: appId,
 		CFBundleExecutable: productName,
-		CFBundleIconFile: "freehand-ts.icns",
+		CFBundleIconFile: "freehandts.icns",
 		CFBundleShortVersionString: version,
 		CFBundleVersion: version,
 	})) run("plutil", ["-replace", key, "-string", value, plist]);
 	run("plutil", ["-remove", "ElectronAsarIntegrity", plist]);
-	await copyFile(join(desktop, "assets", "app-icon.icns"), join(contents, "Resources", "freehand-ts.icns"));
+	await copyFile(join(desktop, "assets", "app-icon.icns"), join(contents, "Resources", "freehandts.icns"));
 	await rename(join(contents, "MacOS", "Electron"), join(contents, "MacOS", productName));
 	await writeTerminalLauncher(join(contents, "MacOS"), productName, "../Resources");
 	await symlink(slug, join(contents, "MacOS", shortCommand));
@@ -238,10 +238,10 @@ async function makeDeb(runtime, artifact) {
 	const projectLicense = await readFile(join(repo, "LICENSE"), "utf8");
 	const thirdPartyNotices = await readFile(join(repo, "THIRD_PARTY_NOTICES.md"), "utf8");
 	await writeFile(join(documentation, "copyright"), [
-		"FreeHand TS — https://github.com/dancvv/freehand-ts",
+		"FreeHandTS — https://github.com/dancvv/freehand-ts",
 		"Upstream — https://github.com/microsoft/FreeHand",
 		projectLicense, thirdPartyNotices,
-		"Installed component licenses: /opt/freehand-ts/LICENSE, /opt/freehand-ts/LICENSES.chromium.html and /opt/freehand-ts/resources/app/licenses/",
+		"Installed component licenses: /opt/freehandts/LICENSE, /opt/freehandts/LICENSES.chromium.html and /opt/freehandts/resources/app/licenses/",
 		"",
 	].join("\n\n"));
 	const icons = join(root, "usr", "share", "icons", "hicolor", "512x512", "apps");
@@ -262,9 +262,9 @@ async function makeDeb(runtime, artifact) {
 	].join("\n"));
 	await writeFile(join(debian, "control"), [
 		`Package: ${slug}`, `Version: ${version}`, "Architecture: amd64", "Section: devel", "Priority: optional",
-		"Maintainer: Freehand TS contributors",
+		"Maintainer: FreeHandTS contributors",
 		"Depends: libasound2t64 | libasound2, libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libatk1.0-0t64 | libatk1.0-0, libc6, libcairo2, libcups2t64 | libcups2, libdbus-1-3, libdrm2, libexpat1, libgbm1, libglib2.0-0t64 | libglib2.0-0, libgtk-3-0t64 | libgtk-3-0, libnspr4, libnss3, libpango-1.0-0, libudev1, libx11-6, libxcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxkbcommon0, libxrandr2",
-		"Recommends: bubblewrap", "Description: Freehand TS agent desktop client", "",
+		"Recommends: bubblewrap", "Description: FreeHandTS agent desktop client", "",
 	].join("\n"));
 	if (process.platform === "linux") {
 		run("dpkg-deb", ["--root-owner-group", "-Zgzip", "--build", root, artifact]);
@@ -293,7 +293,7 @@ async function writeTerminalLauncher(directory, executable, resources) {
 		'  esac',
 		'done',
 		'here=$(CDPATH= cd -- "$(dirname -- "$launcher")" && pwd) || exit 1',
-		`ELECTRON_RUN_AS_NODE=1 exec "$here/${executable}" "$here/${resources}/app/node_modules/@freehand/cli/dist/bin.js" "$@"`, "",
+		`ELECTRON_RUN_AS_NODE=1 exec "$here/${executable}" "$here/${resources}/app/node_modules/@freehandts/cli/dist/bin.js" "$@"`, "",
 	].join("\n"), { mode: 0o755 });
 }
 

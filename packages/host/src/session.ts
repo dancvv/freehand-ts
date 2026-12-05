@@ -48,7 +48,7 @@ import {
 	type MutableJsonObject,
 	type ProviderName,
 	type SessionId,
-} from "@freehand/core";
+} from "@freehandts/core";
 import { linkedWorktree } from "./linked-worktree.js";
 import { configuredMcpServers, mcpFirstMessageNote } from "./mcp.js";
 import { lookupModelMetadata } from "./model-metadata.js";
@@ -807,21 +807,21 @@ export function credentialsProblem(cfg: JsonObject, homeDir: string = freehandHo
 	}
 	if (provName === "anthropic") {
 		return (
-			`No Anthropic API key. Save one with \`freehand-ts login anthropic\`, or set ${envName}.\n` +
+			`No Anthropic API key. Save one with \`freehandts login anthropic\`, or set ${envName}.\n` +
 			"(Claude subscriptions cannot be used; Claude models need an API key.)"
 		);
 	}
 	if (provName === "gemini") {
-		return `No Gemini API key. Save one with \`freehand-ts login gemini-native\`, or set ${envName}.`;
+		return `No Gemini API key. Save one with \`freehandts login gemini-native\`, or set ${envName}.`;
 	}
 	if (mode === "chatgpt") {
-		return "Not signed in with ChatGPT. Run `freehand-ts login`.";
+		return "Not signed in with ChatGPT. Run `freehandts login`.";
 	}
 	return (
-		"Not signed in. Set up FreeHand TS with one of these commands:\n" +
-		"  freehand-ts login             sign in with ChatGPT (uses your Plus or Pro plan)\n" +
-		`  freehand-ts login openai      save an OpenAI API key (or set ${envName})\n` +
-		"  freehand-ts login anthropic   save an Anthropic API key and use Claude models"
+		"Not signed in. Set up FreeHandTS with one of these commands:\n" +
+		"  freehandts login             sign in with ChatGPT (uses your Plus or Pro plan)\n" +
+		`  freehandts login openai      save an OpenAI API key (or set ${envName})\n` +
+		"  freehandts login anthropic   save an Anthropic API key and use Claude models"
 	);
 }
 
@@ -977,7 +977,7 @@ export function skillDirs(cwd: string, options?: { readonly project?: boolean; r
 		const resolved = resolve(cwd);
 		const bases = [...new Set([gitRoot(resolved) ?? resolved, resolved])];
 		for (const base of bases) {
-			dirs.push(join(base, ".agents", "skills"), join(base, ".freehand", "skills"));
+			dirs.push(join(base, ".agents", "skills"), join(base, ".freehandts", "skills"));
 		}
 	}
 	return dirs;
@@ -1063,7 +1063,7 @@ export function buildContextBlock(
 	const settings = loadSettings(homeDir);
 	const mcpNames = Object.keys(configuredMcpServers(settings));
 	if (mcpNames.length > 0 && sandboxMode !== "docker") {
-		parts.push(mcpFirstMessageNote(mcpNames, options?.mcpCliCommand ?? "freehand-ts mcp"));
+		parts.push(mcpFirstMessageNote(mcpNames, options?.mcpCliCommand ?? "freehandts mcp"));
 	}
 
 	return `<context>\n${parts.join("\n")}\n</context>\n\n`;
@@ -1193,7 +1193,7 @@ export type SessionSurface = "headless" | "tui" | "graphical";
 
 function hasPriorTsSandboxState(homeDir: string): boolean {
 	// Upstream FreeHand (session.py:117,125,309,627; auth.py:107,138) writes config.json, auth.json,
-	// host_id, models.json, sessions, and trash. Only FreeHand TS writes sandbox-policies or ui state.
+	// host_id, models.json, sessions, and trash. Only FreeHandTS writes sandbox-policies or ui state.
 	const policiesDir = join(homeDir, "sandbox-policies");
 	if (existsSync(policiesDir) && statSync(policiesDir).isDirectory()) {
 		if (readdirSync(policiesDir).some((name) => name !== "new-install-host")) return true;
@@ -1606,7 +1606,7 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 	const out: string[] = [
 		`# ${title}`,
 		"",
-		`Freehand session \`${basename(sessionDir)}\` · ${info?.cwd ?? ""} · ${String(cfg["provider"] ?? "openai-responses")} ${String(cfg["model"] ?? "")} · started ${info?.created ?? ""}`,
+		`FreeHandTS session \`${basename(sessionDir)}\` · ${info?.cwd ?? ""} · ${String(cfg["provider"] ?? "openai-responses")} ${String(cfg["model"] ?? "")} · started ${info?.created ?? ""}`,
 		"",
 	];
 
@@ -1722,7 +1722,7 @@ export function exportSessionHtml(sessionDir: string): string {
 	return [
 		"<!doctype html>",
 		'<html lang="en"><head><meta charset="utf-8">',
-		`<title>${title} — Freehand</title>`,
+		`<title>${title} — FreeHandTS</title>`,
 		"<style>body{max-width:52rem;margin:2rem auto;padding:0 1rem;font:15px/1.6 system-ui,sans-serif;background:#0f1115;color:#e6e8ee}pre{white-space:pre-wrap;background:#171a21;padding:1rem;border-radius:8px;border:1px solid #262b36}</style>",
 		`</head><body><pre>${escapeHtml(md)}</pre></body></html>\n`,
 	].join("\n");
@@ -1837,7 +1837,7 @@ export function collectUsageStats(options?: {
 			m["cost_known"] !== false && typeof m["cost_usd"] === "number" ? m["cost_usd"] : null;
 		addUsage(
 			buckets,
-			`Freehand|${model ?? "unknown"}`,
+			`FreeHandTS|${model ?? "unknown"}`,
 			s.id,
 			model,
 			typeof m["model_calls"] === "number" ? m["model_calls"] : 0,

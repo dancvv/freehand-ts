@@ -5,7 +5,7 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { CORE_VERSION, freehandHome, isJsonObject, iterSse, type JsonObject, type JsonValue } from "@freehand/core";
+import { CORE_VERSION, freehandHome, isJsonObject, iterSse, type JsonObject, type JsonValue } from "@freehandts/core";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 const DEFAULT_MCP_TIMEOUT_MS = 120_000;
@@ -247,7 +247,7 @@ class HttpMcpTransport implements McpTransport {
 		const headers: Record<string, string> = {
 			"Content-Type": "application/json",
 			Accept: "application/json, text/event-stream",
-			"User-Agent": `freehand-ts/${CORE_VERSION}`,
+			"User-Agent": `freehandts/${CORE_VERSION}`,
 			...this.baseHeaders,
 		};
 		if (this.sessionId) headers["Mcp-Session-Id"] = this.sessionId;
@@ -344,7 +344,7 @@ export class McpClient {
 			const hello = await this.request("initialize", {
 				protocolVersion: MCP_PROTOCOL_VERSION,
 				capabilities: {},
-				clientInfo: { name: "freehand-ts", version: CORE_VERSION },
+				clientInfo: { name: "freehandts", version: CORE_VERSION },
 			});
 			if (this.transport instanceof HttpMcpTransport) {
 				this.transport.protocolVersion =
@@ -442,13 +442,13 @@ export function mcpEndpointAddress(name: string, spec: McpServerSpec, homeDir: s
 
 	const shortName = name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 20);
 	if (process.platform === "win32") {
-		return `\\\\.\\pipe\\freehand-mcp-${shortName}-${sig}`;
+		return `\\\\.\\pipe\\freehandts-mcp-${shortName}-${sig}`;
 	}
 	const root = join(homeDir, "mcp");
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	const sockPath = join(root, `${shortName}-${sig}.sock`);
 	if (Buffer.byteLength(sockPath, "utf8") > 96) {
-		return join(tmpdir(), `fh-mcp-${process.getuid?.() ?? 0}-${sig}.sock`);
+		return join(tmpdir(), `fht-mcp-${process.getuid?.() ?? 0}-${sig}.sock`);
 	}
 	return sockPath;
 }
@@ -600,7 +600,7 @@ export function formatMcpToolResultText(result: JsonObject, saveDir?: string): s
 			const subtype = mime.includes("/") ? (mime.split("/", 2)[1] ?? "bin") : mime;
 			const rawExt = (subtype.split("+", 1)[0] ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
 			const ext = SAFE_EXT_RE.test(rawExt) ? rawExt : "bin";
-			const folder = saveDir ?? mkdtempSync(join(tmpdir(), "freehand-mcp-"));
+			const folder = saveDir ?? mkdtempSync(join(tmpdir(), "freehandts-mcp-"));
 			const filePath = join(folder, `${kind}-${out.length + 1}.${ext}`);
 			writeFileSync(filePath, Buffer.from(part["data"], "base64"));
 			out.push(`[${kind} (${mime}) saved to ${filePath}]`);

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { expect } from "@playwright/test";
 import electronPath from "electron";
 import { _electron as electron } from "playwright-core";
-import { createSession, forkSession } from "@freehand/host";
+import { createSession, forkSession } from "@freehandts/host";
 import { saveDraft } from "../dist/composer-store.js";
 
 const root = await realpath(await mkdtemp(join(tmpdir(), "freehand-wd-smoke-")));
@@ -55,7 +55,7 @@ try {
 		executablePath: electronPath,
 		cwd: root,
 		args: [fileURLToPath(new URL("..", import.meta.url)), `--user-data-dir=${profile}`],
-		env: { ...process.env, FREEHAND_HOME: home, SHELL: "/bin/sh", ENV: "" },
+		env: { ...process.env, FREEHANDTS_HOME: home, SHELL: "/bin/sh", ENV: "" },
 	});
 
 	await app.evaluate(({ BrowserWindow, clipboard, dialog, shell }, { targetsDir, savePath }) => {
@@ -133,7 +133,7 @@ try {
 
 	// Copy diagnostics
 	await page.locator("#wd-copy-diagnostics").click();
-	await expect.poll(() => app.evaluate(() => globalThis.wdClipboard)).toContain("FreeHand TS Diagnostics");
+	await expect.poll(() => app.evaluate(() => globalThis.wdClipboard)).toContain("FreeHandTS Diagnostics");
 
 	// Corrupt config.json, reopen Settings -> Data/Health MUST still load & offer Back up & repair!
 	await page.locator("#settings-close").click();

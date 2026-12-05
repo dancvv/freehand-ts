@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { saveSetting, setFolderTrust } from "@freehand/host";
+import { saveSetting, setFolderTrust } from "@freehandts/host";
 import { storeImage } from "../dist/composer-store.js";
 import { DesktopUserShell } from "../dist/user-shell-main.js";
 import { DesktopWorkspace } from "../dist/workspace.js";
@@ -40,13 +40,13 @@ function makeEnv(t) {
 		["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "init"],
 		{ cwd },
 	);
-	const prevHome = process.env.FREEHAND_HOME;
+	const prevHome = process.env.FREEHANDTS_HOME;
 	const prevKey = process.env.FH_LOCAL_TEST_KEY;
-	process.env.FREEHAND_HOME = home;
+	process.env.FREEHANDTS_HOME = home;
 	process.env.FH_LOCAL_TEST_KEY = "local-test-only";
 	t.after(() => {
-		if (prevHome === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = prevHome;
+		if (prevHome === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = prevHome;
 		if (prevKey === undefined) delete process.env.FH_LOCAL_TEST_KEY;
 		else process.env.FH_LOCAL_TEST_KEY = prevKey;
 	});

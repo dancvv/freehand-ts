@@ -131,7 +131,7 @@ export function composerHints(options: {
 			],
 			placeholder: options.externalLocked
 				? "Session is running externally. Write a local draft…"
-				: "Message FreeHand TS, or quote a reply…",
+				: "Message FreeHandTS, or quote a reply…",
 			jumpShortcut,
 			terminalShortcut,
 		};

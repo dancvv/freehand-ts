@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { isJsonObject, parseAgentConfig, type JsonObject, type SessionId } from "@freehand/core";
-import { readSessionConfig, workspacesOverlap } from "@freehand/host";
+import { isJsonObject, parseAgentConfig, type JsonObject, type SessionId } from "@freehandts/core";
+import { readSessionConfig, workspacesOverlap } from "@freehandts/host";
 import {
 	askedMessages,
 	isRewindMode,
@@ -10,7 +10,7 @@ import {
 	type HistorySelectionOptions,
 	type RewindMode,
 	type StoredPicture,
-} from "@freehand/sdk";
+} from "@freehandts/sdk";
 import { readDraft, saveDraft, storeImage } from "./composer-store.js";
 import { maxImages, type ComposerContent, type ComposerDraft, type ImageReference } from "./composer-types.js";
 import { readHistoryReplay } from "./history.js";

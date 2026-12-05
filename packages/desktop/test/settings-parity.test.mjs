@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { Agent } from "@freehand/core";
+import { Agent } from "@freehandts/core";
 import {
 	buildContextBlock,
 	configuredMcpServers,
@@ -14,7 +14,7 @@ import {
 	readSessionConfig,
 	readSettings,
 	writeSettings,
-} from "@freehand/host";
+} from "@freehandts/host";
 import { parseSettingsChange, readDesktopSettings, saveDefaults } from "../dist/settings.js";
 import { cleanSuggestion, SUGGESTION_PROMPT, suggestionContext, SuggestionManager } from "../dist/suggestions.js";
 import { DesktopWorkspace } from "../dist/workspace.js";
@@ -265,11 +265,11 @@ test("MCP server settings reuse host mcp_servers config, surface in first-messag
 
 test("next-question suggestions are off by default, run independently without touching main usage/transcript, and cache per turn", async (t) => {
 	const { root, home, cwd } = sandbox(t);
-	const prevHome = process.env.FREEHAND_HOME;
-	process.env.FREEHAND_HOME = home;
+	const prevHome = process.env.FREEHANDTS_HOME;
+	process.env.FREEHANDTS_HOME = home;
 	t.after(() => {
-		if (prevHome === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = prevHome;
+		if (prevHome === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = prevHome;
 	});
 
 	assert.equal(cleanSuggestion('  "Add a regression test"  '), "Add a regression test");

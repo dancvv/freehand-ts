@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { isJsonObject, type JsonObject, type MutableJsonObject } from "@freehand/core";
+import { isJsonObject, type JsonObject, type MutableJsonObject } from "@freehandts/core";
 import {
 	configuredMcpServers,
 	parseSkillFrontMatter,
@@ -19,7 +19,7 @@ import {
 	withSettingsLock,
 	writeSettings,
 	type McpServerSpec,
-} from "@freehand/host";
+} from "@freehandts/host";
 import type { McpMutation, McpServerView, SkillMutation, UserSkill } from "./protocol.js";
 
 const SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$/;

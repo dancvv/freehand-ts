@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { FreehandSession } from "@freehand/sdk";
+import { FreehandSession } from "@freehandts/sdk";
 import { readHistory, readHistoryReplay, readToolOutputLog } from "../dist/history.js";
 import { desktopSessionId, projectPath, sessionPath } from "../dist/paths.js";
 import { DesktopWorkspace } from "../dist/workspace.js";
@@ -83,16 +83,16 @@ test("fall back to the native provider transcript if the journal is absent", (t)
 	]);
 });
 
-test("create, scope and restore sessions using Freehand's home and project directories", async (t) => {
+test("create, scope and restore sessions using FreeHandTS's home and project directories", async (t) => {
 	const root = folder(t);
-	const previous = process.env.FREEHAND_HOME;
+	const previous = process.env.FREEHANDTS_HOME;
 	const home = join(root, "home");
 	mkdirSync(home);
 	writeFileSync(join(home, "config.json"), '{"sandbox":"host"}');
-	process.env.FREEHAND_HOME = home;
+	process.env.FREEHANDTS_HOME = home;
 	t.after(() => {
-		if (previous === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = previous;
+		if (previous === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = previous;
 	});
 	const project = join(root, "project");
 	mkdirSync(project);
@@ -114,7 +114,7 @@ test("create, scope and restore sessions using Freehand's home and project direc
 	assert.equal(new DesktopWorkspace(state).view().session.meter.sessionId, id);
 	assert.equal(workspace.setProject(null).recent.length, 1);
 	assert.equal(workspace.openSession(standalone.session.meter.sessionId).session.meter.sessionId, standalone.session.meter.sessionId);
-	assert.equal(workspace.resumeCommand(), `freehand-ts --resume ${standalone.session.meter.sessionId}`);
+	assert.equal(workspace.resumeCommand(), `freehandts --resume ${standalone.session.meter.sessionId}`);
 	let release;
 	t.mock.method(FreehandSession.prototype, "undoTurn", () => new Promise(resolve => { release = resolve; }));
 	const undo = workspace.workbenchSession(standalone.session.meter.sessionId).undoTurn("checkpoint");
@@ -134,11 +134,11 @@ test("scope nested sessions to the selected checkout and its project", (t) => {
 	const sibling = join(root, "report-copy");
 	const independent = join(ordinary, "independent");
 	for (const directory of [home, trunk, ordinary, sibling, independent]) mkdirSync(directory);
-	const previous = process.env.FREEHAND_HOME;
-	process.env.FREEHAND_HOME = home;
+	const previous = process.env.FREEHANDTS_HOME;
+	process.env.FREEHANDTS_HOME = home;
 	t.after(() => {
-		if (previous === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = previous;
+		if (previous === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = previous;
 	});
 	writeFileSync(join(home, "config.json"), '{"sandbox":"host"}');
 	const git = (cwd, ...args) => execFileSync("git", args, {

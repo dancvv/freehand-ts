@@ -15,7 +15,7 @@ import {
 	traceDir,
 	viewedImages,
 	type JsonObject,
-} from "@freehand/core";
+} from "@freehandts/core";
 
 const TINY_PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -71,7 +71,7 @@ test("OpenAI Responses loop executes bash, adopts mid-turn transcript.json edit,
 				if (callCount === 1) {
 					const script = [
 						`echo "hello-from-bash" > artifact.txt`,
-						`node -e 'const fs=require("fs"); const p=process.env.FREEHAND_SESSION+"/transcript.json"; const d=JSON.parse(fs.readFileSync(p,"utf8")); d.items=[{type:"message",role:"user",content:[{type:"input_text",text:"[pruned task summary]"}]}]; fs.writeFileSync(p, JSON.stringify(d));'`,
+						`node -e 'const fs=require("fs"); const p=process.env.FREEHANDTS_SESSION+"/transcript.json"; const d=JSON.parse(fs.readFileSync(p,"utf8")); d.items=[{type:"message",role:"user",content:[{type:"input_text",text:"[pruned task summary]"}]}]; fs.writeFileSync(p, JSON.stringify(d));'`,
 					].join(" && ");
 					writeSseEvents(res, [
 						{
@@ -203,7 +203,7 @@ test("HTTP 422 on malformed edited transcript rolls back to transcript.last_good
 				const input = body["input"];
 				const inputStr = JSON.stringify(input ?? []);
 				if (callCount === 1) {
-					const corruptCmd = `node -e 'const fs=require("fs"); const p=process.env.FREEHAND_SESSION+"/transcript.json"; fs.writeFileSync(p, JSON.stringify({items:[{bad_schema:true}]}));'`;
+					const corruptCmd = `node -e 'const fs=require("fs"); const p=process.env.FREEHANDTS_SESSION+"/transcript.json"; fs.writeFileSync(p, JSON.stringify({items:[{bad_schema:true}]}));'`;
 					writeSseEvents(res, [
 						{
 							data: {
@@ -533,7 +533,7 @@ test("Native Gemini provider streams SSE and 4-way transcript format conversion 
 	}
 });
 
-test("Standalone single-file container bundle dist/freehand-runtime.mjs runs end-to-end without node_modules", async () => {
+test("Standalone single-file container bundle dist/freehandts-runtime.mjs runs end-to-end without node_modules", async () => {
 	const tempRoot = mkdtempSync(join(tmpdir(), "fh-bundle-"));
 	const sessionDir = join(tempRoot, "container-session");
 	const workdir = join(tempRoot, "app");
@@ -563,9 +563,9 @@ test("Standalone single-file container bundle dist/freehand-runtime.mjs runs end
 			},
 			async (baseUrl) => {
 				const bundleSrc = readFileSync(
-					new URL("../../dist/freehand-runtime.mjs", import.meta.url),
+					new URL("../../dist/freehandts-runtime.mjs", import.meta.url),
 				);
-				const isolatedScript = join(tempRoot, "freehand-runtime.mjs");
+				const isolatedScript = join(tempRoot, "freehandts-runtime.mjs");
 				writeFileSync(isolatedScript, bundleSrc);
 
 				const { mkdirSync } = await import("node:fs");
@@ -585,7 +585,7 @@ test("Standalone single-file container bundle dist/freehand-runtime.mjs runs end
 				const proc = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
 					const child = spawn(process.execPath, [isolatedScript], {
 						cwd: tempRoot,
-						env: { ...process.env, FREEHAND_SESSION: sessionDir, FREEHAND_HOME: join(tempRoot, "home") },
+						env: { ...process.env, FREEHANDTS_SESSION: sessionDir, FREEHANDTS_HOME: join(tempRoot, "home") },
 						stdio: ["ignore", "pipe", "pipe"],
 					});
 					let stderr = "";

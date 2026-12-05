@@ -10,9 +10,9 @@ import {
 	isJsonObject,
 	type JsonObject,
 	type ProviderName,
-} from "@freehand/core";
-import { createSession, readSessionConfig, setFolderTrust, writeSessionConfig } from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+} from "@freehandts/core";
+import { createSession, readSessionConfig, setFolderTrust, writeSessionConfig } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 const PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",

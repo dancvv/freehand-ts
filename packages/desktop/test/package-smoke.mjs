@@ -13,7 +13,7 @@ const [executable, arch = process.arch] = process.argv.slice(2);
 assert.ok(executable, "Pass the installed executable path and expected architecture.");
 const root = await mkdtemp(join(tmpdir(), "freehand-package-smoke-"));
 const cwd = await realpath(root);
-const home = join(cwd, "Freehand 'home' ‚ ‛ & $ files");
+const home = join(cwd, "FreeHandTS 'home' ‚ ‛ & $ files");
 const profile = join(cwd, "profile");
 const marker = "freehand-packaged-bash";
 const terminalPrompt = "Continue from the packaged terminal.";
@@ -104,37 +104,37 @@ async function checkTerminal(app, page, executable, id) {
 	const windows = process.platform === "win32";
 	const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
 	const env = { ...process.env, PATH: windows ? system : "/usr/bin:/bin" };
-	delete env.FREEHAND_HOME;
+	delete env.FREEHANDTS_HOME;
 	const directory = dirname(executable);
 	let commandDirectory = directory;
 	if (process.platform === "darwin") {
 		commandDirectory = join(root, "user bin");
 		await mkdir(commandDirectory);
-		await symlink(join(directory, "freehand-ts"), join(commandDirectory, "freehand-ts"));
+		await symlink(join(directory, "freehandts"), join(commandDirectory, "freehandts"));
 		await symlink(join(directory, "fht"), join(commandDirectory, "fht"));
 	} else if (process.platform === "linux") {
 		commandDirectory = "/usr/bin";
-		const entry = await readFile("/usr/share/applications/freehand-ts.desktop", "utf8");
-		assert.match(entry, /^Exec=\/usr\/bin\/freehand-ts-desktop$/m);
-		assert.equal(await realpath("/usr/bin/freehand-ts-desktop"), await realpath(executable));
-		const inventory = await terminal("dpkg-query", ["--listfiles", "freehand-ts"], { cwd, env });
+		const entry = await readFile("/usr/share/applications/freehandts.desktop", "utf8");
+		assert.match(entry, /^Exec=\/usr\/bin\/freehandts-desktop$/m);
+		assert.equal(await realpath("/usr/bin/freehandts-desktop"), await realpath(executable));
+		const inventory = await terminal("dpkg-query", ["--listfiles", "freehandts"], { cwd, env });
 		assert.doesNotMatch(inventory, /^\/usr\/bin\/(?:freehand|fh|fhts)$/m);
 	}
 	const contents = await readdir(directory);
 	for (const unowned of ["freehand", "fh", "fhts"]) assert.ok(!contents.includes(unowned + (windows ? ".cmd" : "")));
-	const cliEnv = { ...env, PATH: commandDirectory + delimiter + env.PATH, FREEHAND_HOME: home };
+	const cliEnv = { ...env, PATH: commandDirectory + delimiter + env.PATH, FREEHANDTS_HOME: home };
 	const cli = (name, args) => windows
 		? terminal(join(system, "cmd.exe"), ["/d", "/s", "/c", `${name}.cmd ${args.join(" ")}`], {
 			cwd, env: cliEnv, windowsVerbatimArguments: true,
 		})
 		: terminal(name, args, { cwd, env: cliEnv });
-	for (const name of ["freehand-ts", "fht"]) {
+	for (const name of ["freehandts", "fht"]) {
 		const help = await cli(name, ["--help"]);
-		assert.match(help, /^freehand-ts \d/m);
+		assert.match(help, /^freehandts \d/m);
 		assert.match(help, /--resume/);
 		assert.ok((await cli(name, ["sessions", "list", "--all"])).includes(id), name);
 	}
-	if (process.platform === "linux") assert.equal(await realpath("/usr/bin/freehand-ts-cli"), await realpath("/usr/bin/freehand-ts"));
+	if (process.platform === "linux") assert.equal(await realpath("/usr/bin/freehandts-cli"), await realpath("/usr/bin/freehandts"));
 
 	await app.evaluate(({ clipboard }) => {
 		const original = clipboard.writeText;
@@ -173,12 +173,12 @@ try {
 	}));
 	app = await electron.launch({
 		executablePath: resolve(executable), cwd, args: [`--user-data-dir=${profile}`], chromiumSandbox: true,
-		env: { ...process.env, FREEHAND_HOME: home }, timeout: 45_000,
+		env: { ...process.env, FREEHANDTS_HOME: home }, timeout: 45_000,
 	});
 	const page = await app.firstWindow();
 	page.on("pageerror", (error) => problems.push(error));
 	await page.waitForLoadState("load");
-	assert.equal(await page.title(), "Freehand TS");
+	assert.equal(await page.title(), "FreeHandTS");
 	const runtime = await app.evaluate(({ app, BrowserWindow }) => ({
 		packaged: app.isPackaged, appPath: app.getAppPath(), executable: process.execPath, cwd: process.cwd(), arch: process.arch,
 		sandbox: BrowserWindow.getAllWindows()[0].webContents.getLastWebPreferences().sandbox,
@@ -194,9 +194,9 @@ try {
 		assert.ok((await readFile(join(runtime.appPath, "dist", file))).length, file);
 	}
 	assert.equal(await realpath(fileURLToPath(page.url())), await realpath(join(runtime.appPath, "dist", "index.html")));
-	const aboutButton = page.getByRole("button", { name: "About FreeHand TS" });
+	const aboutButton = page.getByRole("button", { name: "About FreeHandTS" });
 	await aboutButton.click();
-	const about = page.getByRole("dialog", { name: "About FreeHand TS" });
+	const about = page.getByRole("dialog", { name: "About FreeHandTS" });
 	assert.match(await about.innerText(), /unofficial, community-maintained TypeScript port of Microsoft FreeHand/);
 	const manifest = JSON.parse(await readFile(join(runtime.appPath, "package.json"), "utf8"));
 	assert.ok((await about.innerText()).includes(`Version ${manifest.version}`));

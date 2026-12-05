@@ -35,7 +35,7 @@ async function main(): Promise<number> {
 
 const isDirectEntry =
 	process.argv[1] !== undefined &&
-	(process.argv[1].endsWith("container-entry.js") || process.argv[1].endsWith("freehand-runtime.mjs"));
+	(process.argv[1].endsWith("container-entry.js") || process.argv[1].endsWith("freehandts-runtime.mjs"));
 
 if (isDirectEntry) {
 	main().then(

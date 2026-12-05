@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, posix as posixPath, relative, resolve, win32 as win32Path } from "node:path";
-import { imageMime } from "@freehand/core";
+import { imageMime } from "@freehandts/core";
 import { parseArtifactReference } from "./project-file-path.js";
 import type { ArtifactImage, ArtifactMeta, ArtifactPreview, ArtifactRootKind } from "./protocol.js";
 
@@ -287,7 +287,7 @@ export async function resolveArtifactFile(rawPath: unknown, roots: ArtifactRoots
 		throw new Error("This file no longer exists, or is not a regular file.");
 	}
 
-	// 1. Decide FIRST on the canonical physical path against protected FreeHand data scopes and
+	// 1. Decide FIRST on the canonical physical path against protected FreeHandTS data scopes and
 	//    other sessions across ALL roots and aliases before classifying any project or temp file.
 	if (otherSessionRoots.some((dir) => isPathWithinRoot(canonical, dir))) {
 		throw new Error("This file is outside the session's working, session and temporary directories.");

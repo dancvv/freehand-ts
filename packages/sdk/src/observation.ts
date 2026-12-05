@@ -5,8 +5,8 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { isJsonObject, isProcessAlive, type JsonObject } from "@freehand/core";
-import { sessionObservationDirectory } from "@freehand/host";
+import { isJsonObject, isProcessAlive, type JsonObject } from "@freehandts/core";
+import { sessionObservationDirectory } from "@freehandts/host";
 import type { SessionEvent } from "./controller.js";
 
 export const SESSION_PROTOCOL_VERSION = 1;

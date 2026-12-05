@@ -1,7 +1,7 @@
 import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isJsonObject, type JsonObject, type JsonValue, type ResponseImagePart, type TurnStatus } from "@freehand/core";
-import type { SessionEvent } from "@freehand/sdk";
+import { isJsonObject, type JsonObject, type JsonValue, type ResponseImagePart, type TurnStatus } from "@freehandts/core";
+import type { SessionEvent } from "@freehandts/sdk";
 
 export const JSONRPC_PARSE_ERROR = -32700;
 export const JSONRPC_INVALID_REQUEST = -32600;
@@ -133,7 +133,7 @@ export function buildInitializeResponse(options: { version: string; authMethods?
 			sessionCapabilities: { list: {}, resume: {}, close: {} },
 		},
 		authMethods: (options.authMethods ?? []).map(({ id, name, description }) => ({ id, name, ...(description === undefined ? {} : { description }) })),
-		agentInfo: { name: "freehand-ts", title: "FreeHand TS", version: options.version },
+		agentInfo: { name: "freehandts", title: "FreeHandTS", version: options.version },
 	};
 }
 

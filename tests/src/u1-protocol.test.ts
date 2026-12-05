@@ -10,7 +10,7 @@ import {
 	parseSha256Hex,
 	renderPrompt,
 	toolSpecs,
-} from "@freehand/core";
+} from "@freehandts/core";
 
 test("VERBATIM_PROMPT matches canonical 7-line FreeHand prompt and renders placeholders", () => {
 	const lines = VERBATIM_PROMPT.split("\n");

@@ -113,7 +113,7 @@ try {
 		executablePath: electronPath,
 		cwd: root,
 		args: [fileURLToPath(new URL("..", import.meta.url)), "--user-data-dir=" + join(root, "profile")],
-		env: { ...process.env, FREEHAND_HOME: home, SHELL: "/bin/sh", ENV: "" },
+		env: { ...process.env, FREEHANDTS_HOME: home, SHELL: "/bin/sh", ENV: "" },
 	});
 	await app.evaluate(({ BrowserWindow, dialog, nativeTheme }, folder) => {
 		nativeTheme.themeSource = "light";

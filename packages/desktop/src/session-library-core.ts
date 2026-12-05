@@ -22,8 +22,8 @@ import {
 	type MutableJsonObject,
 	type ProviderName,
 	type SessionId,
-} from "@freehand/core";
-import { sessionInfo, sessionsRootDir, trashSession } from "@freehand/host";
+} from "@freehandts/core";
+import { sessionInfo, sessionsRootDir, trashSession } from "@freehandts/host";
 import { atomicWrite } from "./composer-store.js";
 import { liveOwner } from "./history.js";
 import { desktopSessionId } from "./paths.js";
@@ -177,7 +177,7 @@ function safeDirectChildSessionDir(rootDir: string, id: SessionId): string {
 	}
 	const realCandidate = realpathSync(candidate);
 	if (dirname(realCandidate) !== realRoot) {
-		throw new Error("This session is outside the Freehand data directory.");
+		throw new Error("This session is outside the FreeHandTS data directory.");
 	}
 	const sessionFile = join(realCandidate, "session.json");
 	let fileStat: ReturnType<typeof lstatSync>;
@@ -805,9 +805,9 @@ export function assertSessionMutationAllowed(
 	const externalPid = liveOwner(sessionDir);
 	if (externalPid !== null && externalPid !== process.pid) {
 		if (mutation === "trash") {
-			throw new Error(`This session is active in another Freehand process (PID ${externalPid}). Stop it there before moving it to Trash.`);
+			throw new Error(`This session is active in another FreeHandTS process (PID ${externalPid}). Stop it there before moving it to Trash.`);
 		}
-		throw new Error(`This session is active in another Freehand process (PID ${externalPid}). Wait for it to finish or stop it there first.`);
+		throw new Error(`This session is active in another FreeHandTS process (PID ${externalPid}). Wait for it to finish or stop it there first.`);
 	}
 	if (owner.localRunning) {
 		if (mutation === "trash") {
@@ -893,7 +893,7 @@ export async function trashSessionInLibrary(options: {
 	} catch (error) {
 		const text = error instanceof Error ? error.message : String(error);
 		if (text.startsWith("LOCK_HELD:")) {
-			throw new Error("This session is active in another Freehand process. Stop it there before moving it to Trash.");
+			throw new Error("This session is active in another FreeHandTS process. Stop it there before moving it to Trash.");
 		}
 		throw error;
 	}
@@ -1111,7 +1111,7 @@ export function sanitizeExportFilename(title: string, sessionId: string, format:
 		.replace(/-+/g, "-")
 		.replace(/^-|-$/g, "")
 		.slice(0, 80);
-	return `freehand-${slug || sessionId}.${ext}`;
+	return `freehandts-${slug || sessionId}.${ext}`;
 }
 
 const EXPORT_HTML_CSS = `
@@ -1170,7 +1170,7 @@ export function renderSessionExport(options: {
 		const out: string[] = [
 			`# ${title}`,
 			"",
-			`Freehand session \`${id}\` · ${info.cwd} · ${String(cfg["provider"] ?? "openai-responses")} ${String(cfg["model"] ?? "")} · started ${info.created}`,
+			`FreeHandTS session \`${id}\` · ${info.cwd} · ${String(cfg["provider"] ?? "openai-responses")} ${String(cfg["model"] ?? "")} · started ${info.created}`,
 			"",
 		];
 		for (const entry of timeline) {
@@ -1298,9 +1298,9 @@ export function renderSessionExport(options: {
 	const exportedAt = new Date().toISOString().replace("T", " ").slice(0, 16);
 	const content =
 		`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">` +
-		`<title>${escapeHtml(title)} · Freehand</title><style>${EXPORT_HTML_CSS}</style></head><body><main>${headerHtml}` +
+		`<title>${escapeHtml(title)} · FreeHandTS</title><style>${EXPORT_HTML_CSS}</style></head><body><main>${headerHtml}` +
 		`${parts.join("\n")}` +
-		`<footer>Exported from FreeHand TS on ${escapeHtml(exportedAt)} · session ${escapeHtml(id)}</footer></main></body></html>\n`;
+		`<footer>Exported from FreeHandTS on ${escapeHtml(exportedAt)} · session ${escapeHtml(id)}</footer></main></body></html>\n`;
 
 	return {
 		sessionId: id,

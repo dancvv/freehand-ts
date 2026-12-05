@@ -16,7 +16,7 @@ const home = join(temp, "home");
 const profile = join(temp, "profile");
 const project = join(temp, "project");
 const model = "gpt-6.1-sol";
-const env = { ...process.env, FREEHAND_HOME: home, FREEHAND_DESKTOP_NO_FOCUS: "1" };
+const env = { ...process.env, FREEHANDTS_HOME: home, FREEHANDTS_DESKTOP_NO_FOCUS: "1" };
 const args = [appDir, `--user-data-dir=${profile}`];
 
 const requests = [];
@@ -170,7 +170,7 @@ try {
 
 	// 3. Start real external CLI/SDK owner process holding session.lock on sessionS with live observation stream.
 	cliChild = spawn(process.execPath, ["--input-type=module", "-e", `
-		import { FreehandSession } from "@freehand/sdk";
+		import { FreehandSession } from "@freehandts/sdk";
 		const session = FreehandSession.open({ sessionDir: process.argv[1], homeDir: process.argv[2], hooks: false });
 		for await (const _ of session.submitStream("CLI_OWNER_TURN")) {}
 	`, join(home, "sessions", sessionS), home], {
