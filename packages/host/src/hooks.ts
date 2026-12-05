@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { isJsonObject, killProcessTree, type Agent, type JsonObject } from "@freehand/core";
 import { loadSettings } from "./session.js";
 
@@ -41,53 +42,72 @@ export function configuredHooks(event: HookEventName, settings: JsonObject): Hoo
 	return out;
 }
 
-function runSingleHook(
+const MAX_HOOK_OUTPUT_BYTES = 64 * 1024;
+
+function readHookOutput(path: string): string {
+	const fd = openSync(path, "r");
+	try {
+		const buffer = Buffer.alloc(MAX_HOOK_OUTPUT_BYTES);
+		return buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0)).toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+async function runSingleHook(
 	spec: HookSpec,
 	stdinBytes: Buffer,
 	cwd?: string,
 ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly timedOut: boolean; readonly spawnError?: string }> {
-	return new Promise((resolve) => {
-		const validCwd = cwd && existsSync(cwd) && statSync(cwd).isDirectory() ? cwd : undefined;
-		const shellBin = process.platform === "win32" ? "cmd.exe" : existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
-		const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", spec.command] : ["-c", spec.command];
-
-		let timedOut = false;
-		let settled = false;
-		const outChunks: Buffer[] = [];
-		const errChunks: Buffer[] = [];
-
+	const validCwd = cwd && existsSync(cwd) && statSync(cwd).isDirectory() ? cwd : undefined;
+	const shellBin = process.platform === "win32" ? "cmd.exe" : existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
+	const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", spec.command] : ["-c", spec.command];
+	const directory = mkdtempSync(join(tmpdir(), "fh-hook-"));
+	const stdoutPath = join(directory, "stdout");
+	const stderrPath = join(directory, "stderr");
+	let stdoutFd: number | undefined;
+	let stderrFd: number | undefined;
+	try {
+		stdoutFd = openSync(stdoutPath, "w", 0o600);
+		stderrFd = openSync(stderrPath, "w", 0o600);
 		const child = spawn(shellBin, shellArgs, {
 			cwd: validCwd,
-			stdio: ["pipe", "pipe", "pipe"],
+			stdio: ["pipe", stdoutFd, stderrFd],
 			detached: process.platform !== "win32",
 		});
 
-		const finish = (exitCode: number, spawnError?: string) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			resolve({
-				exitCode,
-				stdout: Buffer.concat(outChunks).toString("utf8"),
-				stderr: Buffer.concat(errChunks).toString("utf8"),
-				timedOut,
-				...(spawnError ? { spawnError } : {}),
-			});
+		let timedOut = false;
+		const result = await new Promise<{ exitCode: number; spawnError?: string }>((resolve) => {
+			const timer = setTimeout(() => {
+				timedOut = true;
+				killProcessTree(child.pid);
+			}, spec.timeoutSec * 1000);
+			const finish = (exitCode: number, spawnError?: string) => {
+				clearTimeout(timer);
+				child.stdin?.destroy();
+				resolve({ exitCode, ...(spawnError ? { spawnError } : {}) });
+			};
+			child.once("error", (err) => finish(127, err.message));
+			// Background jobs may retain the output files after the shell exits.
+			child.once("exit", (code, sig) => finish(code ?? (sig ? 128 : 1)));
+			child.stdin?.on("error", () => {});
+			child.stdin?.end(stdinBytes);
+		});
+		closeSync(stdoutFd);
+		stdoutFd = undefined;
+		closeSync(stderrFd);
+		stderrFd = undefined;
+		return {
+			...result,
+			stdout: readHookOutput(stdoutPath),
+			stderr: readHookOutput(stderrPath),
+			timedOut,
 		};
-
-		const timer = setTimeout(() => {
-			timedOut = true;
-			killProcessTree(child.pid);
-		}, spec.timeoutSec * 1000);
-
-		child.stdout.on("data", (c: Buffer) => outChunks.push(c));
-		child.stderr.on("data", (c: Buffer) => errChunks.push(c));
-		child.on("error", (err) => finish(127, err.message));
-		child.on("close", (code, sig) => finish(code ?? (sig ? 128 : 1)));
-
-		child.stdin.on("error", () => {});
-		child.stdin.end(stdinBytes);
-	});
+	} finally {
+		if (stdoutFd !== undefined) closeSync(stdoutFd);
+		if (stderrFd !== undefined) closeSync(stderrFd);
+		rmSync(directory, { recursive: true, force: true });
+	}
 }
 
 export async function runHookEvent(
