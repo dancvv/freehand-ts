@@ -23,6 +23,11 @@ import {
 	type UserInputPart,
 } from "../types.js";
 
+function sessionCacheKey(sessionId: string): string {
+	return /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(sessionId)
+		? sessionUuid(sessionId) : sessionId;
+}
+
 function extractOutputText(parts: JsonValue | undefined): string {
 	if (typeof parts === "string") return parts;
 	if (!Array.isArray(parts)) return "";
@@ -309,7 +314,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			body["service_tier"] = cfg.service_tier;
 		}
 		if (cfg.prompt_cache_key) {
-			body["prompt_cache_key"] = ctx.sessionId;
+			body["prompt_cache_key"] = sessionCacheKey(ctx.sessionId);
 		}
 		if (cfg.max_output_tokens !== null && !isPlan) {
 			body["max_output_tokens"] = cfg.max_output_tokens;
@@ -341,7 +346,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			headers["Authorization"] = `Bearer ${ctx.token}`;
 		}
 		if (ctx.cfg.prompt_cache_key) {
-			headers["session_id"] = sessionUuid(ctx.sessionId);
+			headers["session_id"] = sessionCacheKey(ctx.sessionId);
 		}
 		const baseUrl = (ctx.cfg.api_base || this.defaultApiBase).replace(/\/+$/, "");
 		const url = `${baseUrl}/responses`;

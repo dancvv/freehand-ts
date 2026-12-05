@@ -205,7 +205,8 @@ async function compareAnthropicAttachment() {
 	await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
 	try {
 		await new AnthropicProvider().send({ cfg: { ...cfg, api_base: `http://127.0.0.1:${server.address().port}/v1` },
-			items, prompt, tools: toolSpecs(), token: "fixture", requestEnds: [], signal: new AbortController().signal,
+			items, prompt, tools: toolSpecs(), token: "fixture", sessionId: "1234567890abcdef1234567890abcdef",
+			requestEnds: [], signal: new AbortController().signal,
 			recordSending() {}, updateRequestEnds() {} });
 		assert.deepEqual(wire, reference, "Anthropic request with native and path images differs");
 	} finally {
@@ -312,7 +313,11 @@ async function compareServiceTier() {
 					max_output_tokens: 123, request_extra: { service_tier: "ignored" }, service_tier: tier,
 				});
 				await new OpenAIResponsesProvider().send(sendCtx(parsedCfg, plan ? "chatgpt" : "api_key"));
-				assert.deepEqual(captured, upstream.responses[`${plan ? "True" : "False"}:${idx}`],
+				// PR-3 aligns the wire cache key with the UUID session header.
+				assert.equal(captured.prompt_cache_key, "12345678-90ab-cdef-1234-567890abcdef");
+				const expected = upstream.responses[`${plan ? "True" : "False"}:${idx}`];
+				assert.equal(expected.prompt_cache_key, sessionId);
+				assert.deepEqual({ ...captured, prompt_cache_key: sessionId }, expected,
 					`Responses service_tier body differs for plan=${plan} tier=${JSON.stringify(tier)}`);
 			}
 		}

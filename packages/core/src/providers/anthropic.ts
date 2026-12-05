@@ -12,6 +12,7 @@ import {
 	iterSse,
 	parseDataUrl,
 	parseRetryAfter,
+	sessionUuid,
 	StreamFailure,
 	StreamInterrupted,
 	withDefaultUserAgent,
@@ -116,6 +117,15 @@ function materializeBlock(block: JsonValue, ctx: ProviderSendContext): JsonValue
 	} finally {
 		if (fd !== undefined) closeSync(fd);
 	}
+}
+
+function clearBlockCache(block: JsonValue): JsonValue {
+	if (!isJsonObject(block)) return block;
+	const { cache_control: _cache, ...clean } = block;
+	if (block["type"] === "tool_result" && Array.isArray(block["content"])) {
+		return { ...clean, content: block["content"].map(clearBlockCache) };
+	}
+	return "cache_control" in block ? clean : block;
 }
 
 function sendableMessages(items: readonly JsonObject[]): JsonObject[] {
@@ -438,22 +448,28 @@ export class AnthropicProvider implements ModelProvider {
 		if (ctx.token) {
 			headers["x-api-key"] = ctx.token;
 		}
+		if (cfg.prompt_cache_key && ctx.sessionId) {
+			headers["x-session-id"] = sessionUuid(ctx.sessionId);
+		}
 		const post = async (blockCache: boolean): Promise<Response> => {
+			// Block mode owns all four breakpoints, including those in an edited transcript.
+			const cacheMessages = blockCache ? messages.map(m => Array.isArray(m["content"])
+				? { ...m, content: m["content"].map(clearBlockCache) } : m) : messages;
 			const params: JsonObject = {
 				...baseParams,
+				messages: cacheMessages,
 				system: blockCache ? [{ type: "text", text: ctx.prompt, cache_control: EPHEMERAL_CACHE }] : ctx.prompt,
 				tools: this.formatTools(ctx.tools, blockCache),
 				...(!blockCache ? { cache_control: EPHEMERAL_CACHE } : {}),
 			};
-			const points = computeAnthropicCachePoints(ctx.requestEnds, messages, blockCache ? 2 : 1, blockCache);
+			const points = computeAnthropicCachePoints(ctx.requestEnds, cacheMessages, blockCache ? 2 : 1, blockCache);
 			ctx.recordSending(params, "messages", points);
-			const body = points.length > 0 ? { ...params, messages: markCachePoints(messages, points) } : params;
+			const body = points.length > 0 ? { ...params, messages: markCachePoints(cacheMessages, points) } : params;
 			const response = await fetch(blockCache ? url : `${url}?beta=true`, {
 				method: "POST",
 				headers: withDefaultUserAgent(blockCache ? {
 					...headers,
 					"anthropic-beta": "prompt-caching-2024-07-31,fine-grained-tool-streaming-2025-05-14",
-					...(cfg.prompt_cache_key ? { "x-session-id": ctx.sessionId } : {}),
 				} : headers),
 				body: JSON.stringify(body),
 				signal: ctx.signal,
@@ -464,7 +480,7 @@ export class AnthropicProvider implements ModelProvider {
 			return response;
 		};
 
-		const blockCache = this.blockCacheApiBase === apiBase;
+		const blockCache = cfg.cache_control_mode === "blocks" || this.blockCacheApiBase === apiBase;
 		let resp: Response;
 		try {
 			resp = await post(blockCache);
