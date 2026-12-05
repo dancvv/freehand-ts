@@ -448,7 +448,7 @@ export class AnthropicProvider implements ModelProvider {
 		if (ctx.token) {
 			headers["x-api-key"] = ctx.token;
 		}
-		if (cfg.prompt_cache_key) {
+		if (cfg.prompt_cache_key && ctx.sessionId) {
 			headers["x-session-id"] = sessionUuid(ctx.sessionId);
 		}
 		const post = async (blockCache: boolean): Promise<Response> => {

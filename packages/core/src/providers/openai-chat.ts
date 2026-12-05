@@ -515,7 +515,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		if (ctx.token) {
 			headers["Authorization"] = `Bearer ${ctx.token}`;
 		}
-		if (ctx.cfg.prompt_cache_key) {
+		if (ctx.cfg.prompt_cache_key && ctx.sessionId) {
 			headers["x-session-id"] = sessionUuid(ctx.sessionId);
 		}
 

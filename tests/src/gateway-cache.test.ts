@@ -149,6 +149,10 @@ test("session affinity headers follow prompt_cache_key across providers and cach
 			assert.equal(body["prompt_cache_key"], enabled ? expected : undefined);
 		}
 	}
+	await new AnthropicProvider().send({ ...context({ cache_control_mode: "blocks" }), sessionId: "" });
+	assert.equal(headers.get("x-session-id"), null);
+	await new OpenAIChatProvider().send({ ...context({ api_base: "https://openrouter.ai/api/v1" }), sessionId: "" });
+	assert.equal(headers.get("x-session-id"), null);
 });
 
 test("ten Anthropic block-cache turns stay within four breakpoints with sub-millisecond serialization overhead", async (t) => {
