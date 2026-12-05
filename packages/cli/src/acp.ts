@@ -1,0 +1,400 @@
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
+import { AuthError, CancelledError, CORE_VERSION, isJsonObject, type JsonObject, type ReasoningEffort, type TurnResult } from "@freehand/core";
+import { allSessions, discoverSlashCommands, expandSlashCommand, findSession, folderTrust, readModelsCache, readSessionConfig, sessionInfo } from "@freehand/host";
+import { CLIENT_COMMAND_CATALOG } from "@freehand/host/client-ux";
+import { FreehandSession, type OpenSessionOptions } from "@freehand/sdk";
+import {
+	AcpError, AcpTurnTranslator, ACP_AUTH_REQUIRED, ACP_RESOURCE_NOT_FOUND, JSONRPC_INTERNAL_ERROR,
+	JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND,
+	buildAvailableCommandsUpdate, buildCloseSessionResponse, buildConfigOptions, buildInitializeResponse,
+	buildListSessionsResponse, buildLoadSessionResponse, buildNewSessionResponse, buildPromptResponse,
+	buildResumeSessionResponse, buildSetConfigOptionResponse, buildUsageUpdate, convertAcpPromptBlocks,
+	encodeJsonRpcError, encodeJsonRpcResult, encodeSessionUpdate, mapTurnStatusToStopReason,
+	parseAuthenticateParams, parseCancelNotificationParams, parseCancelRequestParams, parseCloseSessionParams,
+	parseInitializeRequest, parseJsonRpcMessage, parseListSessionsParams, parseLoadSessionParams,
+	parseNewSessionParams, parsePromptParams, parseResumeSessionParams, parseSetConfigOptionParams,
+	type AcpClientCapabilities, type AcpRequestId, type ParsedJsonRpcMessage,
+} from "./acp-protocol.js";
+
+export interface RunAcpServerOptions extends Pick<OpenSessionOptions, "sandbox" | "overrides" | "providerFactory"> {
+	readonly stdin: Readable;
+	readonly stdout: Writable;
+	readonly stderr: Writable;
+	readonly cwd: string;
+	readonly homeDir: string;
+	readonly cliEntryPath?: string;
+}
+
+type CancelMode = "none" | "session_cancel" | "cancel_request" | "close";
+interface AcpSessionEntry {
+	readonly id: string;
+	readonly session: FreehandSession;
+	active: { id: AcpRequestId; cancel: CancelMode; promise: Promise<void>; stopTails: () => void } | null;
+	lastUsageKey: string;
+}
+
+const efforts: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "none", "off", "max"];
+const taken = [
+	...Object.values(CLIENT_COMMAND_CATALOG).flatMap((spec) => [spec.cmd, ...spec.aliases]),
+	"effort", "thinking", "undo", "copy", "fork", "export", "history", "sessions",
+	"status", "retract", "cancel", "login", "theme", "skills", "mcp", "quit", "exit", "branch", "terminal",
+];
+
+export async function runAcpServer(options: RunAcpServerOptions): Promise<number> {
+	const sessions = new Map<string, AcpSessionEntry>();
+	const closedIds = new Set<string>();
+	const pending = new Set<Promise<void>>();
+	let capabilities: AcpClientCapabilities | null = null;
+	let stopping = false;
+	const write = (line: string) => { if (!stopping) options.stdout.write(line + "\n"); };
+	const update = (id: string, value: JsonObject) => write(encodeSessionUpdate(id, value));
+	const reply = (id: AcpRequestId, result: JsonObject) => write(encodeJsonRpcResult(id, result));
+	const fail = (id: AcpRequestId, error: unknown) => {
+		if (error instanceof AcpError) write(encodeJsonRpcError(id, error.code, error.message, error.data));
+		else if (error instanceof AuthError) write(encodeJsonRpcError(id, ACP_AUTH_REQUIRED, "Authentication required"));
+		else write(encodeJsonRpcError(id, JSONRPC_INTERNAL_ERROR, "Session operation failed"));
+	};
+	const get = (id: string): AcpSessionEntry => {
+		const entry = sessions.get(id);
+		if (!entry || closedIds.has(id)) throw notFound(id);
+		return entry;
+	};
+	const attach = (cwd: string, sessionDir?: string): AcpSessionEntry => {
+		const session = FreehandSession.open({
+			cwd, sessionDir, surface: "headless", interactive: false, homeDir: options.homeDir,
+			sandbox: options.sandbox, overrides: options.overrides, providerFactory: options.providerFactory,
+			logToStderr: false, notifySessionStart: false,
+			mcpCliCommand: options.cliEntryPath ? `"${process.execPath}" "${options.cliEntryPath}" mcp` : "freehand-ts mcp",
+		});
+		const entry = { id: basename(session.sessionDir), session, active: null, lastUsageKey: "" };
+		sessions.set(entry.id, entry);
+		return entry;
+	};
+	const config = (entry: AcpSessionEntry) => configOptions(entry.session, options.homeDir);
+	const slashOptions = (entry: AcpSessionEntry) => ({
+		cwd: entry.session.workdir, homeDir: options.homeDir, taken,
+		project: readSessionConfig(entry.session.sessionDir).project_instructions !== false && folderTrust(entry.session.workdir, options.homeDir) === true,
+	});
+	const commands = (entry: AcpSessionEntry) => buildAvailableCommandsUpdate(discoverSlashCommands(slashOptions(entry)));
+	const cancel = (entry: AcpSessionEntry, mode: CancelMode) => {
+		if (!entry.active) return;
+		if (entry.active.cancel !== "close") entry.active.cancel = mode;
+		entry.active.stopTails();
+		entry.session.cancel();
+	};
+
+	async function prompt(entry: AcpSessionEntry, id: AcpRequestId, params: ReturnType<typeof parsePromptParams>, client: AcpClientCapabilities) {
+		const session = entry.session;
+		const converted = convertAcpPromptBlocks(params.prompt, session.workdir);
+		const text = converted.text.trimStart().startsWith("/")
+			? expandSlashCommand({ ...slashOptions(entry), text: converted.text.trim() }) ?? converted.text
+			: converted.text;
+		const translator = new AcpTurnTranslator({ ...client, cwd: session.workdir });
+		const emit = (updates: readonly JsonObject[]) => { for (const value of updates) update(entry.id, value); };
+		const tails = new Map<string, ReturnType<typeof watchOutput>>();
+		const before = session.statusSnapshot();
+		const stopTails = (final: boolean) => {
+			for (const tail of tails.values()) tail.stop(final);
+			tails.clear();
+		};
+		const running: NonNullable<AcpSessionEntry["active"]> = {
+			id, cancel: "none", promise: Promise.resolve(), stopTails: () => stopTails(false),
+		};
+		entry.active = running;
+		running.promise = (async () => {
+			let result: TurnResult | undefined;
+			let failure: unknown;
+			try {
+				for await (const ev of session.submitStream(text, converted.images, {
+					onAccepted: () => { if (running.cancel !== "none") session.cancel(); },
+				})) {
+					if (running.cancel !== "none") continue;
+					if (ev.type === "tool_end" && ev.callId) {
+						tails.get(ev.callId)?.stop(true);
+						tails.delete(ev.callId);
+					}
+					emit(translator.translate(ev));
+					if (ev.type === "tool_start" && ev.name === "bash" && ev.callId && ev.outputPath && client.terminalOutput) {
+						const callId = ev.callId;
+						tails.set(callId, watchOutput(ev.outputPath, (chunk) => {
+							if (running.cancel !== "none") return;
+							const value = translator.appendTerminalOutput(callId, chunk);
+							if (value) update(entry.id, value);
+						}));
+					}
+					if (ev.type === "turn_result") result = ev.result;
+				}
+			} catch (error) {
+				failure = error;
+			} finally {
+				stopTails(running.cancel === "none");
+				const cancelled = running.cancel !== "none" || failure instanceof CancelledError;
+				emit(translator.closeOpenTools("failed", cancelled ? "Cancelled" : "Turn ended"));
+				entry.active = null;
+				if (cancelled) reply(id, buildPromptResponse("cancelled"));
+				else if (failure || !result || result.status === "error") fail(id, failure ?? new Error(result?.summary));
+				else {
+					const after = session.statusSnapshot();
+					if (after.contextWindow && after.lastContextTokens > 0) {
+						const cost = after.costKnown ? { amount: after.costUsd, currency: "USD" } : undefined;
+						const usage = buildUsageUpdate(after.lastContextTokens, after.contextWindow, cost);
+						const key = JSON.stringify(usage);
+						if (entry.lastUsageKey !== key) {
+							entry.lastUsageKey = key;
+							update(entry.id, usage);
+						}
+					}
+					const inputTokens = Math.max(0, after.inputTokens - before.inputTokens);
+					const outputTokens = Math.max(0, after.outputTokens - before.outputTokens);
+					reply(id, buildPromptResponse(mapTurnStatusToStopReason(result.status), {
+						inputTokens, outputTokens, totalTokens: inputTokens + outputTokens,
+						cachedReadTokens: Math.max(0, after.cachedTokens - before.cachedTokens),
+					}));
+				}
+			}
+		})();
+		await running.promise;
+	}
+
+	async function request(msg: Extract<ParsedJsonRpcMessage, { kind: "request" }>): Promise<void> {
+		const { id, method, params } = msg;
+		try {
+			if (method === "initialize") {
+				capabilities = parseInitializeRequest(params).clientCapabilities;
+				reply(id, buildInitializeResponse({ version: CORE_VERSION }));
+				return;
+			}
+			if (!capabilities) throw new AcpError(JSONRPC_INVALID_REQUEST, "Initialize first");
+			switch (method) {
+				case "authenticate":
+					parseAuthenticateParams(params);
+					reply(id, {});
+					break;
+				case "session/new": {
+					const parsed = parseNewSessionParams(params);
+					const entry = attach(directory(parsed.cwd, options.cwd));
+					const available = commands(entry);
+					reply(id, buildNewSessionResponse(entry.id, config(entry)));
+					update(entry.id, available);
+					break;
+				}
+				case "session/load":
+				case "session/resume": {
+					const parsed = method === "session/load" ? parseLoadSessionParams(params) : parseResumeSessionParams(params);
+					if (closedIds.has(parsed.sessionId)) throw notFound(parsed.sessionId);
+					let entry = sessions.get(parsed.sessionId);
+					if (!entry) {
+						const path = findSession(parsed.sessionId, options.homeDir);
+						if (!path || basename(path) !== parsed.sessionId) throw notFound(parsed.sessionId);
+						entry = attach(directory(parsed.cwd, options.cwd), path);
+					}
+					if (entry.active) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is busy");
+					if (method === "session/load") {
+						const available = commands(entry);
+						replayHistory(entry.session, (value) => update(parsed.sessionId, value));
+						reply(id, buildLoadSessionResponse(config(entry)));
+						update(entry.id, available);
+					} else reply(id, buildResumeSessionResponse(config(entry)));
+					break;
+				}
+				case "session/list": {
+					const parsed = parseListSessionsParams(params);
+					if (parsed.cursor !== undefined || parsed.archived !== undefined) throw new AcpError(JSONRPC_INVALID_PARAMS, "Unsupported filter or cursor");
+					const items = new Map(allSessions(options.homeDir).map((item) => [item.id, item]));
+					for (const entry of sessions.values()) {
+						const info = sessionInfo(entry.session.sessionDir);
+						if (info) items.set(entry.id, info);
+					}
+					const cwd = parsed.cwd === undefined ? undefined : canonicalPath(resolve(options.cwd, parsed.cwd));
+					reply(id, buildListSessionsResponse([...items.values()].filter((item) => cwd === undefined || canonicalPath(item.cwd) === cwd)
+						.map((item) => ({ sessionId: item.id, cwd: resolve(item.cwd), title: item.title, updatedAt: new Date(item.updated * 1000).toISOString() }))));
+					break;
+				}
+				case "session/close": {
+					const { sessionId } = parseCloseSessionParams(params);
+					const entry = sessions.get(sessionId);
+					closedIds.add(sessionId);
+					if (entry) {
+						cancel(entry, "close");
+						await entry.active?.promise;
+						sessions.delete(sessionId);
+					}
+					reply(id, buildCloseSessionResponse());
+					break;
+				}
+				case "session/set_config_option": {
+					const { sessionId, configId, value } = parseSetConfigOptionParams(params);
+					const entry = get(sessionId);
+					if (entry.active) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is busy");
+					if (configId === "model" && typeof value === "string" && models(entry.session, options.homeDir).includes(value)) {
+						if (entry.session.agent.cfg.model !== value) await entry.session.switchModel(value);
+					} else if (configId === "thought_level") {
+						const effort = efforts.find((item) => item === value);
+						if (!effort) throw new AcpError(JSONRPC_INVALID_PARAMS, "Invalid effort");
+						await entry.session.editSession((edit) => edit.setReasoningEffort(effort));
+					} else throw new AcpError(JSONRPC_INVALID_PARAMS, "Unknown configId or value");
+					reply(id, buildSetConfigOptionResponse(config(entry)));
+					break;
+				}
+				case "session/prompt": {
+					const parsed = parsePromptParams(params);
+					const entry = get(parsed.sessionId);
+					if (entry.active) throw new AcpError(JSONRPC_INVALID_REQUEST, "A prompt is already in progress for this session");
+					await prompt(entry, id, parsed, capabilities);
+					break;
+				}
+				default:
+					throw new AcpError(JSONRPC_METHOD_NOT_FOUND, "Method not found");
+			}
+		} catch (error) { fail(id, error); }
+	}
+
+	const lines = createInterface({ input: options.stdin, crlfDelay: Infinity, terminal: false });
+	const stop = () => {
+		stopping = true;
+		for (const entry of sessions.values()) cancel(entry, "close");
+		lines.close();
+		options.stdin.pause();
+	};
+	process.once("SIGINT", stop);
+	process.once("SIGTERM", stop);
+	try {
+		await new Promise<void>((done) => {
+			lines.on("line", (line) => {
+				if (stopping || !line.trim()) return;
+				const msg = parseJsonRpcMessage(line);
+				switch (msg.kind) {
+					case "error": write(encodeJsonRpcError(msg.id, msg.code, msg.message, msg.data)); break;
+					case "request": {
+						const task = request(msg);
+						pending.add(task);
+						void task.finally(() => pending.delete(task));
+						break;
+					}
+					case "notification": {
+						if (msg.invalidParams) break;
+						if (msg.method === "session/cancel") {
+							const parsed = parseCancelNotificationParams(msg.params);
+							const entry = parsed && sessions.get(parsed.sessionId);
+							if (entry) cancel(entry, "session_cancel");
+						} else if (msg.method === "$/cancel_request") {
+							const parsed = parseCancelRequestParams(msg.params);
+							if (parsed) for (const entry of sessions.values()) {
+								if (entry.active?.id === parsed.requestId) cancel(entry, "cancel_request");
+							}
+						}
+						break;
+					}
+					case "response": break;
+				}
+			});
+			lines.once("error", stop);
+			lines.once("close", done);
+		});
+	} finally {
+		stop();
+		await Promise.allSettled(pending);
+		sessions.clear();
+		process.removeListener("SIGINT", stop);
+		process.removeListener("SIGTERM", stop);
+	}
+	return 0;
+}
+
+function notFound(sessionId: string): AcpError {
+	return new AcpError(ACP_RESOURCE_NOT_FOUND, "Session not found", { sessionId });
+}
+
+function canonicalPath(path: string): string {
+	try { return realpathSync(path); } catch { return resolve(path); }
+}
+
+function directory(cwd: string, base: string): string {
+	try {
+		const path = realpathSync(resolve(base, cwd));
+		if (statSync(path).isDirectory()) return path;
+	} catch { /* Invalid client directory. */ }
+	throw new AcpError(JSONRPC_INVALID_PARAMS, "cwd must be an existing directory");
+}
+
+function models(session: FreehandSession, homeDir: string): string[] {
+	const cache = readModelsCache(homeDir)["models"];
+	const configured = readSessionConfig(session.sessionDir)["model_options"];
+	return [...new Set([session.agent.cfg.model, ...Object.keys(isJsonObject(configured) ? configured : {}),
+		...Object.keys(isJsonObject(cache) ? cache : {})])];
+}
+
+function configOptions(session: FreehandSession, homeDir: string): JsonObject[] {
+	return buildConfigOptions({
+		currentModel: session.agent.cfg.model, currentEffort: session.agent.cfg.reasoning_effort,
+		models: models(session, homeDir).map((id) => ({ id, name: id })),
+		efforts: efforts.map((value) => ({ value, name: value })),
+	});
+}
+
+function replayHistory(session: FreehandSession, emit: (value: JsonObject) => void): void {
+	let lines: string[];
+	try { lines = readFileSync(join(session.agent.logDir, "journal.jsonl"), "utf8").split("\n"); }
+	catch { return; }
+	const translator = new AcpTurnTranslator({ terminalOutput: false, sessionCompaction: false });
+	const calls = new Map<string, { name: string; args: JsonObject }>();
+	for (const line of lines) {
+		let event: unknown;
+		try { event = JSON.parse(line); } catch { continue; }
+		if (!isJsonObject(event)) continue;
+		if ((event.kind === "user" || event.kind === "assistant" || event.kind === "reasoning") && typeof event.text === "string") {
+			const text = event.kind === "user" ? event.text.replace(/^<context>[\s\S]*?<\/context>\s*/, "") : event.text;
+			if (text) emit({ sessionUpdate: event.kind === "user" ? "user_message_chunk" : event.kind === "assistant" ? "agent_message_chunk" : "agent_thought_chunk", content: { type: "text", text } });
+		} else if (event.kind === "tool_call" && typeof event.call_id === "string" && typeof event.tool === "string") {
+			let args: unknown;
+			try { args = JSON.parse(String(event.args)); } catch { args = {}; }
+			const call = { name: event.tool, args: isJsonObject(args) ? args : {} };
+			calls.set(event.call_id, call);
+			for (const value of translator.translate({ type: "tool_start", callId: event.call_id, ...call, outputPath: null })) emit(value);
+		} else if ((event.kind === "tool_result" || event.kind === "tool_error") && typeof event.call_id === "string") {
+			const call = calls.get(event.call_id);
+			if (!call) continue;
+			calls.delete(event.call_id);
+			const result = typeof event.error === "string" ? event.error
+				: typeof event.exit_code === "number" ? `[exit ${event.exit_code}]` : "Completed";
+			for (const value of translator.translate({ type: "tool_end", callId: event.call_id, ...call, result })) emit(value);
+		}
+	}
+	for (const value of translator.closeOpenTools("completed")) emit(value);
+}
+
+function watchOutput(path: string, emit: (chunk: string) => void) {
+	const maxBytes = 20 * 1024;
+	const decoder = new StringDecoder("utf8");
+	let offset = 0;
+	const read = () => {
+		if (offset >= maxBytes) return;
+		try {
+			const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+			try {
+				const stat = fstatSync(fd);
+				if (!stat.isFile()) return;
+				const size = Math.min(stat.size - offset, maxBytes - offset);
+				if (size <= 0) return;
+				const buffer = Buffer.alloc(size);
+				const count = readSync(fd, buffer, 0, size, offset);
+				offset += count;
+				const chunk = decoder.write(buffer.subarray(0, count));
+				if (chunk) emit(chunk);
+			} finally { closeSync(fd); }
+		} catch { /* The tool may not have created the output file yet. */ }
+	};
+	const timer = setInterval(read, 120);
+	return { stop(final: boolean) {
+		clearInterval(timer);
+		if (final) {
+			read();
+			const chunk = decoder.end();
+			if (chunk) emit(chunk);
+		}
+	} };
+}
