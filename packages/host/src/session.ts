@@ -100,6 +100,7 @@ const USER_SETTINGS_KEYS = new Set([
 	"max_session_cost_usd",
 	"model_options",
 	"service_tier",
+	"cache_control_mode",
 ]);
 
 const PROVIDER_SETTINGS_KEYS = new Set([
@@ -112,6 +113,7 @@ const PROVIDER_SETTINGS_KEYS = new Set([
 	"max_output_tokens",
 	"model_options",
 	"service_tier",
+	"cache_control_mode",
 ]);
 
 const CONNECTION_SETTINGS_KEYS = new Set([
@@ -1128,6 +1130,9 @@ export function newSessionConfig(
 	}
 	if (route) {
 		Object.assign(config, route);
+		if (provName === "anthropic" && config["cache_control_mode"] === undefined) {
+			config["cache_control_mode"] = "blocks";
+		}
 	}
 	if (options.interactive) {
 		config["max_turns"] = null;
