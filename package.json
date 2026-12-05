@@ -25,6 +25,8 @@
 		"test:only": "node --test 'tests/dist/**/*.test.js'",
 		"desktop": "npm run build && npm run start -w @freehandts/desktop",
 		"package:desktop": "tsc -b packages/cli packages/desktop && node packages/desktop/build.mjs && node packages/desktop/package.mjs",
+		"build:npm": "npm run build && node scripts/build-npm-package.mjs",
+		"verify:npm": "node scripts/verify-npm-package.mjs",
 		"test:desktop": "npm run build && npm run test:desktop:only",
 		"test:desktop:only": "npm run test -w @freehandts/desktop",
 		"test:desktop:smoke": "npm run build && npm run smoke -w @freehandts/desktop"

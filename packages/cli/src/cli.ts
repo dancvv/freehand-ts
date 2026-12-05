@@ -1578,6 +1578,7 @@ async function handleWebCommand(
 
 	const cliDir = dirname(fileURLToPath(import.meta.url));
 	const candidates = [
+		resolve(cliDir, "web/web-server.mjs"),
 		resolve(cliDir, "../../desktop/dist/web-server.js"),
 		resolve(cliDir, "../../../../dist/web-server.js"),
 	];

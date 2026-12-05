@@ -4,6 +4,27 @@ FreeHandTS is an unofficial, community-maintained TypeScript port of **Microsoft
 
 The terminal and desktop share a session controller. In the desktop workbench you can keep several projects open, switch task tabs while a reply streams, quote a passage into a draft, and send a correction to the current turn or queue a new one. Each session has its own working directory, terminal and change review. [Desktop guide](packages/desktop/README.md) · [Product requirements and verification (中文)](docs/ade-must-have.md)
 
+## Install from npm
+
+Requires Node.js 22.12 or newer and Git.
+
+```sh
+npm install -g freehandts
+```
+
+This installs the `freehandts` and `fht` commands with zero external runtime dependencies, including the interactive TUI (`fht`), local browser workspace (`fht web`), native Agent Client Protocol v1 server (`fht acp`), and ESM SDK (`import { FreehandSession } from "freehandts"`).
+
+```sh
+# Launch interactive terminal (TUI)
+fht
+
+# Launch local browser workspace (no Python or Electron required)
+fht web
+
+# Run native ACP v1 stdio server (for Zed and ACP-compatible editors)
+fht acp
+```
+
 ## Run from source
 
 Install Node.js 22.12 or newer and Git. Build once from this checkout.
@@ -89,6 +110,12 @@ fht -p "Fix the failing parser test"
 # Headless NDJSON stream (schema v1)
 fht -p "Inspect test failures" --json
 
+# Native Agent Client Protocol (ACP v1) server over stdio
+fht acp
+
+# Local browser workspace (zero Python required)
+fht web
+
 # Stdin-stdout JSONL RPC server for IDEs and orchestrators
 fht --rpc
 
@@ -112,7 +139,7 @@ The read-only follow command streams events with a run ID and sequence number. T
 ## SDK usage
 
 ```ts
-import { FreehandSession } from "@freehandts/sdk";
+import { FreehandSession } from "freehandts";
 
 // Use the connection and model configured in FreeHandTS settings.
 const session = FreehandSession.open({ cwd: process.cwd() });
