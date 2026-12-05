@@ -1428,7 +1428,7 @@ export class TerminalPrompt {
 
 	private async openExternalDraftEditor(): Promise<void> {
 		const editor = process.env["VISUAL"] || process.env["EDITOR"] || (process.platform === "win32" ? "notepad" : "vi");
-		const dir = mkdtempSync(join(tmpdir(), "freehand-draft-"));
+		const dir = mkdtempSync(join(tmpdir(), "freehandts-draft-"));
 		const draftFile = join(dir, "draft.md");
 		try {
 			writeFileSync(draftFile, this.reader.line, "utf8");

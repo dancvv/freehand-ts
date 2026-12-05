@@ -11,8 +11,8 @@ import {
 	TerminalPrompt,
 	validateEditorCommand,
 } from "../../packages/cli/dist/terminal.js";
-import { parseDarwinSystemProxy } from "@freehand/core";
-import { listWorkspaceDirectory, previewWorkspaceFile, workspacesOverlap } from "@freehand/host";
+import { parseDarwinSystemProxy } from "@freehandts/core";
+import { listWorkspaceDirectory, previewWorkspaceFile, workspacesOverlap } from "@freehandts/host";
 
 function createPrng(seed: number): () => number {
 	let state = seed >>> 0;

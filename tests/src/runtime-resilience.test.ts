@@ -6,8 +6,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { callMcpProxyEndpoint, createSession, formatMcpToolResultText, mcpEndpointAddress, runHookEvent,
-	servePersistentMcpDaemon, Snapshots, writeSettings } from "@freehand/host";
-import { isJsonObject } from "@freehand/core";
+	servePersistentMcpDaemon, Snapshots, writeSettings } from "@freehandts/host";
+import { isJsonObject } from "@freehandts/core";
 
 function fixture() {
 	const root = mkdtempSync(join(tmpdir(), "fh-resilience-"));
@@ -45,7 +45,7 @@ createInterface({ input: process.stdin }).on("line", line => {
 	console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
 });
 `);
-	const spec = { command: process.execPath, args: [script, pids], env: { FREEHAND_HOME: homeDir } };
+	const spec = { command: process.execPath, args: [script, pids], env: { FREEHANDTS_HOME: homeDir } };
 	const endpoint = mcpEndpointAddress("resilience", spec, homeDir);
 	const daemon = servePersistentMcpDaemon("resilience", spec, { homeDir, idleMs: 10_000 });
 	const proxy = (op: Record<string, string>) => callMcpProxyEndpoint(endpoint, op, 5_000);

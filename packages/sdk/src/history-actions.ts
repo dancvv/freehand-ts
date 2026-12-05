@@ -22,8 +22,8 @@ import {
 	type JsonObject,
 	type ResponseImagePart,
 	type SessionId,
-} from "@freehand/core";
-import { atomicWriteJson, forkSession, SnapshotError, Snapshots, type SnapshotFileStat } from "@freehand/host";
+} from "@freehandts/core";
+import { atomicWriteJson, forkSession, SnapshotError, Snapshots, type SnapshotFileStat } from "@freehandts/host";
 
 export type RewindMode = "conversation" | "code" | "both";
 

@@ -18,8 +18,8 @@ const CORE_ENV = new Set([
 	"USER",
 	"USERNAME",
 	"TZ",
-	"FREEHAND_HOME",
-	"FREEHAND_SESSION",
+	"FREEHANDTS_HOME",
+	"FREEHANDTS_SESSION",
 ]);
 
 const DEFAULT_ENV_EXCLUDES = ["*KEY*", "*SECRET*", "*TOKEN*"] as const;

@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AuthStore } from "@freehand/core";
-import { readSettings, writeSettings } from "@freehand/host";
+import { AuthStore } from "@freehandts/core";
+import { readSettings, writeSettings } from "@freehandts/host";
 import { parseSettingsChange, readDesktopSettings, saveDefaults } from "../dist/settings.js";
 
 function home(t) {

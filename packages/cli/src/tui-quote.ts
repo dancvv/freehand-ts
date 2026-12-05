@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { isJsonObject } from "@freehand/core";
-import type { FreehandSession } from "@freehand/sdk";
+import { isJsonObject } from "@freehandts/core";
+import type { FreehandSession } from "@freehandts/sdk";
 import {
 	SubpromptCancelledError,
 	terminalText,

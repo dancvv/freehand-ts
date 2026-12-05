@@ -8,8 +8,8 @@ import { basename, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { sessionUiDirectory, trashSession, writeSettings } from "@freehand/host";
-import { FreehandSession, observeSession, parseRpcCommand, type ObservationCursor } from "@freehand/sdk";
+import { sessionUiDirectory, trashSession, writeSettings } from "@freehandts/host";
+import { FreehandSession, observeSession, parseRpcCommand, type ObservationCursor } from "@freehandts/sdk";
 
 test("a second client can detach and replay a live turn by cursor without submitting again", { timeout: 12_000 }, async (t) => {
 	const homeDir = mkdtempSync(join(tmpdir(), "freehand-observe-"));
@@ -48,7 +48,7 @@ test("a second client can detach and replay a live turn by cursor without submit
 	assert.equal(readFileSync(join(owner.sessionDir, "transcript.json"), "utf8"), before);
 	const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
 	const replay = promisify(execFile)(process.execPath, [cli, "sessions", "follow", basename(owner.sessionDir),
-		"--json", "--run", cursor.runId, "--after", String(cursor.sequence)], { env: { ...process.env, FREEHAND_HOME: homeDir }, cwd });
+		"--json", "--run", cursor.runId, "--after", String(cursor.sequence)], { env: { ...process.env, FREEHANDTS_HOME: homeDir }, cwd });
 	const item = { type: "message", role: "assistant", content: [{ type: "output_text", text: "Finished." }] };
 	response.end(`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", model: "fixture", output: [item] } })}\n\n`);
 	assert.equal((await turn).summary, "Finished.");
@@ -58,7 +58,7 @@ test("a second client can detach and replay a live turn by cursor without submit
 	assert.match(stdout, /"kind":"closed"/);
 	writeSettings({ hooks: { on_session_start: "echo side-effect > rpc-hook-fired" } }, homeDir);
 	const rpc = spawnSync(process.execPath, [cli, "--rpc", "--resume", basename(owner.sessionDir)], {
-		cwd, env: { ...process.env, FREEHAND_HOME: homeDir }, encoding: "utf8",
+		cwd, env: { ...process.env, FREEHANDTS_HOME: homeDir }, encoding: "utf8",
 		input: JSON.stringify({ id: "watch", op: "observe", protocolVersion: 1, cursor }) + "\n",
 	});
 	assert.equal(rpc.status, 0, rpc.stderr);

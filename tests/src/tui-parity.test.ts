@@ -7,10 +7,10 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { runInteractiveTui } from "@freehand/cli";
-import { isJsonObject, type JsonObject } from "@freehand/core";
-import { createSession, writeSettings } from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+import { runInteractiveTui } from "@freehandts/cli";
+import { isJsonObject, type JsonObject } from "@freehandts/core";
+import { createSession, writeSettings } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 // Two distinct valid 1x1 PNG fixtures.
 const PNG_ONE_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=";
@@ -232,9 +232,9 @@ test("TUI expands user commands, project commands by directory order/trust, and 
 	const sub = join(repo, "sub");
 	mkdirSync(join(home, "commands"), { recursive: true });
 	mkdirSync(join(home, "skills", "global-skill"), { recursive: true });
-	mkdirSync(join(repo, ".freehand", "commands"), { recursive: true });
-	mkdirSync(join(repo, ".freehand", "skills", "repo-skill"), { recursive: true });
-	mkdirSync(join(sub, ".freehand", "commands"), { recursive: true });
+	mkdirSync(join(repo, ".freehandts", "commands"), { recursive: true });
+	mkdirSync(join(repo, ".freehandts", "skills", "repo-skill"), { recursive: true });
+	mkdirSync(join(sub, ".freehandts", "commands"), { recursive: true });
 	execFileSync("git", ["init", "-q"], { cwd: repo });
 
 	writeFileSync(
@@ -242,15 +242,15 @@ test("TUI expands user commands, project commands by directory order/trust, and 
 		"---\ndescription: user greeting\n---\nUser hello $ARGUMENTS!",
 	);
 	writeFileSync(
-		join(repo, ".freehand", "commands", "greet.md"),
+		join(repo, ".freehandts", "commands", "greet.md"),
 		"---\ndescription: repo greeting\n---\nRepo hello $ARGUMENTS!",
 	);
 	writeFileSync(
-		join(sub, ".freehand", "commands", "greet.md"),
+		join(sub, ".freehandts", "commands", "greet.md"),
 		"---\ndescription: sub greeting\n---\nSub hello $ARGUMENTS!",
 	);
 	writeFileSync(
-		join(repo, ".freehand", "commands", "append-args.md"),
+		join(repo, ".freehandts", "commands", "append-args.md"),
 		"# Append args\nFollow these steps.",
 	);
 	writeFileSync(
@@ -262,7 +262,7 @@ test("TUI expands user commands, project commands by directory order/trust, and 
 		globalSkillPath,
 		"---\nname: global-skill\ndescription: Global helper\n---\nDo global work.\n",
 	);
-	const repoSkillPath = join(repo, ".freehand", "skills", "repo-skill", "SKILL.md");
+	const repoSkillPath = join(repo, ".freehandts", "skills", "repo-skill", "SKILL.md");
 	writeFileSync(
 		repoSkillPath,
 		"---\nname: repo-skill\ndescription: Repo helper\n---\nDo repo work.\n",
@@ -271,7 +271,7 @@ test("TUI expands user commands, project commands by directory order/trust, and 
 	const provider = await mockProvider(t);
 	writeSettings({ api_base: provider.url, auth: "none", sandbox: "host" }, home);
 
-	// 1. Untrusted session: only ~/.freehand/commands and ~/.freehand/skills expand; project ones hit "No command".
+	// 1. Untrusted session: only ~/.freehandts/commands and ~/.freehandts/skills expand; project ones hit "No command".
 	const untrustedCreated = createSession({
 		cwd: sub,
 		homeDir: home,
@@ -285,7 +285,7 @@ test("TUI expands user commands, project commands by directory order/trust, and 
 	sendReply((await provider.request(0)).response, "untrusted-seeded");
 	await untrustedTui.see("untrusted-seeded");
 
-	// Built-in /help is never shadowed by ~/.freehand/commands/help.md.
+	// Built-in /help is never shadowed by ~/.freehandts/commands/help.md.
 	const helpMark = untrustedTui.output().length;
 	untrustedTui.send("/help");
 	await untrustedTui.see("Shell & Shortcuts", helpMark);
@@ -299,7 +299,7 @@ test("TUI expands user commands, project commands by directory order/trust, and 
 	await untrustedTui.see("No command /repo-skill", blockedMark);
 	assert.equal(provider.count(), 1);
 
-	// User command expands from ~/.freehand/commands/greet.md (ignoring repo/sub overrides).
+	// User command expands from ~/.freehandts/commands/greet.md (ignoring repo/sub overrides).
 	untrustedTui.send("/greet Alice");
 	const userGreet = await provider.request(1);
 	assert.equal(itemText(userItems(userGreet.body["input"]).at(-1)!), "User hello Alice!");
@@ -333,15 +333,15 @@ test("TUI expands user commands, project commands by directory order/trust, and 
 	sendReply((await provider.request(3)).response, "trusted-seeded");
 	await trustedTui.see("trusted-seeded");
 
-	// cwd (.freehand/commands/greet.md in sub) overrides git root and home.
+	// cwd (.freehandts/commands/greet.md in sub) overrides git root and home.
 	trustedTui.send("/greet Bob");
 	const subGreet = await provider.request(4);
 	assert.equal(itemText(userItems(subGreet.body["input"]).at(-1)!), "Sub hello Bob!");
 	sendReply(subGreet.response, "sub-greet-ok");
 	await tuiWait(trustedTui, "sub-greet-ok");
 
-	// Removing sub override falls back to git root (.freehand/commands/greet.md in repo).
-	rmSync(join(sub, ".freehand", "commands", "greet.md"));
+	// Removing sub override falls back to git root (.freehandts/commands/greet.md in repo).
+	rmSync(join(sub, ".freehandts", "commands", "greet.md"));
 	trustedTui.send("/greet Carol");
 	const repoGreet = await provider.request(5);
 	assert.equal(itemText(userItems(repoGreet.body["input"]).at(-1)!), "Repo hello Carol!");
@@ -361,7 +361,7 @@ test("TUI expands user commands, project commands by directory order/trust, and 
 	const repoSkillText = itemText(userItems(repoSkillReq.body["input"]).at(-1)!);
 	assert.match(
 		repoSkillText,
-		/^Use the `repo-skill` skill: read .*repo\/\.freehand\/skills\/repo-skill\/SKILL\.md first and follow it\.\n\nfocus on auth$/,
+		/^Use the `repo-skill` skill: read .*repo\/\.freehandts\/skills\/repo-skill\/SKILL\.md first and follow it\.\n\nfocus on auth$/,
 	);
 	sendReply(repoSkillReq.response, "repo-skill-ok");
 	await tuiWait(trustedTui, "repo-skill-ok");

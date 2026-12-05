@@ -1,5 +1,5 @@
-import type { AuthMode, CompactionSettings } from "@freehand/core";
-import type { SandboxMode } from "@freehand/host";
+import type { AuthMode, CompactionSettings } from "@freehandts/core";
+import type { SandboxMode } from "@freehandts/host";
 import { WorkspaceDataPanel } from "./workspace-data-panel.js";
 import type {
 	Connection,
@@ -418,7 +418,7 @@ export class SettingsPanel {
 		for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) input.disabled = fixed;
 		this.endpointHint.textContent = connection.endpointHidden
 			? "The saved address contains private parameters. Leave blank to keep it."
-			: connection.gateway ? "The configured Freehand gateway routes this connection by model."
+			: connection.gateway ? "The configured FreeHandTS gateway routes this connection by model."
 			: "Include the API prefix if your service requires it, such as /v1.";
 		fillTierSelect(this.serviceTier, connection.serviceTier ?? "", false);
 		this.renderModelTierRows(connection.modelOptions);
@@ -622,14 +622,14 @@ export class SettingsPanel {
 		} else if (connection?.keyName === this.keyName.value && connection.keySource === "saved") {
 			this.keyHint.textContent = "A key is saved on this device. Leave this field blank to keep it.";
 		} else {
-			this.keyHint.textContent = "Paste the key from your model service. Freehand stores it on this device.";
+			this.keyHint.textContent = "Paste the key from your model service. FreeHandTS stores it on this device.";
 		}
 	}
 
 	private describeBash(): void {
 		switch (this.sandbox.value) {
 			case "docker":
-				this.sandboxHint.textContent = "Install and start Docker. Freehand uses an Ubuntu container and needs access to the project folder.";
+				this.sandboxHint.textContent = "Install and start Docker. FreeHandTS uses an Ubuntu container and needs access to the project folder.";
 				break;
 			case "host":
 				this.sandboxHint.textContent = this.data?.windows

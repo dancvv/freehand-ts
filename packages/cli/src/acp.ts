@@ -3,10 +3,10 @@ import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import { AuthError, CancelledError, CORE_VERSION, HTTPStatusError, isJsonObject, ModelError, type JsonObject, type ReasoningEffort, type TurnResult } from "@freehand/core";
-import { allSessions, discoverSlashCommands, expandSlashCommand, findSession, folderTrust, readModelsCache, readSessionConfig, sessionInfo } from "@freehand/host";
-import { CLIENT_COMMAND_CATALOG } from "@freehand/host/client-ux";
-import { FreehandSession, type OpenSessionOptions } from "@freehand/sdk";
+import { AuthError, CancelledError, CORE_VERSION, HTTPStatusError, isJsonObject, ModelError, type JsonObject, type ReasoningEffort, type TurnResult } from "@freehandts/core";
+import { allSessions, discoverSlashCommands, expandSlashCommand, findSession, folderTrust, readModelsCache, readSessionConfig, sessionInfo } from "@freehandts/host";
+import { CLIENT_COMMAND_CATALOG } from "@freehandts/host/client-ux";
+import { FreehandSession, type OpenSessionOptions } from "@freehandts/sdk";
 import {
 	AcpError, AcpTurnTranslator, ACP_AUTH_REQUIRED, ACP_RESOURCE_NOT_FOUND, JSONRPC_INTERNAL_ERROR,
 	JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND,
@@ -75,7 +75,7 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 			cwd, sessionDir, surface: "headless", interactive: false, homeDir: options.homeDir,
 			sandbox: options.sandbox, overrides: options.overrides, providerFactory: options.providerFactory,
 			logToStderr: false, notifySessionStart: false,
-			mcpCliCommand: options.cliEntryPath ? `"${process.execPath}" "${options.cliEntryPath}" mcp` : "freehand-ts mcp",
+			mcpCliCommand: options.cliEntryPath ? `"${process.execPath}" "${options.cliEntryPath}" mcp` : "freehandts mcp",
 		});
 		const entry = { id: basename(session.sessionDir), session, active: null, lastUsageKey: "" };
 		sessions.set(entry.id, entry);

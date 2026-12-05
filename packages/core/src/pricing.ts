@@ -97,7 +97,7 @@ export const PRICING: Readonly<Record<string, ModelPricing>> = {
 };
 
 export function freehandHome(): string {
-	return process.env["FREEHAND_HOME"] || join(homedir(), ".freehand");
+	return process.env["FREEHANDTS_HOME"] || join(homedir(), ".freehandts");
 }
 
 export function baseModel(model: string): string {

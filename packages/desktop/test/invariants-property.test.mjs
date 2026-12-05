@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { sessionUiDirectory } from "@freehand/host";
+import { sessionUiDirectory } from "@freehandts/host";
 import { AttentionStore } from "../dist/attention.js";
 import {
 	formatFilesForModel,
@@ -303,7 +303,7 @@ test("property: validateCloneUrl blocks option injection and file:// URLs, and f
 		assert.throws(() => validateCloneUrl(bad), `Expected rejection for ${JSON.stringify(bad)}`);
 	}
 	assert.equal(validateCloneUrl("https://github.com/dancvv/freehand-ts.git"), "https://github.com/dancvv/freehand-ts.git");
-	assert.equal(validateCloneUrl("git@github.com:dancvv/freehand-ts.git"), "git@github.com:dancvv/freehand-ts.git");
+	assert.equal(validateCloneUrl("git@github.com:dancvv/freehandts.git"), "git@github.com:dancvv/freehandts.git");
 
 	const root = mkdtempSync(join(tmpdir(), "freehand-prop-folder-"));
 	try {

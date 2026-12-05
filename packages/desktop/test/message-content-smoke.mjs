@@ -11,7 +11,7 @@ import { _electron as electron } from "playwright-core";
 const root = await mkdtemp(join(tmpdir(), "freehand-markdown-smoke-"));
 const home = join(root, "home");
 const project = join(root, "cedar-report");
-const output = resolve(process.env.FREEHAND_DESKTOP_MARKDOWN_OUTPUT ?? join(tmpdir(), "freehand-markdown-shots"));
+const output = resolve(process.env.FREEHANDTS_DESKTOP_MARKDOWN_OUTPUT ?? join(tmpdir(), "freehandts-markdown-shots"));
 const appDir = fileURLToPath(new URL("..", import.meta.url));
 const model = "gpt-6.1-sol";
 const first = "# Build status\n\n- Cedar notes";
@@ -65,7 +65,7 @@ async function launch() {
 	const instance = await electron.launch({
 		executablePath: electronPath,
 		args: [appDir, "--user-data-dir=" + join(root, "profile")],
-		env: { ...process.env, FREEHAND_HOME: home },
+		env: { ...process.env, FREEHANDTS_HOME: home },
 	});
 	app = instance;
 	const page = await instance.firstWindow();

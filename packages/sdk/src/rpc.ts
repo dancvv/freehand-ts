@@ -7,7 +7,7 @@ import {
 	type ProviderName,
 	type ReasoningEffort,
 	type ResponseImagePart,
-} from "@freehand/core";
+} from "@freehandts/core";
 import { FreehandSession, type OpenSessionOptions, type SessionEvent } from "./controller.js";
 import { observeSession, SESSION_PROTOCOL_VERSION, type ObservationCursor, type ObservationFrame } from "./observation.js";
 

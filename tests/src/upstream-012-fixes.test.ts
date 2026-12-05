@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
-import { createSession, exportSessionMarkdown, McpClient, mcpEndpointAddress, McpError } from "@freehand/host";
+import { createSession, exportSessionMarkdown, McpClient, mcpEndpointAddress, McpError } from "@freehandts/host";
 
 test("MCP HTTP SSE returns immediately upon matching JSON-RPC result on keep-alive stream (#122)", async (t) => {
 	const openSockets: Array<{ end: () => void }> = [];
@@ -65,6 +65,7 @@ test("MCP Unix socket path measures UTF-8 bytes for non-ASCII home paths (#135)"
 	const cjkHome = join(root, "测试目录".repeat(8));
 	mkdirSync(cjkHome, { recursive: true });
 	const sock = mcpEndpointAddress("demo", { command: "echo" }, cjkHome);
+	assert.match(basename(sock), /^fht-mcp-/);
 	assert.ok(Buffer.byteLength(sock, "utf8") <= 96, `Socket path exceeds 96 UTF-8 bytes: ${Buffer.byteLength(sock, "utf8")}`);
 });
 

@@ -962,7 +962,7 @@ export class SessionLibraryPanel {
 			const banner = el("div", undefined, "session-library-banner");
 			const copy = el("div");
 			copy.append(
-				el("p", "Sessions outside a project use isolated persistent workspaces under Freehand’s data directory. Archiving or deleting a conversation never deletes its workspace files."),
+				el("p", "Sessions outside a project use isolated persistent workspaces under FreeHandTS’s data directory. Archiving or deleting a conversation never deletes its workspace files."),
 				el("p", snap.workspaceRoot, "session-library-mono"),
 			);
 			const createBtn = el("button", "+ New without project", "primary");
@@ -1019,7 +1019,7 @@ export class SessionLibraryPanel {
 			const banner = el("div", undefined, "session-library-banner");
 			const copy = el("div");
 			copy.append(
-				el("p", "Restoring brings back session history, attachments, and snapshots. Permanently deleting or emptying Trash only removes session records inside Freehand’s Trash folder—project folders and No-project workspace files stay untouched."),
+				el("p", "Restoring brings back session history, attachments, and snapshots. Permanently deleting or emptying Trash only removes session records inside FreeHandTS’s Trash folder—project folders and No-project workspace files stay untouched."),
 				el("p", snap.trashRoot, "session-library-mono"),
 			);
 			const emptyBtn = el("button", "Empty Trash…", "danger");
@@ -1236,7 +1236,7 @@ export class SessionLibraryPanel {
 
 	private openTrashDialog(id: string, title: string): void {
 		this.trashTarget = { id, title };
-		this.trashCopy.textContent = `Move “${title || id}” to Freehand’s Trash folder? You can restore it later from Session Library → Trash. Project files and No-project workspace files are never modified.`;
+		this.trashCopy.textContent = `Move “${title || id}” to FreeHandTS’s Trash folder? You can restore it later from Session Library → Trash. Project files and No-project workspace files are never modified.`;
 		this.opts.onOpenModal(this.trashDialog);
 		this.trashConfirmBtn.focus();
 	}
@@ -1281,7 +1281,7 @@ export class SessionLibraryPanel {
 	private openEmptyTrashDialog(count: number): void {
 		this.purgeMode = { kind: "empty", count };
 		this.purgeTitle.textContent = "Empty Trash permanently?";
-		this.purgeCopy.textContent = `Permanently delete ${count} trashed session${count === 1 ? "" : "s"} from Freehand’s Trash directory. This cannot be undone. Your project folders and No-project workspace files will not be touched.`;
+		this.purgeCopy.textContent = `Permanently delete ${count} trashed session${count === 1 ? "" : "s"} from FreeHandTS’s Trash directory. This cannot be undone. Your project folders and No-project workspace files will not be touched.`;
 		this.purgePathNote.textContent = this.snapshot ? `Trash directory: ${this.snapshot.trashRoot}` : "";
 		this.purgeInputLabel.textContent = `Type ${EMPTY_TRASH_CONFIRM} to confirm emptying Trash`;
 		this.purgeInput.value = "";

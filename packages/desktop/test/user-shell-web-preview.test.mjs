@@ -54,11 +54,11 @@ test("DesktopUserShell executes !cmd/!!cmd in session cwd, isolates targets, sup
 	writeFileSync(join(dirA, "marker.txt"), "FROM_A\n");
 	writeFileSync(join(dirB, "marker.txt"), "FROM_B\n");
 
-	const prevHome = process.env.FREEHAND_HOME;
-	process.env.FREEHAND_HOME = home;
+	const prevHome = process.env.FREEHANDTS_HOME;
+	process.env.FREEHANDTS_HOME = home;
 	t.after(() => {
-		if (prevHome === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = prevHome;
+		if (prevHome === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = prevHome;
 	});
 
 	const workspace = new DesktopWorkspace(join(root, "desktop", "workspace.json"));
@@ -287,7 +287,7 @@ test("parseLocalPreviewUrl, parseLocalPreviewResourceUrl, allowPreviewSubframeRe
 	assert.equal(frameSrcMatch[1].includes("[::1]"), false, "index.html frame-src must not contain invalid CSP token [::1]");
 
 	assert.deepEqual(
-		parseBlockedPortsEnv({ FREEHAND_SERVICE_PORT: "8123", FREEHAND_BLOCKED_PREVIEW_PORTS: "8123, 9001, bad, 70000" }).sort((a, b) => a - b),
+		parseBlockedPortsEnv({ FREEHANDTS_SERVICE_PORT: "8123", FREEHANDTS_BLOCKED_PREVIEW_PORTS: "8123, 9001, bad, 70000" }).sort((a, b) => a - b),
 		[8123, 9001],
 	);
 });

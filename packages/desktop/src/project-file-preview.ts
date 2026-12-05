@@ -1,4 +1,4 @@
-import { previewWorkspaceFile } from "@freehand/host";
+import { previewWorkspaceFile } from "@freehandts/host";
 import { projectFilePath } from "./project-file-path.js";
 import type { ProjectPreview } from "./protocol.js";
 

@@ -237,13 +237,13 @@ test("parseDelimitedTable caps rows at 1000 and columns at 100 with truncated fl
 	assert.deepEqual(tall.rows[0], ["r0", "v0"]);
 });
 
-test("resolveArtifactFile protects FreeHand home inside project, all aliases, private session state, and sibling projects under temp", async (t) => {
+test("resolveArtifactFile protects FreeHandTS home inside project, all aliases, private session state, and sibling projects under temp", async (t) => {
 	const base = await mkdtemp(join(tmpdir(), "freehand-artifact-scope-"));
 	t.after(() => rm(base, { recursive: true, force: true }));
 
-	// Synthetic scenario 1: FREEHAND_HOME resides INSIDE the selected project directory
+	// Synthetic scenario 1: FREEHANDTS_HOME resides INSIDE the selected project directory
 	const nestedProject = join(base, "nested-project");
-	const nestedHome = join(nestedProject, ".freehand-synth");
+	const nestedHome = join(nestedProject, ".freehandts-synth");
 	const curSession = join(nestedHome, "sessions", "sess-cur");
 	const otherSession = join(nestedHome, "sessions", "sess-other");
 	const profileDir = join(base, "synth-profile");
@@ -318,22 +318,22 @@ test("resolveArtifactFile protects FreeHand home inside project, all aliases, pr
 	assert.equal(curTmpImg.kind, "image");
 	assert.equal(curTmpImg.rootKind, "session");
 
-	// FreeHand home inside project must NEVER be classified as project or temp across any root/alias
+	// FreeHandTS home inside project must NEVER be classified as project or temp across any root/alias
 	for (const blocked of [
-		".freehand-synth/auth.json",
-		".freehand-synth/config.json",
+		".freehandts-synth/auth.json",
+		".freehandts-synth/config.json",
 		join(nestedHome, "auth.json"),
 		`file://${join(nestedHome, "auth.json")}`,
 		join(nestedHome, "config.json"),
 		// Private files inside current session directory
-		".freehand-synth/sessions/sess-cur/config.json",
+		".freehandts-synth/sessions/sess-cur/config.json",
 		join(curSession, "config.json"),
 		join(curSession, "session.json"),
 		join(curSession, "transcript.json"),
 		join(curSession, ".state", "meta.json"),
 		join(curSession, "log", "journal.jsonl"),
 		// Other session's artifacts (even explicit outputs)
-		".freehand-synth/sessions/sess-other/log/outputs/t001_c0.txt",
+		".freehandts-synth/sessions/sess-other/log/outputs/t001_c0.txt",
 		join(otherSession, "log", "outputs", "t001_c0.txt"),
 		// Protected profile dir inside temp
 		join(profileDir, "workspace.json"),

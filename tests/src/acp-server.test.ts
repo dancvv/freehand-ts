@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { isJsonObject, type JsonObject, type JsonValue } from "@freehand/core";
+import { isJsonObject, type JsonObject, type JsonValue } from "@freehandts/core";
 
 const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
 
@@ -91,7 +91,7 @@ async function fixture(t: TestContext) {
 		model: "gpt-6.1-sol", reasoning_effort: "medium", sandbox: "host", context_window: 128000,
 	}));
 	writeFileSync(join(home, "models.json"), JSON.stringify({ models: { "gpt-6.1-sol": { context_window: 128000 }, "gpt-6.1": { context_window: 128000 } } }));
-	const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, FREEHAND_HOME: home };
+	const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, FREEHANDTS_HOME: home };
 	const children = new Set<ReturnType<typeof spawn>>();
 	t.after(async () => {
 		for (const child of children) child.kill("SIGKILL");

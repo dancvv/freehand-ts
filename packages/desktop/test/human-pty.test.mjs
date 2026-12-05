@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createSession } from "@freehand/host";
+import { createSession } from "@freehandts/host";
 import { registerWorkbench } from "../dist/workbench-main.js";
 import { workbenchChannels as channels } from "../dist/workbench-protocol.js";
 

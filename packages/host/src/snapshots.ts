@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { freehandHome, isJsonObject, withFileLock } from "@freehand/core";
+import { freehandHome, isJsonObject, withFileLock } from "@freehandts/core";
 
 const SNAPSHOT_TIMEOUT_MS = 30_000;
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -40,9 +40,9 @@ const GIT_NULL_DEVICE = "/dev/null";
 const SAFE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", "advice.addEmbeddedRepo=false", "-c", `core.hooksPath=${GIT_NULL_DEVICE}`] as const;
 const GIT_IDENTITY_ARGS = [
 	"-c",
-	"user.name=freehand",
+	"user.name=freehandts",
 	"-c",
-	"user.email=freehand@localhost",
+	"user.email=freehandts@localhost",
 	"-c",
 	"commit.gpgsign=false",
 ] as const;

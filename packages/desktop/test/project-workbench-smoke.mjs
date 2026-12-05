@@ -19,7 +19,7 @@ const selectedText = "LINKED_NOTE_BODY";
 const requests = [];
 const secondResponse = Promise.withResolvers();
 const problems = [];
-const output = process.env.FREEHAND_WORKBENCH_SCREENSHOTS;
+const output = process.env.FREEHANDTS_WORKBENCH_SCREENSHOTS;
 let app;
 
 const server = createServer(async (req, res) => {
@@ -82,7 +82,7 @@ try {
 		executablePath: electronPath,
 		cwd: root,
 		args: [fileURLToPath(new URL("..", import.meta.url)), "--user-data-dir=" + join(root, "profile")],
-		env: { ...process.env, FREEHAND_HOME: home, SHELL: "/bin/sh", ENV: "" },
+		env: { ...process.env, FREEHANDTS_HOME: home, SHELL: "/bin/sh", ENV: "" },
 	});
 	await app.evaluate(({ BrowserWindow, clipboard, dialog, nativeTheme }, folder) => {
 		nativeTheme.themeSource = "light";

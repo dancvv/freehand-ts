@@ -15,7 +15,7 @@ export class BackgroundTurn {
 		if (this.finishTimer) return;
 		const count = Math.max(1, runningCount);
 		const menu = Menu.buildFromTemplate([
-			{ label: "Open Freehand TS", click: this.open },
+			{ label: "Open FreeHandTS", click: this.open },
 			...(this.openNewWindow ? [{ label: "New Window", click: this.openNewWindow }] : []),
 			{ label: count > 1 ? "Stop all running turns" : "Stop current turn", click: this.stop },
 		]);
@@ -24,7 +24,7 @@ export class BackgroundTurn {
 			app.dock.setBadge(count > 1 ? String(count) : "•");
 			app.dock.setMenu(menu);
 		} else {
-			const tooltip = count > 1 ? `Freehand TS is running ${count} turns` : "Freehand TS is running a turn";
+			const tooltip = count > 1 ? `FreeHandTS is running ${count} turns` : "FreeHandTS is running a turn";
 			if (!this.tray) {
 				try {
 					this.tray = new Tray(nativeImage.createFromPath(this.icon).resize({ width: 16, height: 16 }));
@@ -50,7 +50,7 @@ export class BackgroundTurn {
 			this.show(remainingCount);
 			if (!stopped && Notification.isSupported()) {
 				const notice = new Notification({
-					title: error ? "Freehand turn needs attention" : "Freehand turn completed",
+					title: error ? "FreeHandTS turn needs attention" : "FreeHandTS turn completed",
 					body: `${remainingCount} ${remainingCount === 1 ? "turn is" : "turns are"} still running in the background.`,
 					icon: this.icon,
 					silent: true,
@@ -66,8 +66,8 @@ export class BackgroundTurn {
 			return;
 		}
 		const notice = new Notification({
-			title: error ? "Freehand turn needs attention" : "Freehand turn completed",
-			body: "Open Freehand TS to view the conversation.",
+			title: error ? "FreeHandTS turn needs attention" : "FreeHandTS turn completed",
+			body: "Open FreeHandTS to view the conversation.",
 			icon: this.icon,
 			silent: true,
 		});

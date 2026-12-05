@@ -162,23 +162,23 @@ test("slash commands respect trust boundaries, override precedence, skills, and 
 	const project = join(root, "repo");
 	await Promise.all([
 		mkdir(join(home, "commands"), { recursive: true }),
-		mkdir(join(project, ".freehand", "commands"), { recursive: true }),
-		mkdir(join(project, ".freehand", "skills", "audit-skill"), { recursive: true }),
+		mkdir(join(project, ".freehandts", "commands"), { recursive: true }),
+		mkdir(join(project, ".freehandts", "skills", "audit-skill"), { recursive: true }),
 	]);
 	await writeFile(
 		join(home, "commands", "greet.md"),
 		"---\ndescription: user greeting\n---\nHello $ARGUMENTS from user.",
 	);
 	await writeFile(
-		join(project, ".freehand", "commands", "greet.md"),
+		join(project, ".freehandts", "commands", "greet.md"),
 		"---\ndescription: project greeting\n---\nProject hello $ARGUMENTS.",
 	);
 	await writeFile(
-		join(project, ".freehand", "commands", "secret.md"),
+		join(project, ".freehandts", "commands", "secret.md"),
 		"# Project only\nDo project work.",
 	);
 	await writeFile(
-		join(project, ".freehand", "skills", "audit-skill", "SKILL.md"),
+		join(project, ".freehandts", "skills", "audit-skill", "SKILL.md"),
 		"---\nname: audit-skill\ndescription: Audit code carefully\n---\nSteps here.\n",
 	);
 
@@ -516,7 +516,7 @@ test("ComposerFilesPopup ignores stale async @ responses after Escape or session
 });
 
 test("attached native images convert into upstream Responses, Chat Completions, and Anthropic blocks", async (t) => {
-	const { getProvider } = await import("@freehand/core");
+	const { getProvider } = await import("@freehandts/core");
 	const { attachedImages, storeImage } = await import("../dist/composer-store.js");
 	const home = await fixture(t);
 	const sessionDir = join(home, "sessions", "IMG1");

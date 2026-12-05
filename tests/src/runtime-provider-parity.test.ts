@@ -21,7 +21,7 @@ import {
 	type NormalizedModelResponse,
 	type ObserverEvent,
 	type ProviderSendContext,
-} from "@freehand/core";
+} from "@freehandts/core";
 
 function makeTempDir(t: TestContext, prefix: string): string {
 	const dir = mkdtempSync(join(tmpdir(), prefix));

@@ -10,7 +10,7 @@ import {
 	contextWindowForModel,
 	lookupModelMetadata,
 	probeConnectionModels,
-} from "@freehand/host";
+} from "@freehandts/host";
 
 test("offline bundled model metadata loads 5000+ models and resolves exact, bare, and lowercase IDs", () => {
 	const catalog = bundledModelMetadata();

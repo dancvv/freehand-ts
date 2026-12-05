@@ -70,11 +70,11 @@ jobs:
           $archive = Get-ChildItem dist/desktop/*-win32-x64.zip
           $hash = (Get-Content "$($archive.FullName).sha256").Split(' ')[0]
           if ((Get-FileHash $archive.FullName -Algorithm SHA256).Hash -ine $hash) { throw 'ZIP SHA256 mismatch' }
-          $install = Join-Path $env:RUNNER_TEMP 'Freehand Windows Smoke'
+          $install = Join-Path $env:RUNNER_TEMP 'FreeHandTS Windows Smoke'
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath $install
-          $env:FREEHAND_BASH_PATH = 'C:\Program Files\Git\bin\bash.exe'
-          if (!(Test-Path $env:FREEHAND_BASH_PATH)) { throw 'Git Bash is required for the Windows smoke' }
-          $executable = Join-Path $install 'Freehand TS\Freehand TS.exe'
+          $env:FREEHANDTS_BASH_PATH = 'C:\Program Files\Git\bin\bash.exe'
+          if (!(Test-Path $env:FREEHANDTS_BASH_PATH)) { throw 'Git Bash is required for the Windows smoke' }
+          $executable = Join-Path $install 'FreeHandTS\FreeHandTS.exe'
           node packages/desktop/test/package-smoke.mjs $executable x64
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node packages/desktop/test/workbench-package-smoke.mjs $executable
@@ -88,12 +88,12 @@ jobs:
           (cd dist/desktop && shasum -a 256 -c ./*.sha256)
           dmg=(dist/desktop/*-darwin-*.dmg)
           hdiutil verify "${dmg[0]}"
-          install=$(mktemp -d "$RUNNER_TEMP/freehand-mac.XXXXXX")
+          install=$(mktemp -d "$RUNNER_TEMP/freehandts-mac.XXXXXX")
           mkdir "$install/volume"
           trap 'hdiutil detach "$install/volume" -quiet || true; rm -rf "$install"' EXIT
           hdiutil attach "${dmg[0]}" -nobrowse -readonly -mountpoint "$install/volume"
-          ditto "$install/volume/Freehand TS.app" "$install/Freehand TS.app"
-          executable="$install/Freehand TS.app/Contents/MacOS/Freehand TS"
+          ditto "$install/volume/FreeHandTS.app" "$install/FreeHandTS.app"
+          executable="$install/FreeHandTS.app/Contents/MacOS/FreeHandTS"
           node packages/desktop/test/package-smoke.mjs "$executable" "$TARGET_ARCH"
           node packages/desktop/test/workbench-package-smoke.mjs "$executable"
       - name: Install DEB and launch Linux application
@@ -104,14 +104,14 @@ jobs:
           deb=("$PWD"/dist/desktop/*-linux-x64.deb)
           sudo apt-get update
           sudo apt-get install -y xvfb xauth "${deb[0]}"
-          xvfb-run -a node packages/desktop/test/package-smoke.mjs /usr/bin/freehand-ts-desktop x64
-          xvfb-run -a node packages/desktop/test/workbench-package-smoke.mjs /usr/bin/freehand-ts-desktop
+          xvfb-run -a node packages/desktop/test/package-smoke.mjs /usr/bin/freehandts-desktop x64
+          xvfb-run -a node packages/desktop/test/workbench-package-smoke.mjs /usr/bin/freehandts-desktop
       - name: Check turn snapshots and live replay on this platform
         if: ${{ !cancelled() && steps.build_package.outcome == 'success' }}
         run: node --test packages/desktop/test/workbench-features.test.mjs packages/desktop/test/external-turn.test.mjs
       - name: Upload the verified desktop package and checksum
         uses: actions/upload-artifact@v4
         with:
-          name: freehand-ts-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist/desktop/freehand-ts-*
+          name: freehandts-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/desktop/freehandts-*
           if-no-files-found: error

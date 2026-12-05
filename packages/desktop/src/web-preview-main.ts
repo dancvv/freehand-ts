@@ -1,5 +1,5 @@
 import { shell, type Session, type WebContents, type WebFrameMain } from "electron";
-import { isJsonObject } from "@freehand/core";
+import { isJsonObject } from "@freehandts/core";
 import { webPreviewChannels as channels, type WebPreviewConfig } from "./web-preview-protocol.js";
 import {
 	allowPreviewSubframeNavigation,

@@ -19,14 +19,14 @@ export async function verifyInstalledNotices(app, platform, arch) {
 	const copies = [
 		["LICENSE", join(repo, "LICENSE")],
 		["THIRD_PARTY_NOTICES.md", join(repo, "THIRD_PARTY_NOTICES.md")],
-		["node_modules/@freehand/core/THIRD_PARTY_NOTICES.md", join(repo, "packages/core/THIRD_PARTY_NOTICES.md")],
+		["node_modules/@freehandts/core/THIRD_PARTY_NOTICES.md", join(repo, "packages/core/THIRD_PARTY_NOTICES.md")],
 		["dist/marked-LICENSE.txt", join(repo, "node_modules/marked/LICENSE")],
 		["dist/xterm-LICENSE.txt", join(repo, "node_modules/@xterm/xterm/LICENSE")],
 		["dist/xterm-addon-fit-LICENSE.txt", join(repo, "node_modules/@xterm/addon-fit/LICENSE")],
 		["node_modules/@lydell/node-pty/LICENSE", join(repo, "node_modules/@lydell/node-pty/LICENSE")],
 	];
 	for (const workspace of ["core", "host", "cli", "sdk"]) {
-		copies.push([`node_modules/@freehand/${workspace}/LICENSE`, join(repo, "packages", workspace, "LICENSE")]);
+		copies.push([`node_modules/@freehandts/${workspace}/LICENSE`, join(repo, "packages", workspace, "LICENSE")]);
 	}
 	const supplemental = ["node-addon-api.LICENSE", "ffmpeg/README.md", "ffmpeg/electron.patch"];
 	if (platform === "darwin") supplemental.push("darwin/Mantle.LICENSE", "darwin/ReactiveObjC.LICENSE");

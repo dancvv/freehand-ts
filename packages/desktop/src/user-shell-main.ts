@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runUserShell } from "@freehand/cli";
-import { filterEnv, isJsonObject, parseAgentConfig, type SessionId } from "@freehand/core";
-import { createBashExecutor, readSessionConfig, sessionSandboxConfig, type SandboxMode } from "@freehand/host";
-import type { FreehandSession } from "@freehand/sdk";
+import { runUserShell } from "@freehandts/cli";
+import { filterEnv, isJsonObject, parseAgentConfig, type SessionId } from "@freehandts/core";
+import { createBashExecutor, readSessionConfig, sessionSandboxConfig, type SandboxMode } from "@freehandts/host";
+import type { FreehandSession } from "@freehandts/sdk";
 import { desktopSessionId, projectPath } from "./paths.js";
 import { userShellChannels as channels, type UserShellEvent, type UserShellStartResult } from "./user-shell-protocol.js";
 
@@ -50,7 +50,7 @@ async function runSandboxedShell(options: {
 }): Promise<{ readonly output: string; readonly exitCode: number }> {
 	const sandboxCfg = sessionSandboxConfig(options.sessionDir, options.homeDir);
 	const executor = createBashExecutor(sandboxCfg);
-	const outputFilePath = join(tmpdir(), `freehand-user-shell-${randomUUID()}.txt`);
+	const outputFilePath = join(tmpdir(), `freehandts-user-shell-${randomUUID()}.txt`);
 	try {
 		const result = await executor.execute({
 			command: options.command,
@@ -101,7 +101,7 @@ export class DesktopUserShell {
 		const share = value["share"] !== false;
 
 		if (share && target.externalLocked()) {
-			throw new Error("This session is running in another Freehand process. Use !!cmd to run locally.");
+			throw new Error("This session is running in another FreeHandTS process. Use !!cmd to run locally.");
 		}
 
 		const workdir = projectPath(target.workdir);

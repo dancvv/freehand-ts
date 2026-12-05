@@ -141,7 +141,7 @@ try {
 	app = await electron.launch({
 		executablePath: electronPath,
 		args: electronArgs,
-		env: { ...process.env, FREEHAND_HOME: home, OPENAI_API_KEY: "" },
+		env: { ...process.env, FREEHANDTS_HOME: home, OPENAI_API_KEY: "" },
 	});
 	const page = await app.firstWindow();
 	page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));

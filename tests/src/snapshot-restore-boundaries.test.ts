@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { createSession, SnapshotError, Snapshots } from "@freehand/host";
+import { createSession, SnapshotError, Snapshots } from "@freehandts/host";
 
 function git(cwd: string, ...args: string[]): string {
 	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));

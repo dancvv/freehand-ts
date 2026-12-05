@@ -11,6 +11,8 @@ const appIcon = fileURLToPath(new URL("app-icon.png", import.meta.url));
 const page = new URL("index.html", import.meta.url);
 const preload = fileURLToPath(new URL("preload.cjs", import.meta.url));
 
+app.setName("FreeHandTS");
+
 const userData = app.commandLine.getSwitchValue("user-data-dir");
 if (userData && isAbsolute(userData)) {
 	mkdirSync(userData, { recursive: true });
@@ -22,7 +24,7 @@ async function chooseTrust(workspace: DesktopWorkspace, target: BrowserWindow, p
 	const trusted = workspace.trustFor(path);
 	const { response } = await dialog.showMessageBox(target, {
 		title: "Project trust",
-		message: "Allow Freehand to use this folder’s instructions?",
+		message: "Allow FreeHandTS to use this folder’s instructions?",
 		detail: `${path}\n\nTrust loads project instructions and skills into new sessions. Bash still follows your selected runtime mode.`,
 		buttons: ["Open without instructions", "Trust instructions", "Cancel"],
 		defaultId: trusted ? 1 : 0,
@@ -38,9 +40,9 @@ if (!app.requestSingleInstanceLock()) {
 	void app.whenReady().then(() => {
 		if (!app.isPackaged) app.dock?.setIcon(appIcon);
 		app.setAboutPanelOptions({
-			applicationName: "FreeHand TS",
+			applicationName: "FreeHandTS",
 			credits: "An unofficial, community-maintained TypeScript port of Microsoft FreeHand. Microsoft does not sponsor or endorse this port.",
-			authors: ["FreeHand TS contributors (independent community port of Microsoft FreeHand)"],
+			authors: ["FreeHandTS contributors (independent community port of Microsoft FreeHand)"],
 			website: "https://github.com/dancvv/freehand-ts",
 			iconPath: appIcon,
 		});
@@ -123,7 +125,7 @@ if (!app.requestSingleInstanceLock()) {
 		windows.bindAppLifecycle();
 		windows.openOrFocusWindow();
 	}).catch((error: unknown) => {
-		dialog.showErrorBox("Freehand TS could not start", errorMessage(error));
+		dialog.showErrorBox("FreeHandTS could not start", errorMessage(error));
 		app.quit();
 	});
 }

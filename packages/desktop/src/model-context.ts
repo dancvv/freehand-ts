@@ -13,8 +13,8 @@ import {
 	type JsonValue,
 	type ProviderName,
 	type SessionId,
-} from "@freehand/core";
-import { readSessionConfig } from "@freehand/host";
+} from "@freehandts/core";
+import { readSessionConfig } from "@freehandts/host";
 import { MAX_FILE_ATTACHMENTS, TEXT_FILE_MAX_BYTES } from "./composer-files-format.js";
 import { maxImageBytes, maxImages } from "./composer-types.js";
 import type { ModelContextItem, ModelContextKind, ModelContextSnapshot } from "./protocol.js";
@@ -270,7 +270,7 @@ function summarizeOfficialContextItem(item: JsonObject, index: number): RawConte
 	return { index, kind, role: role.slice(0, ROLE_MAX_CHARS), chars, preview, images };
 }
 
-/** FreeHand TS extension for Google Gemini native `contents` items (kept separate from official protocols). */
+/** FreeHandTS extension for Google Gemini native `contents` items (kept separate from official protocols). */
 function summarizeGeminiExtensionItem(item: JsonObject, index: number): RawContextSummary {
 	const chars = officialJsonCodePointLength(item);
 	const rawRole = stringField(item["role"]);

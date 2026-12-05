@@ -14,7 +14,7 @@ import {
 	type MutableJsonObject,
 	type ProviderName,
 	type ReasoningEffort,
-} from "@freehand/core";
+} from "@freehandts/core";
 import {
 	configuredSandboxMode,
 	CONTEXT_WINDOWS,
@@ -33,8 +33,8 @@ import {
 	writeSessionConfig,
 	writeSettings,
 	type SandboxMode,
-} from "@freehand/host";
-import type { FreehandSession, SessionEdit } from "@freehand/sdk";
+} from "@freehandts/host";
+import type { FreehandSession, SessionEdit } from "@freehandts/sdk";
 import { applyMcpMutation, applyUserSkillMutation, listMcpServers, listUserSkills } from "./settings-extensions.js";
 import type {
 	Connection,
@@ -684,7 +684,7 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 			const gateway = gatewaySetting(settings);
 			const { provider, endpoint, keyName, auth, sandbox } = change;
 			if (gateway && [provider, endpoint, keyName, auth].some((part) => part !== undefined)) {
-				throw new Error("Freehand gateway settings control this connection.");
+				throw new Error("FreeHandTS gateway settings control this connection.");
 			}
 			const current = newSessionConfig(home, { interactive: true, homeDir: home });
 			const changingProvider = provider !== undefined && provider !== current["provider"];
@@ -731,7 +731,7 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		const profileGateway = gatewaySetting(baseConfig);
 		const { provider, endpoint, keyName, auth, sandbox } = change;
 		if (profileGateway && [provider, endpoint, keyName, auth].some((part) => part !== undefined)) {
-			throw new Error("Freehand gateway settings control this connection.");
+			throw new Error("FreeHandTS gateway settings control this connection.");
 		}
 		const currentResolved = resolveProfilePreviewConfig(baseConfig);
 		const currentProvider = parseAgentConfig(currentResolved).provider;
@@ -748,7 +748,7 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		}
 		if (isNew) {
 			if (keyName !== undefined) baseConfig["api_key_env"] = keyName;
-			else if (!profileGateway) baseConfig["api_key_env"] = `FREEHAND_CONNECTION_${cid.toUpperCase()}_API_KEY`;
+			else if (!profileGateway) baseConfig["api_key_env"] = `FREEHANDTS_CONNECTION_${cid.toUpperCase()}_API_KEY`;
 		} else if (keyName !== undefined || changingProvider) {
 			baseConfig["api_key_env"] = keyName ?? service.defaultApiKeyEnv;
 		}

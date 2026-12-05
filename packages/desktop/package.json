@@ -1,11 +1,11 @@
 {
-	"name": "@freehand/desktop",
+	"name": "@freehandts/desktop",
 	"version": "0.1.2",
 	"license": "MIT",
 	"private": true,
 	"type": "module",
 	"main": "./dist/main.js",
-	"productName": "Freehand TS",
+	"productName": "FreeHandTS",
 	"scripts": {
 		"start": "electron .",
 		"test": "node --test test/*.test.mjs",
@@ -14,10 +14,10 @@
 		"smoke:markdown": "node test/message-content-smoke.mjs"
 	},
 	"dependencies": {
-		"@freehand/cli": "0.1.2",
-		"@freehand/core": "0.1.2",
-		"@freehand/host": "0.1.2",
-		"@freehand/sdk": "0.1.2",
+		"@freehandts/cli": "0.1.2",
+		"@freehandts/core": "0.1.2",
+		"@freehandts/host": "0.1.2",
+		"@freehandts/sdk": "0.1.2",
 		"@lydell/node-pty": "1.2.0-beta.18"
 	},
 	"devDependencies": {

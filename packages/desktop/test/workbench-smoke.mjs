@@ -9,7 +9,7 @@ import electronPath from "electron";
 import { _electron as electron } from "playwright-core";
 
 const appDir = fileURLToPath(new URL("..", import.meta.url));
-const output = resolve(process.env.FREEHAND_DESKTOP_WORKBENCH_OUTPUT ?? join(tmpdir(), "freehand-workbench-shots"));
+const output = resolve(process.env.FREEHANDTS_DESKTOP_WORKBENCH_OUTPUT ?? join(tmpdir(), "freehandts-workbench-shots"));
 const root = await mkdtemp(join(tmpdir(), "freehand-workbench-smoke-"));
 const home = join(root, "home");
 const model = "gpt-6.1-sol";
@@ -72,7 +72,7 @@ try {
 	app = await electron.launch({
 		executablePath: electronPath,
 		args: [appDir, `--user-data-dir=${join(root, "profile")}`],
-		env: { ...process.env, FREEHAND_HOME: home, OPENAI_API_KEY: "" },
+		env: { ...process.env, FREEHANDTS_HOME: home, OPENAI_API_KEY: "" },
 	});
 	const page = await app.firstWindow();
 	page.on("pageerror", (error) => problems.push(error));

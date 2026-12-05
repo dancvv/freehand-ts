@@ -1,4 +1,4 @@
-import { isJsonObject, type SessionId } from "@freehand/core";
+import { isJsonObject, type SessionId } from "@freehandts/core";
 import { atomicWrite } from "./composer-store.js";
 import { desktopSessionId } from "./paths.js";
 import type { Workspace } from "./protocol.js";

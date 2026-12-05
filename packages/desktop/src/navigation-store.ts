@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { isJsonObject, type SessionId } from "@freehand/core";
-import { sessionInfo } from "@freehand/host";
+import { isJsonObject, type SessionId } from "@freehandts/core";
+import { sessionInfo } from "@freehandts/host";
 import { atomicWrite, content as parseContent } from "./composer-store.js";
 import { desktopSessionId, sessionPath } from "./paths.js";
 import { canonicalExistingDirectory } from "./project-workbench-main.js";

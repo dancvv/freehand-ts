@@ -15,11 +15,11 @@ import { _electron as electron } from "playwright-core";
 const appDir = fileURLToPath(new URL("..", import.meta.url));
 const cli = fileURLToPath(new URL("../../cli/dist/bin.js", import.meta.url));
 const temp = await mkdtemp(join(tmpdir(), "freehand-turn-smoke-"));
-const output = resolve(process.env.FREEHAND_TURN_SMOKE_OUTPUT || join(tmpdir(), "freehand-turn-smoke-shots"));
+const output = resolve(process.env.FREEHANDTS_TURN_SMOKE_OUTPUT || join(tmpdir(), "freehandts-turn-smoke-shots"));
 const project = join(temp, "project");
 const home = join(temp, "home");
 const profile = join(temp, "profile");
-const env = { ...process.env, FREEHAND_HOME: home };
+const env = { ...process.env, FREEHANDTS_HOME: home };
 const args = [appDir, `--user-data-dir=${profile}`];
 const model = "gpt-6.1-sol";
 const hooks = join(temp, "starts");
@@ -145,7 +145,7 @@ const disk = (file) => readFile(file, "utf8").catch((error) => {
 
 function retryElsewhere(sessionId, failureId) {
 	return promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
-		import { FreehandSession } from "@freehand/sdk";
+		import { FreehandSession } from "@freehandts/sdk";
 		const [homeDir, sessionDir, failureId] = process.argv.slice(1);
 		const session = FreehandSession.open({ homeDir, sessionDir, notifySessionStart: false });
 		try {
@@ -247,7 +247,7 @@ try {
 	await expect.poll(() => held.has("retry")).toBe(true);
 	const sessionId = failedSession.meter.sessionId;
 	const competing = await retryElsewhere(sessionId, failedSession.retryFailureId);
-	assert.match(competing.stdout, /already running in another Freehand process/);
+	assert.match(competing.stdout, /already running in another FreeHandTS process/);
 	await release("retry");
 	await expect(page.locator("#timeline")).toContainText("Recovered the reply using the existing result.");
 	await expect(page.locator("#phase")).toHaveText("Ready");
@@ -277,7 +277,7 @@ try {
 	const terminalExit = once(terminal, "exit", { signal: AbortSignal.timeout(20_000) });
 	await expect.poll(() => held.has("cli")).toBe(true);
 	await send(page, "Keep this desktop draft.");
-	await expect(page.locator(".turn-failure").last()).toContainText("already running in another Freehand process");
+	await expect(page.locator(".turn-failure").last()).toContainText("already running in another FreeHandTS process");
 	await expect(page.locator(".turn-queue")).toContainText("Keep this desktop draft.");
 	assert.equal(requests.flat().some((item) => JSON.stringify(item).includes("Keep this desktop draft.")), false);
 	await release("cli");

@@ -8,15 +8,15 @@ import type { ComposerFilesBridge } from "./composer-files-protocol.js";
 import type { UserShellBridge } from "./user-shell-protocol.js";
 import type { WebPreviewBridge } from "./web-preview-protocol.js";
 import type { ComposerContent, ComposerDraft, DraftSaved, ImageReference } from "./composer-types.js";
-import type { ObservationCursor, ObservationFrame, ObservationOwner, SessionStatusSnapshot } from "@freehand/sdk";
-import type { AuthMode, CompactionSettings, ProviderName, ReasoningEffort, SessionId } from "@freehand/core";
+import type { ObservationCursor, ObservationFrame, ObservationOwner, SessionStatusSnapshot } from "@freehandts/sdk";
+import type { AuthMode, CompactionSettings, ProviderName, ReasoningEffort, SessionId } from "@freehandts/core";
 import type {
 	InstructionEntry,
 	NativeSandbox,
 	SandboxMode,
 	WorkspaceFileResults,
 	readWorkspaceRule,
-} from "@freehand/host";
+} from "@freehandts/host";
 
 export const channels = {
 	view: "freehand:view",

@@ -6,14 +6,14 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { sessionUiDirectory } from "@freehand/host";
+import { sessionUiDirectory } from "@freehandts/host";
 import { expect } from "@playwright/test";
 import electronPath from "electron";
 import { _electron as electron } from "playwright-core";
 
 const appDir = fileURLToPath(new URL("..", import.meta.url));
 const temp = await mkdtemp(join(tmpdir(), "freehand-composer-smoke-"));
-const shots = process.env.FREEHAND_COMPOSER_SMOKE_OUTPUT || join(tmpdir(), "freehand-composer-shots");
+const shots = process.env.FREEHANDTS_COMPOSER_SMOKE_OUTPUT || join(tmpdir(), "freehandts-composer-shots");
 const project = join(temp, "project");
 const home = join(temp, "home");
 const model = "gpt-6.1-sol";
@@ -51,7 +51,7 @@ const server = createServer(async (req, res) => {
 });
 const apps = new Set();
 async function launch(profile, expectedPhase = "Ready") {
-	const app = await electron.launch({ executablePath: electronPath, args: [appDir, "--user-data-dir=" + join(temp, profile)], env: { ...process.env, FREEHAND_HOME: home } });
+	const app = await electron.launch({ executablePath: electronPath, args: [appDir, "--user-data-dir=" + join(temp, profile)], env: { ...process.env, FREEHANDTS_HOME: home } });
 	apps.add(app);
 	const page = await app.firstWindow();
 	page.on("pageerror", (err) => errors.push(err.message));
@@ -170,7 +170,7 @@ try {
 	await expect(page.locator("#timeline")).toBeEmpty();
 	const externalId = (await session(page)).meter.sessionId;
 	client = spawn(process.execPath, ["--input-type=module", "-e", `
-		import { FreehandSession } from "@freehand/sdk";
+		import { FreehandSession } from "@freehandts/sdk";
 		const session = FreehandSession.open({ sessionDir: process.argv[1], homeDir: process.argv[2], hooks: false });
 		for await (const _ of session.submitStream("External model only")) {}
 	`, join(home, "sessions", externalId), home], { cwd: appDir, stdio: "ignore" });

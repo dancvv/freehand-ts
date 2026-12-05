@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { JsonObject, TurnStatus } from "@freehand/core";
+import type { JsonObject, TurnStatus } from "@freehandts/core";
 import {
 	AcpError, AcpTurnTranslator, JSONRPC_INVALID_PARAMS,
 	parseJsonRpcMessage, encodeJsonRpcResult, encodeJsonRpcError, encodeJsonRpcNotification, encodeSessionUpdate,
@@ -67,7 +67,7 @@ test("initialize negotiates v1 and extracts only advertised capabilities", () =>
 		protocolVersion: 1,
 		agentCapabilities: { loadSession: true, promptCapabilities: { image: true, audio: false, embeddedContext: true },
 			mcpCapabilities: { http: false, sse: false }, sessionCapabilities: { list: {}, resume: {}, close: {} } },
-		authMethods: [{ id: "login", name: "Login" }], agentInfo: { name: "freehand-ts", title: "FreeHand TS", version: "1.2.3" },
+		authMethods: [{ id: "login", name: "Login" }], agentInfo: { name: "freehandts", title: "FreeHandTS", version: "1.2.3" },
 	});
 	assert.deepEqual(buildInitializeResponse({ version: "1" }).authMethods, []);
 });

@@ -2,7 +2,7 @@
 // Copyright (c) Microsoft Corporation. SPDX-License-Identifier: MIT
 
 import type { Writable } from "node:stream";
-import type { Agent, JsonObject, ObserverEvent } from "@freehand/core";
+import type { Agent, JsonObject, ObserverEvent } from "@freehandts/core";
 import { terminalText } from "./terminal.js";
 
 const PLAIN_TOOL_TAIL_LINES = 8;

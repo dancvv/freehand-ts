@@ -21,20 +21,20 @@ import {
 	SLAM_TOTAL,
 	SLAM_TRAVEL,
 	SLAM_WAIT,
-} from "@freehand/cli";
-import { isJsonObject, type JsonObject } from "@freehand/core";
-import { nativeSandbox, setFolderTrust } from "@freehand/host";
-import { FreehandSession, parseRpcCommand } from "@freehand/sdk";
+} from "@freehandts/cli";
+import { isJsonObject, type JsonObject } from "@freehandts/core";
+import { nativeSandbox, setFolderTrust } from "@freehandts/host";
+import { FreehandSession, parseRpcCommand } from "@freehandts/sdk";
 
 const ROOT_DIR = fileURLToPath(new URL("../..", import.meta.url));
 const CLI_BIN = join(ROOT_DIR, "packages/cli/dist/bin.js");
 
 test("CLI registers only its TS command names and identifies them in help and version", () => {
 	const manifest = JSON.parse(readFileSync(join(ROOT_DIR, "packages/cli/package.json"), "utf8"));
-	assert.deepEqual(manifest.bin, { "freehand-ts": "./dist/bin.js", fht: "./dist/bin.js" });
-	assert.equal(execFileSync(process.execPath, [CLI_BIN, "--version"], { encoding: "utf8" }).trim(), `freehand-ts ${manifest.version}`);
+	assert.deepEqual(manifest.bin, { "freehandts": "./dist/bin.js", fht: "./dist/bin.js" });
+	assert.equal(execFileSync(process.execPath, [CLI_BIN, "--version"], { encoding: "utf8" }).trim(), `freehandts ${manifest.version}`);
 	const help = execFileSync(process.execPath, [CLI_BIN, "--help"], { encoding: "utf8" });
-	assert.match(help, /freehand-ts --rpc/);
+	assert.match(help, /freehandts --rpc/);
 	assert.match(help, /\bfht\b/);
 	assert.doesNotMatch(help, /^\s*(?:fh|freehand|fhts)\s/m);
 });
@@ -297,7 +297,7 @@ test("CLI --rpc JSONL server and -p --json headless, trace --verify, persistent 
 				}
 			},
 			async (baseUrl) => {
-				const env = { FREEHAND_HOME: homeDir, OPENAI_API_KEY: "sk-test-local" };
+				const env = { FREEHANDTS_HOME: homeDir, OPENAI_API_KEY: "sk-test-local" };
 
 				const headless = await runSubprocess(
 					["-p", "Write out.txt", "--json", "--sandbox", "host", "--api-base", baseUrl, "--model", "gpt-6-astra"],
@@ -390,18 +390,18 @@ test("CLI --rpc JSONL server and -p --json headless, trace --verify, persistent 
 				assert.match(listTools.stdout, /greet\s+Greets user/);
 
 				const callTool = await runSubprocess(
-					["mcp", "call", "greeter", "greet", '{"who":"freehand-ts"}'],
+					["mcp", "call", "greeter", "greet", '{"who":"freehandts"}'],
 					env,
 					workdir,
 				);
 				assert.equal(callTool.code, 0, callTool.stderr);
-				assert.equal(callTool.stdout.trim(), "hello freehand-ts");
+				assert.equal(callTool.stdout.trim(), "hello freehandts");
 
 				const docRes = await runSubprocess(["doctor"], env, workdir);
 				assert.equal(docRes.code, 0, docRes.stdout + docRes.stderr);
 				assert.match(docRes.stdout, /sandbox\s+host/);
 				const fresh = join(root, "doctor-home");
-				const freshEnv = { ...env, FREEHAND_HOME: fresh };
+				const freshEnv = { ...env, FREEHANDTS_HOME: fresh };
 				const freshDoctor = await runSubprocess(["doctor"], freshEnv, workdir);
 				assert.equal(freshDoctor.code, 0, freshDoctor.stdout + freshDoctor.stderr);
 				assert.equal(existsSync(fresh), false);

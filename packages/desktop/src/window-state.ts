@@ -12,7 +12,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { isJsonObject, isProcessAlive, type SessionId } from "@freehand/core";
+import { isJsonObject, isProcessAlive, type SessionId } from "@freehandts/core";
 import type { ComposerContent } from "./composer-types.js";
 import type { WindowDraftPromoteMode } from "./composer-store.js";
 import { desktopSessionId } from "./paths.js";

@@ -26,8 +26,8 @@ import {
 	type InstructionEntry,
 	type InstructionScope,
 	type WorkspaceFileEntry,
-} from "@freehand/host";
-import type { FreehandSession } from "@freehand/sdk";
+} from "@freehandts/host";
+import type { FreehandSession } from "@freehandts/sdk";
 import {
 	openTranscriptEditor,
 	SubpromptCancelledError,
@@ -368,7 +368,7 @@ export async function editWorkspaceInstructionRule(options: EditInstructionRuleO
 			: `Editing ${current.name} in ${safeInlineText(ws.cwd)} via editor...`,
 	);
 
-	const tempDir = mkdtempSync(join(tmpdir(), "freehand-rule-"));
+	const tempDir = mkdtempSync(join(tmpdir(), "freehandts-rule-"));
 	chmodSync(tempDir, 0o700);
 	const tempFile = join(tempDir, current.name);
 	let keepRecovery = false;

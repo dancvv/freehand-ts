@@ -13,7 +13,7 @@ import {
 	type MutableJsonObject,
 	type ProviderName,
 	type ReasoningEffort,
-} from "@freehand/core";
+} from "@freehandts/core";
 import {
 	allSessions,
 	configuredMcpServers,
@@ -37,15 +37,15 @@ import {
 	withSettingsLock,
 	writeSessionConfig,
 	writeSettings,
-} from "@freehand/host";
+} from "@freehandts/host";
 import {
 	CLIENT_COMMAND_CATALOG,
 	CORE_SLASH_COMMANDS,
 	parseToolMode,
 	projectPendingItem,
 	TOOL_LABELS,
-} from "@freehand/host/client-ux";
-import type { FreehandSession, SessionEvent } from "@freehand/sdk";
+} from "@freehandts/host/client-ux";
+import type { FreehandSession, SessionEvent } from "@freehandts/sdk";
 import {
 	barWidth,
 	cellsToAnsi,
@@ -233,7 +233,7 @@ const SLASH_SPECS: readonly SlashSpec[] = [
 	{ cmd: "/skills", description: "list skills visible in this folder", group: "Setup", autoSubmit: true },
 	{ cmd: "/mcp", description: "list configured MCP servers", group: "Setup", autoSubmit: true },
 	{ cmd: "/help", description: CLIENT_COMMAND_CATALOG.help.description, group: "Setup", autoSubmit: true },
-	{ cmd: "/quit", description: "exit FreeHand TS (Ctrl+D)", group: "Session", autoSubmit: true },
+	{ cmd: "/quit", description: "exit FreeHandTS (Ctrl+D)", group: "Session", autoSubmit: true },
 ];
 
 const TUI_UI_COMMAND_NAMES: ReadonlySet<string> = new Set(SLASH_SPECS.map((spec) => spec.cmd));
@@ -602,7 +602,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				if (md) printRaw(renderAssistantReply(md, palette, cols()));
 			}
 		} else {
-			print(`${resumed ? "Resumed" : "FreeHand TS"} ${snap.sessionId} · ${session.workdir}`);
+			print(`${resumed ? "Resumed" : "FreeHandTS"} ${snap.sessionId} · ${session.workdir}`);
 			if (resumed) print(session.exportMarkdown());
 			print(`${metaParts.join(" · ")} · /help for commands`);
 		}
@@ -1152,7 +1152,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 
 	const openInteractiveLogin = async (): Promise<void> => {
 		if (!terminal) {
-			print("Run `freehand-ts login <service>` to save an API key.");
+			print("Run `freehandts login <service>` to save an API key.");
 			return;
 		}
 		const serviceItems: OverlayPickerItem[] = Object.entries(SERVICES).map(([id, spec]) => ({
@@ -1161,7 +1161,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			detail: `${spec.api_key_env} · ${spec.model}`,
 		}));
 		const chosen = await terminal.pickOverlay({
-			title: "Connect a model provider (shared with Desktop via ~/.freehand)",
+			title: "Connect a model provider (shared with Desktop via ~/.freehandts)",
 			items: serviceItems,
 			hint: "↑↓ choose provider · Enter continue · Esc cancel",
 		});

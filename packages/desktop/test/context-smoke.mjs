@@ -16,7 +16,7 @@ const home = join(root, "freehand-home");
 const project = join(root, "project");
 const profile = join(root, "profile");
 const hookDir = join(root, "hooks");
-const shotsDir = process.env.FREEHAND_CONTEXT_SHOTS ? resolve(process.env.FREEHAND_CONTEXT_SHOTS) : "";
+const shotsDir = process.env.FREEHANDTS_CONTEXT_SHOTS ? resolve(process.env.FREEHANDTS_CONTEXT_SHOTS) : "";
 const requests = [];
 const problems = [];
 let app;
@@ -140,7 +140,7 @@ try {
 		executablePath: electronPath,
 		cwd: root,
 		args: [fileURLToPath(new URL("..", import.meta.url)), `--user-data-dir=${profile}`],
-		env: { ...process.env, FREEHAND_HOME: home, SHELL: "/bin/sh", ENV: "" },
+		env: { ...process.env, FREEHANDTS_HOME: home, SHELL: "/bin/sh", ENV: "" },
 	});
 
 	await app.evaluate(({ BrowserWindow, clipboard, dialog, nativeTheme }, folder) => {

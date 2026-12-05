@@ -16,11 +16,11 @@ const run = promisify(execFile);
 const appDir = fileURLToPath(new URL("..", import.meta.url));
 const cli = fileURLToPath(new URL("../../cli/dist/bin.js", import.meta.url));
 const root = await mkdtemp(join(tmpdir(), "freehand-desktop-smoke-"));
-const output = resolve(process.env.FREEHAND_DESKTOP_SMOKE_OUTPUT ?? join(tmpdir(), "freehand-desktop-shots"));
+const output = resolve(process.env.FREEHANDTS_DESKTOP_SMOKE_OUTPUT ?? join(tmpdir(), "freehandts-desktop-shots"));
 const project = join(root, "cedar-notes");
 const home = join(root, "home");
 const profile = join(root, "profile");
-const env = { ...process.env, FREEHAND_HOME: home, OPENAI_API_KEY: "", FREEHAND_SMOKE_API_KEY: "" };
+const env = { ...process.env, FREEHANDTS_HOME: home, OPENAI_API_KEY: "", FREEHANDTS_SMOKE_API_KEY: "" };
 const requests = [];
 const problems = [];
 const model = "gpt-6.1-sol";
@@ -220,7 +220,7 @@ try {
 	await page.locator("#settings-model").fill(model);
 	await page.locator("#settings-endpoint").fill(service);
 	await page.locator("#settings-auth").selectOption("api_key");
-	await page.locator("#settings-key-name").fill("FREEHAND_SMOKE_API_KEY");
+	await page.locator("#settings-key-name").fill("FREEHANDTS_SMOKE_API_KEY");
 	await page.locator("#settings-key").fill(apiKey);
 	assert.equal(await page.locator("#settings-key").getAttribute("type"), "password");
 	await page.locator("#settings-sandbox").selectOption("docker");
@@ -234,10 +234,10 @@ try {
 	const settingsFile = join(home, "config.json");
 	const newConfig = JSON.parse(await readFile(settingsFile, "utf8"));
 	assert.equal(newConfig.api_base, service);
-	assert.equal(newConfig.api_key_env, "FREEHAND_SMOKE_API_KEY");
+	assert.equal(newConfig.api_key_env, "FREEHANDTS_SMOKE_API_KEY");
 	assert.equal(newConfig.auth, "api_key");
 	assert.ok(!JSON.stringify(newConfig).includes(apiKey));
-	assert.equal(JSON.parse(await readFile(join(home, "auth.json"), "utf8")).api_keys.FREEHAND_SMOKE_API_KEY, apiKey);
+	assert.equal(JSON.parse(await readFile(join(home, "auth.json"), "utf8")).api_keys.FREEHANDTS_SMOKE_API_KEY, apiKey);
 	await writeFile(settingsFile, JSON.stringify({ ...newConfig, progress_updates: false, context_window: 16000, smoke_keep: "untouched" }));
 	await page.locator("#open-settings").click();
 	await expect(page.locator("#settings-key")).toHaveValue("");
@@ -249,7 +249,7 @@ try {
 	await page.getByRole("button", { name: "Save changes" }).click();
 	await expect(page.locator("#settings-dialog")).toBeHidden();
 	assert.equal(JSON.parse(await readFile(settingsFile, "utf8")).smoke_keep, "untouched");
-	assert.equal(JSON.parse(await readFile(join(home, "auth.json"), "utf8")).api_keys.FREEHAND_SMOKE_API_KEY, apiKey);
+	assert.equal(JSON.parse(await readFile(join(home, "auth.json"), "utf8")).api_keys.FREEHANDTS_SMOKE_API_KEY, apiKey);
 
 	await app.evaluate(({ dialog }, folder) => {
 		dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] });
@@ -318,7 +318,7 @@ try {
 	await page.getByRole("button", { name: "Session details", exact: true }).click();
 	await page.locator("#copy-resume").click();
 	const resume = await app.evaluate(({ clipboard }) => clipboard.readText());
-	assert.match(resume, /^freehand-ts --resume [\w.-]+$/);
+	assert.match(resume, /^freehandts --resume [\w.-]+$/);
 	const id = resume.split(" ").at(-1);
 	await app.close();
 	app = undefined;

@@ -44,7 +44,7 @@ try {
 		chromiumSandbox: true,
 		env: {
 			...process.env,
-			FREEHAND_HOME: home,
+			FREEHANDTS_HOME: home,
 			...(windows ? {} : { SHELL: "/bin/sh", ENV: "" }),
 		},
 	});

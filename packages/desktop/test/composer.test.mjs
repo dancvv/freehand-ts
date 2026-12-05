@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sessionUiDirectory } from "@freehand/host";
+import { sessionUiDirectory } from "@freehandts/host";
 import { test } from "node:test";
 import { attachedImages, readDraft, saveDraft, storeImage } from "../dist/composer-store.js";
 import { emptyContent, messageFor } from "../dist/composer-types.js";

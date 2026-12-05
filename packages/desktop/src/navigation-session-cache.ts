@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import type { SessionId } from "@freehand/core";
-import { readSessionConfig, sessionInfo } from "@freehand/host";
+import type { SessionId } from "@freehandts/core";
+import { readSessionConfig, sessionInfo } from "@freehandts/host";
 import { desktopSessionId, sessionPath } from "./paths.js";
 import { resolveSessionRoot, type AuthoritativeSessionRoot } from "./project-workbench-main.js";
 import type { RecentSession } from "./protocol.js";

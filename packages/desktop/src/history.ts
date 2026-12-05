@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { convertTranscript, isProcessAlive, isJsonObject, type JsonObject, type ProviderName } from "@freehand/core";
+import { convertTranscript, isProcessAlive, isJsonObject, type JsonObject, type ProviderName } from "@freehandts/core";
 import type { Entry, ToolState } from "./protocol.js";
 
 const journalLimit = 2 * 1024 * 1024;

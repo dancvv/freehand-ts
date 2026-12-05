@@ -1,4 +1,4 @@
-import { parseSlashInput, type CommandResult, type SlashSelectionMode } from "@freehand/host/client-ux";
+import { parseSlashInput, type CommandResult, type SlashSelectionMode } from "@freehandts/host/client-ux";
 import type { ComposerSlashCommand } from "./composer-files-protocol.js";
 
 export interface UiSlashCall {

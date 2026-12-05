@@ -7,8 +7,8 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { imagePart, isJsonObject, SessionBusyError, type JsonObject, type ProviderName } from "@freehand/core";
-import { createSession, saveSetting, setFolderTrust, setSessionTitle } from "@freehand/host";
+import { imagePart, isJsonObject, SessionBusyError, type JsonObject, type ProviderName } from "@freehandts/core";
+import { createSession, saveSetting, setFolderTrust, setSessionTitle } from "@freehandts/host";
 import {
 	askedMessages,
 	FreehandSession,
@@ -16,7 +16,7 @@ import {
 	listStoredImages,
 	readMessageRecords,
 	TryAgainSendError,
-} from "@freehand/sdk";
+} from "@freehandts/sdk";
 
 // 1x1 valid PNG fixture (identical to upstream test_web_server_extras.PNG).
 const PNG = Buffer.from(

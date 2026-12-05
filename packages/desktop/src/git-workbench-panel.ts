@@ -952,7 +952,7 @@ export class GitWorkbenchPanel {
 			el("h3", "New isolated worktree"),
 			el(
 				"p",
-				"Creates a linked Git worktree under FreeHand worktrees with its own working directory and index. Tasks started there run in the worktree’s actual cwd and stay grouped under the parent project.",
+				"Creates a linked Git worktree under FreeHandTS worktrees with its own working directory and index. Tasks started there run in the worktree’s actual cwd and stay grouped under the parent project.",
 				"git-empty-copy",
 			),
 		);

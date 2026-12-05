@@ -10,12 +10,12 @@ export async function verifyInstalledIcon(platform, executable) {
 	if (platform === "darwin") {
 		const contents = dirname(directory);
 		const name = execFileSync("plutil", ["-extract", "CFBundleIconFile", "raw", join(contents, "Info.plist")], { encoding: "utf8" }).trim();
-		assert.equal(name, "freehand-ts.icns");
+		assert.equal(name, "freehandts.icns");
 		assert.ok((await readFile(join(contents, "Resources", name))).equals(await asset("app-icon.icns")));
 	} else if (platform === "linux") {
 		const share = join(directory, "..", "..", "usr", "share");
-		assert.match(await readFile(join(share, "applications", "freehand-ts.desktop"), "utf8"), /^Icon=freehand-ts$/m);
-		const installed = await readFile(join(share, "icons", "hicolor", "512x512", "apps", "freehand-ts.png"));
+		assert.match(await readFile(join(share, "applications", "freehandts.desktop"), "utf8"), /^Icon=freehandts$/m);
+		const installed = await readFile(join(share, "icons", "hicolor", "512x512", "apps", "freehandts.png"));
 		assert.ok(installed.equals(await asset("app-icon.png")));
 	} else if (platform === "win32") {
 		const { Data, NtExecutable, NtExecutableResource, Resource } = await import("resedit");

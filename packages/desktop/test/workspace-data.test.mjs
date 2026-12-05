@@ -20,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createSession, forkSession, readSettings, trashSession } from "@freehand/host";
+import { createSession, forkSession, readSettings, trashSession } from "@freehandts/host";
 import { saveDraft } from "../dist/composer-store.js";
 import {
 	buildDraftExportBundle,
@@ -190,7 +190,7 @@ test("workspace copy and move never overwrite destinations, skip external symlin
 	);
 	assert.equal(readFileSync(join(existingDest, "keep.txt"), "utf8"), "precious existing file");
 
-	// 2. Refuses destination inside source workspace or inside FreeHand workspaces via symlink alias
+	// 2. Refuses destination inside source workspace or inside FreeHandTS workspaces via symlink alias
 	assert.throws(
 		() => promoteWorkspace(ctx, { workspaceId: session.id, destination: join(wsDir, "nested-dest"), mode: "copy" }),
 		/outside the source workspace/i,
@@ -199,7 +199,7 @@ test("workspace copy and move never overwrite destinations, skip external symlin
 	symlinkSync(workspacesRootDir(homeDir), wsParentAlias, "dir");
 	assert.throws(
 		() => promoteWorkspace(ctx, { workspaceId: session.id, destination: join(wsParentAlias, "sneaky"), mode: "copy" }),
-		/outside FreeHand's internal data folders/i,
+		/outside FreeHandTS's internal data folders/i,
 	);
 
 	// 3. Refuses invalid / traversal / symlink workspace IDs

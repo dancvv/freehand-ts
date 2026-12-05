@@ -24,8 +24,8 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { isJsonObject, type JsonObject, type SessionId } from "@freehand/core";
-import { readSettings, sessionInfo, sessionsRootDir, sessionUiDirectory, settingsPath } from "@freehand/host";
+import { isJsonObject, type JsonObject, type SessionId } from "@freehandts/core";
+import { readSettings, sessionInfo, sessionsRootDir, sessionUiDirectory, settingsPath } from "@freehandts/host";
 import { content as parseComposerContent, hasDraftContent } from "./composer-store.js";
 import { liveOwner } from "./history.js";
 import { desktopSessionId } from "./paths.js";
@@ -533,7 +533,7 @@ function inspectSettingsConfig(homeDir: string): ConfigHealthEntry {
 	if (!existsSync(filePath)) {
 		return {
 			target: "settings",
-			label: "FreeHand settings (config.json)",
+			label: "FreeHandTS settings (config.json)",
 			path: filePath,
 			status: "missing",
 			error: null,
@@ -545,7 +545,7 @@ function inspectSettingsConfig(homeDir: string): ConfigHealthEntry {
 		if (st.isSymbolicLink() || !st.isFile()) {
 			return {
 				target: "settings",
-				label: "FreeHand settings (config.json)",
+				label: "FreeHandTS settings (config.json)",
 				path: filePath,
 				status: "corrupt",
 				error: "Settings path is a symlink or not a regular file and cannot be reset automatically.",
@@ -555,7 +555,7 @@ function inspectSettingsConfig(homeDir: string): ConfigHealthEntry {
 		readSettings(homeDir);
 		return {
 			target: "settings",
-			label: "FreeHand settings (config.json)",
+			label: "FreeHandTS settings (config.json)",
 			path: filePath,
 			status: "ok",
 			error: null,
@@ -565,7 +565,7 @@ function inspectSettingsConfig(homeDir: string): ConfigHealthEntry {
 		const msg = error instanceof Error ? error.message : String(error);
 		return {
 			target: "settings",
-			label: "FreeHand settings (config.json)",
+			label: "FreeHandTS settings (config.json)",
 			path: filePath,
 			status: "corrupt",
 			error: sanitizeConfigError(msg),
@@ -852,7 +852,7 @@ export function buildWorkspaceDataSnapshot(ctx: WorkspaceDataContext): Workspace
 	const runningTerminalsCount = ctx.runningTerminalsCount();
 
 	const summaryLines = [
-		`FreeHand TS Diagnostics`,
+		`FreeHandTS Diagnostics`,
 		`Version: ${ctx.appVersion} (Node ${process.version}, ${process.platform})`,
 		`PID: ${process.pid} | Uptime: ${uptimeSeconds}s`,
 		`Home: ${ctx.homeDir}`,
@@ -942,12 +942,12 @@ function validateDestinationPath(options: {
 		throw new Error("Choose a destination outside the source workspace.");
 	}
 
-	// Refuse writing inside FreeHand's internal workspaces, sessions, or trash folders.
+	// Refuse writing inside FreeHandTS's internal workspaces, sessions, or trash folders.
 	const canonicalSessions = canonicalOrResolved(sessionsRootDir(homeDir));
 	const canonicalTrash = canonicalOrResolved(trashRootDir(homeDir));
 	for (const protectedRoot of [canonicalWorkspacesRoot, canonicalSessions, canonicalTrash]) {
 		if (isSameOrChildPath(target, protectedRoot)) {
-			throw new Error("Choose a destination outside FreeHand's internal data folders.");
+			throw new Error("Choose a destination outside FreeHandTS's internal data folders.");
 		}
 	}
 

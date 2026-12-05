@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
 import type { IPty } from "@lydell/node-pty";
-import type { SessionId } from "@freehand/core";
+import type { SessionId } from "@freehandts/core";
 import { isSegmentContained } from "./workspace-project-group.js";
 import type { TerminalAttachment, TerminalEvent, TerminalSize, TerminalSummary } from "./workbench-protocol.js";
 

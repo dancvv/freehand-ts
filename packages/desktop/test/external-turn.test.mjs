@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { sessionObservationDirectory } from "@freehand/host";
-import { observationOwner } from "@freehand/sdk";
+import { sessionObservationDirectory } from "@freehandts/host";
+import { observationOwner } from "@freehandts/sdk";
 import { ExternalPanel } from "../dist/external-panel.js";
 import { ExternalTurn } from "../dist/external-turn.js";
 

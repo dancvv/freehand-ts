@@ -12,7 +12,7 @@ import {
 	type JsonObject,
 	type JsonValue,
 	type ProviderSendContext,
-} from "@freehand/core";
+} from "@freehandts/core";
 
 const sessionId = "1234567890abcdef1234567890abcdef";
 const uuid = "12345678-90ab-cdef-1234-567890abcdef";

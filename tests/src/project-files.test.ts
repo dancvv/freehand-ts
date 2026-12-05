@@ -15,8 +15,8 @@ import {
 	searchWorkspaceFiles,
 	setFolderTrust,
 	type InstructionScope,
-} from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+} from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 function fixture(t: TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "freehand-project-files-"));

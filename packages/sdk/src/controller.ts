@@ -64,7 +64,7 @@ import {
 	type ResponseImagePart,
 	type TurnResult,
 	type ViewedImageDimension,
-} from "@freehand/core";
+} from "@freehandts/core";
 import {
 	attachHooks,
 	buildContextBlock,
@@ -86,7 +86,7 @@ import {
 	type SessionSurface,
 	type SnapshotCheckpoint,
 	type SnapshotDiffResult,
-} from "@freehand/host";
+} from "@freehandts/host";
 
 export type SessionEvent =
 	| { readonly type: "text_delta"; readonly delta: string }

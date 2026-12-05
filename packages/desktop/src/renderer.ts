@@ -5,7 +5,7 @@ import {
 	parseSlashInput,
 	parseToolMode,
 	TOOL_LABELS,
-} from "@freehand/host/client-ux";
+} from "@freehandts/host/client-ux";
 import { AttentionStore } from "./attention.js";
 import { applyUiLanguage, localizePhrase, parseUiLanguage, type UiLanguage } from "./i18n.js";
 import { bindWorkbench } from "./workbench-renderer.js";
@@ -413,8 +413,8 @@ function renderAttentionUi(): void {
 		if (st === "blocked" || st === "done") btn.dataset.attention = st;
 		else delete btn.dataset.attention;
 	}
-	const baseTitle = view.session?.title?.trim() || "Freehand TS";
-	document.title = `${attention.windowTitlePrefix()}${baseTitle === "Freehand TS" ? baseTitle : `${baseTitle} — Freehand TS`}`;
+	const baseTitle = view.session?.title?.trim() || "FreeHandTS";
+	document.title = `${attention.windowTitlePrefix()}${baseTitle === "FreeHandTS" ? baseTitle : `${baseTitle} — FreeHandTS`}`;
 }
 layout.keymapSelect.value = keymapScheme;
 layout.keymapSelect.addEventListener("change", () => {
@@ -1875,7 +1875,7 @@ function finishDelta(): void {
 
 function createMessageHeader(role: "user" | "assistant"): HTMLElement {
 	const bar = node("div", undefined, "message-bar");
-	bar.append(node("span", role === "assistant" ? "FreeHand TS" : "You", "message-role"));
+	bar.append(node("span", role === "assistant" ? "FreeHandTS" : "You", "message-role"));
 	const quoteBtn = node("button", "Quote", "message-quote");
 	quoteBtn.type = "button";
 	quoteBtn.title = "Quote selected text or message to draft";
@@ -1912,7 +1912,7 @@ function renderEntry(entry: Entry, streaming = false, actions = messageActions()
 			message.tabIndex = -1;
 			const body = node("div", undefined, "message-text");
 			assistantContent(body, entry.text, actions, streaming);
-			message.append(node("h2", "Freehand", "sr-only"), createMessageHeader("assistant"), body);
+			message.append(node("h2", "FreeHandTS", "sr-only"), createMessageHeader("assistant"), body);
 			return message;
 		}
 		case "user": {

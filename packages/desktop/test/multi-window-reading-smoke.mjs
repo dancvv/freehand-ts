@@ -14,7 +14,7 @@ const home = join(temp, "home");
 const profile = join(temp, "profile");
 const project = join(temp, "project");
 const model = "gpt-6.1-sol";
-const env = { ...process.env, FREEHAND_HOME: home, FREEHAND_DESKTOP_NO_FOCUS: "1" };
+const env = { ...process.env, FREEHANDTS_HOME: home, FREEHANDTS_DESKTOP_NO_FOCUS: "1" };
 const args = [appDir, `--user-data-dir=${profile}`];
 
 const requests = [];

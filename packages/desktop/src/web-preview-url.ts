@@ -52,7 +52,7 @@ export function parseLocalPreviewUrl(
 		return { ok: false, error: "Invalid local port number." };
 	}
 	if (options.blockedPorts?.includes(port)) {
-		return { ok: false, error: "FreeHand's own service port cannot be previewed here. Choose a different local dev server port." };
+		return { ok: false, error: "FreeHandTS's own service port cannot be previewed here. Choose a different local dev server port." };
 	}
 	if (!options.allowIpv6Literal && !EMBEDDED_LOOPBACK_HOSTS.has(host)) {
 		return {
@@ -98,7 +98,7 @@ export function parseLocalPreviewResourceUrl(
 		return { ok: false, error: "Invalid local port number." };
 	}
 	if (options.blockedPorts?.includes(port)) {
-		return { ok: false, error: "Preview frames cannot access FreeHand's own service port." };
+		return { ok: false, error: "Preview frames cannot access FreeHandTS's own service port." };
 	}
 	return { ok: true, url: parsed.href, host, port, protocol: parsed.protocol };
 }
@@ -129,7 +129,7 @@ export function allowPreviewSubframeRequest(
 
 export function parseBlockedPortsEnv(env: Readonly<Record<string, string | undefined>>): number[] {
 	const ports = new Set<number>();
-	for (const key of ["FREEHAND_SERVICE_PORT", "FREEHAND_WEB_PORT", "FREEHAND_BLOCKED_PREVIEW_PORTS"]) {
+	for (const key of ["FREEHANDTS_SERVICE_PORT", "FREEHANDTS_WEB_PORT", "FREEHANDTS_BLOCKED_PREVIEW_PORTS"]) {
 		const raw = env[key];
 		if (!raw) continue;
 		for (const token of raw.split(",")) {

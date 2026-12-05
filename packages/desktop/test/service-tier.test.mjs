@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AuthStore } from "@freehand/core";
-import { createSession, newSessionConfig, readSessionConfig, readSettings, writeSettings } from "@freehand/host";
+import { AuthStore } from "@freehandts/core";
+import { createSession, newSessionConfig, readSessionConfig, readSettings, writeSettings } from "@freehandts/host";
 import { parseSettingsChange, readDesktopSettings, saveDefaults } from "../dist/settings.js";
 
 function sandbox(t) {
@@ -173,7 +173,7 @@ test("connection profiles materialize only on write, support CRUD/activate/delet
 	assert.equal(readSettings(home).service_tier, "priority");
 	const added = afterAdd.connections.find((item) => item.name === "Local Chat");
 	assert.ok(added && !added.active);
-	assert.match(added.connection.keyName, /^FREEHAND_CONNECTION_[A-F0-9]+_API_KEY$/);
+	assert.match(added.connection.keyName, /^FREEHANDTS_CONNECTION_[A-F0-9]+_API_KEY$/);
 	assert.equal(auth.resolveApiKey(added.connection.keyName), "local-profile-secret");
 
 	// Deleting the active profile is refused.

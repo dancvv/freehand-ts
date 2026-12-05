@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createSession } from "@freehand/host";
+import { createSession } from "@freehandts/host";
 import { DesktopWorkspace } from "../dist/workspace.js";
 
 function setup(t) {
@@ -15,11 +15,11 @@ function setup(t) {
 	mkdirSync(home);
 	mkdirSync(project);
 	writeFileSync(join(home, "config.json"), '{"sandbox":"host"}');
-	const previous = process.env.FREEHAND_HOME;
-	process.env.FREEHAND_HOME = home;
+	const previous = process.env.FREEHANDTS_HOME;
+	process.env.FREEHANDTS_HOME = home;
 	t.after(() => {
-		if (previous === undefined) delete process.env.FREEHAND_HOME;
-		else process.env.FREEHAND_HOME = previous;
+		if (previous === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = previous;
 		rmSync(root, { recursive: true, force: true });
 	});
 	const workspace = new DesktopWorkspace(join(root, "navigation.json"));

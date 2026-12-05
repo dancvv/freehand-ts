@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { withFileLock } from "@freehand/core";
+import { withFileLock } from "@freehandts/core";
 import {
 	atomicWriteJson,
 	contextWindowForModel,
@@ -16,7 +16,7 @@ import {
 	setSessionTitle,
 	trashSession,
 	writeSessionConfig,
-} from "@freehand/host";
+} from "@freehandts/host";
 import { appendPendingHarnessNote, saveMessageRecords } from "../../packages/sdk/dist/history-actions.js";
 
 function fixture(t: TestContext): { homeDir: string; cwd: string } {
@@ -25,11 +25,11 @@ function fixture(t: TestContext): { homeDir: string; cwd: string } {
 	const cwd = join(root, "work");
 	mkdirSync(homeDir);
 	mkdirSync(cwd);
-	const previous = process.env["FREEHAND_HOME"];
-	process.env["FREEHAND_HOME"] = homeDir;
+	const previous = process.env["FREEHANDTS_HOME"];
+	process.env["FREEHANDTS_HOME"] = homeDir;
 	t.after(() => {
-		if (previous === undefined) delete process.env["FREEHAND_HOME"];
-		else process.env["FREEHAND_HOME"] = previous;
+		if (previous === undefined) delete process.env["FREEHANDTS_HOME"];
+		else process.env["FREEHANDTS_HOME"] = previous;
 		rmSync(root, { recursive: true, force: true });
 	});
 	return { homeDir, cwd };

@@ -1,6 +1,6 @@
 # FFmpeg source for the desktop runtime
 
-FreeHand TS redistributes Electron 45.6.0's shared FFmpeg library. This directory accompanies that binary on every desktop platform. `chromium-ffmpeg.tar.gz` contains Chromium's fork at `9db86ce5b5b454dfc96c435f9f0723012980c37f`, including its license texts, generated configuration headers, build definitions and Chromium changes. `electron.patch` contains Electron's five FFmpeg patches in upstream order. FreeHand TS makes no further changes to this library.
+FreeHandTS redistributes Electron 45.6.0's shared FFmpeg library. This directory accompanies that binary on every desktop platform. `chromium-ffmpeg.tar.gz` contains Chromium's fork at `9db86ce5b5b454dfc96c435f9f0723012980c37f`, including its license texts, generated configuration headers, build definitions and Chromium changes. `electron.patch` contains Electron's five FFmpeg patches in upstream order. FreeHandTS makes no further changes to this library.
 
 To obtain the patched source from the installed files, run the following in this directory in a shell with Git and tar.
 

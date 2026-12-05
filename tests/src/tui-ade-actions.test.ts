@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { isJsonObject, type JsonObject } from "@freehand/core";
-import { createSession, writeSettings } from "@freehand/host";
-import { FreehandSession } from "@freehand/sdk";
+import { isJsonObject, type JsonObject } from "@freehandts/core";
+import { createSession, writeSettings } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
 const pythonAvailable = process.platform !== "win32" && spawnSync("python3", ["-c", "import pty"]).status === 0;
@@ -55,7 +55,7 @@ async function until(predicate: () => boolean, message: () => string): Promise<v
 function terminal(t: TestContext, args: string[], cwd: string, home: string, env: NodeJS.ProcessEnv = {}) {
 	const child = spawn("python3", ["-u", "-c", ptyHarness, process.execPath, cli, ...args], {
 		cwd,
-		env: { ...process.env, FREEHAND_HOME: home, TERM: "xterm-256color", OPENAI_API_KEY: "local-test-only", ...env },
+		env: { ...process.env, FREEHANDTS_HOME: home, TERM: "xterm-256color", OPENAI_API_KEY: "local-test-only", ...env },
 		stdio: ["pipe", "pipe", "pipe"],
 	});
 	let output = "";
@@ -188,7 +188,7 @@ test("Ctrl+O toggles full tool output (commands, status, output) and /files keep
 
 	const live = terminal(t, ["--resume", created.id], cwd, home);
 	await live.see("\x1b[?2004h");
-	assert.match(live.output(), /FreeHand TS/);
+	assert.match(live.output(), /FreeHandTS/);
 
 	// Turn 1: run two Bash calls — one multiline passing with 20 lines, one failing with exit 7.
 	const turn1Start = live.output().length;
@@ -419,7 +419,7 @@ test("keyboard-only quotation (Alt+Q and /quote) selects reply/question ranges, 
 	await live.see("› ", afterSeEsc);
 	assert.equal(provider.count(), 3);
 
-	// Final normal FreeHand message remains untouched.
+	// Final normal FreeHandTS message remains untouched.
 	live.send("Plain follow-up without quote.\r");
 	const req3 = await provider.request(3);
 	assert.equal(lastUserText(req3.body), "Plain follow-up without quote.");
@@ -653,7 +653,7 @@ test("Refactored TUI renders Braille banner, live slash menu, shortcut sheet, th
 
 	const live = terminal(t, ["--resume", created.id], cwd, home);
 	await live.see("\x1b[?2004h");
-	await live.see("FreeHand TS");
+	await live.see("FreeHandTS");
 	await live.see("Give the model a freehand!");
 	await live.see("───");
 

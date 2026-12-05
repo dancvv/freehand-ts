@@ -1,6 +1,6 @@
 # Desktop releases
 
-The release packages include the TypeScript desktop and terminal clients, the Freehand SDK, host and core workspaces, and the renderer and preload assets. Both clients use the bundled Electron runtime and run without a separate Node.js installation or source checkout.
+The release packages include the TypeScript desktop and terminal clients, the FreeHandTS SDK, host and core workspaces, and the renderer and preload assets. Both clients use the bundled Electron runtime and run without a separate Node.js installation or source checkout.
 
 ## Build and find the packages
 
@@ -16,20 +16,20 @@ npm run package:desktop -- linux x64
 
 | Target | Output in `dist/desktop/` | Build host and tools |
 |---|---|---|
-| Windows x64 | `freehand-ts-<version>-win32-x64.zip` | Windows (`tar.exe`), macOS (`ditto`, `zip`), or Linux (`unzip`, `zip`) |
-| Apple silicon | `freehand-ts-<version>-darwin-arm64.dmg` | macOS with `ditto`, `plutil`, and `hdiutil` |
-| Intel Mac | `freehand-ts-<version>-darwin-x64.dmg` | macOS with the same tools, including on Apple silicon |
-| Linux x64 | `freehand-ts-<version>-linux-x64.deb` | Linux (`unzip`, `dpkg-deb`) or macOS (`ditto`, `tar`, `ar`) |
+| Windows x64 | `freehandts-<version>-win32-x64.zip` | Windows (`tar.exe`), macOS (`ditto`, `zip`), or Linux (`unzip`, `zip`) |
+| Apple silicon | `freehandts-<version>-darwin-arm64.dmg` | macOS with `ditto`, `plutil`, and `hdiutil` |
+| Intel Mac | `freehandts-<version>-darwin-x64.dmg` | macOS with the same tools, including on Apple silicon |
+| Linux x64 | `freehandts-<version>-linux-x64.deb` | Linux (`unzip`, `dpkg-deb`) or macOS (`ditto`, `tar`, `ar`) |
 
-Copy the desired file and its adjacent `.sha256` file from `dist/desktop/`. The command prints the absolute path and SHA256. It uses the pinned Electron runtime and checks the downloaded archive against the checksum bundled with the Electron npm package. It reuses the Electron download cache and removes its temporary staging directory after the build. If the network is unavailable, set `FREEHAND_ELECTRON_ARCHIVE` to the original Electron ZIP for the target. The same checksum check applies. A clean checkout and `npm ci` reproduce the build inputs. ZIP, DMG, and DEB container metadata may change the resulting hashes between builds.
+Copy the desired file and its adjacent `.sha256` file from `dist/desktop/`. The command prints the absolute path and SHA256. It uses the pinned Electron runtime and checks the downloaded archive against the checksum bundled with the Electron npm package. It reuses the Electron download cache and removes its temporary staging directory after the build. If the network is unavailable, set `FREEHANDTS_ELECTRON_ARCHIVE` to the original Electron ZIP for the target. The same checksum check applies. A clean checkout and `npm ci` reproduce the build inputs. ZIP, DMG, and DEB container metadata may change the resulting hashes between builds.
 
 From `dist/desktop/`, verify a package with `shasum -a 256 -c FILE.sha256` on macOS or `sha256sum -c FILE.sha256` on Linux, replacing `FILE` with the package's filename. On Windows use `(Get-FileHash -Algorithm SHA256 '.\FILE').Hash` and compare it with the adjacent sidecar.
 
 ## Install and run
 
-- **Windows x64** — Extract the entire ZIP to a user-writable folder, then launch `Freehand TS\Freehand TS.exe`. To use the Bash tool, install Git for Windows. Freehand detects the standard Git Bash install or `bash.exe` on `PATH`. Set `FREEHAND_BASH_PATH` to the full path to Git's `bin\bash.exe` if you installed it elsewhere.
-- **macOS** — Open the matching DMG and drag `Freehand TS.app` to Applications. Apple silicon uses the arm64 build. Intel uses the x64 build. These packages have no Developer ID signature or notarization. If Gatekeeper blocks a package you built or verified, use macOS Privacy & Security to allow that specific app. The app bundle uses the independent identifier `org.freehandts.desktop`.
-- **Linux x64** — On a Debian-based distribution, install with `sudo apt install ./freehand-ts-<version>-linux-x64.deb`. Launch **Freehand TS** from the app menu or run `freehand-ts-desktop`. The package recommends Bubblewrap for the native Bash sandbox. The CI test targets Ubuntu 24.04.
+- **Windows x64** — Extract the entire ZIP to a user-writable folder, then launch `FreeHandTS\FreeHandTS.exe`. To use the Bash tool, install Git for Windows. FreeHandTS detects the standard Git Bash install or `bash.exe` on `PATH`. Set `FREEHANDTS_BASH_PATH` to the full path to Git's `bin\bash.exe` if you installed it elsewhere.
+- **macOS** — Open the matching DMG and drag `FreeHandTS.app` to Applications. Apple silicon uses the arm64 build. Intel uses the x64 build. These packages have no Developer ID signature or notarization. If Gatekeeper blocks a package you built or verified, use macOS Privacy & Security to allow that specific app. The app bundle uses the independent identifier `org.freehandts.desktop`.
+- **Linux x64** — On a Debian-based distribution, install with `sudo apt install ./freehandts-<version>-linux-x64.deb`. Launch **FreeHandTS** from the app menu or run `freehandts-desktop`. The package recommends Bubblewrap for the native Bash sandbox. The CI test targets Ubuntu 24.04.
 
 Each target is produced without publisher signing. The Windows executable contains the project's icons and product information and retains Electron's copyright in the version resource. macOS packages are not notarized. Windows may show SmartScreen prompts for the portable package.
 
@@ -39,29 +39,29 @@ The editable app mark and its platform exports are in `assets/`. Run `node packa
 
 The installed application's `resources/app/` directory (`Contents/Resources/app/` on macOS) contains the project license, third-party notices, platform licenses and corresponding FFmpeg source with Electron's patches. The first package build needs Git and network access to fetch the pinned FFmpeg revision. Subsequent builds reuse its Git objects in `dist/legal-cache/`. Cross-target builds also fetch the target PTY package from the registry. The About dialog displays the project license and third-party notices offline.
 
-The desktop reads the shared Freehand settings from `~/.freehand/config.json`, or `%USERPROFILE%\.freehand\config.json` on Windows, and honors `FREEHAND_HOME`. Configure your model before starting a turn. A new installation uses **Host Bash**, matching upstream. Commands run with your user account's permissions. Existing installations keep their previous sandbox selection or legacy native default. A previous Windows installation set to **Native sandbox** needs a supported backend. In **Settings**, choose **Git Bash (host)** or configure Docker before starting a new session. macOS uses Seatbelt and Linux uses Bubblewrap in `native` mode.
+The desktop reads the shared FreeHandTS settings from `~/.freehandts/config.json`, or `%USERPROFILE%\.freehandts\config.json` on Windows, and honors `FREEHANDTS_HOME`. Configure your model before starting a turn. A new installation uses **Host Bash**, matching upstream. Commands run with your user account's permissions. Existing installations keep their previous sandbox selection or legacy native default. A previous Windows installation set to **Native sandbox** needs a supported backend. In **Settings**, choose **Git Bash (host)** or configure Docker before starting a new session. macOS uses Seatbelt and Linux uses Bubblewrap in `native` mode.
 
 ## Open the terminal client
 
 | Platform | Launcher and a first command |
 |---|---|
-| Windows | Open PowerShell in the extracted `Freehand TS` folder and run `.\freehand-ts.cmd --help` or `.\fht.cmd --help`. To use either command from another project, add the extracted folder to your user `Path`, open a new terminal, and run `freehand-ts` or `fht`. |
-| macOS | Run `"/Applications/Freehand TS.app/Contents/MacOS/freehand-ts" --help` or use the `fht` launcher in the same directory. |
-| Linux | Run `freehand-ts --help` or `fht --help` from any project. The DEB also keeps the earlier `freehand-ts-cli` command. |
+| Windows | Open PowerShell in the extracted `FreeHandTS` folder and run `.\freehandts.cmd --help` or `.\fht.cmd --help`. To use either command from another project, add the extracted folder to your user `Path`, open a new terminal, and run `freehandts` or `fht`. |
+| macOS | Run `"/Applications/FreeHandTS.app/Contents/MacOS/freehandts" --help` or use the `fht` launcher in the same directory. |
+| Linux | Run `freehandts --help` or `fht --help` from any project. The DEB also provides the `freehandts-cli` command. |
 
 On macOS, install both commands for your own account after moving the app to Applications. Adjust the app path if you chose another location.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-ln -s "/Applications/Freehand TS.app/Contents/MacOS/freehand-ts" "$HOME/.local/bin/freehand-ts"
-ln -s "/Applications/Freehand TS.app/Contents/MacOS/fht" "$HOME/.local/bin/fht"
+ln -s "/Applications/FreeHandTS.app/Contents/MacOS/freehandts" "$HOME/.local/bin/freehandts"
+ln -s "/Applications/FreeHandTS.app/Contents/MacOS/fht" "$HOME/.local/bin/fht"
 export PATH="$HOME/.local/bin:$PATH"
 fht --help
 ```
 
 Add the `export PATH` line to `~/.zshrc` to use these commands in new zsh terminals. If a link already exists, inspect it with `ls -l` before choosing which installation to use.
 
-Pass `sessions list --all` to the launcher to list saved sessions. After a desktop turn finishes, **Copy resume command** includes the installed runtime path, session ID and the desktop's Freehand home. Paste it in PowerShell on Windows or a shell such as Zsh or Bash on macOS and Linux. The clients share the native transcript, so you can refresh the desktop to read a terminal turn. Sessions created by this release retain their creation-time sandbox policy across clients. A legacy session without a saved policy resumes with native isolation, or Docker when its Docker marker or configured Docker mode is present. The CLI accepts an explicit `--sandbox` choice for recovery. The Bash mode requirements above apply to both clients.
+Pass `sessions list --all` to the launcher to list saved sessions. After a desktop turn finishes, **Copy resume command** includes the installed runtime path, session ID and the desktop's FreeHandTS home. Paste it in PowerShell on Windows or a shell such as Zsh or Bash on macOS and Linux. The clients share the native transcript, so you can refresh the desktop to read a terminal turn. Sessions created by this release retain their creation-time sandbox policy across clients. A legacy session without a saved policy resumes with native isolation, or Docker when its Docker marker or configured Docker mode is present. The CLI accepts an explicit `--sandbox` choice for recovery. The Bash mode requirements above apply to both clients.
 
 ## Smoke checks
 
@@ -70,7 +70,7 @@ The [Desktop packages workflow](../../.github/workflows/desktop-packages.yml) bu
 To run the same smoke locally, install or extract the package, then run this command from the repository root. Pass the absolute executable path and expected architecture. It needs a graphical session, such as Xvfb on Linux.
 
 ```sh
-node packages/desktop/test/package-smoke.mjs '/path/Freehand TS.app/Contents/MacOS/Freehand TS' arm64
+node packages/desktop/test/package-smoke.mjs '/path/FreeHandTS.app/Contents/MacOS/FreeHandTS' arm64
 ```
 
 Cross-building and inspecting a package establishes its format, contents and target architecture. Native install and launch checks require the matching platform.

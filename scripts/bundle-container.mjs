@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 mkdirSync(join(ROOT, "dist"), { recursive: true });
-const outfile = join(ROOT, "dist/freehand-runtime.mjs");
+const outfile = join(ROOT, "dist/freehandts-runtime.mjs");
 const notices = ["LICENSE", "packages/core/THIRD_PARTY_NOTICES.md"]
 	.map((file) => readFileSync(join(ROOT, file), "utf8").trim())
 	.join("\n\n");

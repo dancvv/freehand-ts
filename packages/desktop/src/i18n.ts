@@ -98,8 +98,8 @@ const DYNAMIC_PHRASES: Readonly<Record<string, string>> = {
 	"Send a message to begin.": "发送一条消息即可开始。",
 	"Start a conversation in this folder, resume a saved session, or open project files and instructions.": "在此目录开始对话、恢复历史会话，或查看项目文件与指令。",
 	"Start a session in a local folder, or pick a saved session from the sidebar.": "在本地目录开始会话，或从左侧边栏选择一个历史会话。",
-	"Message FreeHand TS…": "给 FreeHand TS 发消息…",
-	"Message FreeHand TS, or quote a reply…": "给 FreeHand TS 发消息，或引用回复…",
+	"Message FreeHandTS…": "给 FreeHandTS 发消息…",
+	"Message FreeHandTS, or quote a reply…": "给 FreeHandTS 发消息，或引用回复…",
 	"Add a follow-up to this turn or queue the next turn…": "补充当前轮次，或排入下一轮…",
 };
 

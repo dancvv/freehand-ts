@@ -9,7 +9,7 @@ import {
 	type MenuItemConstructorOptions,
 	type WebContents,
 } from "electron";
-import { isJsonObject } from "@freehand/core";
+import { isJsonObject } from "@freehandts/core";
 import { BackgroundTurn } from "./background.js";
 import { ExternalTurn } from "./external-turn.js";
 import { channels, type DesktopUpdate, type Reply } from "./protocol.js";
@@ -64,7 +64,7 @@ export class DesktopWindowManager {
 			createWindow: (seedFromWindowId) => this.spawnWindow(seedFromWindowId),
 			focusWindow: (target) => {
 				if (target.browser.isMinimized()) target.browser.restore();
-				if (process.env["FREEHAND_DESKTOP_NO_FOCUS"] !== "1") target.browser.focus();
+				if (process.env["FREEHANDTS_DESKTOP_NO_FOCUS"] !== "1") target.browser.focus();
 			},
 			focusedKey: () => {
 				const focused = BrowserWindow.getFocusedWindow();
@@ -156,7 +156,7 @@ export class DesktopWindowManager {
 		const mac = process.platform === "darwin";
 		const seedBounds = seedWindow && !seedWindow.browser.isDestroyed() ? seedWindow.browser.getBounds() : null;
 		const browser = new BrowserWindow({
-			title: "Freehand TS",
+			title: "FreeHandTS",
 			icon: this.options.iconPath,
 			width: 1280,
 			height: 820,
@@ -194,7 +194,7 @@ export class DesktopWindowManager {
 		};
 		this.lifecycle.register(managed);
 
-		const noFocus = process.env["FREEHAND_DESKTOP_NO_FOCUS"] === "1";
+		const noFocus = process.env["FREEHANDTS_DESKTOP_NO_FOCUS"] === "1";
 		browser.once("ready-to-show", () => {
 			if (!browser.isDestroyed()) {
 				if (noFocus) browser.showInactive();
@@ -233,7 +233,7 @@ export class DesktopWindowManager {
 		});
 
 		void browser.loadURL(this.options.pageUrl).catch((error: unknown) => {
-			dialog.showErrorBox("Freehand TS could not open", errorMessage(error));
+			dialog.showErrorBox("FreeHandTS could not open", errorMessage(error));
 			if (this.lifecycle.size() <= 1 && !this.options.workspace.isRunning()) {
 				this.allowQuit = true;
 				app.quit();
@@ -421,7 +421,7 @@ export class DesktopWindowManager {
 		const parent = preferred?.browser;
 		const messageOptions = {
 			type: "question" as const,
-			title: "Quit FreeHand TS",
+			title: "Quit FreeHandTS",
 			message: count === 1 ? "1 task is still running." : `${count} tasks are still running.`,
 			detail: "Keep running in the background (reopen from the Dock or tray), or stop all running tasks and quit.",
 			buttons: ["Keep running in background", "Stop all and quit", "Cancel"],

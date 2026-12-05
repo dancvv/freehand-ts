@@ -208,8 +208,8 @@ test("branches, merge conflict reporting, and stash push/pop", async () => {
 
 test("worktrees, scoped IPC, actual session cwd, folder isolation, merge-back, and dirty removal refusal", async () => {
 	const { root, home, repo } = await createTempRepo("freehand-git-wt-");
-	const prevHome = process.env["FREEHAND_HOME"];
-	process.env["FREEHAND_HOME"] = home;
+	const prevHome = process.env["FREEHANDTS_HOME"];
+	process.env["FREEHANDTS_HOME"] = home;
 	try {
 		await writeFile(join(home, "config.json"), JSON.stringify({ sandbox: "host" }), "utf8");
 		const workspace = new DesktopWorkspace(join(root, "workspace.json"));
@@ -330,8 +330,8 @@ test("worktrees, scoped IPC, actual session cwd, folder isolation, merge-back, a
 		assert.equal(existsSync(addResult.worktreePath), false);
 		assert.ok(!removed.workspace?.projects.includes(addResult.worktreePath));
 	} finally {
-		if (prevHome === undefined) delete process.env["FREEHAND_HOME"];
-		else process.env["FREEHAND_HOME"] = prevHome;
+		if (prevHome === undefined) delete process.env["FREEHANDTS_HOME"];
+		else process.env["FREEHANDTS_HOME"] = prevHome;
 		await rm(root, { recursive: true, force: true });
 	}
 });
