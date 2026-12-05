@@ -83,6 +83,7 @@ export interface AgentConfig {
 	auth: AuthMode;
 	stream: boolean;
 	prompt_cache_key: boolean;
+	cache_control_mode: "auto" | "blocks";
 	reasoning_effort: ReasoningEffort;
 	reasoning_summary: ReasoningSummaryMode;
 	service_tier: JsonValue;
@@ -131,6 +132,7 @@ export const DEFAULT_CONFIG: AgentConfig = {
 	auth: "auto",
 	stream: true,
 	prompt_cache_key: true,
+	cache_control_mode: "auto",
 	reasoning_effort: "high",
 	reasoning_summary: null,
 	service_tier: null,
@@ -327,6 +329,9 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 	}
 	if (typeof raw["stream"] === "boolean") cfg.stream = raw["stream"];
 	if (typeof raw["prompt_cache_key"] === "boolean") cfg.prompt_cache_key = raw["prompt_cache_key"];
+	if (raw["cache_control_mode"] === "blocks" || isJsonObject(raw["gateway"])) {
+		cfg.cache_control_mode = "blocks";
+	}
 	if (
 		raw["reasoning_effort"] === "none" ||
 		raw["reasoning_effort"] === "off" ||
