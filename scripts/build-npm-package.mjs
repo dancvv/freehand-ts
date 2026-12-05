@@ -155,8 +155,8 @@ const manifest = {
 		node: ">=22.0.0",
 	},
 	bin: {
-		freehandts: "./dist/bin.mjs",
-		fht: "./dist/bin.mjs",
+		freehandts: "dist/bin.mjs",
+		fht: "dist/bin.mjs",
 	},
 	main: "./dist/index.mjs",
 	types: "./dist/index.d.ts",
