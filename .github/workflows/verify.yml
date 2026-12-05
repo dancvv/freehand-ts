@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: microsoft/FreeHand
-          ref: 6d09ca72f4cf954d5481a33acbbbbed53ac6b76e
+          ref: a60d2bf0c0f1d26d81b2767942be0ee86b394fa9
           path: .reference
           persist-credentials: false
       - name: Compare model requests with the upstream runtime

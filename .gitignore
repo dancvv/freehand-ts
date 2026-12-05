@@ -1,5 +1,7 @@
 node_modules/
 dist/
+/docs/
+/decisions.tsv
 *.tsbuildinfo
 .DS_Store
 *.tgz
