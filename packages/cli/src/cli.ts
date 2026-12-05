@@ -94,6 +94,7 @@ export interface CliIo {
 }
 
 const SUBCOMMANDS = new Set([
+	"acp",
 	"web",
 	"login",
 	"logout",
@@ -241,6 +242,7 @@ function printHelp(out: Writable): void {
 			"  -h, --help               Show this help",
 			"",
 			"Commands:",
+			"  acp [--help]             Run Agent Client Protocol (ACP v1) server over stdio",
 			"  web [dir] [--port N] [--host ADDR] [--no-open]  Launch local browser workspace (no Python required)",
 			"  login [service]          Sign in with ChatGPT or save an API key (openai, anthropic, gemini-native, ...)",
 			"  logout [service]         Remove saved credentials",
@@ -1650,6 +1652,32 @@ async function handleWebCommand(
 	}
 }
 
+async function handleAcpCommand(
+	args: readonly string[],
+	io: Required<Pick<CliIo, "stdin" | "stdout" | "stderr" | "cwd" | "homeDir">> & Pick<CliIo, "providerFactory" | "cliEntryPath">,
+	overrides: JsonObject,
+	sandbox?: SandboxMode,
+): Promise<number> {
+	if (args.includes("--help") || args.includes("-h")) {
+		io.stdout.write("Usage: fht acp [--sandbox MODE] [--model SLUG] [--effort LEVEL] [--provider NAME] [--api-base URL] [--api-key-env VAR]\nRun Agent Client Protocol v1 over stdin/stdout.\n");
+		return 0;
+	}
+	const allowed = new Set(["--sandbox", "--model", "--effort", "--provider", "--api-base", "--api-key-env"]);
+	try {
+		for (let i = 0; i < args.length; i += 2) {
+			const flag = args[i];
+			const value = args[i + 1];
+			if (!flag || !allowed.has(flag) || !value || value.startsWith("-")) throw new Error(`Invalid ACP option: ${flag}`);
+		}
+		const parsed = parseRootArgs(args);
+		const { runAcpServer } = await import("./acp.js");
+		return await runAcpServer({ ...io, overrides: { ...overrides, ...parsed.overrides }, sandbox: parsed.sandbox ?? sandbox });
+	} catch (error) {
+		io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+		return 2;
+	}
+}
+
 export async function runCli(argv: readonly string[], customIo?: CliIo): Promise<number> {
 	const io = {
 		stdin: customIo?.stdin ?? process.stdin,
@@ -1690,6 +1718,8 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 
 	if (parsed.subcommand) {
 		switch (parsed.subcommand) {
+			case "acp":
+				return await handleAcpCommand(parsed.subArgs, io, parsed.overrides, parsed.sandbox);
 			case "web":
 				return await handleWebCommand(parsed.subArgs, io);
 			case "login":
