@@ -53,15 +53,53 @@ export function parseDarwinSystemProxy(scutilOutput: string): SystemProxyConfig 
 }
 
 let envProxyApplied = false;
+let nativeProxyEnvSnapshot: string | null = null;
+
+function proxyEnvSnapshot(env: Readonly<Record<string, string | undefined>>): string {
+	return JSON.stringify([
+		env["http_proxy"]?.trim() || "",
+		env["HTTP_PROXY"]?.trim() || "",
+		env["https_proxy"]?.trim() || "",
+		env["HTTPS_PROXY"]?.trim() || "",
+		env["no_proxy"]?.trim() || "",
+		env["NO_PROXY"]?.trim() || "",
+	]);
+}
+
+function isSupportedHttpProxyUrl(raw: string): boolean {
+	if (!/^https?:\/\//i.test(raw)) return false;
+	try {
+		const parsed = new URL(raw);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+		if (!parsed.hostname) return false;
+		if (parsed.port) {
+			const port = Number(parsed.port);
+			if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export function isNativeEnvProxyActive(
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+	return (
+		nativeProxyEnvSnapshot !== null &&
+		env === process.env &&
+		proxyEnvSnapshot(env) === nativeProxyEnvSnapshot
+	);
+}
 
 export function ensureEnvProxy(): void {
 	if (envProxyApplied) return;
 	envProxyApplied = true;
 	const hasExplicitProxy = Boolean(
-		process.env["HTTP_PROXY"] ||
-		process.env["HTTPS_PROXY"] ||
-		process.env["http_proxy"] ||
-		process.env["https_proxy"],
+		process.env["HTTP_PROXY"]?.trim() ||
+		process.env["HTTPS_PROXY"]?.trim() ||
+		process.env["http_proxy"]?.trim() ||
+		process.env["https_proxy"]?.trim(),
 	);
 	if (!hasExplicitProxy && process.platform === "darwin" && process.env["FREEHANDTS_NO_SYSTEM_PROXY"] !== "1") {
 		try {
@@ -73,22 +111,28 @@ export function ensureEnvProxy(): void {
 			const sys = parseDarwinSystemProxy(raw);
 			if (sys.httpProxy) process.env["HTTP_PROXY"] = sys.httpProxy;
 			if (sys.httpsProxy) process.env["HTTPS_PROXY"] = sys.httpsProxy;
-			if (sys.noProxy && !process.env["NO_PROXY"] && !process.env["no_proxy"]) {
+			if (sys.noProxy && !process.env["NO_PROXY"]?.trim() && !process.env["no_proxy"]?.trim()) {
 				process.env["NO_PROXY"] = sys.noProxy;
 			}
 		} catch {
 			// Ignore if scutil is unavailable or times out.
 		}
 	}
-	if (
-		process.env["HTTP_PROXY"] ||
-		process.env["HTTPS_PROXY"] ||
-		process.env["http_proxy"] ||
-		process.env["https_proxy"]
-	) {
+	const configured = [
+		process.env["http_proxy"]?.trim() || "",
+		process.env["HTTP_PROXY"]?.trim() || "",
+		process.env["https_proxy"]?.trim() || "",
+		process.env["HTTPS_PROXY"]?.trim() || "",
+	].filter((value) => value.length > 0);
+	if (configured.length > 0 && configured.every(isSupportedHttpProxyUrl)) {
 		const mod = http as unknown as { setGlobalProxyFromEnv?: () => void };
 		if (typeof mod.setGlobalProxyFromEnv === "function") {
-			mod.setGlobalProxyFromEnv();
+			try {
+				mod.setGlobalProxyFromEnv();
+				nativeProxyEnvSnapshot = proxyEnvSnapshot(process.env);
+			} catch {
+				nativeProxyEnvSnapshot = null;
+			}
 		}
 	}
 }

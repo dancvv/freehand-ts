@@ -39,6 +39,7 @@ import {
 	parseCompactionSettings,
 	parseSessionId,
 	PRICING,
+	proxyFetch,
 	VERBATIM_PROMPT,
 	withDefaultUserAgent,
 	withFileLock,
@@ -517,7 +518,7 @@ async function fetchJsonObject(
 		if (useGoogApiKey) headers["x-goog-api-key"] = token;
 		else headers["Authorization"] = `Bearer ${token}`;
 	}
-	const resp = await fetch(url, { headers: withDefaultUserAgent(headers), signal: AbortSignal.timeout(timeoutMs) });
+	const resp = await proxyFetch(url, { headers: withDefaultUserAgent(headers), signal: AbortSignal.timeout(timeoutMs) });
 	if (!resp.ok) {
 		throw new Error(`HTTP ${resp.status} from ${url}`);
 	}
@@ -596,7 +597,7 @@ export async function refreshModelsCache(options: {
 	if (provName === "anthropic") {
 		const base = options.apiBase.replace(/\/+$/, "");
 		const url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
-		const resp = await fetch(url, {
+		const resp = await proxyFetch(url, {
 			headers: withDefaultUserAgent({
 				"x-api-key": options.token ?? "",
 				"anthropic-version": "2023-06-01",

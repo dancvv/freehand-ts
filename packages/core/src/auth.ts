@@ -16,6 +16,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { freehandHome } from "./pricing.js";
 import { extractErrorCode } from "./providers/base.js";
+import { proxyFetch } from "./proxy.js";
 import { isJsonObject, type JsonObject, type MutableJsonObject } from "./types.js";
 
 export const AGENT_NAME = "FreeHandTS";
@@ -312,7 +313,7 @@ export class AuthStore {
 			});
 			let resp: Response;
 			try {
-				resp = await fetch(`${authBase()}/api/accounts/oauth/token`, {
+				resp = await proxyFetch(`${authBase()}/api/accounts/oauth/token`, {
 					method: "POST",
 					headers: {
 						"Content-Type": "application/x-www-form-urlencoded",
@@ -538,7 +539,7 @@ export async function loginWithChatGpt(
 		redirect_uri: redirectUri,
 		resource: OPENAI_RESOURCE,
 	});
-	const tokenResp = await fetch(`${authBase()}/api/accounts/oauth/token`, {
+	const tokenResp = await proxyFetch(`${authBase()}/api/accounts/oauth/token`, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/x-www-form-urlencoded",
