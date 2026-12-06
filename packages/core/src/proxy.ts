@@ -8,7 +8,6 @@ import zlib from "node:zlib";
 import {
 	ensureEnvProxy,
 	HTTPStatusError,
-	isNativeEnvProxyActive,
 	parseRetryAfter,
 } from "./providers/base.js";
 
@@ -872,9 +871,6 @@ export async function proxyFetch(
 	const redirectMode = init?.redirect ?? "follow";
 	let currentProxy = resolveProxyForUrl(currentUrl, env);
 
-	if (!options?.forceNodeHttpProxy && isNativeEnvProxyActive(env)) {
-		return await globalThis.fetch(input, init);
-	}
 	if (currentProxy === null && (!hasConfiguredProxyEnv(env) || redirectMode !== "follow")) {
 		return await globalThis.fetch(input, init);
 	}

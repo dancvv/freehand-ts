@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process";
-import http from "node:http";
 import type { ToolSpec } from "../prompt.js";
 import {
 	isJsonObject,
@@ -53,44 +52,6 @@ export function parseDarwinSystemProxy(scutilOutput: string): SystemProxyConfig 
 }
 
 let envProxyApplied = false;
-let nativeProxyEnvSnapshot: string | null = null;
-
-function proxyEnvSnapshot(env: Readonly<Record<string, string | undefined>>): string {
-	return JSON.stringify([
-		env["http_proxy"]?.trim() || "",
-		env["HTTP_PROXY"]?.trim() || "",
-		env["https_proxy"]?.trim() || "",
-		env["HTTPS_PROXY"]?.trim() || "",
-		env["no_proxy"]?.trim() || "",
-		env["NO_PROXY"]?.trim() || "",
-	]);
-}
-
-function isSupportedHttpProxyUrl(raw: string): boolean {
-	if (!/^https?:\/\//i.test(raw)) return false;
-	try {
-		const parsed = new URL(raw);
-		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-		if (!parsed.hostname) return false;
-		if (parsed.port) {
-			const port = Number(parsed.port);
-			if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
-		}
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-export function isNativeEnvProxyActive(
-	env: Readonly<Record<string, string | undefined>> = process.env,
-): boolean {
-	return (
-		nativeProxyEnvSnapshot !== null &&
-		env === process.env &&
-		proxyEnvSnapshot(env) === nativeProxyEnvSnapshot
-	);
-}
 
 export function ensureEnvProxy(): void {
 	if (envProxyApplied) return;
@@ -118,23 +79,11 @@ export function ensureEnvProxy(): void {
 			// Ignore if scutil is unavailable or times out.
 		}
 	}
-	const configured = [
-		process.env["http_proxy"]?.trim() || "",
-		process.env["HTTP_PROXY"]?.trim() || "",
-		process.env["https_proxy"]?.trim() || "",
-		process.env["HTTPS_PROXY"]?.trim() || "",
-	].filter((value) => value.length > 0);
-	if (configured.length > 0 && configured.every(isSupportedHttpProxyUrl)) {
-		const mod = http as unknown as { setGlobalProxyFromEnv?: () => void };
-		if (typeof mod.setGlobalProxyFromEnv === "function") {
-			try {
-				mod.setGlobalProxyFromEnv();
-				nativeProxyEnvSnapshot = proxyEnvSnapshot(process.env);
-			} catch {
-				nativeProxyEnvSnapshot = null;
-			}
-		}
-	}
+	// Do not call Node 24.5+ http.setGlobalProxyFromEnv(): undici's EnvHttpProxyAgent uses
+	// CONNECT for plain http:// targets, throws UND_ERR_INVALID_ARG on caller Proxy-Authorization,
+	// ignores port-scoped and CIDR NO_PROXY rules (hijacking direct NO_PROXY hops and WebSockets),
+	// and forwards x-api-key / x-goog-api-key across cross-origin redirects. All runtime HTTP
+	// call sites share proxyFetch() directly across Node 22.12+ and Node 24.x.
 }
 
 ensureEnvProxy();
