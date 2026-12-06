@@ -1124,6 +1124,8 @@ export class Agent {
 		} catch (err) {
 			recordAttemptFailure(err);
 			throw err;
+		} finally {
+			this.steerFn = null;
 		}
 	}
 
@@ -2164,15 +2166,30 @@ export class Agent {
 		}, true);
 	}
 
-	private saveCrash(err: unknown): void {
+	private crashSummary(err: unknown): string {
+		const fallback = "harness process crashed; see .state/last_error.txt";
+		const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+		const singleLine = raw.replace(/\s+/g, " ").trim();
+		return singleLine ? singleLine.slice(0, 500) : fallback;
+	}
+
+	private saveCrash(err: unknown, interactive: boolean = false): void {
 		const stack = err instanceof Error ? (err.stack ?? err.message) : String(err);
+		const summary = interactive
+			? this.crashSummary(err)
+			: "harness process crashed; see .state/last_error.txt";
 		this.meta.status = "error";
 		this.meta.crashes += 1;
-		this.meta.finish_summary = "harness process crashed; see .state/last_error.txt";
+		this.meta.finish_summary = summary;
+		delete this.meta.failed_request;
+		this.failedRequestHistory = null;
 		try {
 			writeFileSync(join(this.stateDir, "last_error.txt"), stack, "utf8");
 			this.loadTranscriptIfEdited("mid-turn");
 			this.saveTranscript(false);
+			if (interactive) {
+				this.journal("turn_end", { status: "error", summary });
+			}
 			this.saveMeta();
 		} catch {
 			// Keep the original error when the session files cannot be saved.
@@ -2259,6 +2276,11 @@ export class Agent {
 			}
 			this.saveMeta();
 			return result;
+		} catch (err) {
+			if (!(err instanceof CancelledError)) {
+				this.saveCrash(err, true);
+			}
+			throw err;
 		} finally {
 			await hooks?.onSettled?.(result);
 		}

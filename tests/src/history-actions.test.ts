@@ -637,12 +637,19 @@ test("rewind blocks unsafe nested Git repo and subsequent external edits while k
 
 test("concurrent cross-client lock prevents overlapping rewind/branch while another client holds the session", async (t) => {
 	const { cwd, homeDir } = makeFixtureEnv(t);
-	let secondTurnStarted = false;
+	let requestCount = 0;
+	let markSecondTurnEntered: () => void = () => {};
+	const secondTurnEntered = new Promise<void>((resolve) => {
+		markSecondTurnEntered = resolve;
+	});
 	let releaseSecondTurn: () => void = () => {};
+	const secondTurnGate = new Promise<void>((resolve) => {
+		releaseSecondTurn = resolve;
+	});
 	const server = createServer(async (req, res) => {
 		await readBody(req);
-		if (!secondTurnStarted) {
-			secondTurnStarted = true;
+		requestCount += 1;
+		if (requestCount === 1) {
 			sendResponsesSse(res, {
 				id: "resp_0",
 				model: "fake",
@@ -652,9 +659,9 @@ test("concurrent cross-client lock prevents overlapping rewind/branch while anot
 			});
 			return;
 		}
-		await new Promise<void>((resolve) => {
-			releaseSecondTurn = resolve;
-		});
+		markSecondTurnEntered();
+		await secondTurnGate;
+		if (res.destroyed || res.writableEnded) return;
 		sendResponsesSse(res, {
 			id: "resp_1",
 			model: "fake",
@@ -664,7 +671,11 @@ test("concurrent cross-client lock prevents overlapping rewind/branch while anot
 		});
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+	t.after(async () => {
+		releaseSecondTurn();
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	});
 	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
 	const clientA = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url });
@@ -672,14 +683,34 @@ test("concurrent cross-client lock prevents overlapping rewind/branch while anot
 	const clientB = FreehandSession.open({ sessionDir: clientA.sessionDir, homeDir, surface: "graphical", hooks: false });
 
 	const inFlight = clientA.submit("second in flight");
-	// Wait until clientA has acquired session.lock and reached the server.
-	await new Promise((r) => setTimeout(r, 150));
+	let completed = false;
+	try {
+		// Wait until clientA has acquired session.lock and reached the server.
+		await Promise.race([
+			secondTurnEntered,
+			inFlight.then(
+				() => {
+					throw new Error("second turn settled before reaching the mock server");
+				},
+				(err: unknown) => {
+					throw err;
+				},
+			),
+		]);
 
-	await assert.rejects(() => clientB.rewind(0, "conversation"), SessionBusyError);
-	await assert.rejects(() => clientB.branch(0), SessionBusyError);
+		await assert.rejects(() => clientB.rewind(0, "conversation"), SessionBusyError);
+		await assert.rejects(() => clientB.branch(0), SessionBusyError);
 
-	releaseSecondTurn();
-	await inFlight;
+		releaseSecondTurn();
+		await inFlight;
+		completed = true;
+	} finally {
+		releaseSecondTurn();
+		if (!completed) {
+			clientA.cancel();
+			await inFlight.catch(() => {});
+		}
+	}
 	assert.equal(clientB.askedMessages().length, 2);
 });
 
