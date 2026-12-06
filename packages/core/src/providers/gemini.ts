@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ToolSpec } from "../prompt.js";
+import { proxyFetch } from "../proxy.js";
 import {
 	deploymentName,
 	HTTPStatusError,
@@ -335,7 +336,7 @@ export class GeminiProvider implements ModelProvider {
 			headers["x-goog-api-key"] = ctx.token;
 		}
 
-		const resp = await fetch(url, {
+		const resp = await proxyFetch(url, {
 			method: "POST",
 			headers: withDefaultUserAgent(headers),
 			body: JSON.stringify(body),

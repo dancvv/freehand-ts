@@ -5,7 +5,7 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { CORE_VERSION, freehandHome, isJsonObject, iterSse, type JsonObject, type JsonValue } from "@freehandts/core";
+import { CORE_VERSION, freehandHome, isJsonObject, iterSse, proxyFetch, type JsonObject, type JsonValue } from "@freehandts/core";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 const DEFAULT_MCP_TIMEOUT_MS = 120_000;
@@ -255,7 +255,7 @@ class HttpMcpTransport implements McpTransport {
 
 		const sseAbort = new AbortController();
 		const signal = AbortSignal.any([sseAbort.signal, AbortSignal.timeout(this.timeoutMs)]);
-		const resp = await fetch(this.url, {
+		const resp = await proxyFetch(this.url, {
 			method: "POST",
 			headers,
 			body: JSON.stringify(msg),
