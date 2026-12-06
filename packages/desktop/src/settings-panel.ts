@@ -6,11 +6,23 @@ import type {
 	ConnectionProfile,
 	DesktopBridge,
 	McpServerView,
+	ProbeConnectionRequest,
 	Settings,
 	SettingsChange,
 	UserSkill,
 	Workspace,
 } from "./protocol.js";
+
+export type SettingsSectionId =
+	| "settings-sec-general"
+	| "settings-controls"
+	| "settings-compaction"
+	| "settings-skills"
+	| "settings-workspace-data";
+
+export interface SettingsShowOptions {
+	readonly section?: SettingsSectionId;
+}
 
 const TIER_CHOICES: readonly (readonly [string, string])[] = [
 	["default", "Standard (default)"],
@@ -94,6 +106,7 @@ export class SettingsPanel {
 	private readonly mcpPairs = field("settings-mcp-pairs", HTMLInputElement);
 	private readonly mcpSave = field("settings-mcp-save", HTMLButtonElement);
 	private readonly mcpCancel = field("settings-mcp-cancel", HTMLButtonElement);
+	private readonly nav = field("settings-nav", HTMLElement);
 	private readonly workspaceData: WorkspaceDataPanel;
 
 	private data: Settings | null = null;
@@ -102,6 +115,7 @@ export class SettingsPanel {
 	private editingSkillName: string | null = null;
 	private modelTierRows: ModelTierRow[] = [];
 	private saving = false;
+	private probeSeq = 0;
 
 	public constructor(private readonly api: DesktopBridge, private readonly onSaved: (view: Workspace) => void) {
 		this.workspaceData = new WorkspaceDataPanel(api, field("settings-workspace-data", HTMLElement), {
@@ -121,6 +135,7 @@ export class SettingsPanel {
 			}
 		});
 		this.dialog.addEventListener("close", () => {
+			this.resetProbeState();
 			this.key.value = "";
 			this.nextQuestionConsent.hidden = true;
 			this.skillEditor.hidden = true;
@@ -132,11 +147,13 @@ export class SettingsPanel {
 			this.creatingProfile = false;
 			this.nextQuestionConsent.hidden = true;
 			if (this.data) this.selectedProfileId = this.data.activeConnection;
+			this.resetProbeState();
 			this.fill();
 		});
 		this.profileSelect.addEventListener("change", () => {
 			this.creatingProfile = false;
 			this.selectedProfileId = this.profileSelect.value;
+			this.resetProbeState();
 			this.fill();
 		});
 		this.profileNew.addEventListener("click", () => this.startNewProfile());
@@ -245,8 +262,18 @@ export class SettingsPanel {
 				},
 			);
 		});
-		this.auth.addEventListener("change", () => this.describeKey());
-		this.keyName.addEventListener("input", () => this.describeKey());
+		this.auth.addEventListener("change", () => {
+			this.resetProbeState();
+			this.describeKey();
+		});
+		this.keyName.addEventListener("input", () => {
+			this.resetProbeState();
+			this.describeKey();
+		});
+		this.endpoint.addEventListener("input", () => this.resetProbeState());
+		this.endpoint.addEventListener("change", () => this.resetProbeState());
+		this.key.addEventListener("input", () => this.resetProbeState());
+		this.model.addEventListener("input", () => this.resetProbeState());
 		this.sandbox.addEventListener("change", () => this.describeBash());
 		this.provider.addEventListener("change", () => {
 			const provider = this.data?.providers.find((item) => item.name === this.provider.value);
@@ -256,13 +283,17 @@ export class SettingsPanel {
 			this.model.value = "";
 			this.auth.value = "auto";
 			this.key.value = "";
+			this.resetProbeState();
 			this.updateTierVisibility();
 			this.describeKey();
 		});
 	}
 
-	public async show(scope: SettingsChange["scope"]): Promise<void> {
-		if (this.dialog.open) return;
+	public async show(scope: SettingsChange["scope"], options?: SettingsShowOptions): Promise<void> {
+		if (this.dialog.open) {
+			if (options?.section) this.activateSection(options.section);
+			return;
+		}
 		this.data = null;
 		this.creatingProfile = false;
 		this.editingSkillName = null;
@@ -270,14 +301,31 @@ export class SettingsPanel {
 		this.skillEditor.hidden = true;
 		this.mcpEditor.hidden = true;
 		this.error.hidden = true;
+		this.resetProbeState();
 		this.controls.disabled = true;
 		this.save.disabled = true;
 		this.dialog.showModal();
+		this.activateSection(options?.section ?? "settings-sec-general", false);
 		void this.workspaceData.refresh();
-		await this.loadSettings(scope);
+		await this.loadSettings(scope, options?.section);
 	}
 
-	private async loadSettings(scope: SettingsChange["scope"]): Promise<void> {
+	private activateSection(sectionId: SettingsSectionId, scroll = true): void {
+		for (const item of this.nav.querySelectorAll<HTMLButtonElement>(".settings-nav-item")) {
+			item.classList.toggle("is-active", item.dataset.settingsSection === sectionId);
+		}
+		if (scroll) {
+			document.getElementById(sectionId)?.scrollIntoView({ behavior: "auto", block: "start" });
+		}
+	}
+
+	private resetProbeState(): void {
+		this.probeSeq += 1;
+		this.probeStatus.textContent = "";
+		this.testConnection.disabled = false;
+	}
+
+	private async loadSettings(scope: SettingsChange["scope"], section?: SettingsSectionId): Promise<void> {
 		this.error.hidden = true;
 		try {
 			const result = await this.api.settings();
@@ -290,7 +338,10 @@ export class SettingsPanel {
 			this.controls.disabled = false;
 			this.save.disabled = false;
 			this.fill();
-			(scope === "session" && !this.key.disabled ? this.key : this.model).focus();
+			if (section) {
+				this.activateSection(section, true);
+			}
+			(scope === "session" && !this.key.disabled ? this.key : this.model).focus({ preventScroll: Boolean(section && section !== "settings-controls") });
 		} catch (error) {
 			this.showError(error);
 		}
@@ -367,6 +418,7 @@ export class SettingsPanel {
 		if (!this.data || this.existing) return;
 		this.creatingProfile = true;
 		this.error.hidden = true;
+		this.resetProbeState();
 		this.fillProfileOptions();
 		this.profileName.value = "";
 		this.profileName.disabled = false;
@@ -661,6 +713,7 @@ export class SettingsPanel {
 		if (!this.data || this.saving) return;
 		this.saving = true;
 		this.error.hidden = true;
+		this.resetProbeState();
 		for (const control of [this.controls, this.save, this.close, this.cancel]) control.disabled = true;
 		try {
 			const result = await this.api.saveSettings(request);
@@ -752,6 +805,7 @@ export class SettingsPanel {
 		};
 		this.saving = true;
 		this.error.hidden = true;
+		this.resetProbeState();
 		for (const control of [this.controls, this.save, this.close, this.cancel]) control.disabled = true;
 		try {
 			const result = await this.api.saveSettings(request);
@@ -767,11 +821,57 @@ export class SettingsPanel {
 		}
 	}
 
+	private buildProbeRequest(): ProbeConnectionRequest | undefined {
+		if (!this.data) return undefined;
+		const model = this.model.value.trim();
+		const apiKey = this.key.disabled ? undefined : this.key.value;
+		if (this.existing) {
+			return {
+				scope: "session",
+				model,
+				...(apiKey !== undefined ? { apiKey } : {}),
+			};
+		}
+		const original = this.connection();
+		const profile = this.selectedProfile();
+		const connectionId = this.creatingProfile ? "" : (profile?.id ?? this.data.activeConnection);
+		if (!this.creatingProfile && original?.gateway) {
+			return {
+				scope: "defaults",
+				connectionId,
+				model,
+				...(apiKey !== undefined ? { apiKey } : {}),
+			};
+		}
+		const chosenProvider = this.data.providers.find(({ name }) => name === this.provider.value)?.name;
+		const authModes: readonly AuthMode[] = ["auto", "api_key", "none", "chatgpt"];
+		const auth = authModes.find((mode) => mode === this.auth.value);
+		const endpointTrimmed = this.endpoint.value.trim();
+		const preserveHidden = !this.creatingProfile
+			&& Boolean(original?.endpointHidden)
+			&& chosenProvider === original?.provider
+			&& endpointTrimmed === "";
+		return {
+			scope: "defaults",
+			connectionId,
+			...(chosenProvider !== undefined ? { provider: chosenProvider } : {}),
+			...(preserveHidden ? {} : { endpoint: endpointTrimmed }),
+			...(auth !== undefined ? { auth } : {}),
+			keyName: this.keyName.value.trim(),
+			...(apiKey !== undefined ? { apiKey } : {}),
+			model,
+		};
+	}
+
 	private async runConnectionProbe(): Promise<void> {
+		const request = this.buildProbeRequest();
+		if (!request) return;
+		const seq = ++this.probeSeq;
 		this.testConnection.disabled = true;
 		this.probeStatus.textContent = "Checking model list…";
 		try {
-			const res = await this.api.probeConnection();
+			const res = await this.api.probeConnection(request);
+			if (seq !== this.probeSeq || !this.dialog.open) return;
 			if (!res.ok) {
 				this.probeStatus.textContent = `Check failed: ${res.error}`;
 				return;
@@ -780,9 +880,12 @@ export class SettingsPanel {
 				? `Connected · ${res.data.count} model(s) discovered`
 				: `Connection check failed: ${res.data.error ?? "unreachable"}`;
 		} catch (error) {
+			if (seq !== this.probeSeq || !this.dialog.open) return;
 			this.probeStatus.textContent = `Check failed: ${error instanceof Error ? error.message : String(error)}`;
 		} finally {
-			this.testConnection.disabled = false;
+			if (seq === this.probeSeq) {
+				this.testConnection.disabled = false;
+			}
 		}
 	}
 
