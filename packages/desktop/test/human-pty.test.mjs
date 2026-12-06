@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createSession } from "@freehandts/host";
+import { formatPtyUnavailableReason, HumanTerminals } from "../dist/human-pty.js";
 import { registerWorkbench } from "../dist/workbench-main.js";
 import { workbenchChannels as channels } from "../dist/workbench-protocol.js";
 
@@ -239,4 +240,114 @@ test("HumanTerminals enforces the 12-terminal service cap while allowing in-plac
 	assert.equal(restarted.title, "Terminal 1");
 	assert.equal(restarted.exitCode, null);
 	assert.equal((await invoke(channels.terminals, { sessionId: sid })).length, 12);
+});
+
+test("HumanTerminals reports clean capability errors, never leaks raw import errors, and never caches rejected imports", async (t) => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "freehand-human-pty-cap-err-")));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const dir = join(root, "work");
+	const homeDir = join(root, "home");
+	await Promise.all([mkdir(dir), mkdir(homeDir)]);
+	const sid = createSession({ cwd: dir, homeDir, interactive: true }).id;
+
+	const rawLeakRe = /ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_DLOPEN_FAILED|Cannot find package|\/secret\/path/;
+
+	// 1. Missing @lydell/node-pty error formatting.
+	const missingErr = Object.assign(
+		new Error("Cannot find package '@lydell/node-pty' imported from /secret/path/dist/web/web-server.mjs"),
+		{ code: "ERR_MODULE_NOT_FOUND" },
+	);
+	const missingMsg = formatPtyUnavailableReason(missingErr, "linux", "x64");
+	assert.match(missingMsg, /Interactive terminal is unavailable in this installation/);
+	assert.match(missingMsg, /linux-x64/);
+	assert.match(missingMsg, /--omit=optional/);
+	assert.doesNotMatch(missingMsg, rawLeakRe);
+
+	// 2. Unsupported platform formatting.
+	const unsupportedMsg = formatPtyUnavailableReason(
+		new Error("The @lydell/node-pty package currently does not support your platform: freebsd-x64"),
+		"freebsd",
+		"x64",
+	);
+	assert.match(unsupportedMsg, /not available for freebsd-x64/);
+	assert.doesNotMatch(unsupportedMsg, rawLeakRe);
+
+	// 3. Native dlopen / node-pty loadNativeModule failure formatting.
+	const dlopenErr = Object.assign(new Error("dlopen(/secret/path/pty.node): symbol not found"), { code: "ERR_DLOPEN_FAILED" });
+	const dlopenMsg = formatPtyUnavailableReason(dlopenErr, "linux", "arm64");
+	assert.match(dlopenMsg, /could not be loaded for linux-arm64/);
+	assert.doesNotMatch(dlopenMsg, rawLeakRe);
+
+	const nativeMsg = formatPtyUnavailableReason(
+		new Error("Failed to load native module: pty.node, checked: prebuilds/linux-x64: Error: bad elf"),
+		"linux",
+		"x64",
+	);
+	assert.match(nativeMsg, /could not be loaded for linux-x64/);
+
+	// 4. Rejected import is NOT cached; subsequent recovery succeeds and then caches the working module (incl. CJS default fallback).
+	let calls = 0;
+	let shouldFail = true;
+	const fakePty = {
+		onData: () => {},
+		onExit: () => {},
+		write: () => {},
+		resize: () => {},
+		kill: () => {},
+	};
+	const importer = async () => {
+		calls += 1;
+		if (shouldFail) throw missingErr;
+		return { default: { spawn: () => fakePty } };
+	};
+
+	const handlers = new Map();
+	const hooks = registerWorkbench({
+		handle: (channel, action) => handlers.set(channel, action),
+		resolveSession: () => ({
+			workdir: dir,
+			busy: false,
+			snapshotFailure: null,
+			open: () => { throw new Error("unused"); },
+			undoTurn: async () => {},
+		}),
+		send: () => {},
+		importPty: importer,
+	});
+	t.after(() => hooks.dispose());
+
+	const capFail1 = await handlers.get(channels.terminalCapability)();
+	assert.equal(capFail1.available, false);
+	assert.match(capFail1.reason, /Interactive terminal is unavailable/);
+	assert.doesNotMatch(capFail1.reason, rawLeakRe);
+	assert.equal(calls, 1);
+
+	await assert.rejects(
+		() => Promise.resolve(handlers.get(channels.attach)({ sessionId: sid, cols: 80, rows: 24, start: true, create: true })),
+		(err) => {
+			assert.match(err.message, /Interactive terminal is unavailable/);
+			assert.doesNotMatch(err.message, rawLeakRe);
+			return true;
+		},
+	);
+	assert.equal(calls, 2, "failed import must not be cached");
+
+	// Non-starting peek still succeeds without triggering PTY import.
+	assert.equal(await handlers.get(channels.attach)({ sessionId: sid, cols: 80, rows: 24, start: false }), null);
+	assert.equal(calls, 2);
+
+	// Now importer succeeds with CJS default.spawn fallback -> cached on subsequent calls.
+	shouldFail = false;
+	const capOk = await handlers.get(channels.terminalCapability)();
+	assert.deepEqual(capOk, { available: true });
+	assert.equal(calls, 3);
+
+	const attached = await handlers.get(channels.attach)({ sessionId: sid, cols: 80, rows: 24, start: true, create: true });
+	assert.equal(attached.title, "Terminal 1");
+	assert.equal(calls, 3, "successful import must be cached");
+
+	// Direct real HumanTerminals availability check on this supported host.
+	const real = new HumanTerminals(() => {});
+	t.after(() => real.dispose());
+	assert.deepEqual(await real.availability(), { available: true });
 });

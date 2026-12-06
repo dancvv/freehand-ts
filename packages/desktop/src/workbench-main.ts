@@ -1,7 +1,7 @@
 import { isJsonObject, type SessionId } from "@freehandts/core";
 import type { SnapshotCheckpoint } from "@freehandts/host";
 import type { FreehandSession } from "@freehandts/sdk";
-import { HumanTerminals } from "./human-pty.js";
+import { HumanTerminals, type PtyImporter } from "./human-pty.js";
 import { desktopSessionId, projectPath } from "./paths.js";
 import { workbenchChannels as channels, type ReviewTurn, type TerminalEvent, type TerminalSize, type TurnReview } from "./workbench-protocol.js";
 
@@ -13,13 +13,15 @@ type SelectedSession = {
 	readonly undoTurn: (commit: string) => Promise<void>;
 };
 
-export function registerWorkbench({ handle, resolveSession, send }: {
+export function registerWorkbench({ handle, resolveSession, send, importPty }: {
 	readonly handle: <T>(channel: string, action: (value: unknown) => T | Promise<T>) => void;
 	readonly resolveSession: (id: SessionId) => SelectedSession;
 	readonly send: (channel: string, event: TerminalEvent) => void;
+	readonly importPty?: PtyImporter;
 }): { dispose(): void; hasRunningTerminal(id: SessionId): boolean; hasRunningTerminalInDir(dir: string): boolean } {
-	const terminals = new HumanTerminals((event) => send(channels.terminalEvent, event));
+	const terminals = new HumanTerminals((event) => send(channels.terminalEvent, event), importPty);
 	const resolveWorkdir = (id: SessionId) => projectPath(resolveSession(id).workdir);
+	handle(channels.terminalCapability, () => terminals.availability());
 	handle(channels.terminals, (value) => {
 		const id = desktopSessionId(request(value)["sessionId"]);
 		return terminals.list(id, resolveWorkdir(id));

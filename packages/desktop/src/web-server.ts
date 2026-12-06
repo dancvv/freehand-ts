@@ -229,8 +229,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 		const clientKey = rawClientKey && CLIENT_WINDOW_ID_RE.test(rawClientKey) ? rawClientKey : "web_default_window";
 		let existing = windowsByClientKey.get(clientKey);
 		if (existing) return existing;
-		const seedId = windowsByClientKey.values().next().value?.id;
-		const workspaceWindowId = workspace.registerWindow(seedId);
+		const workspaceWindowId = workspace.registerWindow();
 		const sseClients = new Set<ServerResponse>();
 		const win: WebClientWindow = {
 			id: workspaceWindowId,
@@ -402,8 +401,9 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 					sendText(res, 401, "Invalid FreeHandTS web token.");
 					return;
 				}
+				const redirectTarget = url.searchParams.get("newWindow") === "1" ? "/?newWindow=1" : "/";
 				res.writeHead(302, {
-					Location: "/",
+					Location: redirectTarget,
 					"Set-Cookie": `${COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/`,
 					"Cache-Control": "no-store",
 				});
@@ -542,6 +542,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 				? req.headers["x-freehand-window-id"]
 				: undefined;
 			const win = ensureClientWindow(windowHeader);
+			workspace.focusWindow(win.id);
 			win.copiedText = undefined;
 			try {
 				const data = await workspace.runInWindow(win.id, () => handler(value, win));

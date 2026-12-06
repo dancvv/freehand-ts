@@ -34,11 +34,13 @@ function rawHttp(port, method, path, headers = {}, body = "") {
 const root = await mkdtemp(join(tmpdir(), "freehand-web-smoke-"));
 const home = join(root, "home");
 const project = join(root, "demo-project");
+const project2 = join(root, "demo-project-2");
 const model = "gpt-6.1-sol";
 const problems = [];
 const consoleErrors = [];
 let holdSecondTurn = null;
 let turnCount = 0;
+const concurrentWaiters = new Map();
 
 const fakeApi = createServer(async (req, res) => {
 	try {
@@ -54,7 +56,9 @@ const fakeApi = createServer(async (req, res) => {
 		assert.deepEqual(body.tools.map((t) => t.name), ["bash"]);
 		turnCount += 1;
 		const lastUser = [...(body.input ?? [])].reverse().find((item) => item.role === "user");
-		const isSlow = JSON.stringify(lastUser ?? "").includes("SLOW_TURN");
+		const lastUserText = JSON.stringify(lastUser ?? "");
+		const isSlow = lastUserText.includes("SLOW_TURN");
+		const winTagMatch = /WIN_TAG_([A-Z0-9_]+)/.exec(lastUserText);
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		if (isSlow) {
 			res.write(`data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Working on slow turn... " })}\n\n`);
@@ -68,6 +72,32 @@ const fakeApi = createServer(async (req, res) => {
 					model,
 					output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Slow turn finished cleanly." }] }],
 					usage: { input_tokens: 18, output_tokens: 12 },
+				},
+			})}\n\n`);
+			res.end();
+			return;
+		}
+		if (winTagMatch) {
+			const tag = winTagMatch[1];
+			// Hold concurrent A/B turns briefly until both arrive if requested.
+			if (tag === "CONCURRENT_A" || tag === "CONCURRENT_B") {
+				await new Promise((resolveTag) => {
+					concurrentWaiters.set(tag, resolveTag);
+					if (concurrentWaiters.has("CONCURRENT_A") && concurrentWaiters.has("CONCURRENT_B")) {
+						for (const done of concurrentWaiters.values()) done();
+						concurrentWaiters.clear();
+					}
+				});
+			}
+			const reply = `Reply for WIN_TAG_${tag}`;
+			res.write(`data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: reply })}\n\n`);
+			res.write(`data: ${JSON.stringify({
+				type: "response.completed",
+				response: {
+					status: "completed",
+					model,
+					output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: reply }] }],
+					usage: { input_tokens: 12, output_tokens: 10 },
 				},
 			})}\n\n`);
 			res.end();
@@ -99,6 +129,7 @@ const prevHome = process.env["FREEHANDTS_HOME"];
 try {
 	await mkdir(home, { recursive: true });
 	await mkdir(project, { recursive: true });
+	await mkdir(project2, { recursive: true });
 	await Promise.all([
 		writeFile(
 			join(project, "page.html"),
@@ -119,8 +150,13 @@ try {
 	process.env["FREEHANDTS_HOME"] = home;
 	webServer = await startWebServer({ port: 0, host: "127.0.0.1", projectDir: project });
 
-	// 1. Security checks: unauthenticated requests, bad Host, cross-origin CSRF
+	// 1. Security checks: unauthenticated requests, bad Host, cross-origin CSRF, token+newWindow redirect
 	assert.equal((await rawHttp(webServer.port, "GET", "/")).status, 401);
+	assert.equal((await rawHttp(webServer.port, "GET", "/?newWindow=1")).status, 401);
+	const newWinTokenResp = await rawHttp(webServer.port, "GET", `/?token=${encodeURIComponent(webServer.token)}&newWindow=1`);
+	assert.equal(newWinTokenResp.status, 302);
+	assert.equal(newWinTokenResp.headers.location, "/?newWindow=1");
+	assert.match(String(newWinTokenResp.headers["set-cookie"] ?? ""), /freehand_web_token=/);
 	assert.equal((await rawHttp(webServer.port, "GET", "/web-bridge.js")).status, 401);
 	assert.equal((await rawHttp(webServer.port, "GET", "/api/events")).status, 401);
 	assert.equal((await rawHttp(webServer.port, "POST", "/api/rpc/freehand%3Aview", { "Content-Type": "application/json" }, "{}")).status, 401);
@@ -236,12 +272,182 @@ try {
 	await expect(termDrawer.locator(".xterm-screen")).toBeVisible({ timeout: 10_000 });
 	await page.waitForTimeout(400);
 	await termDrawer.locator(".xterm-helper-textarea").focus();
-	await page.keyboard.type("echo WEB_PTY_ALIVE\r");
+	await page.keyboard.type(process.platform === "win32" ? "echo WEB_PTY_ALIVE\r" : "printf 'WEB_%s_ALIVE\\n' PTY\r");
 	await expect.poll(async () => {
 		return await termDrawer.locator(".xterm-rows").innerText();
 	}, { timeout: 10_000 }).toContain("WEB_PTY_ALIVE");
 	await termDrawer.locator('button[aria-label="Hide terminal"]').click();
 	await expect(termDrawer).toBeHidden();
+
+	// 2b. Multi-window isolation: #new-window, cookie auth, reload preservation, duplicate tab (cleared & cloned window.name, with & without navigator.locks), and concurrent independent sends
+	const readClientWindowId = (targetPage) =>
+		targetPage.evaluate(() => window.sessionStorage.getItem("freehand_web_window_id"));
+	const readServerView = (targetPage) =>
+		targetPage.evaluate(async () => {
+			const res = await window.freehand.view();
+			if (!res.ok) throw new Error(res.error);
+			return res.data;
+		});
+
+	const seenRpcWindowIds = new Map();
+	const trackPage = (label, targetPage) => {
+		const ids = new Set();
+		seenRpcWindowIds.set(label, ids);
+		targetPage.on("pageerror", (error) => problems.push(error));
+		targetPage.on("console", (msg) => {
+			if (msg.type() === "error") consoleErrors.push(`[${label}] ${msg.text()}`);
+		});
+		targetPage.on("request", (req) => {
+			if (req.url().includes("/api/rpc/")) {
+				const hdr = req.headers()["x-freehand-window-id"];
+				if (hdr) ids.add(hdr);
+			}
+		});
+	};
+
+	const page1ClientId = await readClientWindowId(page);
+	const page1View = await readServerView(page);
+	const sessionA = page1View.session.meter.sessionId;
+	assert.ok(page1ClientId && /^web_[a-zA-Z0-9_-]{8,60}$/.test(page1ClientId), `Bad page1 client windowId: ${page1ClientId}`);
+	assert.equal(page1View.windowId, "main");
+	assert.equal(await page.evaluate(() => window.name), `freehand_win:${page1ClientId}`);
+
+	// Open page2 via visible #new-window button (uses window.open("/?newWindow=1", "_blank", "noopener"))
+	const [page2] = await Promise.all([
+		context.waitForEvent("page"),
+		page.locator("#new-window").click(),
+	]);
+	trackPage("page2", page2);
+	await expect(page2.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	assert.ok(!page2.url().includes("token="), `Expected no token in page2 URL: ${page2.url()}`);
+	assert.ok(!page2.url().includes("newWindow="), `Expected newWindow stripped from page2 URL: ${page2.url()}`);
+	assert.equal(await page2.evaluate(() => Boolean(window.opener)), false, "Expected noopener on #new-window popup");
+	// Ensure page1 showed no false popup-blocked error notice (noopener always returns null).
+	await expect(page.locator("#notice")).toBeHidden();
+
+	const page2ClientId = await readClientWindowId(page2);
+	const page2View = await readServerView(page2);
+	assert.ok(page2ClientId && page2ClientId !== page1ClientId, `Expected distinct client windowId (${page1ClientId} vs ${page2ClientId})`);
+	assert.notEqual(page2View.windowId, page1View.windowId);
+	assert.equal(seenRpcWindowIds.get("page2").has(page1ClientId), false, "page2 must never send page1's X-Freehand-Window-Id");
+	assert.equal(seenRpcWindowIds.get("page2").has(page2ClientId), true);
+	await expect(page2.locator("#project-name")).toHaveText("demo-project");
+
+	// Create Session B in page2; verify page1 remains bound to Session A.
+	await page2.locator("#new-session").click();
+	await expect(page2.locator("#prompt")).toBeVisible();
+	const sessionB = (await readServerView(page2)).session.meter.sessionId;
+	assert.notEqual(sessionB, sessionA);
+	assert.equal((await readServerView(page)).session.meter.sessionId, sessionA);
+
+	// Reload page2 twice -> preserves exact client windowId, server windowId, cookie auth, and selected Session B.
+	for (let reloadIdx = 0; reloadIdx < 2; reloadIdx += 1) {
+		await page2.reload({ waitUntil: "domcontentloaded" });
+		await expect(page2.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+		assert.equal(await readClientWindowId(page2), page2ClientId, `page2 reload #${reloadIdx + 1} changed client windowId`);
+		const reloadedView = await readServerView(page2);
+		assert.equal(reloadedView.windowId, page2View.windowId, `page2 reload #${reloadIdx + 1} changed server windowId`);
+		assert.equal(reloadedView.session?.meter.sessionId, sessionB, `page2 reload #${reloadIdx + 1} lost selected Session B`);
+	}
+
+	// Concurrent independent sends from page1 (Session A) and page2 (Session B)
+	await page.locator("#prompt").fill("Send WIN_TAG_CONCURRENT_A");
+	await page2.locator("#prompt").fill("Send WIN_TAG_CONCURRENT_B");
+	await Promise.all([
+		page.locator("#prompt").press("Enter"),
+		page2.locator("#prompt").press("Enter"),
+	]);
+	await expect(page.locator(".assistant .message-text").last()).toContainText("Reply for WIN_TAG_CONCURRENT_A", { timeout: 15_000 });
+	await expect(page2.locator(".assistant .message-text").last()).toContainText("Reply for WIN_TAG_CONCURRENT_B", { timeout: 15_000 });
+	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	await expect(page2.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	await expect(page.locator("#notice")).toBeHidden();
+	await expect(page2.locator("#notice")).toBeHidden();
+	assert.equal(await page.locator(".assistant .message-text", { hasText: "WIN_TAG_CONCURRENT_B" }).count(), 0);
+	assert.equal(await page2.locator(".assistant .message-text", { hasText: "WIN_TAG_CONCURRENT_A" }).count(), 0);
+
+	// Reload page1 as well -> preserves Session A & transcript while page2 keeps Session B & transcript.
+	await page.reload({ waitUntil: "domcontentloaded" });
+	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	assert.equal(await readClientWindowId(page), page1ClientId);
+	assert.equal((await readServerView(page)).session?.meter.sessionId, sessionA);
+	await expect(page.locator(".assistant .message-text").last()).toContainText("Reply for WIN_TAG_CONCURRENT_A");
+	assert.equal((await readServerView(page2)).session?.meter.sessionId, sessionB);
+
+	// Auxiliary window.open("/", "_blank") WITHOUT noopener (Chromium clones sessionStorage, window.name = "")
+	const [pageAux] = await Promise.all([
+		context.waitForEvent("page"),
+		page.evaluate(() => { window.open("/", "_blank"); }),
+	]);
+	trackPage("pageAux", pageAux);
+	await expect(pageAux.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	const auxClientId = await readClientWindowId(pageAux);
+	assert.ok(auxClientId && auxClientId !== page1ClientId && auxClientId !== page2ClientId);
+	assert.equal(seenRpcWindowIds.get("pageAux").has(page1ClientId), false);
+	await pageAux.close();
+
+	// Duplicate Tab A: cloned sessionStorage, cleared window.name = ""
+	const pageDupCleared = await context.newPage();
+	trackPage("pageDupCleared", pageDupCleared);
+	await pageDupCleared.addInitScript((clonedId) => {
+		window.sessionStorage.setItem("freehand_web_window_id", clonedId);
+		window.name = "";
+	}, page1ClientId);
+	await pageDupCleared.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
+	await expect(pageDupCleared.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	const dupClearedId = await readClientWindowId(pageDupCleared);
+	assert.ok(dupClearedId && dupClearedId !== page1ClientId && dupClearedId !== page2ClientId);
+	assert.equal(seenRpcWindowIds.get("pageDupCleared").has(page1ClientId), false);
+	await pageDupCleared.close();
+
+	// Duplicate Tab B: BOTH sessionStorage AND window.name cloned while page1 is still alive (tests Web Lock + BroadcastChannel)
+	const pageDupClonedName = await context.newPage();
+	trackPage("pageDupClonedName", pageDupClonedName);
+	await pageDupClonedName.addInitScript((clonedId) => {
+		window.sessionStorage.setItem("freehand_web_window_id", clonedId);
+		window.name = `freehand_win:${clonedId}`;
+	}, page1ClientId);
+	await pageDupClonedName.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
+	await expect(pageDupClonedName.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	const dupClonedNameId = await readClientWindowId(pageDupClonedName);
+	assert.ok(dupClonedNameId && dupClonedNameId !== page1ClientId && dupClonedNameId !== page2ClientId && dupClonedNameId !== dupClearedId);
+	assert.equal(seenRpcWindowIds.get("pageDupClonedName").has(page1ClientId), false, "cloned window.name duplicate must never send page1 windowId");
+	await pageDupClonedName.close();
+
+	// Duplicate Tab C: non-secure origin simulation (no navigator.locks), BOTH sessionStorage AND window.name cloned (tests BroadcastChannel fallback)
+	const pageDupNoLocks = await context.newPage();
+	trackPage("pageDupNoLocks", pageDupNoLocks);
+	await pageDupNoLocks.addInitScript((clonedId) => {
+		Object.defineProperty(navigator, "locks", { value: undefined, configurable: true });
+		window.sessionStorage.setItem("freehand_web_window_id", clonedId);
+		window.name = `freehand_win:${clonedId}`;
+	}, page1ClientId);
+	await pageDupNoLocks.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
+	await expect(pageDupNoLocks.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	const dupNoLocksId = await readClientWindowId(pageDupNoLocks);
+	assert.ok(dupNoLocksId && dupNoLocksId !== page1ClientId && dupNoLocksId !== page2ClientId);
+	assert.equal(seenRpcWindowIds.get("pageDupNoLocks").has(page1ClientId), false, "no-locks duplicate must never send page1 windowId");
+	await pageDupNoLocks.close();
+
+	// Focused-window seeding: switch page2 to demo-project-2, then click #new-window in page2 -> page3 seeds demo-project-2 while page1 stays on demo-project.
+	await page2.evaluate(async (dir) => {
+		const res = await window.freehand.addProjectPath(dir);
+		if (!res.ok) throw new Error(res.error);
+	}, project2);
+	await page2.reload({ waitUntil: "domcontentloaded" });
+	await expect(page2.locator("#project-name")).toHaveText("demo-project-2", { timeout: 15_000 });
+	const [page3] = await Promise.all([
+		context.waitForEvent("page"),
+		page2.locator("#new-window").click(),
+	]);
+	trackPage("page3", page3);
+	await expect(page3.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	await expect(page3.locator("#project-name")).toHaveText("demo-project-2");
+	assert.notEqual(await readClientWindowId(page3), page2ClientId);
+	assert.equal((await readServerView(page)).session?.meter.sessionId, sessionA);
+	await expect(page.locator("#project-name")).toHaveText("demo-project");
+	await page3.close();
+	await page2.close();
 
 	await context.close();
 	await browser.close();
@@ -288,6 +494,8 @@ try {
 	process.stdout.write("Web server (fht web) real Chromium browser smoke passed.\n");
 } finally {
 	if (holdSecondTurn) holdSecondTurn();
+	for (const done of concurrentWaiters.values()) done();
+	concurrentWaiters.clear();
 	await browser?.close();
 	await webServer?.close();
 	if (prevHome === undefined) delete process.env["FREEHANDTS_HOME"];
