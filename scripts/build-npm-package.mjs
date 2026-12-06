@@ -10,7 +10,16 @@ const WEB_OUT = join(DIST, "web");
 const DESKTOP_DIST = join(ROOT, "packages", "desktop", "dist");
 
 const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+const desktopPkg = JSON.parse(readFileSync(join(ROOT, "packages", "desktop", "package.json"), "utf8"));
 const version = rootPkg.version;
+const nodeEngine = rootPkg.engines?.node;
+if (typeof nodeEngine !== "string" || !nodeEngine) {
+	throw new Error("Missing engines.node in root package.json.");
+}
+const ptyVersion = desktopPkg.dependencies?.["@lydell/node-pty"];
+if (typeof ptyVersion !== "string" || !ptyVersion) {
+	throw new Error("Missing @lydell/node-pty version in packages/desktop/package.json.");
+}
 const notices = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 	.map((file) => readFileSync(join(ROOT, file), "utf8").trim())
 	.join("\n\n");
@@ -152,7 +161,10 @@ const manifest = {
 		url: "https://github.com/dancvv/freehand-ts/issues",
 	},
 	engines: {
-		node: ">=22.0.0",
+		node: nodeEngine,
+	},
+	optionalDependencies: {
+		"@lydell/node-pty": ptyVersion,
 	},
 	bin: {
 		freehandts: "dist/bin.mjs",

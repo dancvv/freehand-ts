@@ -32,7 +32,7 @@ The optional catalog refresh reads model metadata from models.dev. The catalog i
 
 ## Desktop distribution
 
-The application directory is `resources/app` on Windows and Linux and `Contents/Resources/app` inside the macOS application. Paths in the table start at that directory. The desktop uses the following original license texts and notices.
+The application directory is `resources/app` on Windows and Linux and `Contents/Resources/app` inside the macOS application. Paths in the table start at that directory. The desktop uses the following original license texts and notices. The standalone `freehandts` npm package likewise bundles Marked and xterm.js under `dist/web/` with their license files and declares `@lydell/node-pty` as an optional dependency (`node_modules/@lydell/` when installed without `--omit=optional`).
 
 | Component | Copyright and license | Installed material and source |
 |---|---|---|

@@ -5,6 +5,7 @@ export const workbenchChannels = {
 	turns: "freehand:review-turns",
 	diff: "freehand:review-diff",
 	undo: "freehand:review-undo",
+	terminalCapability: "freehand:terminal-capability",
 	terminals: "freehand:terminal-list",
 	attach: "freehand:terminal-attach",
 	close: "freehand:terminal-close",
@@ -39,6 +40,11 @@ export type TurnReview =
 
 export type TerminalSize = { readonly cols: number; readonly rows: number };
 
+export type TerminalCapability = {
+	readonly available: boolean;
+	readonly reason?: string;
+};
+
 export type TerminalSummary = {
 	readonly id: string;
 	readonly title: string;
@@ -67,6 +73,7 @@ export interface WorkbenchBridge {
 	reviewTurns(sessionId: string): Promise<Reply<ReviewTurnList>>;
 	reviewDiff(sessionId: string, commit: string): Promise<Reply<TurnReview>>;
 	reviewUndo(sessionId: string, commit: string): Promise<Reply<void>>;
+	terminalCapability(): Promise<Reply<TerminalCapability>>;
 	terminalList(sessionId: string): Promise<Reply<readonly TerminalSummary[]>>;
 	terminalAttach(
 		sessionId: string,

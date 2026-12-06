@@ -1,6 +1,6 @@
 import { ReviewPanel } from "./review-panel.js";
 import { TerminalPanel } from "./terminal-panel.js";
-import type { ReviewComment, WorkbenchBridge } from "./workbench-protocol.js";
+import type { ReviewComment, TerminalCapability, WorkbenchBridge } from "./workbench-protocol.js";
 
 export function bindWorkbench(options: {
 	readonly bridge: WorkbenchBridge;
@@ -10,6 +10,7 @@ export function bindWorkbench(options: {
 	readonly addComment: (comment: ReviewComment) => void;
 	readonly shouldPassTerminalKey?: (event: KeyboardEvent) => boolean;
 	readonly onHideTerminal?: () => void;
+	readonly onTerminalCapabilityChange?: (capability: TerminalCapability) => void;
 }) {
 	for (const href of ["workbench-feature.css"]) {
 		const link = document.createElement("link");
@@ -23,6 +24,7 @@ export function bindWorkbench(options: {
 		options.insertText,
 		options.shouldPassTerminalKey,
 		options.onHideTerminal,
+		options.onTerminalCapabilityChange,
 	);
 	const review = new ReviewPanel(options.review, options.bridge, options.addComment);
 	return {
