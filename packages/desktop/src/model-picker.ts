@@ -1,5 +1,5 @@
-import type { ReasoningEffort } from "@freehandts/core";
-import type { DesktopBridge, Meter, Settings, Workspace } from "./protocol.js";
+import type { ProviderName, ReasoningEffort } from "@freehandts/core";
+import type { DefaultConnectionSummary, DesktopBridge, Meter, Settings, Workspace } from "./protocol.js";
 
 const FAVORITES_KEY = "freehand.modelPicker.favorites";
 const RECENT_KEY = "freehand.modelPicker.recent";
@@ -74,22 +74,40 @@ export interface ModelPickerOptions {
 	readonly trigger: HTMLButtonElement;
 	readonly popover: HTMLElement;
 	readonly api: DesktopBridge;
+	readonly scope?: "session" | "defaults";
 	readonly onApplied: (workspace: Workspace) => void;
 	readonly onError: (message: string) => void;
 	readonly onCloseFocus: () => void;
+	readonly onOpenSettings?: () => void;
 	readonly isBusy: () => boolean;
+}
+
+interface ProfileTarget {
+	readonly connectionId: string;
+	readonly connectionName: string;
+	readonly model: string;
+	readonly provider: ProviderName;
+	readonly active: boolean;
 }
 
 interface PickerRow {
 	readonly model: string;
-	readonly group: "Favorites" | "Recent" | "All models";
+	readonly group: "Connections" | "Favorites" | "Recent" | "All models";
+	readonly connectionId?: string;
+	readonly connectionName?: string;
 }
 
 export class ModelPicker {
 	private currentModel = "";
 	private currentEffort: ReasoningEffort = "high";
+	private currentConnectionId: string | null = null;
+	private currentConnectionName: string | null = null;
+	private defaultReady = true;
+	private profileCount = 0;
 	private hasSession = false;
 	private open = false;
+	private showSeq = 0;
+	private profileTargets: ProfileTarget[] = [];
 	private knownModels: string[] = [];
 	private favorites: string[] = readStringList(FAVORITES_KEY);
 	private recent: string[] = readStringList(RECENT_KEY);
@@ -99,16 +117,23 @@ export class ModelPicker {
 	private readonly searchInput: HTMLInputElement;
 	private readonly effortRow: HTMLDivElement;
 	private readonly listEl: HTMLDivElement;
+	private readonly footWrap: HTMLDivElement;
 	private readonly footHint: HTMLParagraphElement;
 
 	public constructor(private readonly opts: ModelPickerOptions) {
+		this.hasSession = opts.scope !== "defaults";
 		const header = document.createElement("div");
 		header.className = "model-picker-head";
 		this.searchInput = document.createElement("input");
 		this.searchInput.type = "search";
 		this.searchInput.className = "model-picker-search";
-		this.searchInput.placeholder = "Search or type any model ID…";
-		this.searchInput.setAttribute("aria-label", "Search or enter model ID");
+		this.searchInput.placeholder = opts.scope === "defaults"
+			? "Search connection or model ID…"
+			: "Search or type any model ID…";
+		this.searchInput.setAttribute(
+			"aria-label",
+			opts.scope === "defaults" ? "Search connection or enter model ID" : "Search or enter model ID",
+		);
 		this.searchInput.autocomplete = "off";
 		header.append(this.searchInput);
 
@@ -126,13 +151,28 @@ export class ModelPicker {
 		this.listEl = document.createElement("div");
 		this.listEl.className = "model-picker-list";
 		this.listEl.setAttribute("role", "listbox");
-		this.listEl.setAttribute("aria-label", "Models");
+		this.listEl.setAttribute("aria-label", opts.scope === "defaults" ? "Connections and models" : "Models");
 
+		this.footWrap = document.createElement("div");
+		this.footWrap.className = "model-picker-foot-wrap";
 		this.footHint = document.createElement("p");
 		this.footHint.className = "model-picker-foot";
 		this.footHint.textContent = "↑↓ move · Enter switch · ⌘/Ctrl+D star · Esc close";
+		this.footWrap.append(this.footHint);
+		if (opts.onOpenSettings) {
+			const openSettings = opts.onOpenSettings;
+			const configureBtn = document.createElement("button");
+			configureBtn.type = "button";
+			configureBtn.className = "model-picker-settings-btn";
+			configureBtn.textContent = "Configure connections…";
+			configureBtn.addEventListener("click", () => {
+				this.close(false);
+				openSettings();
+			});
+			this.footWrap.append(configureBtn);
+		}
 
-		opts.popover.replaceChildren(header, effortWrap, this.listEl, this.footHint);
+		opts.popover.replaceChildren(header, effortWrap, this.listEl, this.footWrap);
 
 		opts.trigger.addEventListener("click", () => {
 			if (this.open) this.close(true);
@@ -152,6 +192,10 @@ export class ModelPicker {
 		});
 	}
 
+	private isDefaultsScope(): boolean {
+		return this.opts.scope === "defaults" || !this.hasSession;
+	}
+
 	public isOpen(): boolean {
 		return this.open;
 	}
@@ -160,6 +204,25 @@ export class ModelPicker {
 		this.hasSession = meter !== null;
 		this.currentModel = meter?.model ?? "";
 		this.currentEffort = meter?.reasoningEffort ?? "high";
+		if (!meter) {
+			this.currentConnectionId = null;
+			this.currentConnectionName = null;
+		}
+		this.renderTrigger();
+		if (this.open) {
+			this.renderEfforts();
+			this.renderList();
+		}
+	}
+
+	public updateDefaultConnection(summary: DefaultConnectionSummary | null): void {
+		this.hasSession = false;
+		this.currentConnectionId = summary?.connectionId ?? null;
+		this.currentConnectionName = summary?.connectionName ?? null;
+		this.currentModel = summary?.model ?? "";
+		this.currentEffort = summary?.reasoningEffort ?? "high";
+		this.defaultReady = summary?.ready ?? false;
+		this.profileCount = summary?.profileCount ?? 0;
 		this.renderTrigger();
 		if (this.open) {
 			this.renderEfforts();
@@ -172,6 +235,11 @@ export class ModelPicker {
 			this.opts.onError("Stop the current turn before switching model or effort.");
 			return;
 		}
+		if (this.opts.scope === "defaults" && !this.defaultReady && this.profileCount <= 1 && this.opts.onOpenSettings) {
+			this.opts.onOpenSettings();
+			return;
+		}
+		const seq = ++this.showSeq;
 		this.open = true;
 		this.opts.popover.hidden = false;
 		this.opts.trigger.setAttribute("aria-expanded", "true");
@@ -182,13 +250,14 @@ export class ModelPicker {
 		this.searchInput.focus({ preventScroll: true });
 
 		const reply = await this.opts.api.settings();
-		if (!this.open || !reply.ok) return;
+		if (!this.open || seq !== this.showSeq || !reply.ok) return;
 		this.ingestSettings(reply.data);
 		this.renderList();
 	}
 
 	public close(restoreFocus: boolean): void {
 		if (!this.open) return;
+		this.showSeq += 1;
 		this.open = false;
 		this.opts.popover.hidden = true;
 		this.opts.trigger.setAttribute("aria-expanded", "false");
@@ -204,16 +273,73 @@ export class ModelPicker {
 			seen.add(clean);
 			list.push(clean);
 		};
-		add(this.currentModel);
-		add(settings.session?.model);
-		add(settings.defaults.model);
-		for (const conn of settings.connections) add(conn.connection.model);
-		for (const m of settings.knownModels ?? []) add(m);
+		if (this.isDefaultsScope()) {
+			this.currentConnectionId = settings.activeConnection;
+			const activeProfile = settings.connections.find((item) => item.id === settings.activeConnection);
+			this.currentConnectionName = activeProfile?.name ?? settings.defaults.connectionName ?? null;
+			this.profileCount = settings.connections.length;
+			this.profileTargets = settings.connections.map((conn) => ({
+				connectionId: conn.id,
+				connectionName: conn.name,
+				model: conn.connection.model.trim(),
+				provider: conn.connection.provider,
+				active: conn.active,
+			}));
+			add(this.currentModel);
+			add(settings.defaults.model);
+			for (const m of settings.knownModels ?? []) add(m);
+		} else {
+			this.profileTargets = [];
+			this.currentConnectionId = settings.session?.connectionId ?? null;
+			this.currentConnectionName = settings.session?.connectionName ?? null;
+			add(this.currentModel);
+			add(settings.session?.model);
+			if (settings.session?.connectionId) {
+				const bound = settings.connections.find((conn) => conn.id === settings.session?.connectionId);
+				add(bound?.connection.model);
+			}
+			for (const m of settings.knownModels ?? []) add(m);
+		}
 		this.knownModels = list;
 	}
 
 	private renderTrigger(): void {
 		const btn = this.opts.trigger;
+		if (this.opts.scope === "defaults") {
+			btn.dataset.ready = String(this.defaultReady);
+			btn.classList.toggle("needs-setup", !this.defaultReady);
+			const icon = brandSvg(detectBrand(this.currentModel));
+			const labelText = this.currentConnectionName && this.currentModel
+				? `${this.currentConnectionName} · ${this.currentModel}`
+				: this.currentModel || "Set up model";
+			const name = document.createElement("span");
+			name.className = "compose-model-name";
+			name.textContent = labelText;
+			if (!this.defaultReady) {
+				const setup = document.createElement("span");
+				setup.className = "compose-model-setup";
+				setup.textContent = "Set up model";
+				if (labelText === "Set up model") {
+					btn.replaceChildren(icon, setup);
+				} else {
+					btn.replaceChildren(icon, name, setup);
+				}
+				btn.title = this.profileCount > 1
+					? `${labelText} · setup needed (click or Alt+P to switch or configure)`
+					: `${labelText} · configure a model connection (Alt+P)`;
+				return;
+			}
+			const effort = document.createElement("span");
+			effort.className = "compose-model-effort";
+			effort.textContent = this.currentEffort;
+			const caret = document.createElement("span");
+			caret.className = "compose-model-caret";
+			caret.setAttribute("aria-hidden", "true");
+			caret.textContent = "▾";
+			btn.replaceChildren(icon, name, effort, caret);
+			btn.title = `${labelText} · ${this.currentEffort} (Alt+P to switch)`;
+			return;
+		}
 		if (!this.currentModel) {
 			btn.replaceChildren();
 			btn.title = "Switch model and reasoning effort";
@@ -242,16 +368,41 @@ export class ModelPicker {
 			b.textContent = level;
 			b.setAttribute("role", "radio");
 			b.setAttribute("aria-checked", String(level === this.currentEffort));
-			b.addEventListener("click", () => void this.applyChange(undefined, level));
+			b.addEventListener("click", () => void this.applyChange({ reasoningEffort: level }));
 			return b;
 		});
 		this.effortRow.replaceChildren(...buttons);
+	}
+
+	private isCurrentRow(row: PickerRow): boolean {
+		if (row.connectionId !== undefined) {
+			return row.connectionId === this.currentConnectionId && row.model === this.currentModel;
+		}
+		if (this.isDefaultsScope() && this.profileTargets.length > 0) {
+			return false;
+		}
+		return row.model === this.currentModel;
 	}
 
 	private renderList(): void {
 		const query = this.searchInput.value.trim().toLowerCase();
 		const all = [...new Set([this.currentModel, ...this.knownModels].filter(Boolean))];
 		const matches = (m: string) => !query || m.toLowerCase().includes(query);
+
+		const connectionRows: PickerRow[] = this.isDefaultsScope()
+			? this.profileTargets
+				.filter((target) =>
+					!query
+					|| target.model.toLowerCase().includes(query)
+					|| target.connectionName.toLowerCase().includes(query)
+					|| target.connectionId.toLowerCase().includes(query))
+				.map((target): PickerRow => ({
+					model: target.model,
+					group: "Connections",
+					connectionId: target.connectionId,
+					connectionName: target.connectionName,
+				}))
+			: [];
 
 		const favList = this.favorites.filter((m) => matches(m));
 		const favSet = new Set(favList);
@@ -260,6 +411,7 @@ export class ModelPicker {
 		const restList = all.filter((m) => !shownSet.has(m) && matches(m));
 
 		const nextRows: PickerRow[] = [
+			...connectionRows,
 			...favList.map((model): PickerRow => ({ model, group: "Favorites" })),
 			...recList.map((model): PickerRow => ({ model, group: "Recent" })),
 			...restList.map((model): PickerRow => ({ model, group: "All models" })),
@@ -275,7 +427,7 @@ export class ModelPicker {
 			const typed = this.searchInput.value.trim();
 			empty.textContent = typed ? `Use custom model "${typed}"` : "No models found";
 			empty.disabled = !typed;
-			if (typed) empty.addEventListener("click", () => void this.applyChange(typed, undefined));
+			if (typed) empty.addEventListener("click", () => void this.applyChange({ model: typed }));
 			frag.append(empty);
 		} else {
 			let lastGroup: string | null = null;
@@ -288,11 +440,14 @@ export class ModelPicker {
 					heading.textContent = row.group;
 					frag.append(heading);
 				}
-				const isFav = this.favorites.includes(row.model);
+				const isCurrent = this.isCurrentRow(row);
+				const isFav = Boolean(row.model) && this.favorites.includes(row.model);
 				const item = document.createElement("div");
-				item.className = `model-picker-row${i === this.activeIdx ? " active" : ""}${row.model === this.currentModel ? " current" : ""}`;
+				item.className = `model-picker-row${i === this.activeIdx ? " active" : ""}${isCurrent ? " current" : ""}`;
 				item.setAttribute("role", "option");
-				item.setAttribute("aria-selected", String(row.model === this.currentModel));
+				item.setAttribute("aria-selected", String(isCurrent));
+				if (row.connectionId !== undefined) item.dataset.connectionId = row.connectionId;
+				if (row.model) item.dataset.model = row.model;
 
 				const choose = document.createElement("button");
 				choose.type = "button";
@@ -300,28 +455,40 @@ export class ModelPicker {
 				choose.append(brandSvg(detectBrand(row.model)));
 				const label = document.createElement("span");
 				label.className = "model-picker-label";
-				label.textContent = row.model;
+				label.textContent = row.model || "(default model)";
 				choose.append(label);
-				if (row.model === this.currentModel) {
+				if (row.connectionName) {
+					const badge = document.createElement("span");
+					badge.className = "model-picker-badge";
+					badge.textContent = row.connectionName;
+					choose.append(badge);
+				}
+				if (isCurrent) {
 					const check = document.createElement("span");
 					check.className = "model-picker-check";
 					check.textContent = "✓";
 					choose.append(check);
 				}
-				choose.addEventListener("click", () => void this.applyChange(row.model, undefined));
+				choose.addEventListener("click", () => void this.applyChange({
+					model: row.model,
+					...(row.connectionId !== undefined ? { connectionId: row.connectionId } : {}),
+				}));
 
-				const star = document.createElement("button");
-				star.type = "button";
-				star.className = `model-picker-star${isFav ? " starred" : ""}`;
-				star.setAttribute("aria-label", isFav ? `Remove ${row.model} from favorites` : `Favorite ${row.model}`);
-				star.title = isFav ? "Remove favorite (⌘/Ctrl+D)" : "Favorite (⌘/Ctrl+D)";
-				star.textContent = isFav ? "★" : "☆";
-				star.addEventListener("click", (ev) => {
-					ev.stopPropagation();
-					this.toggleFavorite(row.model);
-				});
-
-				item.append(choose, star);
+				item.append(choose);
+				if (row.model) {
+					const star = document.createElement("button");
+					star.type = "button";
+					star.className = `model-picker-star${isFav ? " starred" : ""}`;
+					star.setAttribute("aria-pressed", String(isFav));
+					star.setAttribute("aria-label", isFav ? `Remove ${row.model} from favorites` : `Favorite ${row.model}`);
+					star.title = isFav ? "Remove favorite (⌘/Ctrl+D)" : "Favorite (⌘/Ctrl+D)";
+					star.textContent = isFav ? "★" : "☆";
+					star.addEventListener("click", (ev) => {
+						ev.stopPropagation();
+						this.toggleFavorite(row.model);
+					});
+					item.append(star);
+				}
 				frag.append(item);
 			}
 		}
@@ -330,6 +497,7 @@ export class ModelPicker {
 	}
 
 	private toggleFavorite(model: string): void {
+		if (!model) return;
 		if (this.favorites.includes(model)) {
 			this.favorites = this.favorites.filter((m) => m !== model);
 		} else {
@@ -340,26 +508,47 @@ export class ModelPicker {
 	}
 
 	private recordRecent(model: string): void {
+		if (!model) return;
 		this.recent = [model, ...this.recent.filter((m) => m !== model)].slice(0, 6);
 		writeStringList(RECENT_KEY, this.recent);
 	}
 
-	private async applyChange(model: string | undefined, reasoningEffort: ReasoningEffort | undefined): Promise<void> {
-		const scope = this.hasSession ? "session" : "defaults";
-		const targetModel = model ?? (scope === "defaults" ? this.currentModel : "");
-		const reply = await this.opts.api.saveSettings({
-			scope,
-			model: targetModel,
-			syncDefaults: true,
-			...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-		});
+	private async applyChange(change: {
+		readonly model?: string;
+		readonly connectionId?: string;
+		readonly reasoningEffort?: ReasoningEffort;
+	}): Promise<void> {
+		const isDefaults = this.isDefaultsScope();
+		const { model, connectionId, reasoningEffort } = change;
+		const reply = isDefaults
+			? connectionId !== undefined
+				? await this.opts.api.saveSettings({
+					scope: "defaults",
+					operation: "activate",
+					connectionId,
+					model: model ?? "",
+					...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+				})
+				: await this.opts.api.saveSettings({
+					scope: "defaults",
+					model: model ?? "",
+					...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+				})
+			: await this.opts.api.saveSettings({
+				scope: "session",
+				model: model ?? "",
+				syncDefaults: true,
+				...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+			});
 		if (!reply.ok) {
 			this.opts.onError(reply.error);
 			return;
 		}
 		if (model) this.recordRecent(model);
+		if (connectionId !== undefined) this.currentConnectionId = connectionId;
+		if (reasoningEffort !== undefined) this.currentEffort = reasoningEffort;
 		this.opts.onApplied(reply.data);
-		if (model) this.close(true);
+		if (model !== undefined || connectionId !== undefined) this.close(true);
 		else this.renderEfforts();
 	}
 
@@ -389,15 +578,21 @@ export class ModelPicker {
 		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d") {
 			event.preventDefault();
 			const active = this.rows[this.activeIdx];
-			if (active) this.toggleFavorite(active.model);
+			if (active?.model) this.toggleFavorite(active.model);
 			return;
 		}
 		if (event.key === "Enter" && document.activeElement === this.searchInput) {
 			event.preventDefault();
 			const active = this.rows[this.activeIdx];
 			const typed = this.searchInput.value.trim();
-			if (active) void this.applyChange(active.model, undefined);
-			else if (typed) void this.applyChange(typed, undefined);
+			if (active) {
+				void this.applyChange({
+					model: active.model,
+					...(active.connectionId !== undefined ? { connectionId: active.connectionId } : {}),
+				});
+			} else if (typed) {
+				void this.applyChange({ model: typed });
+			}
 		}
 	}
 }

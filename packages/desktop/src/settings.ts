@@ -24,9 +24,12 @@ import {
 	gatewaySetting,
 	nativeSandbox,
 	newSessionConfig,
+	normalizeEndpointUrl,
+	probeRemoteModels,
 	readModelsCache,
 	readSessionConfig,
 	readSettings,
+	safeProbeError,
 	SERVICES,
 	syncConnection,
 	withSettingsLock,
@@ -38,9 +41,12 @@ import type { FreehandSession, SessionEdit } from "@freehandts/sdk";
 import { applyMcpMutation, applyUserSkillMutation, listMcpServers, listUserSkills } from "./settings-extensions.js";
 import type {
 	Connection,
+	ConnectionProbeResult,
 	ConnectionProfile,
+	DefaultConnectionSummary,
 	McpMutation,
 	ModelOptionView,
+	ProbeConnectionRequest,
 	Settings,
 	SettingsChange,
 	SkillMutation,
@@ -65,6 +71,7 @@ const CONNECTION_CONFIG_KEYS = [
 	"max_output_tokens",
 	"model_options",
 	"service_tier",
+	"cache_control_mode",
 ] as const;
 
 const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<ProviderName, string | null>> = {
@@ -97,10 +104,83 @@ function extractConnectionConfig(settings: JsonObject): MutableJsonObject {
 function connectionIdentityBase(config: JsonObject): readonly [ProviderName, string, string] {
 	const provName: ProviderName = isProviderName(config["provider"]) ? config["provider"] : "openai-responses";
 	const prov = getProvider(provName);
-	const base = (typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : prov.defaultApiBase)
-		.replace(/\/+$/, "");
+	const base = normalizeEndpointUrl(
+		typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : prov.defaultApiBase,
+	);
 	const env = typeof config["api_key_env"] === "string" && config["api_key_env"] ? config["api_key_env"] : prov.defaultApiKeyEnv;
 	return [provName, base, env];
+}
+
+function effectiveAuthMode(config: JsonObject): AuthMode {
+	return isAuthentication(config["auth"]) ? config["auth"] : "auto";
+}
+
+function sameGatewayIdentity(left: JsonObject, right: JsonObject): boolean {
+	const leftBase = normalizeEndpointUrl(String(left["api_base"] ?? ""));
+	const rightBase = normalizeEndpointUrl(String(right["api_base"] ?? ""));
+	const leftAnthropic = normalizeEndpointUrl(typeof left["anthropic_api_base"] === "string" ? left["anthropic_api_base"] : "");
+	const rightAnthropic = normalizeEndpointUrl(typeof right["anthropic_api_base"] === "string" ? right["anthropic_api_base"] : "");
+	const leftEnv = typeof left["api_key_env"] === "string" ? left["api_key_env"] : "";
+	const rightEnv = typeof right["api_key_env"] === "string" ? right["api_key_env"] : "";
+	return leftBase === rightBase
+		&& leftAnthropic === rightAnthropic
+		&& leftEnv === rightEnv
+		&& JSON.stringify(left["accounts"] ?? null) === JSON.stringify(right["accounts"] ?? null);
+}
+
+function sameConnectionIdentity(sessionCfg: JsonObject, profileConfig: JsonObject): boolean {
+	const sessionGw = gatewaySetting(sessionCfg);
+	const profileGw = gatewaySetting(profileConfig);
+	if ((sessionGw !== null) !== (profileGw !== null)) return false;
+	if (sessionGw !== null && profileGw !== null) {
+		if (!sameGatewayIdentity(sessionGw, profileGw)) return false;
+		const sessionModel = typeof sessionCfg["model"] === "string" && sessionCfg["model"]
+			? sessionCfg["model"]
+			: DEFAULT_SESSION_MODEL;
+		const expected = {
+			...profileConfig,
+			model: sessionModel,
+			...gatewayRoute(sessionModel, sessionGw),
+			gateway: sessionGw,
+		};
+		const [sProv, sBase, sEnv] = connectionIdentityBase(sessionCfg);
+		const [eProv, eBase, eEnv] = connectionIdentityBase(expected);
+		return sProv === eProv
+			&& sBase === eBase
+			&& sEnv === eEnv
+			&& effectiveAuthMode(sessionCfg) === effectiveAuthMode(expected);
+	}
+	const [sProv, sBase, sEnv] = connectionIdentityBase(sessionCfg);
+	const [pProv, pBase, pEnv] = connectionIdentityBase(profileConfig);
+	return sProv === pProv
+		&& sBase === pBase
+		&& sEnv === pEnv
+		&& effectiveAuthMode(sessionCfg) === effectiveAuthMode(profileConfig);
+}
+
+function matchSessionProfile(
+	sessionCfg: JsonObject,
+	profiles: Readonly<Record<string, StoredProfile>>,
+): { readonly id: string; readonly name: string } | null {
+	const sessionCid = typeof sessionCfg["connection_id"] === "string" && sessionCfg["connection_id"]
+		? sessionCfg["connection_id"]
+		: null;
+	if (!sessionCid) return null;
+	const profile = profiles[sessionCid];
+	if (!profile) return null;
+	return sameConnectionIdentity(sessionCfg, profile.config)
+		? { id: sessionCid, name: profile.name }
+		: null;
+}
+
+export function sessionMatchesActiveProfile(sessionCfg: JsonObject, settings: JsonObject): boolean {
+	try {
+		const { active, profiles } = materializeProfiles(settings);
+		const matched = matchSessionProfile(sessionCfg, profiles);
+		return matched !== null && matched.id === active;
+	} catch {
+		return false;
+	}
 }
 
 function profileLabel(config: JsonObject): string {
@@ -177,7 +257,7 @@ function applyProfileToTopLevel(data: MutableJsonObject, config: JsonObject): vo
 			data[key] = structuredClone(config[key]);
 		}
 	}
-	if (!isProviderName(data["provider"])) {
+	if (!gatewaySetting(data) && !isProviderName(data["provider"])) {
 		data["provider"] = "openai-responses";
 	}
 }
@@ -215,8 +295,14 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 		id,
 		name: profile.name,
 		active: id === active,
-		connection: connectionView(resolveProfilePreviewConfig(profile.config), store, profile.config),
+		connection: {
+			...connectionView(resolveProfilePreviewConfig(profile.config), store, profile.config),
+			connectionId: id,
+			connectionName: profile.name,
+		},
 	}));
+	const activeProfile = profiles[active];
+	const matchedSession = session ? matchSessionProfile(session, profiles) : null;
 	const rawTheme = rawSettings["theme"];
 	const theme = rawTheme === "light" ? "light" : rawTheme === "auto" ? "system" : rawTheme === "dark" ? "dark" : undefined;
 	const rawToolVis = rawSettings["tool_visibility"];
@@ -227,8 +313,16 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 	const rawLang = rawSettings["language"];
 	const language: UiLanguage = rawLang === "zh-CN" ? "zh-CN" : "en";
 	return {
-		defaults: connectionView(defaultsConfig, store, rawSettings),
-		session: session && connectionView(session, store, session),
+		defaults: {
+			...connectionView(defaultsConfig, store, rawSettings),
+			connectionId: active,
+			connectionName: activeProfile?.name ?? profileLabel(rawSettings),
+		},
+		session: session && {
+			...connectionView(session, store, session),
+			connectionId: matchedSession?.id ?? null,
+			connectionName: matchedSession?.name ?? null,
+		},
 		activeConnection: active,
 		connections,
 		compactionDefaults: safeCompaction(rawSettings["compaction"]),
@@ -421,23 +515,39 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 			...(parsedMcp !== undefined ? { mcp: parsedMcp } : {}),
 		};
 	}
-	if (operation === "activate" || operation === "delete") {
-		if (!connectionId) throw new Error("Choose a connection.");
-		if (operation === "delete" && confirm !== true) throw new Error("Confirm connection removal.");
-		return {
-			scope: "defaults",
-			operation,
-			connectionId,
-			...(confirm !== undefined ? { confirm } : {}),
-			model: "",
-		};
-	}
 	const validEfforts: readonly ReasoningEffort[] = ["none", "off", "low", "medium", "high", "xhigh", "max"];
 	const parsedEffort = reasoningEffort === undefined
 		? undefined
 		: validEfforts.find((item) => item === reasoningEffort);
 	if (reasoningEffort !== undefined && parsedEffort === undefined) {
 		throw new Error("Choose a supported reasoning effort.");
+	}
+	if (operation === "activate" || operation === "delete") {
+		if (!connectionId) throw new Error("Choose a connection.");
+		if (operation === "delete") {
+			if (confirm !== true) throw new Error("Confirm connection removal.");
+			return {
+				scope: "defaults",
+				operation,
+				connectionId,
+				confirm,
+				model: "",
+			};
+		}
+		let nextModel = "";
+		if (model !== undefined && model !== "") {
+			if (typeof model !== "string" || !model.trim() || model.length > 300 || /[\r\n\x00]/.test(model)) {
+				throw new Error("Enter the model ID provided by your service.");
+			}
+			nextModel = model.trim();
+		}
+		return {
+			scope: "defaults",
+			operation,
+			connectionId,
+			model: nextModel,
+			...(parsedEffort !== undefined ? { reasoningEffort: parsedEffort } : {}),
+		};
 	}
 	const featureOnly = (model === undefined || model === "")
 		&& (parsedCompaction !== undefined || nextQuestion !== undefined || parsedEffort !== undefined || parsedTheme !== undefined || parsedToolVisibility !== undefined || parsedLanguage !== undefined)
@@ -611,8 +721,10 @@ export async function applySessionSettings(
 		writeSessionConfig(session.sessionDir, saved);
 	}
 	if (change.syncDefaults && (change.model || change.reasoningEffort !== undefined)) {
+		const sessionCfg = readSessionConfig(session.sessionDir);
 		await withSettingsLock(() => {
 			const nextSettings: MutableJsonObject = { ...readSettings(home) };
+			if (!sessionMatchesActiveProfile(sessionCfg, nextSettings)) return;
 			if (change.model) nextSettings["model"] = change.model;
 			if (change.reasoningEffort !== undefined) nextSettings["reasoning_effort"] = change.reasoningEffort;
 			syncConnection(nextSettings);
@@ -636,6 +748,7 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		if (!change.model && change.operation === undefined && (change.compaction !== undefined || change.nextQuestion !== undefined || change.reasoningEffort !== undefined || change.theme !== undefined || change.toolVisibility !== undefined || change.language !== undefined)) {
 			const nextSettings: MutableJsonObject = { ...settings };
 			applyExtraDefaults(nextSettings, change);
+			syncConnection(nextSettings);
 			writeSettings(nextSettings, home);
 			return;
 		}
@@ -645,15 +758,25 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 			const cid = change.connectionId ?? "";
 			const target = profiles[cid];
 			if (!target) throw new Error("Connection not found.");
-			const provName: ProviderName = isProviderName(target.config["provider"]) ? target.config["provider"] : "openai-responses";
-			const hasModel = (typeof target.config["model"] === "string" && target.config["model"].trim().length > 0)
+			const nextSettings: MutableJsonObject = { ...settings };
+			profiles[active] = { name: profiles[active]!.name, config: extractConnectionConfig(nextSettings) };
+			const targetConfig = cloneJsonObject(profiles[cid]!.config);
+			if (change.model) {
+				targetConfig["model"] = change.model;
+			}
+			if (change.reasoningEffort !== undefined) {
+				targetConfig["reasoning_effort"] = change.reasoningEffort;
+			}
+			const hasGateway = gatewaySetting(targetConfig) !== null;
+			const provName: ProviderName = isProviderName(targetConfig["provider"]) ? targetConfig["provider"] : "openai-responses";
+			const hasModel = (typeof targetConfig["model"] === "string" && targetConfig["model"].trim().length > 0)
+				|| hasGateway
 				|| DEFAULT_MODELS_BY_PROVIDER[provName] !== null;
 			if (!hasModel) {
 				throw new Error("Choose a default model before using this connection for new conversations.");
 			}
-			const nextSettings: MutableJsonObject = { ...settings };
-			profiles[active] = { name: profiles[active]!.name, config: extractConnectionConfig(nextSettings) };
-			applyProfileToTopLevel(nextSettings, target.config);
+			profiles[cid] = { name: target.name, config: targetConfig };
+			applyProfileToTopLevel(nextSettings, targetConfig);
 			nextSettings["active_connection"] = cid;
 			nextSettings["connections"] = serializeProfiles(profiles);
 			writeSettings(nextSettings, home);
@@ -739,7 +862,9 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		const changingProvider = provider !== undefined && provider !== currentProvider;
 		const service = getProvider(nextProvider);
 
-		baseConfig["provider"] = nextProvider;
+		if (!profileGateway) {
+			baseConfig["provider"] = nextProvider;
+		}
 		baseConfig["model"] = change.model;
 		if (endpoint !== undefined || changingProvider) {
 			const nextBase = endpoint || service.defaultApiBase;
@@ -806,6 +931,352 @@ export function checkSandboxChoice(mode: SandboxMode | undefined): void {
 	}
 }
 
+export function isConnectionReady(config: JsonObject, home: string): boolean {
+	const model = typeof config["model"] === "string" ? config["model"].trim() : "";
+	if (!model) return false;
+	const connection = parseAgentConfig(config);
+	if (connection.provider === "openai-chat" && !(typeof config["api_base"] === "string" && config["api_base"].trim())) {
+		return false;
+	}
+	if (connection.provider === "anthropic" && connection.auth === "none") {
+		return false;
+	}
+	const officialOpenAi = normalizeEndpointUrl(getProvider("openai-responses").defaultApiBase);
+	if (
+		connection.auth === "chatgpt" &&
+		(connection.provider !== "openai-responses" || normalizeEndpointUrl(connection.api_base) !== officialOpenAi)
+	) {
+		return false;
+	}
+	const auth = new AuthStore(home);
+	const name = connection.api_key_env || getProvider(connection.provider).defaultApiKeyEnv;
+	const problem = credentialsProblem(config, home);
+	if (
+		problem ||
+		(connection.auth === "api_key" && !auth.resolveApiKey(name)) ||
+		(connection.auth === "chatgpt" && !auth.hasLogin())
+	) {
+		return false;
+	}
+	return true;
+}
+
+export function readDefaultConnectionSummary(home: string): DefaultConnectionSummary {
+	const rawSettings = readSettings(home);
+	const defaultsConfig = newSessionConfig(home, { interactive: true, homeDir: home });
+	const { active, profiles } = materializeProfiles(rawSettings);
+	const parsed = parseAgentConfig(defaultsConfig);
+	const activeProfile = profiles[active];
+	const model = typeof defaultsConfig["model"] === "string" ? defaultsConfig["model"].trim() : "";
+	return {
+		connectionId: active,
+		connectionName: activeProfile?.name ?? profileLabel(rawSettings),
+		provider: parsed.provider,
+		model,
+		reasoningEffort: parsed.reasoning_effort,
+		auth: parsed.auth,
+		ready: isConnectionReady(defaultsConfig, home),
+		profileCount: Object.keys(profiles).length,
+	};
+}
+
+export function parseProbeConnectionRequest(value: unknown): ProbeConnectionRequest | undefined {
+	if (value === undefined) return undefined;
+	if (!isJsonObject(value) || (value["scope"] !== "defaults" && value["scope"] !== "session")) {
+		throw new Error("Choose which connection to test.");
+	}
+	const { scope, connectionId, provider, endpoint, auth, keyName, apiKey, model } = value;
+	if (connectionId !== undefined && (typeof connectionId !== "string" || (connectionId !== "" && !connectionIdPattern.test(connectionId)))) {
+		throw new Error("Invalid connection ID.");
+	}
+	if (provider !== undefined && !isProviderName(provider)) {
+		throw new Error("Choose a supported API protocol.");
+	}
+	if (endpoint !== undefined) {
+		if (typeof endpoint !== "string") {
+			throw new Error("Enter an HTTP or HTTPS API address without embedded credentials, query parameters, or a fragment.");
+		}
+		const trimmedEndpoint = endpoint.trim();
+		if (trimmedEndpoint !== "" && !safeEndpoint(trimmedEndpoint)) {
+			throw new Error("Enter an HTTP or HTTPS API address without embedded credentials, query parameters, or a fragment.");
+		}
+	}
+	if (auth !== undefined && !isAuthentication(auth)) {
+		throw new Error("Choose an authentication method.");
+	}
+	if (keyName !== undefined) {
+		if (typeof keyName !== "string") {
+			throw new Error("Use letters, digits and underscores for the key variable, starting with a letter or underscore.");
+		}
+		const trimmedKeyName = keyName.trim();
+		if (trimmedKeyName !== "" && !keyNamePattern.test(trimmedKeyName)) {
+			throw new Error("Use letters, digits and underscores for the key variable, starting with a letter or underscore.");
+		}
+	}
+	if (apiKey !== undefined && (typeof apiKey !== "string" || apiKey.length > 8192 || /[\r\n\x00]/.test(apiKey))) {
+		throw new Error("Enter a single-line API key.");
+	}
+	if (model !== undefined && (typeof model !== "string" || model.length > 300 || /[\r\n\x00]/.test(model))) {
+		throw new Error("Enter a valid model ID.");
+	}
+	if (scope === "session" && [connectionId, provider, endpoint, auth, keyName].some((part) => part !== undefined)) {
+		throw new Error("Existing sessions keep their connection settings.");
+	}
+	return {
+		scope,
+		...(connectionId !== undefined ? { connectionId } : {}),
+		...(provider !== undefined ? { provider } : {}),
+		...(endpoint !== undefined ? { endpoint: endpoint.trim() } : {}),
+		...(auth !== undefined ? { auth } : {}),
+		...(keyName !== undefined ? { keyName: keyName.trim() } : {}),
+		...(apiKey !== undefined ? { apiKey: apiKey.trim() } : {}),
+		...(model !== undefined ? { model: model.trim() } : {}),
+	};
+}
+
+export async function probeDesktopConnection(
+	home: string,
+	selectedSessionCfg: JsonObject | null,
+	rawRequest?: unknown,
+	timeoutMs: number = 5_000,
+): Promise<ConnectionProbeResult> {
+	const rawApiKey = isJsonObject(rawRequest) && typeof rawRequest["apiKey"] === "string"
+		? rawRequest["apiKey"].trim()
+		: "";
+	const secrets: Array<string | null | undefined> = [rawApiKey];
+	try {
+		const request = parseProbeConnectionRequest(rawRequest);
+		const store = new AuthStore(home);
+		const officialOpenAiBase = normalizeEndpointUrl(getProvider("openai-responses").defaultApiBase);
+
+		let baseline: JsonObject | null = null;
+		let targetProvider: ProviderName;
+		let targetApiBase: string;
+		let targetAuth: AuthMode;
+		let targetKeyName: string;
+		let baselineProvider: ProviderName | null = null;
+		let baselineRawBase = "";
+		let baselineKeyName: string | null = null;
+		let baselineAuth: AuthMode | null = null;
+		let preservedHiddenEndpoint = false;
+		const typedApiKey = request?.apiKey ?? "";
+
+		if (!request) {
+			baseline = newSessionConfig(home, { interactive: true, homeDir: home });
+			baselineProvider = isProviderName(baseline["provider"]) ? baseline["provider"] : "openai-responses";
+			const service = getProvider(baselineProvider);
+			baselineRawBase = typeof baseline["api_base"] === "string" && baseline["api_base"]
+				? baseline["api_base"]
+				: service.defaultApiBase;
+			baselineKeyName = typeof baseline["api_key_env"] === "string" && baseline["api_key_env"]
+				? baseline["api_key_env"]
+				: service.defaultApiKeyEnv;
+			baselineAuth = effectiveAuthMode(baseline);
+			targetProvider = baselineProvider;
+			targetApiBase = baselineRawBase;
+			targetAuth = baselineAuth;
+			targetKeyName = baselineKeyName;
+			preservedHiddenEndpoint = Boolean(baselineRawBase && !safeEndpoint(baselineRawBase));
+		} else if (request.scope === "session") {
+			if (!selectedSessionCfg) {
+				return { ok: false, count: 0, error: "Open a session first." };
+			}
+			baseline = selectedSessionCfg;
+			baselineProvider = isProviderName(baseline["provider"]) ? baseline["provider"] : "openai-responses";
+			const service = getProvider(baselineProvider);
+			baselineRawBase = typeof baseline["api_base"] === "string" && baseline["api_base"]
+				? baseline["api_base"]
+				: service.defaultApiBase;
+			baselineKeyName = typeof baseline["api_key_env"] === "string" && baseline["api_key_env"]
+				? baseline["api_key_env"]
+				: service.defaultApiKeyEnv;
+			baselineAuth = effectiveAuthMode(baseline);
+			targetProvider = baselineProvider;
+			targetApiBase = baselineRawBase;
+			targetAuth = baselineAuth;
+			targetKeyName = baselineKeyName;
+			preservedHiddenEndpoint = Boolean(baselineRawBase && !safeEndpoint(baselineRawBase));
+		} else {
+			const rawSettings = readSettings(home);
+			const { active, profiles } = materializeProfiles(rawSettings);
+			const creatingProfile = request.connectionId === "";
+			if (!creatingProfile) {
+				const cid = request.connectionId ?? active;
+				const profile = profiles[cid];
+				if (!profile) {
+					return { ok: false, count: 0, error: "Connection not found." };
+				}
+				const profileGateway = gatewaySetting(profile.config);
+				if (profileGateway) {
+					if ([request.provider, request.endpoint, request.auth, request.keyName].some((part) => part !== undefined)) {
+						return { ok: false, count: 0, error: "FreeHandTS gateway settings control this connection." };
+					}
+					baseline = resolveProfilePreviewConfig({
+						...profile.config,
+						...(request.model ? { model: request.model } : {}),
+					});
+				} else {
+					baseline = resolveProfilePreviewConfig(profile.config);
+				}
+				baselineProvider = isProviderName(baseline["provider"]) ? baseline["provider"] : "openai-responses";
+				const baselineService = getProvider(baselineProvider);
+				baselineRawBase = typeof baseline["api_base"] === "string" && baseline["api_base"]
+					? baseline["api_base"]
+					: baselineService.defaultApiBase;
+				baselineKeyName = typeof baseline["api_key_env"] === "string" && baseline["api_key_env"]
+					? baseline["api_key_env"]
+					: baselineService.defaultApiKeyEnv;
+				baselineAuth = effectiveAuthMode(baseline);
+			}
+
+			targetProvider = request.provider ?? baselineProvider ?? "openai-responses";
+			const targetService = getProvider(targetProvider);
+			const baselineHidden = baseline !== null && connectionView(baseline, store, baseline).endpointHidden;
+			if (request.endpoint === undefined) {
+				if (baseline !== null && targetProvider === baselineProvider) {
+					targetApiBase = baselineRawBase;
+					preservedHiddenEndpoint = baselineHidden;
+				} else {
+					targetApiBase = targetService.defaultApiBase;
+				}
+			} else if (request.endpoint === "") {
+				if (baseline !== null && baselineHidden && targetProvider === baselineProvider) {
+					targetApiBase = baselineRawBase;
+					preservedHiddenEndpoint = true;
+				} else {
+					targetApiBase = targetService.defaultApiBase;
+				}
+			} else {
+				targetApiBase = request.endpoint;
+			}
+			targetAuth = request.auth ?? (baseline !== null && baselineAuth !== null ? baselineAuth : "auto");
+			if (request.keyName !== undefined) {
+				targetKeyName = request.keyName || (creatingProfile ? "" : targetService.defaultApiKeyEnv);
+			} else if (baseline !== null && targetProvider === baselineProvider && baselineKeyName !== null) {
+				targetKeyName = baselineKeyName;
+			} else {
+				targetKeyName = creatingProfile ? "" : targetService.defaultApiKeyEnv;
+			}
+		}
+
+		if (baselineKeyName) {
+			secrets.push(store.resolveApiKey(baselineKeyName));
+		}
+		if (!preservedHiddenEndpoint && targetApiBase && !safeEndpoint(targetApiBase)) {
+			return {
+				ok: false,
+				count: 0,
+				error: "Enter an HTTP or HTTPS API address without embedded credentials, query parameters, or a fragment.",
+			};
+		}
+
+		const targetService = getProvider(targetProvider);
+		checkConnection({
+			provider: targetProvider,
+			api_base: targetApiBase,
+			auth: targetAuth,
+			api_key_env: targetKeyName || targetService.defaultApiKeyEnv,
+			model: request?.model || (typeof baseline?.["model"] === "string" && baseline["model"] ? baseline["model"] : "probe"),
+		});
+		if (!targetApiBase) {
+			return { ok: false, count: 0, error: "Enter the API address for this connection." };
+		}
+
+		const normalizedTarget = normalizeEndpointUrl(targetApiBase);
+		const normalizedBaseline = baseline !== null ? normalizeEndpointUrl(baselineRawBase) : "";
+		const isOfficialOpenAi = targetProvider === "openai-responses" && normalizedTarget === officialOpenAiBase;
+
+		let token: string | null = null;
+		if (targetAuth === "none") {
+			if (typedApiKey) {
+				return { ok: false, count: 0, error: "Choose API key or Automatic authentication before testing with an API key." };
+			}
+			token = null;
+		} else if (targetAuth === "chatgpt") {
+			if (typedApiKey) {
+				return { ok: false, count: 0, error: "Choose API key or Automatic authentication before testing with an API key." };
+			}
+			if (!isOfficialOpenAi) {
+				return { ok: false, count: 0, error: "ChatGPT sign-in uses the official OpenAI Responses connection." };
+			}
+			if (!store.hasLogin()) {
+				return { ok: false, count: 0, error: "No ChatGPT sign-in is saved." };
+			}
+			token = await store.accessToken();
+		} else if (typedApiKey) {
+			token = typedApiKey;
+		} else {
+			const originChanged =
+				baseline === null ||
+				normalizedTarget !== normalizedBaseline ||
+				targetProvider !== baselineProvider;
+			const keyNameChanged = baseline !== null && targetKeyName !== baselineKeyName;
+			const authEscalated = baseline !== null && baselineAuth === "none";
+			const hasStoredOrEnvKey = targetKeyName !== "" && Boolean(store.resolveApiKey(targetKeyName));
+			const hasOAuthLogin = store.hasLogin();
+
+			if (originChanged) {
+				if (
+					targetAuth === "api_key" ||
+					targetProvider === "anthropic" ||
+					targetProvider === "gemini" ||
+					hasStoredOrEnvKey ||
+					(hasOAuthLogin && (targetProvider === "openai-responses" || baselineProvider === "openai-responses"))
+				) {
+					return {
+						ok: false,
+						count: 0,
+						error: "Enter the API key for this new address before testing, or choose No authentication.",
+					};
+				}
+				token = null;
+			} else if (keyNameChanged || authEscalated) {
+				if (
+					targetAuth === "api_key" ||
+					targetProvider === "anthropic" ||
+					targetProvider === "gemini" ||
+					hasStoredOrEnvKey ||
+					(isOfficialOpenAi && hasOAuthLogin)
+				) {
+					return {
+						ok: false,
+						count: 0,
+						error: "Enter the API key or save these connection changes before testing.",
+					};
+				}
+				token = null;
+			} else if (
+				targetAuth === "auto" &&
+				isOfficialOpenAi &&
+				!(targetKeyName && targetKeyName !== "OPENAI_API_KEY" && hasStoredOrEnvKey) &&
+				hasOAuthLogin
+			) {
+				token = await store.accessToken();
+			} else {
+				token = targetKeyName ? store.resolveApiKey(targetKeyName) : null;
+				if (targetAuth === "api_key" && !token) {
+					return {
+						ok: false,
+						count: 0,
+						error: `No API key found for ${targetKeyName || targetService.defaultApiKeyEnv}. Enter a key before testing.`,
+					};
+				}
+			}
+		}
+
+		if (token) secrets.push(token);
+		const listed = await probeRemoteModels({
+			token,
+			apiBase: targetApiBase,
+			provider: targetProvider,
+			timeoutMs,
+		});
+		return { ok: true, count: listed.length };
+	} catch (err) {
+		return { ok: false, count: 0, error: safeProbeError(err, secrets) };
+	}
+}
+
 export function requireCredentials(config: JsonObject, home: string): void {
 	const connection = parseAgentConfig(config);
 	const auth = new AuthStore(home);
@@ -823,7 +1294,7 @@ function checkConnection(raw: JsonObject): void {
 		throw new Error("Enter the API address for this OpenAI-compatible service.");
 	}
 	if (config.auth === "chatgpt" && (config.provider !== "openai-responses" ||
-		config.api_base.replace(/\/+$/, "") !== getProvider("openai-responses").defaultApiBase)) {
+		normalizeEndpointUrl(config.api_base) !== normalizeEndpointUrl(getProvider("openai-responses").defaultApiBase))) {
 		throw new Error("ChatGPT sign-in uses the official OpenAI Responses connection.");
 	}
 	if (config.provider === "anthropic" && config.auth === "none") {

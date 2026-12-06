@@ -359,7 +359,7 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 	handle(channels.toolOutput, (request) => workspace.readToolOutput(request));
 	handle(channels.settings, () => workspace.settings());
 	handle(channels.saveSettings, (change) => workspace.saveSettings(change));
-	handle(channels.probeConnection, () => workspace.probeConnection());
+	handle(channels.probeConnection, (request) => workspace.probeConnection(request));
 	handle(channels.suggest, (request) => workspace.suggest(request));
 
 	return {

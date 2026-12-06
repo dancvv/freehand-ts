@@ -167,6 +167,10 @@
 						<textarea id="start-prompt" rows="3" maxlength="1000000" placeholder="Ask anything to start a conversation immediately…"></textarea>
 						<div class="start-composer-bar">
 							<button type="button" id="start-env" class="compose-env-chip" title="Add or switch working folder">No project</button>
+							<div class="compose-model-wrap start-model-wrap">
+								<button type="button" id="start-model" class="compose-model compose-model-btn start-model-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="start-model-popover"></button>
+								<div id="start-model-popover" class="model-picker-popover start-model-popover" role="dialog" aria-label="Switch default connection and model" hidden></div>
+							</div>
 							<span class="compose-spacer" aria-hidden="true"></span>
 							<span class="start-hint"><kbd>Enter</kbd> to start</span>
 							<button type="submit" class="primary icon-button" id="start-send" aria-label="Start conversation" title="Start conversation (Enter)" disabled><span aria-hidden="true">↑</span></button>

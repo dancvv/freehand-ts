@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { freehandHome, isJsonObject, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
-import { configuredSandboxMode, createSession, folderTrust, probeConnectionModels, readSessionConfig, readSettings, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehandts/host";
+import { configuredSandboxMode, createSession, folderTrust, readSessionConfig, readSettings, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehandts/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
@@ -59,13 +59,13 @@ import {
 	type AuthoritativeSessionRoot,
 	type WorkbenchStateSnapshot,
 } from "./project-workbench-main.js";
-import { applySessionSettings, parseSettingsChange, readDesktopSettings, requireBash, requireCredentials, saveDefaults } from "./settings.js";
+import { applySessionSettings, parseSettingsChange, probeDesktopConnection, readDefaultConnectionSummary, readDesktopSettings, requireBash, requireCredentials, saveDefaults } from "./settings.js";
 import { readSuggestionTurn, SuggestionManager, writeSuggestionTurn } from "./suggestions.js";
 import type { SessionLibraryContext } from "./session-library-core.js";
 import type { UserShellSessionTarget } from "./user-shell-main.js";
 import { checkoutRef, ProjectFolderScope } from "./workspace-project-group.js";
 import { NavigationSessionCache, type ScannedSession } from "./navigation-session-cache.js";
-import type { DesktopUpdate, Entry, FollowUp, HistoryPreview, Meter, ProjectGroup, ProjectPreview, ProjectRule, ProjectWorkbenchTarget, RecentSession, Settings, SuggestionResult, ToolOutputLog, ToolState, Update, Workspace, WorkspaceInstructions } from "./protocol.js";
+import type { ConnectionProbeResult, DefaultConnectionSummary, DesktopUpdate, Entry, FollowUp, HistoryPreview, Meter, ProjectGroup, ProjectPreview, ProjectRule, ProjectWorkbenchTarget, RecentSession, Settings, SuggestionResult, ToolOutputLog, ToolState, Update, Workspace, WorkspaceInstructions } from "./protocol.js";
 
 const externalDraftNotice = "This session is already running in another FreeHandTS process. Your message is saved as a draft.";
 
@@ -362,9 +362,16 @@ export class DesktopWorkspace {
 		const projectWorkbench = buildWorkbenchContext(this.workbenchState());
 		const followUps = this.selected ? this.followUps(this.selected) : [];
 		const hasUnsettledRecovery = followUps.some((item) => item.state === "started" || item.state === "unconfirmed");
+		let defaultConnection: DefaultConnectionSummary | undefined;
+		try {
+			defaultConnection = readDefaultConnectionSummary(this.home);
+		} catch {
+			defaultConnection = undefined;
+		}
 		return {
 			windowId: this.currentWindowId(),
 			revision: this.revision,
+			...(defaultConnection !== undefined ? { defaultConnection } : {}),
 			project: this.project,
 			projects: [...this.projects],
 			projectGroups: groups,
@@ -649,8 +656,9 @@ export class DesktopWorkspace {
 		});
 	}
 
-	public async probeConnection(): Promise<{ readonly ok: boolean; readonly count: number; readonly error?: string }> {
-		return await probeConnectionModels({ homeDir: this.home, timeoutMs: 5_000 });
+	public async probeConnection(value?: unknown): Promise<ConnectionProbeResult> {
+		const selectedSessionCfg = this.selected ? readSessionConfig(sessionPath(this.root, this.selected)) : null;
+		return await probeDesktopConnection(this.home, selectedSessionCfg, value, 5_000);
 	}
 
 	public suggest(value: unknown): SuggestionResult {

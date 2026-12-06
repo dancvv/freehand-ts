@@ -507,6 +507,81 @@ export function contextWindowForModel(model: string, homeDir: string = freehandH
 	return lookupModelMetadata(model)?.context_window ?? null;
 }
 
+const MAX_REMOTE_REDIRECTS = 5;
+
+export function normalizeEndpointUrl(raw: string): string {
+	const trimmed = raw.trim();
+	if (!trimmed) return "";
+	try {
+		const parsed = new URL(trimmed);
+		const pathname = parsed.pathname.replace(/\/+$/, "");
+		return `${parsed.origin}${pathname}${parsed.search}${parsed.hash}`;
+	} catch {
+		return trimmed.replace(/\/+$/, "");
+	}
+}
+
+function redactUrlForError(rawUrl: string): string {
+	try {
+		const parsed = new URL(rawUrl);
+		const authPrefix = parsed.username || parsed.password ? "[redacted]@" : "";
+		return `${parsed.protocol}//${authPrefix}${parsed.host}${parsed.pathname}`;
+	} catch {
+		return rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
+	}
+}
+
+async function fetchWithOriginIsolation(
+	url: string,
+	headers: Readonly<Record<string, string>>,
+	timeoutMs: number,
+	options?: { readonly blockCrossOriginRedirects?: boolean },
+): Promise<Response> {
+	const initialUrl = new URL(url);
+	let currentUrl = initialUrl;
+	const currentHeaders: Record<string, string> = { ...headers };
+	const signal = AbortSignal.timeout(timeoutMs);
+
+	for (let hop = 0; hop <= MAX_REMOTE_REDIRECTS; hop += 1) {
+		const resp = await proxyFetch(currentUrl.href, {
+			headers: withDefaultUserAgent(currentHeaders),
+			signal,
+			redirect: "manual",
+		});
+		if (resp.status !== 301 && resp.status !== 302 && resp.status !== 303 && resp.status !== 307 && resp.status !== 308) {
+			return resp;
+		}
+		const location = resp.headers.get("location");
+		if (!location) {
+			return resp;
+		}
+		await resp.body?.cancel();
+		if (hop === MAX_REMOTE_REDIRECTS) {
+			throw new Error("Too many redirects while listing models.");
+		}
+		const nextUrl = new URL(location, currentUrl);
+		if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+			throw new Error("Unsupported redirect protocol.");
+		}
+		if (nextUrl.username || nextUrl.password) {
+			throw new Error("Redirect containing embedded credentials was blocked.");
+		}
+		if (nextUrl.origin !== initialUrl.origin) {
+			if (options?.blockCrossOriginRedirects) {
+				throw new Error("Redirect to a different origin was blocked during connection check.");
+			}
+			for (const key of Object.keys(currentHeaders)) {
+				const lower = key.toLowerCase();
+				if (lower === "authorization" || lower === "x-api-key" || lower === "x-goog-api-key" || lower === "cookie") {
+					delete currentHeaders[key];
+				}
+			}
+		}
+		currentUrl = nextUrl;
+	}
+	throw new Error("Too many redirects while listing models.");
+}
+
 async function fetchJsonObject(
 	url: string,
 	token: string | null,
@@ -518,23 +593,42 @@ async function fetchJsonObject(
 		if (useGoogApiKey) headers["x-goog-api-key"] = token;
 		else headers["Authorization"] = `Bearer ${token}`;
 	}
-	const resp = await proxyFetch(url, { headers: withDefaultUserAgent(headers), signal: AbortSignal.timeout(timeoutMs) });
+	const resp = await fetchWithOriginIsolation(url, headers, timeoutMs, {
+		blockCrossOriginRedirects: Boolean(token),
+	});
 	if (!resp.ok) {
-		throw new Error(`HTTP ${resp.status} from ${url}`);
+		await resp.body?.cancel();
+		throw new Error(`HTTP ${resp.status} from ${redactUrlForError(url)}`);
 	}
 	const parsed: unknown = await resp.json();
 	return isJsonObject(parsed) ? parsed : {};
+}
+
+function appendModelsPath(apiBase: string, suffix: "/models" | "/v1/models"): string {
+	try {
+		const parsed = new URL(apiBase);
+		const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+		parsed.pathname = suffix === "/v1/models" && trimmedPath.endsWith("/v1")
+			? `${trimmedPath}/models`
+			: `${trimmedPath}${suffix}`;
+		return parsed.href;
+	} catch {
+		const base = apiBase.replace(/\/+$/, "");
+		return suffix === "/v1/models" && base.endsWith("/v1") ? `${base}/models` : `${base}${suffix}`;
+	}
 }
 
 export async function listRemoteModels(
 	token: string | null,
 	apiBase: string,
 	timeoutMs: number = 15_000,
+	provider?: ProviderName,
 ): Promise<Array<{ readonly slug: string; readonly name: string; readonly context_window?: number }>> {
 	const trimmedBase = apiBase.replace(/\/+$/, "");
 	const isNativeGemini =
-		trimmedBase.includes("generativelanguage.googleapis.com") && !trimmedBase.endsWith("/openai");
-	const data = await fetchJsonObject(`${trimmedBase}/models`, token, timeoutMs, isNativeGemini);
+		provider === "gemini" ||
+		(provider === undefined && trimmedBase.includes("generativelanguage.googleapis.com") && !trimmedBase.endsWith("/openai"));
+	const data = await fetchJsonObject(appendModelsPath(apiBase, "/models"), token, timeoutMs, isNativeGemini);
 	const models = data["models"];
 	const rawList =
 		Array.isArray(models) && models.length > 0 &&
@@ -582,33 +676,38 @@ export async function listRemoteModels(
 	return out;
 }
 
-export async function refreshModelsCache(options: {
+export interface RemoteModelSummary {
+	readonly slug: string;
+	readonly display_name: string;
+	readonly context_window?: number;
+}
+
+export async function probeRemoteModels(options: {
 	readonly token: string | null;
 	readonly apiBase: string;
 	readonly provider?: ProviderName;
-	readonly homeDir?: string;
 	readonly timeoutMs?: number;
-}): Promise<Array<{ readonly slug: string; readonly display_name: string; readonly context_window?: number }>> {
-	const homeDir = options.homeDir ?? freehandHome();
+}): Promise<RemoteModelSummary[]> {
 	const provName = options.provider ?? "openai-responses";
 	const timeoutMs = options.timeoutMs ?? 15_000;
-	let fetchedList: Array<{ slug: string; display_name: string; context_window?: number }> = [];
-
 	if (provName === "anthropic") {
-		const base = options.apiBase.replace(/\/+$/, "");
-		const url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
-		const resp = await proxyFetch(url, {
-			headers: withDefaultUserAgent({
-				"x-api-key": options.token ?? "",
-				"anthropic-version": "2023-06-01",
-			}),
-			signal: AbortSignal.timeout(timeoutMs),
+		const url = appendModelsPath(options.apiBase, "/v1/models");
+		const headers: Record<string, string> = {
+			"anthropic-version": "2023-06-01",
+		};
+		if (options.token) {
+			headers["x-api-key"] = options.token;
+		}
+		const resp = await fetchWithOriginIsolation(url, headers, timeoutMs, {
+			blockCrossOriginRedirects: Boolean(options.token),
 		});
 		if (!resp.ok) {
+			await resp.body?.cancel();
 			throw new Error(`HTTP ${resp.status} listing Anthropic models`);
 		}
 		const data: unknown = await resp.json();
 		const arr = isJsonObject(data) && Array.isArray(data["data"]) ? data["data"] : [];
+		const fetchedList: RemoteModelSummary[] = [];
 		for (const m of arr) {
 			if (isJsonObject(m) && typeof m["id"] === "string") {
 				const maxIn = m["max_input_tokens"];
@@ -619,14 +718,30 @@ export async function refreshModelsCache(options: {
 				});
 			}
 		}
-	} else {
-		const listed = await listRemoteModels(options.token, options.apiBase, timeoutMs);
-		fetchedList = listed.map((m) => ({
-			slug: m.slug,
-			display_name: m.name,
-			...(m.context_window !== undefined ? { context_window: m.context_window } : {}),
-		}));
+		return fetchedList;
 	}
+	const listed = await listRemoteModels(options.token, options.apiBase, timeoutMs, provName);
+	return listed.map((m) => ({
+		slug: m.slug,
+		display_name: m.name,
+		...(m.context_window !== undefined ? { context_window: m.context_window } : {}),
+	}));
+}
+
+export async function refreshModelsCache(options: {
+	readonly token: string | null;
+	readonly apiBase: string;
+	readonly provider?: ProviderName;
+	readonly homeDir?: string;
+	readonly timeoutMs?: number;
+}): Promise<RemoteModelSummary[]> {
+	const homeDir = options.homeDir ?? freehandHome();
+	const fetchedList = await probeRemoteModels({
+		token: options.token,
+		apiBase: options.apiBase,
+		...(options.provider !== undefined ? { provider: options.provider } : {}),
+		...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+	});
 
 	await withSettingsLock(() => {
 		const existing = readModelsCache(homeDir);
@@ -663,23 +778,34 @@ export interface ConnectionProbeResult {
 	readonly error?: string;
 }
 
-function safeProbeError(err: unknown): string {
+export function safeProbeError(err: unknown, secrets: readonly (string | null | undefined)[] = []): string {
 	const raw = err instanceof Error ? err.message : String(err);
-	const single = raw.replace(/\s+/g, " ").trim();
-	if (/abort|timeout/i.test(single)) return "Request timed out while listing models.";
-	const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(single);
+	let scrubbed = raw.replace(/\s+/g, " ").trim();
+	for (const candidate of secrets) {
+		const secret = candidate?.trim();
+		if (!secret) continue;
+		scrubbed = scrubbed.replaceAll(secret, "[redacted]");
+		const encoded = encodeURIComponent(secret);
+		if (encoded && encoded !== secret) {
+			scrubbed = scrubbed.replaceAll(encoded, "[redacted]");
+		}
+	}
+	scrubbed = scrubbed.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => redactUrlForError(match));
+	if (/abort|timeout/i.test(scrubbed)) return "Request timed out while listing models.";
+	const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(scrubbed);
 	if (httpMatch) {
 		const code = Number(httpMatch[1]);
 		if (code === 401 || code === 403) return `Authentication rejected (HTTP ${code}).`;
 		if (code === 404) return "Model list endpoint not found (HTTP 404).";
 		return `Service returned HTTP ${code}.`;
 	}
-	return single.length > 140 ? `${single.slice(0, 139)}…` : (single || "Connection check failed.");
+	return scrubbed.length > 140 ? `${scrubbed.slice(0, 139)}…` : (scrubbed || "Connection check failed.");
 }
 
 export async function probeConnectionModels(options?: {
 	readonly homeDir?: string;
 	readonly timeoutMs?: number;
+	readonly writeCache?: boolean;
 }): Promise<ConnectionProbeResult> {
 	const homeDir = options?.homeDir ?? freehandHome();
 	const timeoutMs = options?.timeoutMs ?? 5_000;
@@ -690,26 +816,42 @@ export async function probeConnectionModels(options?: {
 	const apiBase = typeof cfg["api_base"] === "string" && cfg["api_base"] ? cfg["api_base"] : prov.defaultApiBase;
 	const authMode = typeof cfg["auth"] === "string" ? cfg["auth"] : "auto";
 	const envName = typeof cfg["api_key_env"] === "string" && cfg["api_key_env"] ? cfg["api_key_env"] : prov.defaultApiKeyEnv;
+	const officialOpenAi =
+		provName === "openai-responses" &&
+		normalizeEndpointUrl(apiBase) === normalizeEndpointUrl(getProvider("openai-responses").defaultApiBase);
 	const store = new AuthStore(homeDir);
 	let token: string | null = null;
 	try {
 		if (authMode === "none") {
 			token = null;
-		} else if (authMode === "chatgpt" || (authMode === "auto" && provName === "openai-responses" && store.hasLogin())) {
+		} else if (authMode === "chatgpt") {
+			if (!officialOpenAi) {
+				return { ok: false, count: 0, error: "ChatGPT sign-in uses the official OpenAI Responses connection." };
+			}
+			token = await store.accessToken();
+		} else if (
+			authMode === "auto" &&
+			officialOpenAi &&
+			!(envName !== "OPENAI_API_KEY" && store.resolveApiKey(envName)) &&
+			store.hasLogin()
+		) {
 			token = await store.accessToken();
 		} else {
 			token = store.resolveApiKey(envName);
 		}
-		const listed = await refreshModelsCache({
-			token,
-			apiBase,
-			provider: provName,
-			homeDir,
-			timeoutMs,
-		});
+		const listed =
+			options?.writeCache === false
+				? await probeRemoteModels({ token, apiBase, provider: provName, timeoutMs })
+				: await refreshModelsCache({
+						token,
+						apiBase,
+						provider: provName,
+						homeDir,
+						timeoutMs,
+					});
 		return { ok: true, count: listed.length };
 	} catch (err) {
-		return { ok: false, count: 0, error: safeProbeError(err) };
+		return { ok: false, count: 0, error: safeProbeError(err, [token]) };
 	}
 }
 
@@ -1102,7 +1244,17 @@ export function newSessionConfig(
 	const homeDir = options.homeDir ?? freehandHome();
 	const settings = loadSettings(homeDir);
 	const overrides = options.overrides ?? {};
-	let gw = overrides["provider"] ? null : gatewaySetting(settings);
+	const baseGw = gatewaySetting(settings);
+	const baseProv: ProviderName = isProviderName(settings["provider"]) ? settings["provider"] : "openai-responses";
+	const baseProvSpec = getProvider(baseProv);
+	const baseApiBase = normalizeEndpointUrl(
+		typeof settings["api_base"] === "string" && settings["api_base"] ? settings["api_base"] : baseProvSpec.defaultApiBase,
+	);
+	const baseKeyEnv =
+		typeof settings["api_key_env"] === "string" && settings["api_key_env"] ? settings["api_key_env"] : baseProvSpec.defaultApiKeyEnv;
+	const baseAuth = typeof settings["auth"] === "string" && settings["auth"] ? settings["auth"] : "auto";
+
+	let gw = overrides["provider"] ? null : baseGw;
 	let route: MutableJsonObject | null = null;
 	if (gw) {
 		const model = String(overrides["model"] ?? settings["model"] ?? DEFAULT_SESSION_MODEL);
@@ -1152,8 +1304,42 @@ export function newSessionConfig(
 	}
 	config["model_defaults"] = defaults;
 	Object.assign(config, modelChanges(config, String(overrides["model"] ?? config["model"] ?? ""), homeDir));
+	const preOverrideApiBase = normalizeEndpointUrl(
+		typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : prov.defaultApiBase,
+	);
+	const preOverrideKeyEnv =
+		typeof config["api_key_env"] === "string" && config["api_key_env"] ? config["api_key_env"] : prov.defaultApiKeyEnv;
+	const preOverrideAuth = typeof config["auth"] === "string" && config["auth"] ? config["auth"] : "auto";
 	for (const [k, v] of Object.entries(overrides)) {
 		if (v !== undefined) config[k] = v;
+	}
+	if (overrides["connection_id"] === undefined) {
+		const finalGw = gatewaySetting(config);
+		const finalProv: ProviderName = isProviderName(config["provider"]) ? config["provider"] : "openai-responses";
+		const finalProvSpec = getProvider(finalProv);
+		const finalApiBase = normalizeEndpointUrl(
+			typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : finalProvSpec.defaultApiBase,
+		);
+		const finalKeyEnv =
+			typeof config["api_key_env"] === "string" && config["api_key_env"] ? config["api_key_env"] : finalProvSpec.defaultApiKeyEnv;
+		const finalAuth = typeof config["auth"] === "string" && config["auth"] ? config["auth"] : "auto";
+		const connectionOverridden =
+			baseGw !== null
+				? overrides["provider"] !== undefined ||
+					finalGw === null ||
+					JSON.stringify(finalGw) !== JSON.stringify(baseGw) ||
+					finalProv !== provName ||
+					finalApiBase !== preOverrideApiBase ||
+					finalKeyEnv !== preOverrideKeyEnv ||
+					finalAuth !== preOverrideAuth
+				: finalGw !== null ||
+					finalProv !== baseProv ||
+					finalApiBase !== baseApiBase ||
+					finalKeyEnv !== baseKeyEnv ||
+					finalAuth !== baseAuth;
+		if (connectionOverridden) {
+			delete config["connection_id"];
+		}
 	}
 	if (config["context_window"] === undefined) {
 		const m = typeof config["model"] === "string" ? config["model"] : "";
