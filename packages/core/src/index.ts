@@ -8,6 +8,7 @@ export * from "./pricing.js";
 export * from "./progress.js";
 export { readFailedRequest } from "./recovery.js";
 export * from "./prompt.js";
+export * from "./proxy.js";
 export * from "./providers/index.js";
 export * from "./shellenv.js";
 export * from "./types.js";

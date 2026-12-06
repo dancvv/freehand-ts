@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { imageMime } from "../media.js";
 import { markCachePoints } from "../calltrace.js";
 import type { ToolSpec } from "../prompt.js";
+import { proxyFetch } from "../proxy.js";
 import {
 	deploymentName,
 	HTTPStatusError,
@@ -465,7 +466,7 @@ export class AnthropicProvider implements ModelProvider {
 			const points = computeAnthropicCachePoints(ctx.requestEnds, cacheMessages, blockCache ? 2 : 1, blockCache);
 			ctx.recordSending(params, "messages", points);
 			const body = points.length > 0 ? { ...params, messages: markCachePoints(cacheMessages, points) } : params;
-			const response = await fetch(blockCache ? url : `${url}?beta=true`, {
+			const response = await proxyFetch(blockCache ? url : `${url}?beta=true`, {
 				method: "POST",
 				headers: withDefaultUserAgent(blockCache ? {
 					...headers,

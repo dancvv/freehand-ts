@@ -1,3 +1,4 @@
+import { proxyFetch, resolveProxyForUrl } from "../proxy.js";
 import {
 	CancelledError,
 	deploymentName,
@@ -353,28 +354,39 @@ export class OpenAIResponsesProvider implements ModelProvider {
 
 		const requestHeaders = withDefaultUserAgent(headers);
 		if (this.isSteerable(ctx)) {
-			ctx.setTransport?.("websocket");
-			const { stream: _stream, background: _background, ...payload } = body;
-			const wsBody: JsonObject = { type: "response.create", ...payload };
-			ctx.recordSending(wsBody, "input");
+			let parsedWsUrl: URL | null = null;
 			try {
-				return await this.sendWebSocket(ctx, url, requestHeaders, wsBody);
-			} catch (err) {
-				if (ctx.signal.aborted || err instanceof CancelledError) {
-					throw err;
-				}
-				// Upstream runtime/providers.py:342-349: fall back immediately only on handshake refusal or connect failure.
-				if (err instanceof HTTPStatusError) {
-					if (err.status === 401 || err.status === 429 || err.status >= 500) {
+				parsedWsUrl = new URL(url.startsWith("http") ? `ws${url.slice(4)}` : url);
+			} catch {
+				parsedWsUrl = null;
+			}
+			const wsProxy = parsedWsUrl ? resolveProxyForUrl(parsedWsUrl) : null;
+			if (wsProxy !== null) {
+				ctx.fallbackHttp("An HTTP(S) proxy is configured for this endpoint.");
+			} else {
+				ctx.setTransport?.("websocket");
+				const { stream: _stream, background: _background, ...payload } = body;
+				const wsBody: JsonObject = { type: "response.create", ...payload };
+				ctx.recordSending(wsBody, "input");
+				try {
+					return await this.sendWebSocket(ctx, url, requestHeaders, wsBody);
+				} catch (err) {
+					if (ctx.signal.aborted || err instanceof CancelledError) {
 						throw err;
 					}
-					ctx.recordAttemptFailure(err);
-					ctx.fallbackHttp(`WebSocket mode refused (HTTP ${err.status}).`);
-				} else if (err instanceof WebSocketConnectError) {
-					ctx.recordAttemptFailure(err);
-					ctx.fallbackHttp(`WebSocket connection failed (${err.message}).`);
-				} else {
-					throw err;
+					// Upstream runtime/providers.py:342-349: fall back immediately only on handshake refusal or connect failure.
+					if (err instanceof HTTPStatusError) {
+						if (err.status === 401 || err.status === 429 || err.status >= 500) {
+							throw err;
+						}
+						ctx.recordAttemptFailure(err);
+						ctx.fallbackHttp(`WebSocket mode refused (HTTP ${err.status}).`);
+					} else if (err instanceof WebSocketConnectError) {
+						ctx.recordAttemptFailure(err);
+						ctx.fallbackHttp(`WebSocket connection failed (${err.message}).`);
+					} else {
+						throw err;
+					}
 				}
 			}
 		}
@@ -382,7 +394,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 		ctx.setTransport?.("http");
 		ctx.resetResponseStarted?.();
 		ctx.recordSending(body, "input");
-		const resp = await fetch(url, {
+		const resp = await proxyFetch(url, {
 			method: "POST",
 			headers: requestHeaders,
 			body: JSON.stringify(body),

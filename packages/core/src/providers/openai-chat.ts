@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ToolSpec } from "../prompt.js";
+import { proxyFetch } from "../proxy.js";
 import {
 	deploymentName,
 	HTTPStatusError,
@@ -523,7 +524,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		const attemptPost = async (): Promise<Response> => {
 			const body = this.buildBody(ctx);
 			ctx.recordSending(body, "messages");
-			return await fetch(url, {
+			return await proxyFetch(url, {
 				method: "POST",
 				headers: requestHeaders,
 				body: JSON.stringify(body),
