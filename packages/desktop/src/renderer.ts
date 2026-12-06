@@ -175,6 +175,11 @@ const layout = {
 	copy: element("copy-resume", HTMLButtonElement),
 	model: element("compose-model", HTMLButtonElement),
 	modelPickerPopover: element("model-picker-popover", HTMLElement),
+	startComposer: element("start-composer", HTMLFormElement),
+	startPrompt: element("start-prompt", HTMLTextAreaElement),
+	startSend: element("start-send", HTMLButtonElement),
+	startModel: element("start-model", HTMLButtonElement),
+	startModelPopover: element("start-model-popover", HTMLElement),
 	quickContext: element("compose-context", HTMLElement),
 	quickCost: element("compose-cost", HTMLElement),
 	quickBash: element("compose-bash", HTMLElement),
@@ -1105,10 +1110,12 @@ const settings = new SettingsPanel(api, (next) => {
 	notice();
 	render(next);
 	if (view.session) layout.prompt.focus();
+	else layout.startPrompt.focus();
 });
 const modelPicker = new ModelPicker({
 	trigger: layout.model,
 	popover: layout.modelPickerPopover,
+	scope: "session",
 	api,
 	onApplied: (next) => {
 		notice();
@@ -1119,8 +1126,65 @@ const modelPicker = new ModelPicker({
 	onCloseFocus: () => {
 		if (view.session) layout.prompt.focus();
 	},
+	onOpenSettings: () => {
+		void settings.show("defaults", { section: "settings-controls" });
+	},
 	isBusy: () => running || sending || changing,
 });
+const startModelPicker = new ModelPicker({
+	trigger: layout.startModel,
+	popover: layout.startModelPopover,
+	scope: "defaults",
+	api,
+	onApplied: (next) => {
+		notice();
+		render(next);
+		if (!view.session) layout.startPrompt.focus();
+	},
+	onError: showError,
+	onCloseFocus: () => {
+		if (!view.session) layout.startPrompt.focus();
+	},
+	onOpenSettings: () => {
+		void settings.show("defaults", { section: "settings-controls" });
+	},
+	isBusy: () => running || sending || changing || startingFromHero,
+});
+
+let startingFromHero = false;
+let startDraftHydratedFor: string | null = null;
+
+function startDraftStorageKey(windowId: string | undefined): string {
+	return `freehand.startDraft.${windowId || "default"}`;
+}
+
+function persistStartDraft(value: string, windowId: string | undefined): void {
+	try {
+		const key = startDraftStorageKey(windowId);
+		if (value) window.sessionStorage.setItem(key, value);
+		else window.sessionStorage.removeItem(key);
+	} catch {}
+}
+
+function clearStartDraft(windowId: string | undefined): void {
+	layout.startPrompt.value = "";
+	persistStartDraft("", windowId);
+	layout.startSend.disabled = true;
+}
+
+function hydrateStartDraft(windowId: string | undefined): void {
+	const key = startDraftStorageKey(windowId);
+	if (startDraftHydratedFor === key) return;
+	startDraftHydratedFor = key;
+	try {
+		if (layout.startPrompt.value) {
+			window.sessionStorage.setItem(key, layout.startPrompt.value);
+		} else {
+			const saved = window.sessionStorage.getItem(key);
+			if (saved) layout.startPrompt.value = saved;
+		}
+	} catch {}
+}
 
 function element<T extends HTMLElement>(id: string, type: { new(): T }): T {
 	const node = document.getElementById(id);
@@ -1691,8 +1755,13 @@ function render(next: Workspace) {
 	composeEnvBtn.title = wb ? `${folderLabel} · click for Git & worktrees` : "No project folder selected";
 	composeEnvBtn.hidden = !session;
 	startEnvEl.textContent = envText;
-	const startComposerEl = element("start-composer", HTMLFormElement);
-	startComposerEl.hidden = session !== null;
+	const showStartComposer = session === null;
+	layout.startComposer.hidden = !showStartComposer;
+	startModelPicker.updateDefaultConnection(next.defaultConnection ?? null);
+	if (showStartComposer) {
+		hydrateStartDraft(next.windowId);
+		layout.startSend.disabled = startingFromHero || !layout.startPrompt.value.trim();
+	}
 	if (changedSession) {
 		lastIdleEscAt = 0;
 		cancelHeldSend();
@@ -1701,11 +1770,16 @@ function render(next: Workspace) {
 		}
 	}
 	if (running) lastIdleEscAt = 0;
-	layout.emptyAction.hidden = session !== null;
+	layout.emptyAction.hidden = true;
 	layout.emptyAction.textContent = (wb || project) ? "New session" : "Open project folder";
-	layout.emptyFiles.hidden = !wb;
+	layout.emptyFiles.hidden = !wb || showStartComposer;
 	layout.emptyInstructions.hidden = !wb;
 	layout.emptyGit.hidden = !wb;
+	const emptyActionsEl = layout.empty.querySelector<HTMLElement>(".empty-actions");
+	if (emptyActionsEl) {
+		emptyActionsEl.hidden = [layout.emptyAction, layout.emptyFiles, layout.emptyInstructions, layout.emptyGit]
+			.every((button) => button.hidden);
+	}
 	layout.form.hidden = session === null;
 	element("draft-warning", HTMLElement).hidden = !session?.draftError;
 	element("draft-warning-text", HTMLElement).textContent = session?.draftError ?? "";
@@ -1750,6 +1824,9 @@ function render(next: Workspace) {
 	if (changedSession) {
 		composerPopup.hide();
 		modelPicker.close(false);
+		startModelPicker.close(false);
+	} else if (session !== null) {
+		startModelPicker.close(false);
 	}
 	if (changedSession || trustChanged) void refreshSlashCommands(nextId);
 	editor.select(nextId, session?.draft);
@@ -3080,7 +3157,7 @@ layout.scroll.addEventListener("scroll", () => {
 });
 
 layout.settings.addEventListener("click", () => void settings.show("defaults"));
-layout.errorSettings.addEventListener("click", () => void settings.show(recovery ?? "defaults"));
+layout.errorSettings.addEventListener("click", () => void settings.show(recovery ?? "defaults", { section: "settings-controls" }));
 layout.emptyAction.addEventListener("click", () => {
 	if (view.project || view.projectWorkbench) layout.newSession.click();
 	else pickNativeProjectFolder();
@@ -3094,14 +3171,14 @@ element("compose-env", HTMLButtonElement).addEventListener("click", () => {
 });
 
 // Start-page inline composer: type and press Enter to lazily create a session and submit immediately.
-const startComposerForm = element("start-composer", HTMLFormElement);
-const startPromptInput = element("start-prompt", HTMLTextAreaElement);
-const startSendBtn = element("start-send", HTMLButtonElement);
-let startingFromHero = false;
+const startComposerForm = layout.startComposer;
+const startPromptInput = layout.startPrompt;
+const startSendBtn = layout.startSend;
 let startComposing = false;
 startPromptInput.addEventListener("compositionstart", () => { startComposing = true; });
 startPromptInput.addEventListener("compositionend", () => { startComposing = false; });
 startPromptInput.addEventListener("input", () => {
+	persistStartDraft(startPromptInput.value, view.windowId);
 	startSendBtn.disabled = startingFromHero || !startPromptInput.value.trim();
 });
 startPromptInput.addEventListener("keydown", (event) => {
@@ -3120,38 +3197,37 @@ startComposerForm.addEventListener("submit", async (event) => {
 		const parsed = parseSlashInput(raw);
 		if (parsed) {
 			if (parsed.token === "/settings") {
-				startPromptInput.value = "";
-				startSendBtn.disabled = true;
+				clearStartDraft(view.windowId);
 				void settings.show("defaults");
 				return;
 			}
+			if (parsed.token === "/model") {
+				clearStartDraft(view.windowId);
+				void startModelPicker.show();
+				return;
+			}
 			if (parsed.token === "/resume" || parsed.token === "/sessions") {
-				startPromptInput.value = "";
-				startSendBtn.disabled = true;
+				clearStartDraft(view.windowId);
 				openJumpDialog();
 				return;
 			}
 			if (parsed.token === "/help") {
-				startPromptInput.value = "";
-				startSendBtn.disabled = true;
+				clearStartDraft(view.windowId);
 				noticeInfo(`Core commands: ${CORE_SLASH_COMMANDS.map((c) => c.cmd).join(", ")}`);
 				return;
 			}
 			if (parsed.token === "/files" && view.projectWorkbench) {
-				startPromptInput.value = "";
-				startSendBtn.disabled = true;
+				clearStartDraft(view.windowId);
 				void openWorkbenchView("files");
 				return;
 			}
 			if (parsed.token === "/instructions" && view.projectWorkbench) {
-				startPromptInput.value = "";
-				startSendBtn.disabled = true;
+				clearStartDraft(view.windowId);
 				void openWorkbenchView("instructions");
 				return;
 			}
 			if (parsed.token === "/new" || parsed.token === "/clear") {
-				startPromptInput.value = "";
-				startSendBtn.disabled = true;
+				clearStartDraft(view.windowId);
 				void change(() => api.newSession(), "prompt");
 				return;
 			}
@@ -3160,12 +3236,27 @@ startComposerForm.addEventListener("submit", async (event) => {
 	startingFromHero = true;
 	startSendBtn.disabled = true;
 	try {
+		if (view.defaultConnection && !view.defaultConnection.ready) {
+			const latestReply = await api.view();
+			if (latestReply.ok && latestReply.data.revision >= revision) {
+				render(latestReply.data);
+			}
+			const readyNow = latestReply.ok
+				? (latestReply.data.defaultConnection?.ready ?? true)
+				: view.defaultConnection.ready;
+			if (!readyNow) {
+				persistStartDraft(raw, view.windowId);
+				notice("Configure a model connection before sending your message. Your draft has been kept.", "defaults");
+				void settings.show("defaults", { section: "settings-controls" });
+				return;
+			}
+		}
 		const created = await request(() => api.newSession());
 		if (created) render(created);
 		const sid = activeSessionId();
 		if (sid) {
-			startPromptInput.value = "";
 			editor.replaceDraftText(text, text.length, sid);
+			clearStartDraft(view.windowId);
 			await submit(false);
 		}
 	} catch (error) {
@@ -3720,6 +3811,12 @@ window.addEventListener("keydown", (event) => {
 			modelPicker.close(true);
 			return;
 		}
+		if (startModelPicker.isOpen()) {
+			lastIdleEscAt = 0;
+			event.preventDefault();
+			startModelPicker.close(true);
+			return;
+		}
 		if (!layout.selectionQuoteBar.hidden) {
 			lastIdleEscAt = 0;
 			window.getSelection()?.removeAllRanges();
@@ -3865,11 +3962,16 @@ window.addEventListener("keydown", (event) => {
 		(event.code === "KeyP" || event.key.toLowerCase() === "p") &&
 		!inTerminal &&
 		!changing &&
-		view.session
+		!document.querySelector("dialog[open]")
 	) {
 		event.preventDefault();
-		if (modelPicker.isOpen()) modelPicker.close(true);
-		else void modelPicker.show();
+		if (view.session) {
+			if (modelPicker.isOpen()) modelPicker.close(true);
+			else void modelPicker.show();
+		} else {
+			if (startModelPicker.isOpen()) startModelPicker.close(true);
+			else void startModelPicker.show();
+		}
 		return;
 	}
 	if (

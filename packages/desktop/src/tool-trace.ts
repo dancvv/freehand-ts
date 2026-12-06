@@ -85,9 +85,7 @@ export class ToolTrace {
 		if (resolved.problem) details.dataset.problem = resolved.problem;
 		if (resolved.state === "running") details.dataset.running = "";
 		details.append(body);
-		details.open = this.chosen(key) ?? (
-			resolved.expandByDefault || (resolved.state !== "running" && Number(details.dataset.size) <= shortOutput)
-		);
+		details.open = this.chosen(key) ?? resolved.expandByDefault;
 		return details;
 	}
 

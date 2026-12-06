@@ -140,6 +140,8 @@ export interface ModelOptionView {
 }
 
 export interface Connection {
+	readonly connectionId?: string | null;
+	readonly connectionName?: string | null;
 	readonly provider: ProviderName;
 	readonly model: string;
 	readonly endpoint: string;
@@ -150,6 +152,34 @@ export interface Connection {
 	readonly gateway: boolean;
 	readonly serviceTier: string | null;
 	readonly modelOptions: Readonly<Record<string, ModelOptionView>>;
+}
+
+export interface DefaultConnectionSummary {
+	readonly connectionId: string;
+	readonly connectionName: string;
+	readonly provider: ProviderName;
+	readonly model: string;
+	readonly reasoningEffort: ReasoningEffort;
+	readonly auth: AuthMode;
+	readonly ready: boolean;
+	readonly profileCount: number;
+}
+
+export interface ProbeConnectionRequest {
+	readonly scope: "defaults" | "session";
+	readonly connectionId?: string;
+	readonly provider?: ProviderName;
+	readonly endpoint?: string;
+	readonly auth?: AuthMode;
+	readonly keyName?: string;
+	readonly apiKey?: string;
+	readonly model?: string;
+}
+
+export interface ConnectionProbeResult {
+	readonly ok: boolean;
+	readonly count: number;
+	readonly error?: string;
 }
 
 export interface ConnectionProfile {
@@ -372,6 +402,7 @@ export interface DesktopUpdate {
 export interface Workspace {
 	readonly windowId?: string;
 	readonly revision: number;
+	readonly defaultConnection?: DefaultConnectionSummary;
 	readonly project: string | null;
 	readonly projects: readonly string[];
 	readonly projectGroups: readonly ProjectGroup[];
@@ -451,7 +482,7 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 	toolOutput(sessionId: string, file: string): Promise<Reply<ToolOutputLog>>;
 	settings(): Promise<Reply<Settings>>;
 	saveSettings(change: SettingsChange): Promise<Reply<Workspace>>;
-	probeConnection(): Promise<Reply<{ readonly ok: boolean; readonly count: number; readonly error?: string }>>;
+	probeConnection(request?: ProbeConnectionRequest): Promise<Reply<ConnectionProbeResult>>;
 	suggest(request: SuggestionRequest): Promise<Reply<SuggestionResult>>;
 	onUpdate(listener: (update: DesktopUpdate) => void): () => void;
 }

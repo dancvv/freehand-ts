@@ -299,7 +299,7 @@ function installWebBridge(): void {
 		toolOutput: (sessionId, file) => ipc.invoke(channels.toolOutput, { sessionId, file }),
 		settings: () => ipc.invoke(channels.settings),
 		saveSettings: (change) => ipc.invoke(channels.saveSettings, change),
-		probeConnection: () => ipc.invoke(channels.probeConnection),
+		probeConnection: (request) => ipc.invoke(channels.probeConnection, request),
 		suggest: (request) => ipc.invoke(channels.suggest, request),
 		onUpdate: (listener) => subscribeChannel<DesktopUpdate>(ipc, channels.update, listener),
 	};
