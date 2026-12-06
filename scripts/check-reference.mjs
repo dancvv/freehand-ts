@@ -274,7 +274,15 @@ async function compareServiceTier() {
 		mkdirSync(homeDir, { recursive: true });
 		writeFileSync(join(homeDir, "config.json"), JSON.stringify(sc.settings));
 		const cfg = newSessionConfig(project, { interactive: true, overrides: sc.overrides, homeDir });
-		assert.deepEqual(cfg, upstream.configs[sc.name].config, `service_tier config ${sc.name} differs`);
+		const expectedCfg = upstream.configs[sc.name].config;
+		if (sc.overrides.provider && sc.overrides.provider !== sc.settings.provider) {
+			// P1-1 omits connection_id when overrides switch away from the active connection.
+			assert.equal("connection_id" in cfg, false, `service_tier config ${sc.name} should omit connection_id`);
+			assert.equal(expectedCfg.connection_id, "current");
+			assert.deepEqual({ ...cfg, connection_id: expectedCfg.connection_id }, expectedCfg, `service_tier config ${sc.name} differs`);
+		} else {
+			assert.deepEqual(cfg, expectedCfg, `service_tier config ${sc.name} differs`);
+		}
 		let cur = { ...cfg };
 		for (const [idx, model] of sc.switches.entries()) {
 			const changed = modelChanges(cur, model, homeDir);

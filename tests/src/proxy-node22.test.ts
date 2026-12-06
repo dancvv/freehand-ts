@@ -33,6 +33,7 @@ import { listRemoteModels, McpClient, probeConnectionModels, refreshModelsCache 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const CORE_DIST_URL = pathToFileURL(join(REPO_ROOT, "packages/core/dist/index.js")).href;
+const HOST_DIST_URL = pathToFileURL(join(REPO_ROOT, "packages/host/dist/index.js")).href;
 
 const PROXY_ENV_KEYS = [
 	"HTTP_PROXY",
@@ -1419,4 +1420,197 @@ test("Coupled provider, OAuth refresh, model probe, and HTTP MCP transports all 
 			assert.equal(failedProbe.error?.includes("wrong-secret-xyz"), false);
 		},
 	);
+});
+
+test("natural startup HTTP_PROXY shares unified forward transport, port/CIDR NO_PROXY, cross-origin credential stripping, and probeRemoteModels redirects on Node 22 and 24", async (t) => {
+	const hitsA: Array<{ readonly url: string; readonly headers: http.IncomingHttpHeaders }> = [];
+	const hitsB: Array<{ readonly url: string; readonly headers: http.IncomingHttpHeaders }> = [];
+
+	const targetB = createHttpServer((req, res) => {
+		req.resume();
+		hitsB.push({ url: req.url ?? "", headers: { ...req.headers } });
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ data: [{ id: "model-b" }] }));
+	});
+	const portB = await listenServer(t, targetB);
+
+	const targetA = createHttpServer((req, res) => {
+		req.resume();
+		const url = req.url ?? "";
+		hitsA.push({ url, headers: { ...req.headers } });
+		if (url === "/redir-b" || url === "/cross/models" || url === "/cross/v1/models") {
+			res.writeHead(302, { Location: `http://127.0.0.1:${portB}/models` });
+			res.end();
+			return;
+		}
+		if (url === "/same/models") {
+			res.writeHead(302, { Location: "/v1/models" });
+			res.end();
+			return;
+		}
+		if (url === "/same-ant/v1/models") {
+			res.writeHead(302, { Location: "/v1/ant-models" });
+			res.end();
+			return;
+		}
+		if (url === "/v1/ant-models") {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ data: [{ id: "claude-proxied", display_name: "Claude Proxied" }] }));
+			return;
+		}
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ data: [{ id: "model-a" }] }));
+	});
+	const portA = await listenServer(t, targetA);
+
+	const expectedBasic = `Basic ${Buffer.from("startup:s3cr3t!", "utf8").toString("base64")}`;
+	const proxy = await startLoopbackProxy(t, { requiredAuth: expectedBasic });
+	const proxyUrlStr = `http://startup:s3cr3t%21@127.0.0.1:${proxy.port}`;
+
+	// 1. Natural startup HTTP_PROXY + port-scoped NO_PROXY=127.0.0.1:<portB> (no forceNodeHttpProxy).
+	const childPortScript = `
+		import assert from "node:assert/strict";
+		import { proxyFetch } from ${JSON.stringify(CORE_DIST_URL)};
+		import { probeRemoteModels } from ${JSON.stringify(HOST_DIST_URL)};
+
+		const authHeaders = {
+			Authorization: "Bearer api-secret",
+			Cookie: "sid=cookie-secret",
+			"x-api-key": "anth-secret",
+			"x-goog-api-key": "gem-secret",
+			"Proxy-Authorization": "Basic cm9ndWU6dG9rZW4=",
+		};
+
+		// Plain HTTP must use forward absolute-URI request (not CONNECT) and accept caller Proxy-Authorization by stripping it.
+		const r1 = await proxyFetch("http://127.0.0.1:${portA}/v1/models", { headers: authHeaders });
+		assert.equal(r1.status, 200);
+		await r1.text();
+
+		// Port-scoped NO_PROXY bypasses portB directly.
+		const rBypass = await proxyFetch("http://127.0.0.1:${portB}/direct");
+		assert.equal(rBypass.status, 200);
+		await rBypass.text();
+
+		// Cross-origin redirect from proxied portA to NO_PROXY-bypassed portB strips all credential headers.
+		const rRedir = await proxyFetch("http://127.0.0.1:${portA}/redir-b", { headers: authHeaders });
+		assert.equal(rRedir.status, 200);
+		await rRedir.text();
+
+		// probeRemoteModels (OpenAI + Anthropic) follows same-origin redirects via HTTP_PROXY.
+		const sameOai = await probeRemoteModels({
+			token: "oai-probe-tok",
+			apiBase: "http://127.0.0.1:${portA}/same",
+			provider: "openai-chat",
+			timeoutMs: 5_000,
+		});
+		assert.deepEqual(sameOai.map((m) => m.slug), ["model-a"]);
+
+		const sameAnt = await probeRemoteModels({
+			token: "ant-probe-tok",
+			apiBase: "http://127.0.0.1:${portA}/same-ant",
+			provider: "anthropic",
+			timeoutMs: 5_000,
+		});
+		assert.deepEqual(sameAnt.map((m) => m.slug), ["claude-proxied"]);
+
+		// Authenticated probeRemoteModels blocks cross-origin redirect without hitting portB.
+		await assert.rejects(
+			() => probeRemoteModels({
+				token: "must-not-leak",
+				apiBase: "http://127.0.0.1:${portA}/cross",
+				provider: "openai-responses",
+				timeoutMs: 5_000,
+			}),
+			/different origin/i,
+		);
+		await assert.rejects(
+			() => probeRemoteModels({
+				token: "must-not-leak-ant",
+				apiBase: "http://127.0.0.1:${portA}/cross",
+				provider: "anthropic",
+				timeoutMs: 5_000,
+			}),
+			/different origin/i,
+		);
+
+		// Unauthenticated probeRemoteModels follows cross-origin redirect and re-evaluates NO_PROXY for portB.
+		const unauthCross = await probeRemoteModels({
+			token: null,
+			apiBase: "http://127.0.0.1:${portA}/cross",
+			provider: "openai-chat",
+			timeoutMs: 5_000,
+		});
+		assert.deepEqual(unauthCross.map((m) => m.slug), ["model-b"]);
+	`;
+
+	await execFileAsync(process.execPath, ["--input-type=module", "-e", childPortScript], {
+		env: {
+			PATH: process.env["PATH"] ?? "",
+			FREEHANDTS_NO_SYSTEM_PROXY: "1",
+			HTTP_PROXY: proxyUrlStr,
+			NO_PROXY: `127.0.0.1:${portB}`,
+		},
+		timeout: 15_000,
+	});
+
+	assert.equal(proxy.records.every((rec) => rec.kind === "http"), true, "plain HTTP must use forward proxy, never CONNECT");
+	assert.equal(proxy.records.every((rec) => rec.headers["proxy-authorization"] === expectedBasic), true);
+	assert.equal(proxy.records.some((rec) => rec.url.includes(`:${portB}`)), false, "port-scoped NO_PROXY target must never hit proxy");
+	assert.equal(hitsA.every((hit) => hit.headers["proxy-authorization"] === undefined), true);
+
+	// Target B saw exactly 3 direct requests: /direct, /models (from /redir-b), /models (from unauthCross); 0 from blocked auth probes.
+	assert.equal(hitsB.length, 3);
+	const redirHit = hitsB[1]!;
+	for (const hdr of ["authorization", "cookie", "proxy-authorization", "x-api-key", "x-goog-api-key"]) {
+		assert.equal(redirHit.headers[hdr], undefined, `cross-origin redirect leaked ${hdr}`);
+	}
+
+	// 2. Natural startup CIDR NO_PROXY=127.0.0.0/8 bypasses loopback cleanly without proxy hits.
+	const beforeCidrProxyCount = proxy.records.length;
+	const cidrScript = `
+		import assert from "node:assert/strict";
+		import { proxyFetch } from ${JSON.stringify(CORE_DIST_URL)};
+		const r = await proxyFetch("http://127.0.0.1:${portA}/cidr-check");
+		assert.equal(r.status, 200);
+		await r.text();
+	`;
+	await execFileAsync(process.execPath, ["--input-type=module", "-e", cidrScript], {
+		env: {
+			PATH: process.env["PATH"] ?? "",
+			FREEHANDTS_NO_SYSTEM_PROXY: "1",
+			HTTP_PROXY: proxyUrlStr,
+			NO_PROXY: "127.0.0.0/8",
+		},
+		timeout: 15_000,
+	});
+	assert.equal(proxy.records.length, beforeCidrProxyCount, "CIDR NO_PROXY must bypass proxy at natural startup");
+
+	// 3. Natural startup proxied -> proxied cross-origin redirect strips x-api-key and x-goog-api-key too.
+	hitsB.length = 0;
+	const proxiedRedirScript = `
+		import assert from "node:assert/strict";
+		import { proxyFetch } from ${JSON.stringify(CORE_DIST_URL)};
+		const r = await proxyFetch("http://127.0.0.1:${portA}/redir-b", {
+			headers: {
+				Authorization: "Bearer tok",
+				Cookie: "sid=1",
+				"x-api-key": "anth-key",
+				"x-goog-api-key": "gem-key",
+			},
+		});
+		assert.equal(r.status, 200);
+		await r.text();
+	`;
+	await execFileAsync(process.execPath, ["--input-type=module", "-e", proxiedRedirScript], {
+		env: {
+			PATH: process.env["PATH"] ?? "",
+			FREEHANDTS_NO_SYSTEM_PROXY: "1",
+			HTTP_PROXY: proxyUrlStr,
+		},
+		timeout: 15_000,
+	});
+	assert.equal(hitsB.length, 1);
+	for (const hdr of ["authorization", "cookie", "proxy-authorization", "x-api-key", "x-goog-api-key"]) {
+		assert.equal(hitsB[0]!.headers[hdr], undefined, `proxied cross-origin redirect leaked ${hdr}`);
+	}
 });

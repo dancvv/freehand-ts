@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -838,4 +838,178 @@ test("UX-A: readDefaultConnectionSummary reports readiness without creating conf
 
 	// Missing api_base on openai-chat is not ready.
 	assert.equal(isConnectionReady({ provider: "openai-chat", auth: "none", model: "local-coder" }, home), false);
+});
+
+test("Integration: draft probeDesktopConnection routes through loopback HTTP_PROXY with redirect/origin/NO_PROXY rules and zero disk writes", async (t) => {
+	const { home } = makeSandbox(t, "fh-draft-probe-proxy-");
+	const originHits = [];
+	const foreignHits = [];
+	const proxyHits = [];
+
+	const foreign = createServer((req, res) => {
+		req.resume();
+		foreignHits.push({ url: req.url, headers: { ...req.headers } });
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ data: [{ id: "foreign-model" }] }));
+	});
+	await new Promise((resolve) => foreign.listen(0, "127.0.0.1", resolve));
+	t.after(() => {
+		foreign.closeAllConnections();
+		return new Promise((resolve) => foreign.close(resolve));
+	});
+	const foreignPort = foreign.address().port;
+
+	const origin = createServer((req, res) => {
+		req.resume();
+		originHits.push({ url: req.url, headers: { ...req.headers } });
+		if (req.url === "/same/models") {
+			res.writeHead(302, { location: "/v1/models" }).end();
+			return;
+		}
+		if (req.url === "/cross/models") {
+			res.writeHead(302, { location: `http://127.0.0.1:${foreignPort}/models` }).end();
+			return;
+		}
+		if (req.url === "/ant/v1/models") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ data: [{ id: "claude-draft-1" }, { id: "claude-draft-2" }] }));
+			return;
+		}
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ data: [{ id: "proxied-draft-model" }] }));
+	});
+	await new Promise((resolve) => origin.listen(0, "127.0.0.1", resolve));
+	t.after(() => {
+		origin.closeAllConnections();
+		return new Promise((resolve) => origin.close(resolve));
+	});
+	const originPort = origin.address().port;
+
+	const expectedProxyAuth = `Basic ${Buffer.from("puser:proxy-secret-99", "utf8").toString("base64")}`;
+	const proxy = createServer((req, res) => {
+		proxyHits.push({ url: req.url, proxyAuth: req.headers["proxy-authorization"] ?? null });
+		if (req.headers["proxy-authorization"] !== expectedProxyAuth) {
+			req.resume();
+			res.writeHead(407, { "proxy-authenticate": 'Basic realm="test"' }).end("auth required");
+			return;
+		}
+		const target = new URL(req.url);
+		const fwdHeaders = { ...req.headers };
+		delete fwdHeaders["proxy-authorization"];
+		fwdHeaders.host = target.host;
+		const up = httpRequest(
+			{ hostname: target.hostname, port: target.port, path: `${target.pathname}${target.search}`, method: req.method, headers: fwdHeaders },
+			(upRes) => {
+				res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+				upRes.pipe(res);
+			},
+		);
+		up.on("error", (err) => {
+			if (!res.headersSent) res.writeHead(502);
+			res.end(err.message);
+		});
+		req.pipe(up);
+	});
+	await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+	t.after(() => {
+		proxy.closeAllConnections();
+		return new Promise((resolve) => proxy.close(resolve));
+	});
+	const proxyPort = proxy.address().port;
+
+	const savedEnv = {
+		HTTP_PROXY: process.env.HTTP_PROXY,
+		http_proxy: process.env.http_proxy,
+		NO_PROXY: process.env.NO_PROXY,
+		no_proxy: process.env.no_proxy,
+	};
+	t.after(() => {
+		for (const [k, v] of Object.entries(savedEnv)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	});
+	delete process.env.http_proxy;
+	delete process.env.no_proxy;
+	process.env.HTTP_PROXY = `http://puser:proxy-secret-99@127.0.0.1:${proxyPort}`;
+	process.env.NO_PROXY = `127.0.0.1:${foreignPort}`;
+
+	// 1. Draft OpenAI Chat probe follows same-origin redirect via loopback HTTP_PROXY with auth isolation.
+	const oaiRes = await probeDesktopConnection(home, null, {
+		scope: "defaults",
+		connectionId: "",
+		provider: "openai-chat",
+		endpoint: `http://127.0.0.1:${originPort}/same`,
+		auth: "api_key",
+		keyName: "DRAFT_PROXY_KEY",
+		apiKey: "draft-secret-oai",
+	});
+	assert.deepEqual(oaiRes, { ok: true, count: 1 });
+	assert.equal(proxyHits.length, 2);
+	assert.equal(proxyHits.every((h) => h.proxyAuth === expectedProxyAuth), true);
+	assert.equal(originHits.length, 2);
+	assert.equal(originHits[1].headers.authorization, "Bearer draft-secret-oai");
+	assert.equal(originHits[1].headers["proxy-authorization"], undefined);
+
+	// 2. Draft Anthropic probe routes through HTTP_PROXY and sends x-api-key only to origin.
+	const antRes = await probeDesktopConnection(home, null, {
+		scope: "defaults",
+		connectionId: "",
+		provider: "anthropic",
+		endpoint: `http://127.0.0.1:${originPort}/ant`,
+		auth: "api_key",
+		keyName: "DRAFT_ANT_KEY",
+		apiKey: "draft-secret-ant",
+	});
+	assert.deepEqual(antRes, { ok: true, count: 2 });
+	assert.equal(originHits.at(-1).headers["x-api-key"], "draft-secret-ant");
+	assert.equal(originHits.at(-1).headers["proxy-authorization"], undefined);
+
+	// 3. Authenticated draft probe blocks cross-origin redirect before contacting foreign host.
+	const blockedCross = await probeDesktopConnection(home, null, {
+		scope: "defaults",
+		connectionId: "",
+		provider: "openai-chat",
+		endpoint: `http://127.0.0.1:${originPort}/cross`,
+		auth: "api_key",
+		keyName: "DRAFT_PROXY_KEY",
+		apiKey: "draft-secret-never-leak",
+	});
+	assert.equal(blockedCross.ok, false);
+	assert.match(blockedCross.error ?? "", /different origin/i);
+	assert.equal((blockedCross.error ?? "").includes("draft-secret-never-leak"), false);
+	assert.equal((blockedCross.error ?? "").includes("proxy-secret-99"), false);
+	assert.equal(foreignHits.length, 0);
+
+	// 4. Unauthenticated draft probe follows cross-origin redirect to NO_PROXY-bypassed foreign host directly.
+	const proxyCountBeforeUnauth = proxyHits.length;
+	const unauthCross = await probeDesktopConnection(home, null, {
+		scope: "defaults",
+		connectionId: "",
+		provider: "openai-chat",
+		endpoint: `http://127.0.0.1:${originPort}/cross`,
+		auth: "none",
+	});
+	assert.deepEqual(unauthCross, { ok: true, count: 1 });
+	assert.equal(proxyHits.length, proxyCountBeforeUnauth + 1, "only initial origin hop should use proxy; NO_PROXY foreign hop goes direct");
+	assert.equal(foreignHits.length, 1);
+	assert.equal(foreignHits[0].headers.authorization, undefined);
+
+	// 5. Bad proxy credentials fail cleanly without leaking proxy password.
+	process.env.HTTP_PROXY = `http://puser:wrong-proxy-pw@127.0.0.1:${proxyPort}`;
+	const badProxy = await probeDesktopConnection(home, null, {
+		scope: "defaults",
+		connectionId: "",
+		provider: "openai-chat",
+		endpoint: `http://127.0.0.1:${originPort}/v1`,
+		auth: "none",
+	});
+	assert.equal(badProxy.ok, false);
+	assert.equal(badProxy.error, "Service returned HTTP 407.");
+	assert.equal((badProxy.error ?? "").includes("wrong-proxy-pw"), false);
+
+	// 6. Strictly read-only on disk across all draft probes.
+	assert.equal(existsSync(join(home, "config.json")), false);
+	assert.equal(existsSync(join(home, "auth.json")), false);
+	assert.equal(existsSync(join(home, "models.json")), false);
 });

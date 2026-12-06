@@ -446,6 +446,35 @@ try {
 	assert.notEqual(await readClientWindowId(page3), page2ClientId);
 	assert.equal((await readServerView(page)).session?.meter.sessionId, sessionA);
 	await expect(page.locator("#project-name")).toHaveText("demo-project");
+
+	// Cross-feature UX + window isolation: independent pre-session #start-prompt drafts survive reload per window and never leak into a Duplicate Tab.
+	await expect(page2.locator("#start-prompt")).toBeVisible({ timeout: 15_000 });
+	await expect(page3.locator("#start-prompt")).toBeVisible({ timeout: 15_000 });
+	await page2.locator("#start-prompt").fill("START_DRAFT_WINDOW_2");
+	await page3.locator("#start-prompt").fill("START_DRAFT_WINDOW_3");
+	const page2ServerWinId = (await readServerView(page2)).windowId;
+	const page3ServerWinId = (await readServerView(page3)).windowId;
+	assert.notEqual(page2ServerWinId, page3ServerWinId);
+	await Promise.all([
+		page2.reload({ waitUntil: "domcontentloaded" }),
+		page3.reload({ waitUntil: "domcontentloaded" }),
+	]);
+	await expect(page2.locator("#start-prompt")).toHaveValue("START_DRAFT_WINDOW_2", { timeout: 15_000 });
+	await expect(page3.locator("#start-prompt")).toHaveValue("START_DRAFT_WINDOW_3", { timeout: 15_000 });
+	const pageDupDraft = await context.newPage();
+	trackPage("pageDupDraft", pageDupDraft);
+	await pageDupDraft.addInitScript(({ clonedClientId, clonedServerWinId }) => {
+		window.sessionStorage.setItem("freehand_web_window_id", clonedClientId);
+		window.sessionStorage.setItem(`freehand.startDraft.${clonedServerWinId}`, "START_DRAFT_WINDOW_2");
+		window.name = "";
+	}, { clonedClientId: page2ClientId, clonedServerWinId: page2ServerWinId });
+	await pageDupDraft.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
+	await expect(pageDupDraft.locator("#start-prompt")).toBeVisible({ timeout: 15_000 });
+	assert.notEqual(await readClientWindowId(pageDupDraft), page2ClientId);
+	assert.notEqual((await readServerView(pageDupDraft)).windowId, page2ServerWinId);
+	await expect(pageDupDraft.locator("#start-prompt")).toHaveValue("");
+	await pageDupDraft.close();
+
 	await page3.close();
 	await page2.close();
 
