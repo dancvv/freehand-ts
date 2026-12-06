@@ -352,76 +352,115 @@ test("cross-volume EXDEV move preserves .git and symlinks verbatim, rolls back p
 		throw err;
 	};
 
-	// 2. Interrupted / partial EXDEV copy (including read-only subdir) must clean up ONLY our incomplete destination and leave source intact.
-	const partialDest = join(targetsRoot, "interrupted-exdev");
+	const assertSourceTreeIntact = (label) => {
+		assert.equal(existsSync(join(wsDir, ".git", "HEAD")), true, `${label}: source .git must remain intact`);
+		assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: wsDir, encoding: "utf8" }).trim(), headBefore, `${label}: source git HEAD must remain intact`);
+		assert.equal(readFileSync(join(wsDir, "README.md"), "utf8"), "# Scratch Repo\n", `${label}: README.md must remain intact`);
+		assert.equal(readFileSync(join(wsDir, "src", "index.txt"), "utf8"), "hello world", `${label}: src/index.txt must remain intact`);
+		assert.equal(lstatSync(join(wsDir, "readme-link.md")).isSymbolicLink(), true, `${label}: relative symlink must remain intact`);
+		assert.equal(readlinkSync(join(wsDir, "readme-link.md")), "README.md", `${label}: relative symlink target must remain intact`);
+		assert.equal(lstatSync(join(wsDir, "dangling-link.txt")).isSymbolicLink(), true, `${label}: dangling symlink must remain intact`);
+		assert.equal(readlinkSync(join(wsDir, "dangling-link.txt")), "missing-target.txt", `${label}: dangling symlink target must remain intact`);
+		assert.equal(sha256(transcriptFile), beforeTranscriptSha, `${label}: transcript must remain intact`);
+	};
+
+	// 2. Non-macOS hosts refuse cross-volume EXDEV moves before copying and leave the original tree intact.
+	const refusedPlatform = process.platform === "darwin" ? "linux" : process.platform;
+	const refusedDest = join(targetsRoot, `unsupported-exdev-${refusedPlatform}`);
+	let refusedCopyInvoked = false;
 	assert.throws(
 		() => promoteWorkspace(
 			ctx,
-			{ workspaceId: session.id, destination: partialDest, mode: "move", confirm: true },
+			{ workspaceId: session.id, destination: refusedDest, mode: "move", confirm: true },
 			{
 				renameDir: exdevRename,
-				copyCrossVolumeNative: (_src, dst) => {
-					const roSub = join(dst, "ro-partial");
-					mkdirSync(roSub);
-					writeFileSync(join(roSub, "partial.tmp"), "incomplete");
-					chmodSync(roSub, 0o555);
-					throw new Error("Simulated disk full mid-copy");
-				},
+				...(process.platform === "darwin" ? { platformOverride: "linux" } : {}),
+				copyCrossVolumeNative: () => { refusedCopyInvoked = true; },
 			},
 		),
-		/Simulated disk full mid-copy/,
+		new RegExp(`not supported on ${refusedPlatform}.*Use Copy to project.*system file manager`, "i"),
 	);
-	assert.equal(existsSync(partialDest), false, "incomplete EXDEV destination (even with read-only subdir) must be cleaned up on failure");
-	assert.equal(existsSync(join(wsDir, ".git", "HEAD")), true, "source .git must remain intact after failed EXDEV copy");
-	assert.equal(readFileSync(join(wsDir, "README.md"), "utf8"), "# Scratch Repo\n");
-	assert.equal(lstatSync(join(wsDir, "readme-link.md")).isSymbolicLink(), true);
-	assert.equal(readlinkSync(join(wsDir, "dangling-link.txt")), "missing-target.txt");
-	const diagAfterPartial = buildWorkspaceDataSnapshot(ctx).health.diagnostics;
+	assert.equal(refusedCopyInvoked, false, `${refusedPlatform}: must refuse EXDEV move before copying`);
+	assert.equal(existsSync(refusedDest), false, `${refusedPlatform}: refused EXDEV move must not leave destination behind`);
+	assertSourceTreeIntact(`refused ${refusedPlatform} EXDEV move`);
 	assert.equal(
-		diagAfterPartial.some((entry) => entry.area === "workspace-move-refused" && entry.message.includes("Simulated disk full mid-copy")),
+		buildWorkspaceDataSnapshot(ctx).health.diagnostics.some(
+			(entry) => entry.area === "workspace-move-refused" && entry.message.includes(`not supported on ${refusedPlatform}`),
+		),
 		true,
-		"error timeline must record aborted EXDEV move",
+		"error timeline must record unsupported-platform EXDEV refusal",
 	);
 
-	// 3. Special filesystem node (FIFO) on EXDEV must be refused BEFORE any source deletion, leaving source intact.
-	if (process.platform !== "win32") {
-		const fifoPath = join(wsDir, "event.fifo");
-		execFileSync("mkfifo", [fifoPath]);
-		const fifoDest = join(targetsRoot, "fifo-exdev");
+	if (process.platform === "darwin") {
+		// 3. Interrupted / partial EXDEV copy (including read-only subdir) must clean up ONLY our incomplete destination and leave source intact.
+		const partialDest = join(targetsRoot, "interrupted-exdev");
 		assert.throws(
 			() => promoteWorkspace(
 				ctx,
-				{ workspaceId: session.id, destination: fifoDest, mode: "move", confirm: true },
-				{ renameDir: exdevRename },
+				{ workspaceId: session.id, destination: partialDest, mode: "move", confirm: true },
+				{
+					renameDir: exdevRename,
+					copyCrossVolumeNative: (_src, dst) => {
+						const roSub = join(dst, "ro-partial");
+						mkdirSync(roSub);
+						writeFileSync(join(roSub, "partial.tmp"), "incomplete");
+						chmodSync(roSub, 0o555);
+						throw new Error("Simulated disk full mid-copy");
+					},
+				},
 			),
-			/special filesystem node/i,
+			/Simulated disk full mid-copy/,
 		);
-		assert.equal(existsSync(fifoDest), false, "rejected EXDEV move must not leave destination behind");
-		assert.equal(lstatSync(fifoPath).isFIFO(), true, "source FIFO must remain untouched");
-		assert.equal(existsSync(join(wsDir, ".git", "HEAD")), true, "source workspace must remain intact");
-		rmSync(fifoPath);
-	}
+		assert.equal(existsSync(partialDest), false, "incomplete EXDEV destination (even with read-only subdir) must be cleaned up on failure");
+		assertSourceTreeIntact("failed EXDEV copy");
+		const diagAfterPartial = buildWorkspaceDataSnapshot(ctx).health.diagnostics;
+		assert.equal(
+			diagAfterPartial.some((entry) => entry.area === "workspace-move-refused" && entry.message.includes("Simulated disk full mid-copy")),
+			true,
+			"error timeline must record aborted EXDEV move",
+		);
 
-	// 4. Deterministic EXDEV move succeeds losslessly: .git, regular files, and symlinks preserved verbatim!
-	const moveDest = join(targetsRoot, "lossless-exdev-move");
-	const moved = promoteWorkspace(
-		ctx,
-		{ workspaceId: session.id, destination: moveDest, mode: "move", confirm: true },
-		{ renameDir: exdevRename },
-	);
-	assert.equal(moved.originalKept, false);
-	assert.equal(moved.skippedSymlinks, 0);
-	assert.equal(existsSync(join(moveDest, ".git", "HEAD")), true, "EXDEV move must preserve .git");
-	assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: moveDest, encoding: "utf8" }).trim(), headBefore);
-	assert.equal(readFileSync(join(moveDest, "README.md"), "utf8"), "# Scratch Repo\n");
-	assert.equal(readFileSync(join(moveDest, "src", "index.txt"), "utf8"), "hello world");
-	assert.equal(lstatSync(join(moveDest, "readme-link.md")).isSymbolicLink(), true, "relative symlink must stay a symlink");
-	assert.equal(readlinkSync(join(moveDest, "readme-link.md")), "README.md");
-	assert.equal(lstatSync(join(moveDest, "dangling-link.txt")).isSymbolicLink(), true, "dangling symlink must be preserved verbatim");
-	assert.equal(readlinkSync(join(moveDest, "dangling-link.txt")), "missing-target.txt");
-	assert.equal(existsSync(wsDir), true, "single-owner workspace recreated empty");
-	assert.equal(existsSync(join(wsDir, "README.md")), false);
-	assert.equal(sha256(transcriptFile), beforeTranscriptSha, "EXDEV move must not alter transcript");
+		// 4. Special filesystem node (FIFO) on EXDEV must be refused BEFORE any source deletion, leaving source intact.
+		const fifoPath = join(wsDir, "event.fifo");
+		execFileSync("mkfifo", [fifoPath]);
+		const fifoDest = join(targetsRoot, "fifo-exdev");
+		try {
+			assert.throws(
+				() => promoteWorkspace(
+					ctx,
+					{ workspaceId: session.id, destination: fifoDest, mode: "move", confirm: true },
+					{ renameDir: exdevRename },
+				),
+				/special filesystem node/i,
+			);
+			assert.equal(existsSync(fifoDest), false, "rejected EXDEV move must not leave destination behind");
+			assert.equal(lstatSync(fifoPath).isFIFO(), true, "source FIFO must remain untouched");
+			assertSourceTreeIntact("rejected FIFO EXDEV move");
+		} finally {
+			rmSync(fifoPath, { force: true });
+		}
+
+		// 5. Deterministic EXDEV move succeeds losslessly on macOS: .git, regular files, and symlinks preserved verbatim.
+		const moveDest = join(targetsRoot, "lossless-exdev-move");
+		const moved = promoteWorkspace(
+			ctx,
+			{ workspaceId: session.id, destination: moveDest, mode: "move", confirm: true },
+			{ renameDir: exdevRename },
+		);
+		assert.equal(moved.originalKept, false);
+		assert.equal(moved.skippedSymlinks, 0);
+		assert.equal(existsSync(join(moveDest, ".git", "HEAD")), true, "EXDEV move must preserve .git");
+		assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: moveDest, encoding: "utf8" }).trim(), headBefore);
+		assert.equal(readFileSync(join(moveDest, "README.md"), "utf8"), "# Scratch Repo\n");
+		assert.equal(readFileSync(join(moveDest, "src", "index.txt"), "utf8"), "hello world");
+		assert.equal(lstatSync(join(moveDest, "readme-link.md")).isSymbolicLink(), true, "relative symlink must stay a symlink");
+		assert.equal(readlinkSync(join(moveDest, "readme-link.md")), "README.md");
+		assert.equal(lstatSync(join(moveDest, "dangling-link.txt")).isSymbolicLink(), true, "dangling symlink must be preserved verbatim");
+		assert.equal(readlinkSync(join(moveDest, "dangling-link.txt")), "missing-target.txt");
+		assert.equal(existsSync(wsDir), true, "single-owner workspace recreated empty");
+		assert.equal(existsSync(join(wsDir, "README.md")), false);
+		assert.equal(sha256(transcriptFile), beforeTranscriptSha, "EXDEV move must not alter transcript");
+	}
 });
 
 test("same-volume move and copy never overwrite or delete a concurrently created destination", (t) => {
@@ -612,55 +651,78 @@ test("cross-volume EXDEV move detects late writes to already-copied files and ow
 		throw err;
 	};
 
-	// 1. Deterministic hook alters already-copied a.txt with SAME name, SAME byte length, and SAME total entry count
-	//    (and even resets mtime/atime back to original so content/ctime verification must catch it).
-	const origStatA = lstatSync(fileA);
-	const staleDest = join(targetsRoot, "exdev-late-write");
+	// 1. Non-macOS hosts refuse cross-volume EXDEV moves before copying and keep the original tree intact.
+	const refusedPlatform = process.platform === "darwin" ? "linux" : process.platform;
+	const refusedDest = join(targetsRoot, `exdev-refused-${refusedPlatform}`);
+	let refusedCopyInvoked = false;
 	assert.throws(
 		() => promoteWorkspace(
 			ctx,
-			{ workspaceId: session.id, destination: staleDest, mode: "move", confirm: true },
+			{ workspaceId: session.id, destination: refusedDest, mode: "move", confirm: true },
 			{
 				renameDir: exdevRename,
-				onAfterCrossVolumeCopy: () => {
-					writeFileSync(fileA, "UPDATED!-99999");
-					assert.equal(Buffer.byteLength("UPDATED!-99999"), Buffer.byteLength("ORIGINAL-12345"));
-					utimesSync(fileA, origStatA.atime, origStatA.mtime);
-				},
+				...(process.platform === "darwin" ? { platformOverride: "linux" } : {}),
+				copyCrossVolumeNative: () => { refusedCopyInvoked = true; },
 			},
 		),
-		/Source workspace changed while moving across volumes.*a\.txt/i,
+		new RegExp(`not supported on ${refusedPlatform}.*Use Copy to project.*system file manager`, "i"),
 	);
-	assert.equal(existsSync(staleDest), false, "aborted EXDEV move must remove stale destination copy");
-	assert.equal(readFileSync(fileA, "utf8"), "UPDATED!-99999", "late write must survive intact at source");
-	assert.equal(readFileSync(fileB, "utf8"), "second-file-body", "other source files must survive intact");
+	assert.equal(refusedCopyInvoked, false, `${refusedPlatform}: must refuse EXDEV move before copying`);
+	assert.equal(existsSync(refusedDest), false, `${refusedPlatform}: refused EXDEV move must not leave destination behind`);
+	assert.equal(readFileSync(fileA, "utf8"), "ORIGINAL-12345", `${refusedPlatform}: a.txt must remain intact`);
+	assert.equal(readFileSync(fileB, "utf8"), "second-file-body", `${refusedPlatform}: b.txt must remain intact`);
 
-	// 2. Ownership change during EXDEV copy (session forked mid-copy) must abort before removing original.
-	const forkedDest = join(targetsRoot, "exdev-midcopy-fork");
-	let forkedDir = null;
-	try {
+	if (process.platform === "darwin") {
+		// 2. Deterministic hook alters already-copied a.txt with SAME name, SAME byte length, and SAME total entry count
+		//    (and even resets mtime/atime back to original so content/ctime verification must catch it).
+		const origStatA = lstatSync(fileA);
+		const staleDest = join(targetsRoot, "exdev-late-write");
 		assert.throws(
 			() => promoteWorkspace(
 				ctx,
-				{ workspaceId: session.id, destination: forkedDest, mode: "move", confirm: true },
+				{ workspaceId: session.id, destination: staleDest, mode: "move", confirm: true },
 				{
 					renameDir: exdevRename,
 					onAfterCrossVolumeCopy: () => {
-						if (!forkedDir) {
-							forkedDir = forkSession(session.dir, { homeDir });
-						}
+						writeFileSync(fileA, "UPDATED!-99999");
+						assert.equal(Buffer.byteLength("UPDATED!-99999"), Buffer.byteLength("ORIGINAL-12345"));
+						utimesSync(fileA, origStatA.atime, origStatA.mtime);
 					},
 				},
 			),
-			/shared with another conversation or Trash entry/i,
+			/Source workspace changed while moving across volumes.*a\.txt/i,
 		);
-		assert.equal(existsSync(forkedDest), false, "aborted EXDEV move after ownership change must clean up destination");
-		assert.equal(readFileSync(fileA, "utf8"), "UPDATED!-99999", "source workspace must remain intact");
-	} finally {
-		if (forkedDir) rmSync(forkedDir, { recursive: true, force: true });
+		assert.equal(existsSync(staleDest), false, "aborted EXDEV move must remove stale destination copy");
+		assert.equal(readFileSync(fileA, "utf8"), "UPDATED!-99999", "late write must survive intact at source");
+		assert.equal(readFileSync(fileB, "utf8"), "second-file-body", "other source files must survive intact");
+
+		// 3. Ownership change during EXDEV copy (session forked mid-copy) must abort before removing original.
+		const forkedDest = join(targetsRoot, "exdev-midcopy-fork");
+		let forkedDir = null;
+		try {
+			assert.throws(
+				() => promoteWorkspace(
+					ctx,
+					{ workspaceId: session.id, destination: forkedDest, mode: "move", confirm: true },
+					{
+						renameDir: exdevRename,
+						onAfterCrossVolumeCopy: () => {
+							if (!forkedDir) {
+								forkedDir = forkSession(session.dir, { homeDir });
+							}
+						},
+					},
+				),
+				/shared with another conversation or Trash entry/i,
+			);
+			assert.equal(existsSync(forkedDest), false, "aborted EXDEV move after ownership change must clean up destination");
+			assert.equal(readFileSync(fileA, "utf8"), "UPDATED!-99999", "source workspace must remain intact");
+		} finally {
+			if (forkedDir) rmSync(forkedDir, { recursive: true, force: true });
+		}
 	}
 
-	// 3. Ordinary Copy has no new restrictions even when a file is modified concurrently during copy.
+	// 4. Ordinary Copy has no new restrictions even when a file is modified concurrently during copy.
 	const copyDest = join(targetsRoot, "ordinary-copy-concurrent-write");
 	const copied = promoteWorkspace(
 		ctx,
