@@ -2,11 +2,15 @@ import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import type {
 	TerminalAttachment,
+	TerminalCapability,
 	TerminalEvent,
 	TerminalSize,
 	TerminalSummary,
 	WorkbenchBridge,
 } from "./workbench-protocol.js";
+
+const UNAVAILABLE_PREFIX = "Interactive terminal is unavailable";
+const DEFAULT_UNAVAILABLE_REASON = "Interactive terminal is unavailable in this installation. Use !<command> in chat instead.";
 
 interface TerminalRuntimeModules {
 	readonly Terminal: typeof import("@xterm/xterm").Terminal;
@@ -65,13 +69,19 @@ export class TerminalPanel {
 	private generation = 0;
 	private lastSize: TerminalSize | undefined;
 	private errorText: string | null = null;
+	private capability: TerminalCapability | null = null;
+	private capabilityInFlight: Promise<TerminalCapability | null> | null = null;
+	private inputInFlight = false;
+	private pendingInput: { readonly sessionId: string; readonly id: string; data: string } | null = null;
+	private disposed = false;
 
 	public constructor(
-		panel: HTMLElement,
+		private readonly panel: HTMLElement,
 		private readonly bridge: WorkbenchBridge,
 		private readonly insertText: (text: string, sessionId: string) => void,
 		private readonly shouldPassKey?: (event: KeyboardEvent) => boolean,
 		private readonly onHide?: () => void,
+		private readonly onCapabilityChange?: (capability: TerminalCapability) => void,
 	) {
 		this.drawerBar.className = "terminal-drawer-bar";
 		this.tabsList.className = "terminal-tabs";
@@ -125,6 +135,7 @@ export class TerminalPanel {
 		this.unsubscribe = bridge.onTerminalEvent((event) => this.receive(event));
 		this.renderTabs();
 		this.showStatus();
+		void this.refreshCapability();
 	}
 
 	public setSession(sessionId: string | null): void {
@@ -158,12 +169,39 @@ export class TerminalPanel {
 	}
 
 	public dispose(): void {
+		this.disposed = true;
 		this.setSession(null);
 		this.observer.disconnect();
 		this.unsubscribe();
 	}
 
+	private setCapability(capability: TerminalCapability): void {
+		const changed = this.capability?.available !== capability.available || this.capability?.reason !== capability.reason;
+		this.capability = capability;
+		if (changed) this.onCapabilityChange?.(capability);
+		this.showStatus();
+	}
+
+	private refreshCapability(): Promise<TerminalCapability | null> {
+		if (this.capability?.available) return Promise.resolve(this.capability);
+		if (this.capabilityInFlight) return this.capabilityInFlight;
+		const run = this.bridge
+			.terminalCapability()
+			.then((reply) => {
+				if (this.disposed || !reply.ok) return null;
+				this.setCapability(reply.data);
+				return reply.data;
+			})
+			.catch(() => null)
+			.finally(() => {
+				if (this.capabilityInFlight === run) this.capabilityInFlight = null;
+			});
+		this.capabilityInFlight = run;
+		return run;
+	}
+
 	private clearTerminal(): void {
+		this.pendingInput = null;
 		this.attachment = null;
 		this.terminal?.dispose();
 		this.terminal = null;
@@ -198,13 +236,53 @@ export class TerminalPanel {
 
 	private sendData(data: string): void {
 		const { sessionId, attachment } = this;
-		if (this.pending || !sessionId || attachment?.exitCode !== null) return;
-		void this.bridge.terminalInput(sessionId, attachment.id, data).then((result) => {
-			if (!result.ok && this.sessionId === sessionId && this.attachment?.id === attachment.id && this.attachment.exitCode === null) {
-				this.errorText = result.error;
-				this.showStatus();
-			}
-		});
+		if (this.pending || !sessionId || attachment?.exitCode !== null || !data) return;
+		if (this.pendingInput && this.pendingInput.sessionId === sessionId && this.pendingInput.id === attachment.id) {
+			this.pendingInput.data += data;
+		} else {
+			this.pendingInput = { sessionId, id: attachment.id, data };
+		}
+		if (!this.inputInFlight) this.flushInput();
+	}
+
+	private flushInput(): void {
+		const next = this.pendingInput;
+		if (!next || this.sessionId !== next.sessionId || this.attachment?.id !== next.id || this.attachment.exitCode !== null) {
+			this.pendingInput = null;
+			this.inputInFlight = false;
+			return;
+		}
+		const maxChunk = 262_144;
+		const chunk = next.data.length > maxChunk ? next.data.slice(0, maxChunk) : next.data;
+		if (next.data.length > maxChunk) next.data = next.data.slice(maxChunk);
+		else this.pendingInput = null;
+		this.inputInFlight = true;
+		void this.bridge.terminalInput(next.sessionId, next.id, chunk).then(
+			(result) => {
+				this.inputInFlight = false;
+				if (!result.ok) {
+					if (this.pendingInput?.sessionId === next.sessionId && this.pendingInput.id === next.id) {
+						this.pendingInput = null;
+					}
+					if (this.sessionId === next.sessionId && this.attachment?.id === next.id && this.attachment.exitCode === null) {
+						this.errorText = result.error;
+						this.showStatus();
+					}
+				}
+				if (this.pendingInput) this.flushInput();
+			},
+			(error: unknown) => {
+				this.inputInFlight = false;
+				if (this.pendingInput?.sessionId === next.sessionId && this.pendingInput.id === next.id) {
+					this.pendingInput = null;
+				}
+				if (this.sessionId === next.sessionId && this.attachment?.id === next.id && this.attachment.exitCode === null) {
+					this.errorText = error instanceof Error ? error.message : String(error);
+					this.showStatus();
+				}
+				if (this.pendingInput) this.flushInput();
+			},
+		);
 	}
 
 	private sendInterrupt(): void {
@@ -221,11 +299,22 @@ export class TerminalPanel {
 		this.renderTabs();
 		this.showStatus();
 		try {
-			const listed = await this.bridge.terminalList(sessionId);
+			const [listed, capability] = await Promise.all([
+				this.bridge.terminalList(sessionId),
+				this.capability?.available ? Promise.resolve(this.capability) : this.refreshCapability(),
+			]);
 			if (gen !== this.generation || this.sessionId !== sessionId) return;
 			if (!listed.ok) throw new Error(listed.error);
 			this.tabs = [...listed.data];
 			if (this.tabs.length === 0) {
+				if (capability && !capability.available) {
+					this.pending = null;
+					this.clearTerminal();
+					for (const event of pending) this.receive(event);
+					this.renderTabs();
+					this.showStatus();
+					return;
+				}
 				if (autoStart) {
 					await this.attachInFlight({ sessionId, gen, pending, start: true, create: true, focus: true });
 					return;
@@ -251,7 +340,13 @@ export class TerminalPanel {
 			if (gen !== this.generation || this.sessionId !== sessionId) return;
 			this.pending = null;
 			if (!this.attachment) this.clearTerminal();
-			this.errorText = error instanceof Error ? error.message : String(error);
+			const message = error instanceof Error ? error.message : String(error);
+			if (message.startsWith(UNAVAILABLE_PREFIX)) {
+				this.errorText = null;
+				this.setCapability({ available: false, reason: message });
+			} else {
+				this.errorText = message;
+			}
 			this.renderTabs();
 			this.showStatus();
 		}
@@ -259,20 +354,29 @@ export class TerminalPanel {
 
 	private async startNew(): Promise<void> {
 		const sessionId = this.sessionId;
-		if (!sessionId || this.pending) return;
+		if (!sessionId || this.pending || this.capability?.available === false) return;
 		const gen = ++this.generation;
 		const pending: TerminalEvent[] = [];
 		this.pending = pending;
 		this.errorText = null;
 		this.renderTabs();
 		this.showStatus();
+		const capability = await this.refreshCapability();
+		if (gen !== this.generation || this.sessionId !== sessionId) return;
+		if (capability && !capability.available) {
+			this.pending = null;
+			for (const event of pending) this.receive(event);
+			this.renderTabs();
+			this.showStatus();
+			return;
+		}
 		await this.attachInFlight({ sessionId, gen, pending, start: true, create: true, focus: true });
 	}
 
 	private async restartActive(): Promise<void> {
 		const sessionId = this.sessionId;
 		const target = this.attachment;
-		if (!sessionId || !target || target.exitCode === null || this.pending) return;
+		if (!sessionId || !target || target.exitCode === null || this.pending || this.capability?.available === false) return;
 		const gen = ++this.generation;
 		const pending: TerminalEvent[] = [];
 		this.pending = pending;
@@ -280,6 +384,15 @@ export class TerminalPanel {
 		const replaceIndex = this.tabs.findIndex((tab) => tab.id === target.id);
 		this.renderTabs();
 		this.showStatus();
+		const capability = await this.refreshCapability();
+		if (gen !== this.generation || this.sessionId !== sessionId) return;
+		if (capability && !capability.available) {
+			this.pending = null;
+			for (const event of pending) this.receive(event);
+			this.renderTabs();
+			this.showStatus();
+			return;
+		}
 		await this.attachInFlight({
 			sessionId,
 			gen,
@@ -366,7 +479,13 @@ export class TerminalPanel {
 			if (gen !== this.generation || this.sessionId !== sessionId) return;
 			this.pending = null;
 			if (!this.attachment) this.clearTerminal();
-			this.errorText = error instanceof Error ? error.message : String(error);
+			const message = error instanceof Error ? error.message : String(error);
+			if (message.startsWith(UNAVAILABLE_PREFIX)) {
+				this.errorText = null;
+				this.setCapability({ available: false, reason: message });
+			} else {
+				this.errorText = message;
+			}
 			this.renderTabs();
 			this.showStatus();
 		}
@@ -570,16 +689,19 @@ export class TerminalPanel {
 		const hasTabs = this.tabs.length > 0;
 		const active = this.attachment;
 		const running = active?.exitCode === null;
+		const unavailable = this.capability !== null && !this.capability.available;
+		this.panel.dataset.terminalAvailable = this.capability === null ? "unknown" : String(this.capability.available);
 		this.start.hidden = running || (hasTabs && !active);
-		this.start.disabled = !this.sessionId || Boolean(this.pending);
+		this.start.disabled = !this.sessionId || Boolean(this.pending) || unavailable;
 		this.start.textContent = active ? "Restart terminal" : "Start terminal";
 		this.newTab.hidden = !hasTabs;
-		this.newTab.disabled = !this.sessionId || Boolean(this.pending);
+		this.newTab.disabled = !this.sessionId || Boolean(this.pending) || unavailable;
 		this.interrupt.hidden = !running;
 		this.interrupt.disabled = !running || Boolean(this.pending);
 		this.add.disabled = !this.terminal?.hasSelection() || !this.sessionId;
 		this.status.textContent = this.errorText
-			?? (this.pending ? "Connecting…"
+			?? (unavailable && !active && !hasTabs ? (this.capability?.reason ?? DEFAULT_UNAVAILABLE_REASON)
+				: this.pending ? "Connecting…"
 				: active ? (active.exitCode === null ? active.workdir : `Terminal exited with code ${active.exitCode}.`)
 				: "");
 	}

@@ -9,6 +9,7 @@ import {
 import { AttentionStore } from "./attention.js";
 import { applyUiLanguage, localizePhrase, parseUiLanguage, type UiLanguage } from "./i18n.js";
 import { bindWorkbench } from "./workbench-renderer.js";
+import type { TerminalCapability } from "./workbench-protocol.js";
 import { bindHistoryActions } from "./history-actions-renderer.js";
 import { ContextDrawer } from "./context-drawer.js";
 import { ConversationFind } from "./conversation-find.js";
@@ -603,6 +604,8 @@ const terminalDrawerEl = element("human-terminal-panel", HTMLElement);
 const terminalDrawerResizer = element("terminal-drawer-resizer", HTMLElement);
 let activeViewId = "scroll";
 let terminalDrawerOpen = false;
+let terminalCapability: TerminalCapability | null = null;
+let lastTerminalShortcut: string | undefined;
 let focusBeforeTerminal: HTMLElement | null = null;
 const wideReview = matchMedia("(min-width: 1050px)");
 const workbench = bindWorkbench({
@@ -629,6 +632,10 @@ const workbench = bindWorkbench({
 		}) === "terminal",
 	onHideTerminal: () => {
 		hideTerminalDrawer(true);
+	},
+	onTerminalCapabilityChange: (capability) => {
+		terminalCapability = capability;
+		syncTerminalMenuItem();
 	},
 });
 const projectWorkbench = new ProjectWorkbench({
@@ -895,6 +902,21 @@ function syncViewMoreButton(): void {
 	viewMoreWrap.hidden = !upperVisible && layout.viewTerminal.hidden;
 }
 
+function syncTerminalMenuItem(): void {
+	if (terminalCapability && !terminalCapability.available) {
+		const reason = terminalCapability.reason ?? "Interactive terminal is unavailable in this installation.";
+		layout.viewTerminal.dataset.unavailable = "true";
+		layout.viewTerminal.setAttribute("aria-description", reason);
+		layout.viewTerminal.title = reason;
+		viewTerminalKbd.textContent = "Unavailable";
+		return;
+	}
+	delete layout.viewTerminal.dataset.unavailable;
+	layout.viewTerminal.removeAttribute("aria-description");
+	layout.viewTerminal.title = lastTerminalShortcut ? `Terminal (${lastTerminalShortcut})` : "Terminal";
+	viewTerminalKbd.textContent = lastTerminalShortcut ?? "";
+}
+
 function syncTerminalDrawerUi(): void {
 	const show = terminalDrawerOpen && view.session !== null;
 	terminalDrawerEl.hidden = !show;
@@ -912,6 +934,17 @@ async function openTerminalDrawer(autoStart = true): Promise<void> {
 		focusBeforeTerminal = activeEl;
 	}
 	if (!view.session) {
+		if (terminalCapability === null) {
+			const reply = await api.terminalCapability();
+			if (reply.ok) {
+				terminalCapability = reply.data;
+				syncTerminalMenuItem();
+			}
+		}
+		if (terminalCapability && !terminalCapability.available) {
+			showError(terminalCapability.reason ?? "Interactive terminal is unavailable in this installation.");
+			return;
+		}
 		await change(() => api.newSession(), "none");
 		if (!view.session) return;
 	}
@@ -2373,8 +2406,8 @@ function syncControls() {
 	layout.menuFindKbd.textContent = isMac ? "⌘F" : "Ctrl+F";
 	layout.jumpPalette.title = `Quick jump (${hints.jumpShortcut})`;
 	layout.pick.title = `Add project folder or clone repo · ${isMac ? "⌘O" : "Ctrl+O"} opens folder directly`;
-	layout.viewTerminal.title = hints.terminalShortcut ? `Terminal (${hints.terminalShortcut})` : "Terminal";
-	viewTerminalKbd.textContent = hints.terminalShortcut ?? "";
+	lastTerminalShortcut = hints.terminalShortcut;
+	syncTerminalMenuItem();
 	layout.prompt.placeholder = localizePhrase(hints.placeholder);
 	renderShortcutGuide(hints.shortcutParts);
 

@@ -10,45 +10,50 @@ import { decodeRpcValue, encodeRpcValue } from "./rpc-wire.js";
 import { createSessionLibraryBridge } from "./session-library-preload.js";
 import { createUserShellBridge } from "./user-shell-preload.js";
 import { createWebPreviewBridge } from "./web-preview-preload.js";
+import { claimBrowserWebWindowId, type WebWindowIdClaim } from "./web-window-id.js";
 import { createWindowBridge } from "./window-preload.js";
 import { createWorkbenchBridge } from "./workbench-preload.js";
 import { createWorkspaceDataBridge } from "./workspace-data-preload.js";
 
 type Listener = (event: IpcRendererEvent, payload: unknown) => void;
 
-function resolveWindowId(): string {
-	const key = "freehand_web_window_id";
-	try {
-		const existing = window.sessionStorage.getItem(key);
-		if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) return existing;
-	} catch {
-		/* storage unavailable */
-	}
-	const generated =
-		typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-			? `web_${crypto.randomUUID().replace(/-/g, "")}`
-			: `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
-	try {
-		window.sessionStorage.setItem(key, generated);
-	} catch {
-		/* ignore */
-	}
-	return generated;
-}
-
 class HttpIpcRenderer {
 	private readonly listeners = new Map<string, Set<Listener>>();
 	private eventSource: EventSource | null = null;
-	private readonly windowId: string;
+	private readonly windowIdPromise: Promise<string>;
+	private resolvedWindowId: string | null = null;
+	private disposed = false;
 
-	public constructor(windowId: string) {
-		this.windowId = windowId;
-		this.connectEvents();
+	public constructor(windowIdPromise: Promise<string>) {
+		this.windowIdPromise = windowIdPromise.then((id) => {
+			this.resolvedWindowId = id;
+			return id;
+		});
+		void this.connectEvents();
 	}
 
-	private connectEvents(): void {
-		if (this.eventSource) return;
-		const es = new EventSource(`/api/events?windowId=${encodeURIComponent(this.windowId)}`);
+	public getWindowId(): Promise<string> {
+		return this.windowIdPromise;
+	}
+
+	public disconnectEvents(): void {
+		this.disposed = true;
+		if (this.eventSource) {
+			this.eventSource.close();
+			this.eventSource = null;
+		}
+	}
+
+	public reconnectEvents(): void {
+		this.disposed = false;
+		void this.connectEvents();
+	}
+
+	private async connectEvents(): Promise<void> {
+		if (this.eventSource || this.disposed) return;
+		const windowId = await this.windowIdPromise;
+		if (this.eventSource || this.disposed) return;
+		const es = new EventSource(`/api/events?windowId=${encodeURIComponent(windowId)}`);
 		es.onmessage = (event) => {
 			try {
 				const parsed = JSON.parse(event.data) as { channel?: string; payload?: unknown };
@@ -69,12 +74,13 @@ class HttpIpcRenderer {
 
 	public async invoke(channel: string, value?: unknown): Promise<Reply<unknown>> {
 		try {
+			const windowId = this.resolvedWindowId ?? (await this.windowIdPromise);
 			const response = await fetch(`/api/rpc/${encodeURIComponent(channel)}`, {
 				method: "POST",
 				credentials: "same-origin",
 				headers: {
 					"Content-Type": "application/json",
-					"X-Freehand-Window-Id": this.windowId,
+					"X-Freehand-Window-Id": windowId,
 				},
 				body: JSON.stringify(value === undefined ? {} : { value: encodeRpcValue(value) }),
 			});
@@ -186,8 +192,25 @@ async function pickBrowserFiles(
 function installWebBridge(): void {
 	if (typeof window === "undefined" || "freehand" in window) return;
 	document.documentElement.dataset.freehandClient = "web";
-	const windowId = resolveWindowId();
-	const httpIpc = new HttpIpcRenderer(windowId);
+	let activeClaim: WebWindowIdClaim | null = null;
+	let unloaded = false;
+	const windowIdPromise = claimBrowserWebWindowId().then((claim) => {
+		activeClaim = claim;
+		if (unloaded) claim.release();
+		return claim.windowId;
+	});
+	const httpIpc = new HttpIpcRenderer(windowIdPromise);
+	globalThis.addEventListener("pagehide", () => {
+		unloaded = true;
+		activeClaim?.release();
+		httpIpc.disconnectEvents();
+	});
+	globalThis.addEventListener("pageshow", (event: PageTransitionEvent) => {
+		if (!event.persisted) return;
+		unloaded = false;
+		void activeClaim?.reacquire();
+		httpIpc.reconnectEvents();
+	});
 	const ipc = httpIpc as unknown as Pick<IpcRenderer, "invoke" | "on" | "off">;
 
 	const baseWindow = createWindowBridge(ipc);
@@ -209,7 +232,11 @@ function installWebBridge(): void {
 		...baseWebPreview,
 		...createWorkspaceDataBridge(ipc),
 		newWindow: async () => {
-			window.open(window.location.href, "_blank");
+			const target = new URL("/?newWindow=1", window.location.origin).href;
+			// Notify the server so WindowRegistry focuses this caller before seeding, while
+			// calling window.open synchronously inside the user gesture (noopener always returns null).
+			void baseWindow.newWindow();
+			window.open(target, "_blank", "noopener");
 			return { ok: true, data: undefined };
 		},
 		composerPickFiles: (sessionId) => pickBrowserFiles(sessionId, addImage),
@@ -278,7 +305,8 @@ function installWebBridge(): void {
 		artifactPreview: (sessionId, path) => ipc.invoke(channels.artifactPreview, { sessionId, path }),
 		artifactAction: async (sessionId, path, action) => {
 			if (action === "save-as") {
-				const url = `/api/artifact-download?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path)}&windowId=${encodeURIComponent(windowId)}`;
+				const activeWindowId = await httpIpc.getWindowId();
+				const url = `/api/artifact-download?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path)}&windowId=${encodeURIComponent(activeWindowId)}`;
 				const link = document.createElement("a");
 				link.href = url;
 				link.download = "";

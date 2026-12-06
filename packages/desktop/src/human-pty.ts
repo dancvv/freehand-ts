@@ -3,10 +3,42 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { IPty } from "@lydell/node-pty";
 import type { SessionId } from "@freehandts/core";
 import { isSegmentContained } from "./workspace-project-group.js";
-import type { TerminalAttachment, TerminalEvent, TerminalSize, TerminalSummary } from "./workbench-protocol.js";
+import type { TerminalAttachment, TerminalCapability, TerminalEvent, TerminalSize, TerminalSummary } from "./workbench-protocol.js";
 
 const scrollbackLimit = 512_000;
 const maxTerminals = 12;
+export const PTY_UNAVAILABLE_PREFIX = "Interactive terminal is unavailable in this installation";
+
+type PtyModule = typeof import("@lydell/node-pty");
+export type PtyImporter = () => Promise<PtyModule>;
+
+class PtyUnavailableError extends Error {
+	public constructor(message: string) {
+		super(message);
+		this.name = "PtyUnavailableError";
+	}
+}
+
+export function formatPtyUnavailableReason(
+	error: unknown,
+	platform: string = process.platform,
+	arch: string = process.arch,
+): string {
+	if (error instanceof PtyUnavailableError) return error.message;
+	const target = `${platform}-${arch}`;
+	const message = error instanceof Error ? error.message : String(error ?? "");
+	const code =
+		error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+			? (error as { code: string }).code
+			: undefined;
+	if (/does not support your platform/i.test(message)) {
+		return `${PTY_UNAVAILABLE_PREFIX} (native PTY binaries are not available for ${target}). Use !<command> in chat instead.`;
+	}
+	if (code === "ERR_DLOPEN_FAILED" || /\bdlopen\b|shared library|NODE_MODULE_VERSION|Failed to load native module/i.test(message)) {
+		return `${PTY_UNAVAILABLE_PREFIX} (native PTY support could not be loaded for ${target}). Use !<command> in chat or reinstall on a supported platform.`;
+	}
+	return `${PTY_UNAVAILABLE_PREFIX} (native PTY support is not installed for ${target}). Use !<command> in chat or reinstall without --omit=optional on a supported platform.`;
+}
 
 type TerminalProcess = {
 	readonly id: string;
@@ -22,10 +54,25 @@ type TerminalProcess = {
 export class HumanTerminals {
 	private readonly sessions = new Map<SessionId, Map<string, TerminalProcess>>();
 	private readonly counters = new Map<SessionId, number>();
-	private ptyModule: Promise<typeof import("@lydell/node-pty")> | null = null;
+	private ptyModule: Promise<PtyModule> | null = null;
 	private disposed = false;
 
-	public constructor(private readonly send: (event: TerminalEvent) => void) {}
+	public constructor(
+		private readonly send: (event: TerminalEvent) => void,
+		private readonly importPty: PtyImporter = () => import("@lydell/node-pty"),
+	) {}
+
+	public async availability(): Promise<TerminalCapability> {
+		try {
+			await this.loadPty();
+			return { available: true };
+		} catch (error) {
+			return {
+				available: false,
+				reason: formatPtyUnavailableReason(error),
+			};
+		}
+	}
 
 	public list(sessionId: SessionId, workdir: string): TerminalSummary[] {
 		const map = this.sessionMap(sessionId, workdir);
@@ -188,8 +235,27 @@ export class HumanTerminals {
 		for (const terminal of processes) this.kill(terminal);
 	}
 
-	private loadPty(): Promise<typeof import("@lydell/node-pty")> {
-		if (!this.ptyModule) this.ptyModule = import("@lydell/node-pty");
+	private loadPty(): Promise<PtyModule> {
+		if (!this.ptyModule) {
+			const pending = Promise.resolve()
+				.then(() => this.importPty())
+				.then((mod) => {
+					if (typeof mod?.spawn === "function") return mod;
+					const fallback =
+						mod && typeof mod === "object" && "default" in mod
+							? (mod as { readonly default?: Partial<PtyModule> }).default
+							: undefined;
+					if (fallback && typeof fallback.spawn === "function") return fallback as PtyModule;
+					throw new PtyUnavailableError(
+						`${PTY_UNAVAILABLE_PREFIX} (native PTY support could not be loaded for ${process.platform}-${process.arch}). Use !<command> in chat or reinstall without --omit=optional on a supported platform.`,
+					);
+				})
+				.catch((error: unknown) => {
+					if (this.ptyModule === pending) this.ptyModule = null;
+					throw new PtyUnavailableError(formatPtyUnavailableReason(error));
+				});
+			this.ptyModule = pending;
+		}
 		return this.ptyModule;
 	}
 

@@ -17,7 +17,7 @@ Microsoft maintains the original Python project and does not sponsor or endorse 
 npm install -g freehandts
 ```
 
-This installs the `fht` and `freehandts` executables with zero external runtime dependencies, providing the interactive TUI, headless runner, local web workspace (`fht web`), ACP v1 server (`fht acp`), JSONL RPC server (`fht --rpc`), and ESM SDK.
+This installs the `fht` and `freehandts` executables with zero required runtime dependencies, providing the interactive TUI, headless runner, local web workspace (`fht web`), ACP v1 server (`fht acp`), JSONL RPC server (`fht --rpc`), and ESM SDK. On supported platforms (`darwin`, `linux`, `win32` on `arm64`/`x64`), npm also installs prebuilt `@lydell/node-pty` binaries as an optional dependency (no native compiler required) for the interactive terminal drawer in `fht web`. Pass `--omit=optional` for a pure zero-dependency CLI/ACP/SDK/web install (use `!<command>` in chat when the native PTY is omitted).
 
 ### From source
 
@@ -46,7 +46,7 @@ On macOS, the packaged app bundles `"/Applications/FreeHandTS.app/Contents/MacOS
 | `packages/cli` | `@freehandts/cli` | `fht` / `freehandts` CLI, `CSI ?2026h` differential TUI, headless `-p` / `--json` modes, `fht acp`, `fht web`, and management subcommands |
 | `packages/desktop` | `@freehandts/desktop` | Cross-platform Electron workbench and standalone HTTP/WebSocket browser server |
 | `dist/freehandts-runtime.mjs` | — | Self-contained single-file container runtime built by `scripts/bundle-container.mjs` |
-| `dist/npm-package` | `freehandts` | Standalone zero-dependency npm distribution built by `scripts/build-npm-package.mjs` |
+| `dist/npm-package` | `freehandts` | Standalone npm distribution (zero required dependencies; optional prebuilt `@lydell/node-pty` for `fht web` terminal) built by `scripts/build-npm-package.mjs` |
 
 ## Runtime Contract & Upstream Compatibility
 
@@ -139,7 +139,7 @@ npm test
 # Run desktop unit tests
 npm run test:desktop
 
-# Build and smoke-test the standalone zero-dependency npm package
+# Build and smoke-test the standalone npm package (omitted-optional and staged PTY paths)
 npm run build:npm
 npm run verify:npm
 
