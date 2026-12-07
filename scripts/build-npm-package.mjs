@@ -1,7 +1,8 @@
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import ts from "typescript";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const OUT = join(ROOT, "dist", "npm-package");
@@ -94,40 +95,311 @@ if (existsSync(chunksDir)) {
 	cpSync(chunksDir, join(WEB_OUT, "chunks"), { recursive: true });
 }
 
-// Ship concise TypeScript declarations for the SDK entrypoint.
-writeFileSync(
-	join(DIST, "index.d.ts"),
-	[
-		"export interface OpenSessionOptions {",
-		"\treadonly surface?: string;",
-		"\treadonly cwd?: string;",
-		"\treadonly sessionDir?: string;",
-		"\treadonly interactive?: boolean;",
-		"\treadonly overrides?: Record<string, unknown>;",
-		"\treadonly sandbox?: string | Record<string, unknown>;",
-		"\treadonly homeDir?: string;",
-		"\treadonly logToStderr?: boolean;",
-		"\treadonly mcpCliCommand?: string;",
-		"\treadonly notifySessionStart?: boolean;",
-		"}",
-		"export interface TurnResult {",
-		"\treadonly status: string;",
-		"\treadonly summary: string;",
-		"}",
-		"export declare class FreehandSession {",
-		"\tstatic open(options?: OpenSessionOptions): FreehandSession;",
-		"\treadonly sessionDir: string;",
-		"\treadonly workdir: string;",
-		"\tsubmitStream(text: string, images?: readonly unknown[], options?: Record<string, unknown>): AsyncGenerator<Record<string, unknown>>;",
-		"\tswitchModel(model: string): Promise<void>;",
-		"\tcancel(): void;",
-		"}",
-		"export declare function observeSession(sessionDir: string, options?: Record<string, unknown>): AsyncGenerator<Record<string, unknown>>;",
-		"export declare function runJsonlRpcServer(options: Record<string, unknown>): Promise<number>;",
-		"",
-	].join("\n"),
-	"utf8",
-);
+// Emit self-contained ESM TypeScript declarations directly from the compiler-generated
+// workspace `.d.ts` graph rooted at `packages/sdk/dist/index.d.ts`.
+function emitPublishedDeclarations() {
+	const workspaceDists = new Map(
+		["core", "host", "sdk"].map((pkg) => [pkg, realpathSync(join(ROOT, "packages", pkg, "dist"))]),
+	);
+	const sdkEntryDts = realpathSync(join(ROOT, "packages", "sdk", "dist", "index.d.ts"));
+	if (!existsSync(sdkEntryDts)) {
+		throw new Error(`Missing built SDK declaration entrypoint: ${sdkEntryDts}. Run npm run build first.`);
+	}
+
+	const compilerOptions = {
+		target: ts.ScriptTarget.ES2023,
+		module: ts.ModuleKind.NodeNext,
+		moduleResolution: ts.ModuleResolutionKind.NodeNext,
+		lib: ["lib.es2023.d.ts"],
+		strict: true,
+		skipLibCheck: false,
+		noEmit: true,
+	};
+	const program = ts.createProgram([sdkEntryDts], compilerOptions);
+	const diagnostics = ts.getPreEmitDiagnostics(program);
+	if (diagnostics.length > 0) {
+		const rendered = diagnostics
+			.map((d) => {
+				const loc = d.file && d.start !== undefined
+					? `${relative(ROOT, d.file.fileName)}:${d.file.getLineAndCharacterOfPosition(d.start).line + 1}`
+					: "unknown";
+				return `${loc} TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`;
+			})
+			.join("\n");
+		throw new Error(`Workspace SDK declarations failed typecheck:\n${rendered}`);
+	}
+	const checker = program.getTypeChecker();
+
+	const toPosix = (p) => p.split(sep).join("/");
+	const isInside = (filePath, dirPath) => {
+		const rel = relative(dirPath, filePath);
+		return rel !== "" && !rel.startsWith(`..${sep}`) && rel !== "..";
+	};
+
+	function canonicalPath(filePath) {
+		try {
+			return realpathSync(filePath);
+		} catch {
+			return filePath;
+		}
+	}
+
+	function outputPathFor(sourceDtsPath) {
+		const canonical = canonicalPath(sourceDtsPath);
+		if (canonical === sdkEntryDts) return join(DIST, "index.d.mts");
+		for (const [pkg, distDir] of workspaceDists) {
+			if (isInside(canonical, distDir) && canonical.endsWith(".d.ts")) {
+				const rel = relative(distDir, canonical).replace(/\.d\.ts$/, ".d.mts");
+				return join(DIST, "types", pkg, rel);
+			}
+		}
+		return null;
+	}
+
+	function toRelativeMjs(fromOutPath, toOutPath) {
+		const rel = toPosix(relative(dirname(fromOutPath), toOutPath)).replace(/\.d\.mts$/, ".mjs");
+		return rel.startsWith(".") ? rel : `./${rel}`;
+	}
+
+	function resolveModuleDts(specifier, containingFile) {
+		const resolved = ts.resolveModuleName(specifier, containingFile, compilerOptions, ts.sys).resolvedModule;
+		if (!resolved?.resolvedFileName) {
+			throw new Error(`Could not resolve declaration module "${specifier}" from ${relative(ROOT, containingFile)}.`);
+		}
+		const canonical = canonicalPath(resolved.resolvedFileName);
+		if (!outputPathFor(canonical)) {
+			throw new Error(
+				`Declaration module "${specifier}" from ${relative(ROOT, containingFile)} resolved outside workspace packages (${canonical}).`,
+			);
+		}
+		return canonical;
+	}
+
+	const moduleExportNamesCache = new Map();
+	function moduleExportNames(filePath) {
+		const cached = moduleExportNamesCache.get(filePath);
+		if (cached) return cached;
+		const sf = program.getSourceFile(filePath);
+		const names = new Set();
+		if (sf) {
+			const modSym = checker.getSymbolAtLocation(sf);
+			if (modSym) {
+				for (const exp of checker.getExportsOfModule(modSym)) {
+					names.add(exp.getName());
+				}
+			}
+		}
+		moduleExportNamesCache.set(filePath, names);
+		return names;
+	}
+
+	function resolveNamedSpecifierTarget(specifierNode, fallbackFile) {
+		const importedName = (specifierNode.propertyName ?? specifierNode.name).text;
+		const sym = checker.getSymbolAtLocation(specifierNode.name);
+		if (!sym) return { targetFile: fallbackFile, exportName: importedName };
+		let resolvedSym = sym;
+		if (resolvedSym.flags & ts.SymbolFlags.Alias) {
+			try {
+				resolvedSym = checker.getAliasedSymbol(resolvedSym);
+			} catch {
+				return { targetFile: fallbackFile, exportName: importedName };
+			}
+		}
+		const decls = resolvedSym.declarations;
+		if (!decls || decls.length === 0) return { targetFile: fallbackFile, exportName: importedName };
+		const files = new Set(decls.map((d) => canonicalPath(d.getSourceFile().fileName)));
+		if (files.size !== 1) return { targetFile: fallbackFile, exportName: importedName };
+		const [targetFile] = files;
+		if (!targetFile || !outputPathFor(targetFile)) return { targetFile: fallbackFile, exportName: importedName };
+		const exportName = resolvedSym.getName();
+		if (!moduleExportNames(targetFile).has(exportName)) {
+			return { targetFile: fallbackFile, exportName: importedName };
+		}
+		return { targetFile, exportName };
+	}
+
+	const visited = new Set();
+	const queue = [sdkEntryDts];
+	const emittedFiles = [];
+
+	while (queue.length > 0) {
+		const currentFile = queue.shift();
+		if (!currentFile || visited.has(currentFile)) continue;
+		visited.add(currentFile);
+
+		const sourceFile = program.getSourceFile(currentFile);
+		if (!sourceFile) {
+			throw new Error(`Missing SourceFile in TypeScript program for ${currentFile}.`);
+		}
+		const outPath = outputPathFor(currentFile);
+		if (!outPath) {
+			throw new Error(`Unexpected non-workspace declaration file in queue: ${currentFile}.`);
+		}
+
+		const enqueue = (targetFile) => {
+			if (!visited.has(targetFile)) queue.push(targetFile);
+		};
+
+		const replacements = [];
+
+		const rewriteImportOrExportSpecifier = (specifierText, node) => {
+			if (specifierText.startsWith("node:")) return null;
+			if (!specifierText.startsWith(".") && !specifierText.startsWith("@freehandts/")) {
+				throw new Error(
+					`Published SDK declarations cannot depend on external package "${specifierText}" (referenced in ${relative(ROOT, currentFile)}).`,
+				);
+			}
+			return resolveModuleDts(specifierText, currentFile);
+		};
+
+		const formatBinding = (isTypeOnly, exportName, localName) => {
+			const prefix = isTypeOnly ? "type " : "";
+			return exportName === localName ? `${prefix}${localName}` : `${prefix}${exportName} as ${localName}`;
+		};
+
+		const visitImportTypes = (node) => {
+			if (
+				ts.isImportTypeNode(node) &&
+				ts.isLiteralTypeNode(node.argument) &&
+				ts.isStringLiteral(node.argument.literal)
+			) {
+				const targetFile = rewriteImportOrExportSpecifier(node.argument.literal.text, node);
+				if (targetFile) {
+					enqueue(targetFile);
+					const rel = toRelativeMjs(outPath, outputPathFor(targetFile));
+					replacements.push({
+						start: node.argument.literal.getStart(sourceFile),
+						end: node.argument.literal.getEnd(),
+						text: JSON.stringify(rel),
+					});
+				}
+			}
+			ts.forEachChild(node, visitImportTypes);
+		};
+
+		for (const stmt of sourceFile.statements) {
+			if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+				const fallbackFile = rewriteImportOrExportSpecifier(stmt.moduleSpecifier.text, stmt);
+				if (!fallbackFile) continue;
+				const clause = stmt.importClause;
+				if (clause && !clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+					const grouped = new Map();
+					for (const el of clause.namedBindings.elements) {
+						const { targetFile, exportName } = resolveNamedSpecifierTarget(el, fallbackFile);
+						enqueue(targetFile);
+						const list = grouped.get(targetFile) ?? [];
+						list.push(formatBinding(!clause.isTypeOnly && el.isTypeOnly, exportName, el.name.text));
+						grouped.set(targetFile, list);
+					}
+					const prefix = clause.isTypeOnly ? "import type" : "import";
+					const lines = [...grouped.entries()].map(([targetFile, bindings]) => {
+						const rel = toRelativeMjs(outPath, outputPathFor(targetFile));
+						return `${prefix} { ${bindings.join(", ")} } from ${JSON.stringify(rel)};`;
+					});
+					replacements.push({
+						start: stmt.getStart(sourceFile),
+						end: stmt.getEnd(),
+						text: lines.join("\n"),
+					});
+				} else {
+					enqueue(fallbackFile);
+					const rel = toRelativeMjs(outPath, outputPathFor(fallbackFile));
+					replacements.push({
+						start: stmt.moduleSpecifier.getStart(sourceFile),
+						end: stmt.moduleSpecifier.getEnd(),
+						text: JSON.stringify(rel),
+					});
+				}
+			} else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+				const fallbackFile = rewriteImportOrExportSpecifier(stmt.moduleSpecifier.text, stmt);
+				if (!fallbackFile) continue;
+				if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+					const grouped = new Map();
+					for (const el of stmt.exportClause.elements) {
+						const { targetFile, exportName } = resolveNamedSpecifierTarget(el, fallbackFile);
+						enqueue(targetFile);
+						const list = grouped.get(targetFile) ?? [];
+						list.push(formatBinding(!stmt.isTypeOnly && el.isTypeOnly, exportName, el.name.text));
+						grouped.set(targetFile, list);
+					}
+					const prefix = stmt.isTypeOnly ? "export type" : "export";
+					const lines = [...grouped.entries()].map(([targetFile, bindings]) => {
+						const rel = toRelativeMjs(outPath, outputPathFor(targetFile));
+						return `${prefix} { ${bindings.join(", ")} } from ${JSON.stringify(rel)};`;
+					});
+					replacements.push({
+						start: stmt.getStart(sourceFile),
+						end: stmt.getEnd(),
+						text: lines.join("\n"),
+					});
+				} else {
+					enqueue(fallbackFile);
+					const rel = toRelativeMjs(outPath, outputPathFor(fallbackFile));
+					replacements.push({
+						start: stmt.moduleSpecifier.getStart(sourceFile),
+						end: stmt.moduleSpecifier.getEnd(),
+						text: JSON.stringify(rel),
+					});
+				}
+			} else {
+				visitImportTypes(stmt);
+			}
+		}
+
+		let emitted = sourceFile.text;
+		replacements.sort((a, b) => b.start - a.start);
+		for (const rep of replacements) {
+			emitted = emitted.slice(0, rep.start) + rep.text + emitted.slice(rep.end);
+		}
+		emitted = emitted.replace(/\r?\n?\/\/# sourceMappingURL=.*$/m, "").trimEnd() + "\n";
+
+		mkdirSync(dirname(outPath), { recursive: true });
+		writeFileSync(outPath, emitted, "utf8");
+		emittedFiles.push(outPath);
+	}
+
+	// Keep dist/index.d.ts as a thin re-export for bundler/legacy tooling compatibility.
+	const compatIndexDts = join(DIST, "index.d.ts");
+	writeFileSync(compatIndexDts, 'export * from "./index.mjs";\n', "utf8");
+	emittedFiles.push(compatIndexDts);
+
+	// Verify zero workspace package specifiers, zero sourceMappingURL links, and valid relative .mjs targets.
+	for (const file of emittedFiles) {
+		const text = readFileSync(file, "utf8");
+		if (text.includes("@freehandts/")) {
+			throw new Error(`Published declaration ${relative(OUT, file)} still references @freehandts/*.`);
+		}
+		if (text.includes("sourceMappingURL=")) {
+			throw new Error(`Published declaration ${relative(OUT, file)} still references sourceMappingURL.`);
+		}
+		const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+		const checkSpec = (spec) => {
+			if (spec.startsWith("node:")) return;
+			if (!spec.startsWith(".")) {
+				throw new Error(`Published declaration ${relative(OUT, file)} has non-relative specifier "${spec}".`);
+			}
+			if (!spec.endsWith(".mjs")) {
+				throw new Error(`Published declaration ${relative(OUT, file)} must use .mjs specifier, got "${spec}".`);
+			}
+			const targetDts = resolve(dirname(file), spec.replace(/\.mjs$/, ".d.mts"));
+			if (!existsSync(targetDts)) {
+				throw new Error(`Published declaration ${relative(OUT, file)} points to missing ${targetDts}.`);
+			}
+		};
+		const walk = (node) => {
+			if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+				checkSpec(node.moduleSpecifier.text);
+			} else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+				checkSpec(node.argument.literal.text);
+			}
+			ts.forEachChild(node, walk);
+		};
+		walk(sf);
+	}
+	return emittedFiles;
+}
+
+const emittedDeclarations = emitPublishedDeclarations();
 
 // Ship license, third-party notices, and README.
 for (const doc of ["LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"]) {
@@ -171,10 +443,10 @@ const manifest = {
 		fht: "dist/bin.mjs",
 	},
 	main: "./dist/index.mjs",
-	types: "./dist/index.d.ts",
+	types: "./dist/index.d.mts",
 	exports: {
 		".": {
-			types: "./dist/index.d.ts",
+			types: "./dist/index.d.mts",
 			import: "./dist/index.mjs",
 		},
 		"./cli": {
@@ -193,4 +465,4 @@ const manifest = {
 };
 
 writeFileSync(join(OUT, "package.json"), `${JSON.stringify(manifest, null, "\t")}\n`, "utf8");
-console.log(`Built standalone npm package freehandts@${version} at ${OUT}`);
+console.log(`Built standalone npm package freehandts@${version} at ${OUT} (${emittedDeclarations.length} declaration files)`);

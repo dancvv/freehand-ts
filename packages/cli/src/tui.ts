@@ -1356,7 +1356,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				write(
 					`Session ${s.sessionId} · turn ${s.turn} · ${s.provider} ${s.model} (${s.reasoningEffort}) · sandbox:${s.sandboxMode}\n` +
 						`Tokens: in ${s.inputTokens.toLocaleString("en-US")} (cached ${s.cachedTokens.toLocaleString("en-US")}), out ${s.outputTokens.toLocaleString("en-US")}` +
-						(s.costKnown ? ` · $${s.costUsd.toFixed(2)}` : ""),
+						(s.costKnown ? ` · $${s.costUsd.toFixed(2)}` : " · cost unknown"),
 				);
 				return "continue";
 			}

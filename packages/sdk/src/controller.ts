@@ -162,7 +162,7 @@ export interface OpenSessionOptions {
 	readonly notifySessionStart?: boolean;
 }
 
-type ModelSwitchOptions = { readonly provider?: ProviderName; readonly reasoningEffort?: ReasoningEffort };
+export type ModelSwitchOptions = { readonly provider?: ProviderName; readonly reasoningEffort?: ReasoningEffort };
 
 export interface SessionEdit {
 	setProjectInstructions(enabled: boolean): void;
@@ -924,8 +924,8 @@ export class FreehandSession {
 			outputTokens: m.output_tokens,
 			lastContextTokens: m.last_context_tokens,
 			contextWindow: this.agent.cfg.context_window,
-			costUsd: m.cost_usd,
-			costKnown: m.cost_known,
+			costUsd: typeof m.cost_usd === "number" && Number.isFinite(m.cost_usd) ? m.cost_usd : 0,
+			costKnown: m.cost_known !== false,
 		};
 	}
 }
