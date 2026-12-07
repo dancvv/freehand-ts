@@ -472,10 +472,17 @@ export class DesktopWorkspace {
 			busy: this.isSessionBusy(id) || this.externalWork(id).owner !== null,
 			snapshotFailure: this.activeTurns.get(id)?.session.snapshots.disabledReason ?? this.snapshotFailures.get(id) ?? null,
 			open: () => this.open(id),
-			undoTurn: (commit: string) => this.edit(async () => {
-				this.requireSessionIdle(id);
-				await this.open(id).undoTurn(commit);
-			}),
+			undoTurn: (commit: string, options?: { readonly force?: boolean; readonly expectedPreviewToken?: string }) =>
+				this.edit(async () => {
+					this.requireSessionIdle(id);
+					const undone = await this.open(id).undoTurn(commit, options);
+					return { overwritten: undone?.overwritten ?? [] };
+				}),
+			putBack: () =>
+				this.edit(async () => {
+					this.requireSessionIdle(id);
+					return await this.open(id).putBack();
+				}),
 		};
 	}
 

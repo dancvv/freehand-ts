@@ -433,3 +433,112 @@ test("workspace.historyActionsHost tryAgain awaits real admission and restores o
 	assert.equal(res.draft.images[1].name, "private.png");
 	assert.equal(readDraft(sessionDir, env.home).text, `${Q}\n\nprivate draft text`);
 });
+
+test("HistoryActionsService line-aware rewind preserves disjoint edits, guards stale preview, forces conflict, and puts back across fresh session open", async (t) => {
+	const env = makeEnv(t);
+	const lines = Array.from({ length: 8 }, (_, i) => `line ${i + 1}\n`).join("");
+	writeFileSync(join(env.cwd, "story.txt"), lines, "utf8");
+	writeFileSync(join(env.cwd, "conflict.txt"), "orig\n", "utf8");
+
+	const requests = [];
+	const server = createServer(async (req, res) => {
+		const chunks = [];
+		for await (const chunk of req) chunks.push(chunk);
+		requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+		const step = requests.length - 1;
+		const output = step === 0
+			? {
+					type: "function_call",
+					call_id: "call_line_aware",
+					name: "bash",
+					arguments: JSON.stringify({
+						command: "python3 -c 's=open(\"story.txt\").read().replace(\"line 1\\n\",\"agent 1\\n\"); open(\"story.txt\",\"w\").write(s); open(\"conflict.txt\",\"w\").write(\"agent-conflict\\n\")'",
+						description: "Edit story and conflict",
+						timeout_s: 10,
+					}),
+			  }
+			: {
+					type: "message",
+					role: "assistant",
+					content: [{ type: "output_text", text: `Reply-${step}` }],
+			  };
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.write(
+			`event: response.completed\ndata: ${JSON.stringify({
+				type: "response.completed",
+				response: { id: `resp_${step}`, model: "fake", status: "completed", output: [output], usage: { input_tokens: 40, output_tokens: 4 } },
+			})}\n\n`,
+		);
+		res.end();
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => new Promise((resolve) => server.close(() => resolve())));
+	const url = `http://127.0.0.1:${server.address().port}`;
+
+	const { workspace, sessionId, waitSettled } = await setupWorkspace(t, env, url);
+	const service = new HistoryActionsService(createHostForWorkspace(workspace, env.home));
+
+	let done = waitSettled();
+	workspace.submit({ sessionId, content: { text: "Edit both files", images: [], comments: [] } });
+	await done;
+
+	// Disjoint user edit to story.txt + conflicting user edit to conflict.txt.
+	writeFileSync(
+		join(env.cwd, "story.txt"),
+		readFileSync(join(env.cwd, "story.txt"), "utf8").replace("line 8\n", "user 8\n"),
+	);
+	writeFileSync(join(env.cwd, "conflict.txt"), "human-v1\n");
+
+	const preview = await service.rewindPreview({ sessionId, n: 0 });
+	assert.equal(preview.canRevertFiles, true);
+	assert.equal(preview.off, null);
+	assert.deepEqual(preview.conflicts, ["conflict.txt"]);
+	assert.ok(preview.previewToken);
+	const byPath = new Map(preview.files.map((f) => [f.path, f]));
+	assert.equal(byPath.get("story.txt")?.kept, true);
+	assert.equal(byPath.get("story.txt")?.conflict, false);
+	assert.equal(byPath.get("conflict.txt")?.conflict, true);
+
+	// Unforced rewind refuses cleanly.
+	await assert.rejects(() => service.rewind({ sessionId, n: 0, what: "code" }), /changed after the agent edited it/);
+	assert.equal(readFileSync(join(env.cwd, "conflict.txt"), "utf8"), "human-v1\n");
+
+	// Post-preview edit invalidates the old previewToken.
+	writeFileSync(join(env.cwd, "conflict.txt"), "human-v2\n");
+	await assert.rejects(
+		() => service.rewind({ sessionId, n: 0, what: "code", force: true, expectedPreviewToken: preview.previewToken }),
+		/Files changed since the preview was loaded/,
+	);
+	assert.equal(readFileSync(join(env.cwd, "conflict.txt"), "utf8"), "human-v2\n");
+
+	// Fresh preview + explicit force reverts story.txt line 1 (keeping user 8) and overwrites conflict.txt.
+	const freshPreview = await service.rewindPreview({ sessionId, n: 0 });
+	const rewound = await service.rewind({
+		sessionId,
+		n: 0,
+		what: "code",
+		force: true,
+		expectedPreviewToken: freshPreview.previewToken,
+	});
+	assert.deepEqual(rewound.overwritten, ["conflict.txt"]);
+	assert.equal(readFileSync(join(env.cwd, "story.txt"), "utf8"), lines.replace("line 8\n", "user 8\n"));
+	assert.equal(readFileSync(join(env.cwd, "conflict.txt"), "utf8"), "orig\n");
+	assert.deepEqual(service.inspect({ sessionId }).overwrittenPaths, ["conflict.txt"]);
+
+	// Folder-busy guard blocks putBack while another conversation is running in the same workspace.
+	const busyService = new HistoryActionsService(
+		createHostForWorkspace(workspace, env.home, { runningWorkdirs: () => [env.cwd] }),
+	);
+	await assert.rejects(() => busyService.putBack({ sessionId }), /Another conversation is working in this folder/);
+	assert.equal(readFileSync(join(env.cwd, "conflict.txt"), "utf8"), "orig\n");
+
+	// putBack works across fresh FreehandSession.open() calls, restores human-v2, and clears overwrittenPaths!
+	const restored = await service.putBack({ sessionId });
+	assert.deepEqual(restored.files.map((f) => f.path), ["conflict.txt"]);
+	assert.equal(readFileSync(join(env.cwd, "conflict.txt"), "utf8"), "human-v2\n");
+	assert.equal(readFileSync(join(env.cwd, "story.txt"), "utf8"), lines.replace("line 8\n", "user 8\n"));
+	assert.deepEqual(service.inspect({ sessionId }).overwrittenPaths, []);
+
+	// Repeated putBack rejects cleanly.
+	await assert.rejects(() => service.putBack({ sessionId }), /no overwritten changes/i);
+});

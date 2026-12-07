@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { createSession, SnapshotError, Snapshots } from "@freehandts/host";
+import { createSession, SnapshotConflict, SnapshotError, Snapshots } from "@freehandts/host";
 
 function git(cwd: string, ...args: string[]): string {
 	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
@@ -238,12 +238,17 @@ test("a range preview is read-only and the restore rolls back two turns while re
 	writeFileSync(join(cwd, "external-note"), "after all turns");
 	const index = readFileSync(session.indexPath);
 	const preview = await session.previewRestoreTo(selected);
-	assert.deepEqual(preview.map(([, path]) => path).sort(), ["new", "tracked"]);
+	assert.deepEqual(preview.files.map((file) => file.path).sort(), ["new", "tracked"]);
+	assert.deepEqual(preview.conflicts, []);
 	assert.deepEqual(readFileSync(session.indexPath), index);
 	assert.equal(readFileSync(join(cwd, "tracked"), "utf8"), "second edit");
 	assert.equal(readFileSync(join(cwd, "new"), "utf8"), "latest turn");
 
-	assert.deepEqual(await session.restoreTo(selected), preview);
+	const restored = await session.restoreTo(selected);
+	assert.deepEqual(
+		restored.map(([status, path]) => [status, path]).sort(),
+		preview.files.map((file) => [file.status, file.path]).sort(),
+	);
 	assert.equal(readFileSync(join(cwd, "tracked"), "utf8"), "committed\n");
 	assert.equal(existsSync(join(cwd, "new")), false);
 	assert.equal(readFileSync(join(cwd, "keep"), "utf8"), "older turn");
@@ -274,7 +279,7 @@ test("a range containing a protected checkout refuses preview and restore before
 	}
 });
 
-test("a manual edit between two selected turns survives both preview and restore", async t => {
+test("a manual edit between two selected turns survives preview and unforced restore, and can be forced and put back", async t => {
 	const { cwd, snapshots } = fixture(t);
 	const session = snapshots(cwd);
 	const first = await begin(session, "edit tracked");
@@ -286,12 +291,23 @@ test("a manual edit between two selected turns survives both preview and restore
 	assert.ok(await session.finishTurn(second, true));
 	const index = readFileSync(session.indexPath);
 
-	for (const op of ["previewRestoreTo", "restoreTo"] as const) {
-		await assert.rejects(session[op](first), SnapshotError);
-		assert.deepEqual(readFileSync(session.indexPath), index);
-		assert.equal(readFileSync(join(cwd, "tracked"), "utf8"), "user edit between turns");
-		assert.equal(readFileSync(join(cwd, "other"), "utf8"), "from second turn");
-	}
+	const preview = await session.previewRestoreTo(first);
+	assert.deepEqual(preview.conflicts, ["tracked"]);
+	assert.deepEqual(
+		preview.files.map((f) => [f.path, f.conflict, f.kept]),
+		[["other", false, false], ["tracked", true, false]],
+	);
+	assert.deepEqual(readFileSync(session.indexPath), index);
+	assert.equal(readFileSync(join(cwd, "tracked"), "utf8"), "user edit between turns");
+	assert.equal(readFileSync(join(cwd, "other"), "utf8"), "from second turn");
+
+	await assert.rejects(
+		session.restoreTo(first),
+		(err: unknown) => err instanceof SnapshotConflict && err.paths.length === 1 && err.paths[0] === "tracked",
+	);
+	assert.deepEqual(readFileSync(session.indexPath), index);
+	assert.equal(readFileSync(join(cwd, "tracked"), "utf8"), "user edit between turns");
+	assert.equal(readFileSync(join(cwd, "other"), "utf8"), "from second turn");
 });
 
 for (const name of ["user-file", "ignored.log"]) {
@@ -307,10 +323,12 @@ for (const name of ["user-file", "ignored.log"]) {
 		writeFileSync(join(slot, "turn-file"), "turn content");
 		assert.ok(await session.finishTurn(selected, true));
 		const index = readFileSync(session.indexPath);
-		assert.ok((await session.previewRestoreTo(selected)).length);
+		const preview = await session.previewRestoreTo(selected);
+		assert.ok(preview.files.length);
 
 		writeFileSync(join(slot, name), "created after preview");
 		await assert.rejects(session.restoreTo(selected), SnapshotError);
+		await assert.rejects(session.restoreTo(selected, { force: true }), SnapshotError);
 		assert.deepEqual(readFileSync(session.indexPath), index);
 		assert.equal(readFileSync(join(slot, name), "utf8"), "created after preview");
 		assert.equal(readFileSync(join(slot, "turn-file"), "utf8"), "turn content");

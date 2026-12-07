@@ -25,12 +25,16 @@ export type {
 	UsageDetails,
 	ViewedImageDimension,
 } from "@freehandts/core";
+export { SnapshotConflict, SnapshotError, SnapshotStalePreviewError } from "@freehandts/host";
 export type {
+	OverwrittenBackup,
 	SandboxConfig,
 	SandboxMode,
 	SessionSurface,
 	SnapshotCheckpoint,
 	SnapshotDiffResult,
 	SnapshotFileStat,
+	SnapshotRestoreFileStat,
+	SnapshotRestorePreview,
 	Snapshots,
 } from "@freehandts/host";

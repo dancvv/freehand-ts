@@ -2,10 +2,12 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
+	chmodSync,
 	copyFileSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
@@ -54,6 +56,34 @@ export class SnapshotError extends Error {
 	}
 }
 
+export class SnapshotConflict extends SnapshotError {
+	public readonly paths: readonly string[];
+
+	public constructor(paths: readonly string[]) {
+		const shown =
+			paths.slice(0, 10).join(", ") +
+			(paths.length > 10 ? ` and ${paths.length - 10} more` : "");
+		super(
+			`${shown} changed after the agent edited ${paths.length > 1 ? "them" : "it"}, in the same places. Nothing was restored, so those changes are kept.`,
+		);
+		this.name = "SnapshotConflict";
+		this.paths = [...paths];
+	}
+}
+
+export class SnapshotStalePreviewError extends SnapshotError {
+	public readonly paths: readonly string[];
+
+	public constructor(paths: readonly string[]) {
+		const detail = paths.length > 0
+			? ` (${paths.slice(0, 10).join(", ")}${paths.length > 10 ? ` and ${paths.length - 10} more` : ""})`
+			: "";
+		super(`Files changed since the preview was loaded${detail}. Refresh the preview before overwriting.`);
+		this.name = "SnapshotStalePreviewError";
+		this.paths = [...paths];
+	}
+}
+
 export interface SnapshotCheckpoint {
 	commit: string;
 	label: string;
@@ -72,6 +102,24 @@ export interface SnapshotFileStat {
 	readonly binary: boolean;
 	readonly added: number;
 	readonly deleted: number;
+	readonly kept?: boolean;
+	readonly conflict?: boolean;
+}
+
+export interface SnapshotRestoreFileStat extends SnapshotFileStat {
+	readonly kept: boolean;
+	readonly conflict: boolean;
+}
+
+export interface SnapshotRestorePreview {
+	readonly files: readonly SnapshotRestoreFileStat[];
+	readonly conflicts: readonly string[];
+	readonly token: string;
+}
+
+export interface OverwrittenBackup {
+	readonly commit: string;
+	readonly paths: readonly string[];
 }
 
 export interface SnapshotDiffResult {
@@ -227,9 +275,85 @@ export function workspacesOverlap(leftPath: string, rightPath: string): boolean 
 
 type FileChange = readonly [status: string, path: string];
 
-function* gitParents(path: string): Generator<string> {
-	for (let slash = path.lastIndexOf("/"); slash >= 0; slash = path.lastIndexOf("/", slash - 1)) {
-		yield path.slice(0, slash);
+interface TreeEntry {
+	readonly mode: string;
+	readonly oid: string;
+}
+
+type PlannedContent = TreeEntry | Uint8Array | null;
+type PlanKind = "restore" | "kept" | "conflict";
+
+interface PlanStep {
+	readonly path: string;
+	readonly how: PlanKind;
+	readonly result: PlannedContent;
+	readonly source: string;
+}
+
+interface RestorePlan {
+	readonly nowTree: string;
+	readonly current: ReadonlyMap<string, TreeEntry>;
+	readonly steps: readonly PlanStep[];
+	readonly token: string;
+}
+
+function isTreeEntry(value: PlannedContent): value is TreeEntry {
+	return value !== null && !(value instanceof Uint8Array);
+}
+
+function sameTreeEntry(a: TreeEntry | null, b: TreeEntry | null): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	return a.mode === b.mode && a.oid === b.oid;
+}
+
+function samePlannedContent(a: PlannedContent, b: PlannedContent): boolean {
+	if (a === b) return true;
+	if (a === null || b === null) return false;
+	if (a instanceof Uint8Array && b instanceof Uint8Array) {
+		return Buffer.compare(a, b) === 0;
+	}
+	if (isTreeEntry(a) && isTreeEntry(b)) {
+		return a.mode === b.mode && a.oid === b.oid;
+	}
+	return false;
+}
+
+/** Matches changes_since / diff semantics: A (file exists now and will be deleted), D (absent now and will be restored), M. */
+function statusForPlan(now: TreeEntry | null, result: PlannedContent): string {
+	if (now === null) return "D";
+	if (result === null) return "A";
+	return "M";
+}
+
+function computeLineCounts(oldBytes: Uint8Array, newBytes: Uint8Array): { readonly added: number; readonly deleted: number } {
+	const tmp = mkdtempSync(join(tmpdir(), "freehand-counts-"));
+	try {
+		const oldFile = join(tmp, "old");
+		const newFile = join(tmp, "new");
+		writeFileSync(oldFile, oldBytes);
+		writeFileSync(newFile, newBytes);
+		const res = spawnSync(
+			"git",
+			[...SAFE_GIT_ARGS, "diff", "--no-index", "--numstat", "--", oldFile, newFile],
+			{
+				env: cleanGitEnv(),
+				encoding: "utf8",
+				timeout: SNAPSHOT_TIMEOUT_MS,
+				maxBuffer: 4 * 1024 * 1024,
+			},
+		);
+		if (res.error || (res.status !== 0 && res.status !== 1)) {
+			return { added: 0, deleted: 0 };
+		}
+		const first = res.stdout.trim().split(/\r?\n/, 1)[0] ?? "";
+		const [addedRaw, deletedRaw] = first.split("\t");
+		return {
+			added: addedRaw && /^\d+$/.test(addedRaw) ? Number(addedRaw) : 0,
+			deleted: deletedRaw && /^\d+$/.test(deletedRaw) ? Number(deletedRaw) : 0,
+		};
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
 	}
 }
 
@@ -256,6 +380,9 @@ function checkRestorePaths(workdir: string, changes: readonly FileChange[]): voi
 					// can be checked out after this plan removes the replacement.
 					if (entry?.isSymbolicLink() && (!additions.has(directory) || status === "A")) {
 						throw new SnapshotError(`Cannot restore ${path} through a symbolic link. No files were changed; checkpoints were kept.`);
+					}
+					if (entry && !entry.isSymbolicLink() && !additions.has(directory)) {
+						throw new SnapshotError(`Cannot restore ${path}: ${relative(workdir, directory)} is outside the restore plan. No files were changed; checkpoints were kept.`);
 					}
 					break;
 				}
@@ -306,6 +433,7 @@ function hasCheckpoint(repo: string, commit: string): boolean {
 export class Snapshots {
 	public readonly gitDir: string;
 	public readonly indexPath: string;
+	private readonly overwrittenPath: string;
 	private readonly sharedStore: string;
 	public readonly workdir: string;
 	public disabledReason: string | null = null;
@@ -320,11 +448,83 @@ export class Snapshots {
 		this.workdir = physicalPath(options.workdir);
 		this.sharedStore = storePath(this.workdir, home);
 		this.indexPath = join(session, "snapshots.json");
+		this.overwrittenPath = join(session, ".state", "snapshot-overwritten.json");
 		const own = join(session, "snapshots.git");
 		this.gitDir = existsSync(join(own, "HEAD")) ? own : this.previousStore(options.workdir, home);
 		if (this.workdir === physicalPath(homedir()) || dirname(this.workdir) === this.workdir) {
 			this.disabledReason = `undo is off when working directly in ${this.workdir}`;
 		}
+	}
+
+	public get overwritten(): OverwrittenBackup | null {
+		return this.readOverwritten();
+	}
+
+	private overwrittenRefName(): string {
+		const owner = basename(dirname(this.indexPath)).replace(/[^A-Za-z0-9._-]/g, "_") || "session";
+		return `refs/freehand/overwritten/${owner}`;
+	}
+
+	private readOverwritten(): OverwrittenBackup | null {
+		if (!existsSync(this.overwrittenPath)) return null;
+		try {
+			const raw: unknown = JSON.parse(readFileSync(this.overwrittenPath, "utf8"));
+			if (!isJsonObject(raw)) return null;
+			const commit = raw["commit"];
+			const paths = raw["paths"];
+			const workdir = raw["workdir"];
+			if (typeof commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return null;
+			if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p): p is string => typeof p === "string" && p.length > 0)) {
+				return null;
+			}
+			if (typeof workdir === "string" && workdir !== this.workdir) return null;
+			return { commit, paths: [...paths] };
+		} catch {
+			return null;
+		}
+	}
+
+	private setOverwritten(backup: OverwrittenBackup | null): void {
+		if (!backup || backup.paths.length === 0) {
+			rmSync(this.overwrittenPath, { force: true });
+			if (existsSync(join(this.gitDir, "HEAD"))) {
+				try {
+					this.runGit(["update-ref", "-d", this.overwrittenRefName()]);
+				} catch {
+					/* Ref may not exist. */
+				}
+			}
+			return;
+		}
+		mkdirSync(dirname(this.overwrittenPath), { recursive: true });
+		const temp = `${this.overwrittenPath}.${randomUUID()}.tmp`;
+		try {
+			writeFileSync(
+				temp,
+				`${JSON.stringify({ commit: backup.commit, paths: [...backup.paths], workdir: this.workdir }, null, 1)}\n`,
+				{ mode: 0o600, flag: "wx" },
+			);
+			renameSync(temp, this.overwrittenPath);
+		} finally {
+			rmSync(temp, { force: true });
+		}
+	}
+
+	private createBackupCommit(treeSha: string, message: string): string {
+		const args = ["commit-tree", treeSha, "-m", message];
+		try {
+			const head = this.runGit(["rev-parse", "--verify", "HEAD"]).trim();
+			if (head) args.push("-p", head);
+		} catch {
+			/* Root backup commit is valid if HEAD is absent. */
+		}
+		const commit = this.runGit(args).trim();
+		try {
+			this.runGit(["update-ref", this.overwrittenRefName(), commit]);
+		} catch {
+			/* Commit still exists in the object store even if ref update fails. */
+		}
+		return commit;
 	}
 
 	private previousStore(workdir: string, home: string): string {
@@ -648,10 +848,14 @@ export class Snapshots {
 
 	public async diff(
 		commit: string,
-		options?: { readonly toRef?: string; readonly maxChars?: number; readonly pathSpec?: string },
+		options?: { readonly toRef?: string; readonly maxChars?: number; readonly pathSpec?: string; readonly paths?: readonly string[] },
 	): Promise<SnapshotDiffResult> {
 		const maxChars = options?.maxChars ?? 400_000;
-		const spec = options?.pathSpec ? ["--", `:(literal)${options.pathSpec}`] : [];
+		const spec = options?.pathSpec
+			? ["--", `:(literal)${options.pathSpec}`]
+			: options?.paths && options.paths.length > 0
+				? ["--", ...options.paths.map((p) => `:(literal)${p}`)]
+				: [];
 		return await this.withRepoLock(() => {
 			const to = options?.toRef ?? this.snapshotReadOnlyTreeSha();
 			const statusPairs = Snapshots.parseNullPairs(
@@ -694,6 +898,120 @@ export class Snapshots {
 		});
 	}
 
+	private readTreeEntries(commitOrTree: string, paths: readonly string[]): Map<string, TreeEntry> {
+		const wanted = new Set(paths);
+		const found = new Map<string, TreeEntry>();
+		if (paths.length === 0) return found;
+		for (let i = 0; i < paths.length; i += 200) {
+			const batch = paths.slice(i, i + 200).map((p) => `:(literal)${p}`);
+			const raw = this.runGit(["ls-tree", "-r", "-z", "--full-tree", commitOrTree, "--", ...batch]);
+			for (const row of raw.split("\0")) {
+				if (!row) continue;
+				const tab = row.indexOf("\t");
+				if (tab < 0) continue;
+				const meta = row.slice(0, tab);
+				const filePath = row.slice(tab + 1);
+				if (!wanted.has(filePath)) continue;
+				const parts = meta.split(" ");
+				const mode = parts[0];
+				const oid = parts[2];
+				if (mode && oid) found.set(filePath, { mode, oid });
+			}
+		}
+		return found;
+	}
+
+	private readBlob(oid: string): Buffer {
+		const res = spawnSync(
+			"git",
+			[...SAFE_GIT_ARGS, `--git-dir=${this.gitDir}`, "cat-file", "blob", oid],
+			{
+				cwd: this.workdir,
+				env: cleanGitEnv(),
+				timeout: SNAPSHOT_TIMEOUT_MS,
+				maxBuffer: 32 * 1024 * 1024,
+			},
+		);
+		if (res.error) {
+			throw new SnapshotError(res.error.message.slice(0, 500));
+		}
+		if (res.status !== 0) {
+			const stderr = (res.stderr ? res.stderr.toString("utf8") : "").trim().slice(0, 500);
+			throw new SnapshotError(stderr || "git cat-file blob failed");
+		}
+		return res.stdout;
+	}
+
+	private asTextBytes(version: PlannedContent): Buffer | null {
+		if (version === null) return null;
+		let bytes: Buffer;
+		if (version instanceof Uint8Array) {
+			bytes = Buffer.isBuffer(version) ? version : Buffer.from(version);
+		} else {
+			if (version.mode !== "100644" && version.mode !== "100755") return null;
+			bytes = this.readBlob(version.oid);
+		}
+		return bytes.includes(0) ? null : bytes;
+	}
+
+	private mergeVersions(ours: PlannedContent, base: PlannedContent, theirs: PlannedContent): Buffer | null {
+		const oursBytes = this.asTextBytes(ours);
+		const baseBytes = this.asTextBytes(base);
+		const theirsBytes = this.asTextBytes(theirs);
+		if (!oursBytes || !baseBytes || !theirsBytes) return null;
+		const tmp = mkdtempSync(join(tmpdir(), "freehand-merge-"));
+		try {
+			const currentFile = join(tmp, "current");
+			const baseFile = join(tmp, "turn-end");
+			const otherFile = join(tmp, "turn-start");
+			writeFileSync(currentFile, oursBytes);
+			writeFileSync(baseFile, baseBytes);
+			writeFileSync(otherFile, theirsBytes);
+			const res = spawnSync(
+				"git",
+				[...SAFE_GIT_ARGS, "merge-file", "-p", currentFile, baseFile, otherFile],
+				{
+					env: cleanGitEnv(),
+					timeout: SNAPSHOT_TIMEOUT_MS,
+					maxBuffer: 32 * 1024 * 1024,
+				},
+			);
+			if (res.error || res.status !== 0) return null;
+			return res.stdout;
+		} catch {
+			return null;
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
+	}
+
+	private diffStatsForRef(fromRef: string, toRef: string, paths: readonly string[]): Map<string, SnapshotFileStat> {
+		const stats = new Map<string, SnapshotFileStat>();
+		for (let i = 0; i < paths.length; i += 200) {
+			const batch = paths.slice(i, i + 200).map((p) => `:(literal)${p}`);
+			const statusPairs = Snapshots.parseNullPairs(
+				this.runGit(["diff", "--name-status", "--no-renames", "-z", fromRef, toRef, "--", ...batch]),
+			);
+			const statusMap = new Map<string, string>();
+			for (const [st, p] of statusPairs) statusMap.set(p, st);
+			for (const row of this.runGit(["diff", "--numstat", "--no-renames", "-z", fromRef, toRef, "--", ...batch]).split("\0")) {
+				if (!row) continue;
+				const [addedRaw, deletedRaw, ...parts] = row.split("\t");
+				const filePath = parts.join("\t");
+				if (filePath) {
+					stats.set(filePath, {
+						path: filePath,
+						status: statusMap.get(filePath) ?? "M",
+						binary: addedRaw === "-",
+						added: addedRaw && /^\d+$/.test(addedRaw) ? Number(addedRaw) : 0,
+						deleted: deletedRaw && /^\d+$/.test(deletedRaw) ? Number(deletedRaw) : 0,
+					});
+				}
+			}
+		}
+		return stats;
+	}
+
 	/** Sibling sessions can run while this diff is on screen; undo checks again under its lock. */
 	public overlapReason(entries: readonly SnapshotCheckpoint[]): string | null {
 		const first = entries[0];
@@ -731,46 +1049,301 @@ export class Snapshots {
 		return null;
 	}
 
-	private computeSafeChanges(entries: readonly SnapshotCheckpoint[]): FileChange[] | null {
-		if (!entries.length || entries.some(entry => !entry.end)) return null;
-		// A checkout created during a turn is outside the snapshot. Keep the entire
-		// restore plan intact rather than pretending we can undo that turn fully.
-		if (entries.some(entry => entry.nestedRepoAdded)) {
+	/**
+	 * Plans a line-aware revert across `entries` (oldest first), applying each turn's
+	 * inverse edit newest-first so unrelated user edits made between or after turns survive.
+	 * Returns `null` for legacy checkpoints without an `end` boundary.
+	 */
+	private planEntries(entries: readonly SnapshotCheckpoint[]): RestorePlan | null {
+		if (!entries.length || entries.some((entry) => !entry.end)) return null;
+		if (entries.some((entry) => entry.nestedRepoAdded)) {
 			throw new SnapshotError("Cannot restore files: a nested Git repository appeared during the turn. No files were changed; checkpoints were kept.");
 		}
-		const first = entries[0]!;
 		const overlap = this.overlapReason(entries);
 		if (overlap) throw new SnapshotError(overlap);
 
-		const owned = new Set<string>();
+		const first = entries[0]!;
+		const nowTree = this.snapshotReadOnlyTreeSha();
+		const ownedSet = new Set<string>();
 		for (const entry of entries) {
 			for (const [, p] of Snapshots.parseNullPairs(
 				this.runGit(["diff", "--name-status", "--no-renames", "-z", entry.commit, entry.end!]),
 			)) {
-				owned.add(p);
+				ownedSet.add(p);
 			}
 		}
-		const nowTree = this.snapshotReadOnlyTreeSha();
-		const ownedParents = new Set([...owned].flatMap(path => [...gitParents(path)]));
-		const conflicts = new Set<string>();
-		for (const [i, entry] of entries.entries()) {
-			// A user's edit can fall between two turns as well as after the final turn.
-			const next = entries[i + 1]?.commit ?? nowTree;
-			const outside = this.runGit(["diff", "--name-only", "--no-renames", "-z", entry.end!, next]);
-			for (const path of outside.split("\0").filter(Boolean)) {
-				if (owned.has(path) || ownedParents.has(path) || [...gitParents(path)].some(parent => owned.has(parent))) {
-					conflicts.add(path);
+		const owned = [...ownedSet].sort();
+		const refs = new Set<string>([nowTree]);
+		for (const entry of entries) {
+			refs.add(entry.commit);
+			refs.add(entry.end!);
+		}
+		const trees = new Map<string, Map<string, TreeEntry>>();
+		for (const ref of refs) {
+			trees.set(ref, this.readTreeEntries(ref, owned));
+		}
+		const current = trees.get(nowTree)!;
+		const steps: PlanStep[] = [];
+		for (const path of owned) {
+			const nowEntry = current.get(path) ?? null;
+			let result: PlannedContent = nowEntry;
+			let how: PlanKind = "restore";
+			let source = nowTree;
+			for (let i = entries.length - 1; i >= 0; i -= 1) {
+				const entry = entries[i]!;
+				const before = trees.get(entry.commit)?.get(path) ?? null;
+				const after = trees.get(entry.end!)?.get(path) ?? null;
+				if (sameTreeEntry(before, after)) continue;
+				if (samePlannedContent(result, after)) {
+					result = before;
+					source = entry.commit;
+					continue;
+				}
+				const merged = this.mergeVersions(result, after, before);
+				if (merged === null) {
+					how = "conflict";
+					source = first.commit;
+					result = trees.get(source)?.get(path) ?? null;
+					break;
+				}
+				result = merged;
+				how = "kept";
+			}
+			const unchanged =
+				samePlannedContent(result, nowEntry) ||
+				(result instanceof Uint8Array &&
+					(() => {
+						const nowText = this.asTextBytes(nowEntry);
+						return nowText !== null && Buffer.compare(result, nowText) === 0;
+					})());
+			if (!unchanged) {
+				steps.push({ path, how, result, source });
+			}
+		}
+
+		// Deterministic fingerprint of the checkpoints and live state of every owned path
+		// so a forced restore refuses if live files changed after preview.
+		const hash = createHash("sha256");
+		hash.update(JSON.stringify({
+			entries: entries.map((e) => [e.commit, e.end]),
+			owned: owned.map((p) => {
+				const cur = current.get(p);
+				return [p, cur ? `${cur.mode}:${cur.oid}` : null];
+			}),
+			steps: steps.map((s) => [s.path, s.how]),
+		}));
+		return { nowTree, current, steps, token: hash.digest("hex") };
+	}
+
+	private buildPreview(plan: RestorePlan): SnapshotRestorePreview {
+		const changes: FileChange[] = plan.steps.map((step) => [
+			statusForPlan(plan.current.get(step.path) ?? null, step.result),
+			step.path,
+		]);
+		checkRestorePaths(this.workdir, changes);
+
+		const stats = new Map<string, SnapshotFileStat>();
+		const bySource = new Map<string, string[]>();
+		for (const step of plan.steps) {
+			if (step.result instanceof Uint8Array) continue;
+			const list = bySource.get(step.source) ?? [];
+			list.push(step.path);
+			bySource.set(step.source, list);
+		}
+		for (const [source, paths] of bySource) {
+			for (const [filePath, stat] of this.diffStatsForRef(plan.nowTree, source, paths)) {
+				stats.set(filePath, stat);
+			}
+		}
+
+		const files: SnapshotRestoreFileStat[] = [];
+		const conflicts: string[] = [];
+		for (const step of plan.steps) {
+			const status = statusForPlan(plan.current.get(step.path) ?? null, step.result);
+			const conflict = step.how === "conflict";
+			if (conflict) conflicts.push(step.path);
+			let binary = false;
+			let added = 0;
+			let deleted = 0;
+			if (step.result instanceof Uint8Array) {
+				const oldBytes = this.asTextBytes(plan.current.get(step.path) ?? null) ?? Buffer.alloc(0);
+				const counts = computeLineCounts(oldBytes, step.result);
+				added = counts.added;
+				deleted = counts.deleted;
+			} else {
+				const stat = stats.get(step.path);
+				if (stat) {
+					binary = stat.binary;
+					added = stat.added;
+					deleted = stat.deleted;
 				}
 			}
+			files.push({
+				path: step.path,
+				status,
+				binary,
+				added,
+				deleted,
+				kept: step.how === "kept",
+				conflict,
+			});
 		}
-		if (conflicts.size > 0) {
+		return { files, conflicts, token: plan.token };
+	}
+
+	private removePath(relPath: string): void {
+		const fullTarget = join(this.workdir, relPath);
+		rmSync(fullTarget, { recursive: true, force: true });
+		let parent = dirname(fullTarget);
+		while (parent !== this.workdir) {
+			try {
+				rmdirSync(parent);
+			} catch {
+				break;
+			}
+			parent = dirname(parent);
+		}
+	}
+
+	private clearDirectoryTarget(relPath: string): void {
+		const fullTarget = join(this.workdir, relPath);
+		const stat = lstatSync(fullTarget, { throwIfNoEntry: false });
+		if (stat?.isDirectory() && !stat.isSymbolicLink()) {
+			rmSync(fullTarget, { recursive: true, force: true });
+		}
+	}
+
+	private writeMergedFile(relPath: string, bytes: Uint8Array, onBeforeMutate?: () => void): void {
+		const fullTarget = join(this.workdir, relPath);
+		const parent = dirname(fullTarget);
+		mkdirSync(parent, { recursive: true });
+		let mode: number | undefined;
+		try {
+			const st = lstatSync(fullTarget);
+			if (st.isFile()) mode = st.mode & 0o777;
+		} catch {
+			/* Creating file. */
+		}
+		const temp = join(parent, `.freehand-merge-${randomUUID().slice(0, 8)}.tmp`);
+		try {
+			writeFileSync(temp, bytes, { mode: mode ?? 0o666, flag: "wx" });
+			if (mode !== undefined && process.platform !== "win32") {
+				chmodSync(temp, mode);
+			}
+			onBeforeMutate?.();
+			this.clearDirectoryTarget(relPath);
+			renameSync(temp, fullTarget);
+		} finally {
+			rmSync(temp, { force: true });
+		}
+	}
+
+	private rollbackTouchedPaths(
+		nowTree: string,
+		current: ReadonlyMap<string, TreeEntry>,
+		touched: readonly string[],
+	): Error | null {
+		const unique = [...new Set(touched)];
+		const toRestore: string[] = [];
+		try {
+			for (const relPath of unique) {
+				if (!current.has(relPath)) {
+					this.removePath(relPath);
+				} else {
+					this.clearDirectoryTarget(relPath);
+					toRestore.push(relPath);
+				}
+			}
+			for (let i = 0; i < toRestore.length; i += 200) {
+				this.runGit([
+					"checkout",
+					"-f",
+					nowTree,
+					"--",
+					...toRestore.slice(i, i + 200).map((p) => `:(literal)${p}`),
+				]);
+			}
+			return null;
+		} catch (err) {
+			return err instanceof Error ? err : new Error(String(err));
+		}
+	}
+
+	private applyPlan(
+		plan: RestorePlan,
+		options?: { readonly force?: boolean; readonly expectedPreviewToken?: string },
+	): FileChange[] {
+		const force = options?.force === true;
+		const conflicts = plan.steps.filter((step) => step.how === "conflict").map((step) => step.path);
+		if (force && options?.expectedPreviewToken && plan.token !== options.expectedPreviewToken) {
+			throw new SnapshotStalePreviewError(conflicts.length > 0 ? conflicts : plan.steps.map((s) => s.path));
+		}
+		if (conflicts.length > 0 && !force) {
+			throw new SnapshotConflict(conflicts);
+		}
+		const changes: FileChange[] = plan.steps.map((step) => [
+			statusForPlan(plan.current.get(step.path) ?? null, step.result),
+			step.path,
+		]);
+		checkRestorePaths(this.workdir, changes);
+
+		const backupCommit = conflicts.length > 0
+			? this.createBackupCommit(plan.nowTree, "before forced restore")
+			: null;
+
+		const touched: string[] = [];
+		try {
+			// Pass 1: remove files whose target is absent so file<->dir swaps are order-independent.
+			for (const step of plan.steps) {
+				if (step.result === null) {
+					touched.push(step.path);
+					this.removePath(step.path);
+				}
+			}
+			// Pass 2: write merged text files atomically and batch git checkouts by source commit.
+			const bySource = new Map<string, string[]>();
+			for (const step of plan.steps) {
+				if (step.result === null) continue;
+				if (step.result instanceof Uint8Array) {
+					this.writeMergedFile(step.path, step.result, () => {
+						touched.push(step.path);
+					});
+				} else {
+					touched.push(step.path);
+					this.clearDirectoryTarget(step.path);
+					const list = bySource.get(step.source) ?? [];
+					list.push(step.path);
+					bySource.set(step.source, list);
+				}
+			}
+			for (const [source, paths] of bySource) {
+				for (let i = 0; i < paths.length; i += 200) {
+					this.runGit([
+						"checkout",
+						"-f",
+						source,
+						"--",
+						...paths.slice(i, i + 200).map((path) => `:(literal)${path}`),
+					]);
+				}
+			}
+		} catch (err) {
+			const rollbackErr = this.rollbackTouchedPaths(plan.nowTree, plan.current, touched);
+			if (rollbackErr) {
+				const recoveryCommit = backupCommit ?? this.createBackupCommit(plan.nowTree, "before failed restore");
+				this.setOverwritten({ commit: recoveryCommit, paths: [...new Set(touched)].sort() });
+				throw new SnapshotError(
+					`Restore failed partway (${err instanceof Error ? err.message : String(err)}) and automatic rollback could not finish. Your previous files were saved and can be put back.`,
+				);
+			}
+			if (err instanceof SnapshotError) throw err;
 			throw new SnapshotError(
-				`These files changed after this session's turn: ${[...conflicts].sort().slice(0, 10).join(", ")}. Nothing was restored.`,
+				`Cannot restore files: ${err instanceof Error ? err.message : String(err)}. Previous file contents were restored; checkpoints were kept.`,
 			);
 		}
-		return Snapshots.parseNullPairs(
-			this.runGit(["diff", "--name-status", "--no-renames", "-z", first.commit, nowTree]),
-		).filter(([, p]) => owned.has(p));
+
+		this.setOverwritten(backupCommit && conflicts.length > 0 ? { commit: backupCommit, paths: conflicts } : null);
+		return changes;
 	}
 
 	private applyRestore(
@@ -786,19 +1359,10 @@ export class Snapshots {
 		checkRestorePaths(this.workdir, targetChanges);
 		const toCheckout: string[] = [];
 		for (const [status, relPath] of targetChanges) {
-			const fullTarget = join(this.workdir, relPath);
 			if (status === "A") {
-				rmSync(fullTarget, { recursive: true, force: true });
-				let parent = dirname(fullTarget);
-				while (parent !== this.workdir) {
-					try {
-						rmdirSync(parent);
-					} catch {
-						break;
-					}
-					parent = dirname(parent);
-				}
+				this.removePath(relPath);
 			} else {
+				this.clearDirectoryTarget(relPath);
 				toCheckout.push(relPath);
 			}
 		}
@@ -808,61 +1372,170 @@ export class Snapshots {
 		return targetChanges;
 	}
 
-	private rangeRestorePlan(commit: string) {
+	private selectRange(commit: string): { readonly range: readonly SnapshotCheckpoint[]; readonly keep: readonly SnapshotCheckpoint[] } {
 		const entries = this.entries();
-		const at = entries.findIndex(entry => entry.commit === commit);
+		const at = entries.findIndex((entry) => entry.commit === commit);
 		if (at < 0) throw new SnapshotError("The selected checkpoint is no longer available.");
 		const range = entries.slice(at);
-		if (range.some(entry => entry.workdir && entry.workdir !== this.workdir)) {
+		if (range.some((entry) => entry.workdir && entry.workdir !== this.workdir)) {
 			throw new SnapshotError("The selected checkpoints belong to another working directory.");
 		}
-		const changes = this.computeSafeChanges(range);
-		if (!changes) throw new SnapshotError("These checkpoints have no recorded turn end. Inspect the diff before restoring files.");
-		return { changes, keep: entries.slice(0, at) };
+		return { range, keep: entries.slice(0, at) };
 	}
 
-	public async previewRestoreTo(commit: string): Promise<readonly FileChange[]> {
-		return this.withRepoLock(() => {
-			const { changes } = this.rangeRestorePlan(commit);
-			checkRestorePaths(this.workdir, changes);
-			return changes;
+	public async previewRestoreTo(commit: string): Promise<SnapshotRestorePreview> {
+		return await this.withRepoLock(() => {
+			const { range } = this.selectRange(commit);
+			const plan = this.planEntries(range);
+			if (!plan) {
+				throw new SnapshotError("These checkpoints have no recorded turn end. Inspect the diff before restoring files.");
+			}
+			return this.buildPreview(plan);
 		});
 	}
 
-	public async restoreTo(commit: string): Promise<readonly FileChange[]> {
-		return this.withRepoLock(() => {
-			const { changes, keep } = this.rangeRestorePlan(commit);
-			this.applyRestore(commit, changes);
+	public async restoreTo(
+		commit: string,
+		options?: { readonly requireEnd?: boolean; readonly force?: boolean; readonly expectedPreviewToken?: string },
+	): Promise<readonly FileChange[]> {
+		const requireEnd = options?.requireEnd ?? true;
+		return await this.withRepoLock(() => {
+			const { range, keep } = this.selectRange(commit);
+			const plan = this.planEntries(range);
+			if (requireEnd && !plan) {
+				throw new SnapshotError("These checkpoints have no recorded turn end. Inspect the diff before restoring files.");
+			}
+			const changes = plan
+				? this.applyPlan(plan, options)
+				: (() => {
+					const done = this.applyRestore(commit);
+					this.setOverwritten(null);
+					return done;
+				})();
 			this.saveEntries(keep);
 			return changes;
 		});
 	}
 
-	public async undo(options?: { readonly requireEnd?: boolean; readonly expectedTurn?: string }): Promise<{
+	public async restorePaths(commit: string, paths: readonly string[]): Promise<readonly FileChange[]> {
+		return await this.withRepoLock(() => {
+			const wanted = new Set(paths);
+			if (wanted.size === 0) return [];
+			const nowTree = this.snapshotReadOnlyTreeSha();
+			const changes = Snapshots.parseNullPairs(
+				this.runGit(["diff", "--name-status", "--no-renames", "-z", commit, nowTree]),
+			).filter(([, path]) => wanted.has(path));
+			return this.applyRestore(commit, changes);
+		});
+	}
+
+	public async putBack(): Promise<readonly FileChange[]> {
+		return await this.withRepoLock(() => {
+			const backup = this.readOverwritten();
+			if (!backup) {
+				throw new SnapshotError("There are no overwritten changes to put back.");
+			}
+			const wanted = new Set(backup.paths);
+			const nowTree = this.snapshotReadOnlyTreeSha();
+			const changes = Snapshots.parseNullPairs(
+				this.runGit(["diff", "--name-status", "--no-renames", "-z", backup.commit, nowTree]),
+			).filter(([, path]) => wanted.has(path));
+			const done = this.applyRestore(backup.commit, changes);
+			this.setOverwritten(null);
+			return done;
+		});
+	}
+
+	private selectUndoEntry(
+		list: readonly SnapshotCheckpoint[],
+		expectedTurn?: string,
+	): SnapshotCheckpoint | null {
+		const last = expectedTurn === undefined ? list.at(-1) : list.find((entry) => entry.commit === expectedTurn);
+		if (expectedTurn !== undefined && (!last?.end || last.hadBash !== true)) {
+			throw new SnapshotError("Select a closed turn that ran Bash before undoing files.");
+		}
+		if (last && list.slice(list.indexOf(last) + 1).some((entry) => !entry.end)) {
+			throw new SnapshotError("A later turn has no recorded end. Inspect the changes before restoring files.");
+		}
+		if (!last) return null;
+		if (last.workdir && last.workdir !== this.workdir) {
+			throw new SnapshotError("The selected turn belongs to another working directory.");
+		}
+		return last;
+	}
+
+	public async previewUndo(options?: {
+		readonly requireEnd?: boolean;
+		readonly expectedTurn?: string;
+	}): Promise<SnapshotRestorePreview | null> {
+		return await this.withRepoLock(() => {
+			const list = this.entries();
+			const last = this.selectUndoEntry(list, options?.expectedTurn);
+			if (!last) return null;
+			const plan = this.planEntries([last]);
+			if (!plan) {
+				if (options?.requireEnd) {
+					throw new SnapshotError(
+						"This checkpoint has no recorded turn end. Inspect the diff and restore individual files in Git.",
+					);
+				}
+				const nowTree = this.snapshotReadOnlyTreeSha();
+				const statusPairs = Snapshots.parseNullPairs(
+					this.runGit(["diff", "--name-status", "--no-renames", "-z", last.commit, nowTree]),
+				);
+				checkRestorePaths(this.workdir, statusPairs);
+				const stats = this.diffStatsForRef(nowTree, last.commit, statusPairs.map(([, p]) => p));
+				const files: SnapshotRestoreFileStat[] = statusPairs.map(([status, filePath]) => {
+					const stat = stats.get(filePath);
+					return {
+						path: filePath,
+						status,
+						binary: stat?.binary ?? false,
+						added: stat?.added ?? 0,
+						deleted: stat?.deleted ?? 0,
+						kept: false,
+						conflict: false,
+					};
+				});
+				const token = createHash("sha256")
+					.update(JSON.stringify({ legacy: true, commit: last.commit, nowTree }))
+					.digest("hex");
+				return { files, conflicts: [], token };
+			}
+			return this.buildPreview(plan);
+		});
+	}
+
+	public async undo(options?: {
+		readonly requireEnd?: boolean;
+		readonly expectedTurn?: string;
+		readonly force?: boolean;
+		readonly expectedPreviewToken?: string;
+	}): Promise<{
 		readonly checkpoint: SnapshotCheckpoint;
 		readonly changes: ReadonlyArray<readonly [string, string]>;
+		readonly overwritten: readonly string[];
 	} | null> {
 		return await this.withRepoLock(() => {
 			const list = this.entries();
-			const exact = options?.expectedTurn;
-			const last = exact === undefined ? list.at(-1) : list.find(entry => entry.commit === exact);
-			if (exact !== undefined && (!last?.end || last.hadBash !== true)) {
-				throw new SnapshotError("Select a closed turn that ran Bash before undoing files.");
-			}
-			if (last && list.slice(list.indexOf(last) + 1).some(entry => !entry.end)) {
-				throw new SnapshotError("A later turn has no recorded end. Inspect the changes before restoring files.");
-			}
+			const last = this.selectUndoEntry(list, options?.expectedTurn);
 			if (!last) return null;
-			if (last.workdir && last.workdir !== this.workdir) throw new SnapshotError("The selected turn belongs to another working directory.");
-			const safe = this.computeSafeChanges([last]);
-			if (options?.requireEnd && safe === null) {
+			const plan = this.planEntries([last]);
+			if (options?.requireEnd && plan === null) {
 				throw new SnapshotError(
 					"This checkpoint has no recorded turn end. Inspect the diff and restore individual files in Git.",
 				);
 			}
-			const changes = this.applyRestore(last.commit, safe);
-			this.saveEntries(list.filter(entry => entry.commit !== last.commit));
-			return { checkpoint: last, changes };
+			const changes = plan
+				? this.applyPlan(plan, options)
+				: (() => {
+					const done = this.applyRestore(last.commit);
+					this.setOverwritten(null);
+					return done;
+				})();
+			const overwritten = this.readOverwritten()?.paths ?? [];
+			this.saveEntries(list.filter((entry) => entry.commit !== last.commit));
+			return { checkpoint: last, changes, overwritten };
 		});
 	}
 }
