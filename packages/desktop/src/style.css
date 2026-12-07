@@ -1193,7 +1193,9 @@ progress::-webkit-progress-value { background: var(--accent); }
 	background: var(--selected);
 	box-shadow: inset 2px 0 0 var(--accent);
 }
-.palette-item-main { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+.palette-item.hit { align-items: flex-start; }
+.palette-item-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.palette-item-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .palette-item-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 560; }
 .palette-item-detail {
 	color: var(--muted);

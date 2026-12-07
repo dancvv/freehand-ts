@@ -1,4 +1,5 @@
 import type { DesktopBridge, Reply, Workspace } from "./protocol.js";
+import { renderHighlightedText } from "./search-highlight.js";
 import {
 	EMPTY_TRASH_CONFIRM,
 	type SessionExportFormat,
@@ -667,16 +668,21 @@ export class SessionLibraryPanel {
 			row.setAttribute("aria-selected", "false");
 			row.dataset.jumpKind = entry.kind;
 			const main = el("span", undefined, "palette-item-main");
+			const head = el("span", undefined, "palette-item-head");
 			if (entry.running) {
 				const dot = el("span", undefined, "run-dot");
 				dot.setAttribute("aria-hidden", "true");
-				main.append(dot);
+				head.append(dot);
 			}
-			main.append(el("span", entry.title, "palette-item-title"));
-			row.append(main, el("span", entry.detail, "palette-item-detail"));
+			head.append(el("span", entry.title, "palette-item-title"));
+			main.append(head);
 			if (entry.snippet) {
-				row.append(el("span", entry.snippet, "palette-item-snippet"));
+				row.classList.add("hit");
+				const snippetEl = el("span", undefined, "palette-item-snippet");
+				renderHighlightedText(snippetEl, entry.snippet, query, 24);
+				main.append(snippetEl);
 			}
+			row.append(main, el("span", entry.detail, "palette-item-detail"));
 			row.addEventListener("mouseenter", () => this.highlightJump(index));
 			row.addEventListener("click", () => {
 				this.opts.onCloseModal(this.opts.jumpDialog);
@@ -1128,7 +1134,9 @@ export class SessionLibraryPanel {
 
 		main.append(titleEl, meta);
 		if (searchHit?.snippet) {
-			main.append(el("div", searchHit.snippet, "session-library-snippet"));
+			const snippetEl = el("div", undefined, "session-library-snippet");
+			renderHighlightedText(snippetEl, searchHit.snippet, this.librarySearch.value.trim(), 32);
+			main.append(snippetEl);
 		}
 
 		const lockedElsewhere = item.externalOwnerPid !== null;
