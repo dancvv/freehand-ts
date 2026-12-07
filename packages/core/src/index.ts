@@ -6,7 +6,25 @@ export * from "./executor.js";
 export * from "./media.js";
 export * from "./pricing.js";
 export * from "./progress.js";
-export { BATCH_CHECKPOINT_FILENAME, readFailedRequest } from "./recovery.js";
+export {
+	appendBatchCheckpointResult,
+	BATCH_CHECKPOINT_FILENAME,
+	BATCH_CHECKPOINT_READ_CHUNK_BYTES,
+	BatchCheckpointRecoveryError,
+	clearBatchCheckpoint,
+	loadBatchCheckpoint,
+	MAX_BATCH_CHECKPOINT_LINE_BYTES,
+	readBatchCheckpoint,
+	readFailedRequest,
+	writeBatchCheckpointStart,
+	type BatchCheckpointLoadResult,
+	type BatchCheckpointMeta,
+	type BatchCheckpointReadOptions,
+	type BatchCheckpointResult,
+	type BatchCheckpointStart,
+	type BatchCheckpointWriteOptions,
+	type LoadedBatchCheckpoint,
+} from "./recovery.js";
 export * from "./prompt.js";
 export * from "./proxy.js";
 export * from "./providers/index.js";

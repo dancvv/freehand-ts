@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import {
 	appendFileSync,
@@ -20,7 +21,33 @@ import {
 } from "./types.js";
 
 export const BATCH_CHECKPOINT_FILENAME = "batch-checkpoint.jsonl";
-export const MAX_BATCH_CHECKPOINT_BYTES = 32 * 1024 * 1024;
+export const BATCH_CHECKPOINT_READ_CHUNK_BYTES = 64 * 1024;
+export const MAX_BATCH_CHECKPOINT_LINE_BYTES = Math.min(256 * 1024 * 1024, bufferConstants.MAX_STRING_LENGTH);
+
+export interface BatchCheckpointWriteOptions {
+	readonly maxLineBytes?: number;
+}
+
+export interface BatchCheckpointReadOptions {
+	readonly chunkBytes?: number;
+	readonly maxLineBytes?: number;
+}
+
+export class BatchCheckpointRecoveryError extends Error {
+	public readonly filePath: string;
+	public readonly reason: string;
+	public readonly lineNumber: number;
+
+	public constructor(filePath: string, reason: string, lineNumber: number) {
+		super(
+			`Cannot safely recover interrupted tool batch from ${filePath} (${reason}); checkpoint file was preserved so completed tool results are not lost or mislabeled.`,
+		);
+		this.name = "BatchCheckpointRecoveryError";
+		this.filePath = filePath;
+		this.reason = reason;
+		this.lineNumber = lineNumber;
+	}
+}
 
 export interface BatchCheckpointMeta {
 	readonly turn: number;
@@ -65,6 +92,20 @@ export interface LoadedBatchCheckpoint {
 	readonly start: BatchCheckpointStart;
 	readonly results: readonly BatchCheckpointResult[];
 }
+
+export type BatchCheckpointLoadResult =
+	| { readonly status: "absent" }
+	| {
+			readonly status: "ok";
+			readonly checkpoint: LoadedBatchCheckpoint;
+			readonly truncatedTail: boolean;
+	  }
+	| {
+			readonly status: "unrecoverable";
+			readonly reason: string;
+			readonly lineNumber: number;
+			readonly start?: BatchCheckpointStart;
+	  };
 
 export function readFailedRequest(meta: unknown): AgentMeta["failed_request"] {
 	if (!isJsonObject(meta) || meta["status"] !== "error") return undefined;
@@ -242,7 +283,6 @@ function parseCheckpointResult(
 	raw: unknown,
 	batchId: string,
 	allowedIds: ReadonlySet<string>,
-	seenIds: ReadonlySet<string>,
 ): BatchCheckpointResult | null {
 	if (!isJsonObject(raw) || raw["v"] !== 1 || raw["kind"] !== "tool_result") return null;
 	const callId = raw["call_id"];
@@ -253,7 +293,6 @@ function parseCheckpointResult(
 		raw["batch_id"] !== batchId ||
 		typeof callId !== "string" ||
 		!allowedIds.has(callId) ||
-		seenIds.has(callId) ||
 		!isJsonObject(item) ||
 		!isNonNegativeFinite(toolCalls) ||
 		!isNonNegativeFinite(bashCalls)
@@ -271,29 +310,89 @@ function parseCheckpointResult(
 	};
 }
 
-function readBoundedText(filePath: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } | null {
-	const st = statSync(filePath, { throwIfNoEntry: false });
-	if (!st || !st.isFile() || st.size === 0) return null;
-	const limit = Math.min(st.size, maxBytes);
-	const truncated = st.size > maxBytes;
-	const buf = Buffer.allocUnsafe(limit);
-	const fd = openSync(filePath, "r");
-	let offset = 0;
-	try {
-		while (offset < limit) {
-			const n = readSync(fd, buf, offset, limit - offset, offset);
-			if (n <= 0) break;
-			offset += n;
+type JsonlLineEvent =
+	| { readonly kind: "line"; readonly lineNumber: number; readonly text: string; readonly terminated: boolean }
+	| { readonly kind: "too_large"; readonly lineNumber: number; readonly bytes: number; readonly limit: number };
+
+function* iterJsonlLines(fd: number, chunkBytes: number, maxLineBytes: number): Generator<JsonlLineEvent> {
+	const readBuf = Buffer.allocUnsafe(chunkBytes);
+	let lineChunks: Buffer[] = [];
+	let lineBytes = 0;
+	let lineNumber = 1;
+	let fileOffset = 0;
+
+	const flushLine = (terminated: boolean): JsonlLineEvent => {
+		// Splitting raw Buffers on 0x0a before decoding keeps multi-byte UTF-8 sequences intact across chunks.
+		const raw =
+			lineChunks.length === 0
+				? ""
+				: lineChunks.length === 1
+					? lineChunks[0]!.toString("utf8")
+					: Buffer.concat(lineChunks, lineBytes).toString("utf8");
+		lineChunks = [];
+		lineBytes = 0;
+		const text = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+		const ev: JsonlLineEvent = { kind: "line", lineNumber, text, terminated };
+		lineNumber += 1;
+		return ev;
+	};
+
+	while (true) {
+		const bytesRead = readSync(fd, readBuf, 0, chunkBytes, fileOffset);
+		if (bytesRead <= 0) break;
+		fileOffset += bytesRead;
+
+		const chunk = readBuf.subarray(0, bytesRead);
+		let start = 0;
+		while (start < bytesRead) {
+			const nlIdx = chunk.indexOf(0x0a, start);
+			const end = nlIdx >= 0 ? nlIdx : bytesRead;
+			const segLen = end - start;
+			const hasNewline = nlIdx >= 0;
+			const projected = lineBytes + segLen + (hasNewline ? 1 : 0);
+			if (projected > maxLineBytes) {
+				lineChunks = [];
+				yield { kind: "too_large", lineNumber, bytes: projected, limit: maxLineBytes };
+				return;
+			}
+			if (segLen > 0) {
+				lineChunks.push(Buffer.from(chunk.subarray(start, end)));
+				lineBytes += segLen;
+			}
+			if (hasNewline) {
+				yield flushLine(true);
+				start = nlIdx + 1;
+			} else {
+				break;
+			}
 		}
-	} finally {
-		closeSync(fd);
 	}
-	return { text: buf.subarray(0, offset).toString("utf8"), truncated };
+
+	if (lineBytes > 0) {
+		yield flushLine(false);
+	}
 }
 
-export function writeBatchCheckpointStart(filePath: string, start: BatchCheckpointStart): void {
+function serializeCheckpointLine(
+	record: BatchCheckpointStart | BatchCheckpointResult,
+	options?: BatchCheckpointWriteOptions,
+): string {
+	const limit = Math.max(1, Math.trunc(options?.maxLineBytes ?? MAX_BATCH_CHECKPOINT_LINE_BYTES));
+	const line = `${JSON.stringify(record)}\n`;
+	const bytes = Buffer.byteLength(line, "utf8");
+	if (bytes > limit) {
+		throw new RangeError(`Batch checkpoint record exceeds maximum supported line size (${bytes} > ${limit} bytes)`);
+	}
+	return line;
+}
+
+export function writeBatchCheckpointStart(
+	filePath: string,
+	start: BatchCheckpointStart,
+	options?: BatchCheckpointWriteOptions,
+): void {
+	const line = serializeCheckpointLine(start, options);
 	const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
-	const line = `${JSON.stringify(start)}\n`;
 	try {
 		writeFileSync(tmp, line, { encoding: "utf8", mode: 0o600 });
 		renameSync(tmp, filePath);
@@ -303,52 +402,161 @@ export function writeBatchCheckpointStart(filePath: string, start: BatchCheckpoi
 	}
 }
 
-export function appendBatchCheckpointResult(filePath: string, result: BatchCheckpointResult): void {
-	appendFileSync(filePath, `${JSON.stringify(result)}\n`, { encoding: "utf8", mode: 0o600 });
+export function appendBatchCheckpointResult(
+	filePath: string,
+	result: BatchCheckpointResult,
+	options?: BatchCheckpointWriteOptions,
+): void {
+	const line = serializeCheckpointLine(result, options);
+	appendFileSync(filePath, line, { encoding: "utf8", mode: 0o600 });
+}
+
+export function loadBatchCheckpoint(
+	filePath: string,
+	options?: BatchCheckpointReadOptions,
+): BatchCheckpointLoadResult {
+	const chunkBytes = Math.max(1, Math.trunc(options?.chunkBytes ?? BATCH_CHECKPOINT_READ_CHUNK_BYTES));
+	const maxLineBytes = Math.max(1, Math.trunc(options?.maxLineBytes ?? MAX_BATCH_CHECKPOINT_LINE_BYTES));
+
+	let st: ReturnType<typeof statSync>;
+	try {
+		st = statSync(filePath, { throwIfNoEntry: false });
+	} catch (err) {
+		return {
+			status: "unrecoverable",
+			reason: `failed to stat checkpoint: ${err instanceof Error ? err.message : String(err)}`,
+			lineNumber: 0,
+		};
+	}
+	if (!st) return { status: "absent" };
+	if (!st.isFile()) {
+		return { status: "unrecoverable", reason: "checkpoint path is not a regular file", lineNumber: 0 };
+	}
+	if (st.size === 0) return { status: "absent" };
+
+	let fd: number;
+	try {
+		fd = openSync(filePath, "r");
+	} catch (err) {
+		return {
+			status: "unrecoverable",
+			reason: `failed to open checkpoint: ${err instanceof Error ? err.message : String(err)}`,
+			lineNumber: 0,
+		};
+	}
+
+	let start: BatchCheckpointStart | null = null;
+	let allowedIds: Set<string> | null = null;
+	const seenIds = new Set<string>();
+	const results: BatchCheckpointResult[] = [];
+	let truncatedTail = false;
+
+	try {
+		for (const ev of iterJsonlLines(fd, chunkBytes, maxLineBytes)) {
+			if (ev.kind === "too_large") {
+				return {
+					status: "unrecoverable",
+					reason: `record on line ${ev.lineNumber} exceeds maximum supported line size (${ev.limit} bytes)`,
+					lineNumber: ev.lineNumber,
+					...(start ? { start } : {}),
+				};
+			}
+
+			const trimmed = ev.text.trim();
+			if (!trimmed) continue;
+
+			if (!start) {
+				let startRaw: unknown;
+				try {
+					startRaw = JSON.parse(trimmed);
+				} catch (err) {
+					return {
+						status: "unrecoverable",
+						reason: `invalid batch_start JSON on line ${ev.lineNumber}: ${err instanceof Error ? err.message : String(err)}`,
+						lineNumber: ev.lineNumber,
+					};
+				}
+				const parsedStart = parseCheckpointStart(startRaw);
+				if (!parsedStart) {
+					return {
+						status: "unrecoverable",
+						reason: `invalid batch_start schema on line ${ev.lineNumber}`,
+						lineNumber: ev.lineNumber,
+					};
+				}
+				start = parsedStart;
+				allowedIds = new Set(parsedStart.call_ids);
+				continue;
+			}
+
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(trimmed);
+			} catch (err) {
+				// A genuinely torn final write has no terminating newline at EOF; preserve earlier complete results.
+				if (!ev.terminated) {
+					truncatedTail = true;
+					break;
+				}
+				return {
+					status: "unrecoverable",
+					reason: `corrupt JSON record on line ${ev.lineNumber}: ${err instanceof Error ? err.message : String(err)}`,
+					lineNumber: ev.lineNumber,
+					start,
+				};
+			}
+
+			const rec = parseCheckpointResult(parsed, start.batch_id, allowedIds!);
+			if (!rec) {
+				if (!ev.terminated) {
+					truncatedTail = true;
+					break;
+				}
+				return {
+					status: "unrecoverable",
+					reason: `invalid tool_result record on line ${ev.lineNumber}`,
+					lineNumber: ev.lineNumber,
+					start,
+				};
+			}
+			if (seenIds.has(rec.call_id)) continue;
+			seenIds.add(rec.call_id);
+			results.push(rec);
+		}
+	} catch (err) {
+		return {
+			status: "unrecoverable",
+			reason: `failed to read checkpoint: ${err instanceof Error ? err.message : String(err)}`,
+			lineNumber: 0,
+			...(start ? { start } : {}),
+		};
+	} finally {
+		closeSync(fd);
+	}
+
+	if (!start) {
+		return { status: "unrecoverable", reason: "checkpoint file contains no batch_start record", lineNumber: 1 };
+	}
+
+	return {
+		status: "ok",
+		checkpoint: { start, results },
+		truncatedTail,
+	};
 }
 
 export function readBatchCheckpoint(
 	filePath: string,
-	maxBytes: number = MAX_BATCH_CHECKPOINT_BYTES,
+	options?: BatchCheckpointReadOptions | number,
 ): LoadedBatchCheckpoint | null {
-	let raw: { readonly text: string; readonly truncated: boolean } | null;
-	try {
-		raw = readBoundedText(filePath, maxBytes);
-	} catch {
-		return null;
+	const opts: BatchCheckpointReadOptions | undefined =
+		typeof options === "number" ? { maxLineBytes: options } : options;
+	const loaded = loadBatchCheckpoint(filePath, opts);
+	if (loaded.status === "absent") return null;
+	if (loaded.status === "unrecoverable") {
+		throw new BatchCheckpointRecoveryError(filePath, loaded.reason, loaded.lineNumber);
 	}
-	if (!raw) return null;
-
-	const text = raw.truncated ? raw.text.slice(0, Math.max(0, raw.text.lastIndexOf("\n"))) : raw.text;
-	const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
-	if (lines.length === 0) return null;
-
-	let startRaw: unknown;
-	try {
-		startRaw = JSON.parse(lines[0]!);
-	} catch {
-		return null;
-	}
-	const start = parseCheckpointStart(startRaw);
-	if (!start) return null;
-
-	const allowedIds = new Set(start.call_ids);
-	const seenIds = new Set<string>();
-	const results: BatchCheckpointResult[] = [];
-	for (let i = 1; i < lines.length; i += 1) {
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(lines[i]!);
-		} catch {
-			// A crash mid-append can leave a truncated trailing line; preserve earlier valid results.
-			break;
-		}
-		const rec = parseCheckpointResult(parsed, start.batch_id, allowedIds, seenIds);
-		if (!rec) continue;
-		seenIds.add(rec.call_id);
-		results.push(rec);
-	}
-	return { start, results };
+	return loaded.checkpoint;
 }
 
 export function clearBatchCheckpoint(filePath: string): void {
