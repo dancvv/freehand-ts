@@ -4,7 +4,7 @@ import { closeSync, existsSync, mkdirSync, openSync, realpathSync, statSync, wri
 import { homedir, machine } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { linkedWorktree, writableGitMetadata, worktreeRefFiles, type LinkedWorktree } from "./linked-worktree.js";
-import { configuredMcpServers } from "./mcp.js";
+import { configuredMcpServers, mcpSocketDirForHome } from "./mcp.js";
 import { folderTrust, loadSettings } from "./session.js";
 import { promisify } from "node:util";
 import {
@@ -129,14 +129,13 @@ export function nativeSandboxAccessPaths(
 	const mcpConfigured = Object.keys(configuredMcpServers(loadSettings(effectiveHome))).length > 0;
 	const configPath = join(effectiveHome, "config.json");
 	// When MCP servers are configured, `<cli> mcp` reads FREEHANDTS_HOME/config.json and stores
-	// persistent daemon sockets in FREEHANDTS_HOME/mcp (upstream mcp.py:259); auth files stay denied.
+	// persistent daemon sockets in the home's private 0700 MCP socket directory; auth files stay denied.
 	const defaultDenied = defaultDeniedReadPaths(effectiveHome).filter(
 		(path) => !(mcpConfigured && path === configPath),
 	);
 	let mcpWritableDir: string | null = null;
 	if (mcpConfigured) {
-		mcpWritableDir = join(effectiveHome, "mcp");
-		mkdirSync(mcpWritableDir, { recursive: true, mode: 0o700 });
+		mcpWritableDir = mcpSocketDirForHome(effectiveHome);
 	}
 	return {
 		deniedReadPaths: [...defaultDenied, ...explicitDeniedReadPaths],

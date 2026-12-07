@@ -15,6 +15,7 @@ import {
 	DockerBashExecutor,
 	environmentSummary,
 	mcpEndpointAddress,
+	mcpSocketDirForHome,
 	nativeSandbox,
 	nativeSandboxAccessPaths,
 	parseDockerImageMetadata,
@@ -487,8 +488,9 @@ test("nativeSandboxAccessPaths unlocks only config.json read and FREEHANDTS_HOME
 
 	writeSettings({ mcp_servers: { demo: { command: "echo" } } }, homeDir);
 	const withMcp = nativeSandboxAccessPaths(homeDir);
-	assert.equal(withMcp.mcpWritableDir, join(homeDir, "mcp"));
-	assert.equal(existsSync(join(homeDir, "mcp")), true);
+	const expectedMcpDir = mcpSocketDirForHome(homeDir, { create: false });
+	assert.equal(withMcp.mcpWritableDir, expectedMcpDir);
+	assert.equal(existsSync(expectedMcpDir), true);
 	assert.equal(withMcp.deniedReadPaths.includes(join(homeDir, "config.json")), false);
 	assert.equal(withMcp.deniedReadPaths.includes(join(homeDir, "auth.json")), true);
 	assert.equal(withMcp.deniedReadPaths.includes(join(homeDir, "auth.lock")), true);
