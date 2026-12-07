@@ -20,6 +20,7 @@ import {
 	TraceReader,
 	traceDir,
 	USAGE_URL,
+	withFileLock,
 	type JsonObject,
 	type ModelProvider,
 	type MutableJsonObject,
@@ -48,12 +49,14 @@ import {
 	formatMcpToolResultText,
 	formatUsageStatsReport,
 	gatewaySetting,
+	isMcpProxyAlive,
 	listRemoteModels,
 	loadSettings,
 	lookupModelMetadata,
 	McpClient,
 	McpError,
 	mcpEndpointAddress,
+	mcpEndpointLockPath,
 	nativeSandbox,
 	newSessionConfig,
 	readSettings,
@@ -1048,30 +1051,39 @@ async function ensurePersistentMcpRunning(
 	cliEntryPath?: string,
 ): Promise<string> {
 	const endpoint = mcpEndpointAddress(name, spec, homeDir);
-	try {
-		const pong = await callMcpProxyEndpoint(endpoint, { op: "ping" }, 1_500);
-		if (pong["ok"] === true) return endpoint;
-	} catch {}
-	const entry = cliEntryPath ?? process.argv[1];
-	if (!entry) {
-		throw new McpError("cannot locate the FreeHandTS CLI entrypoint for persistent MCP daemon");
-	}
-	const child = spawn(process.execPath, [entry, "mcp", "_daemon", name], {
-		env: { ...process.env, FREEHANDTS_HOME: homeDir },
-		stdio: "ignore",
-		detached: true,
-	});
-	child.unref();
-	for (let i = 0; i < 60; i += 1) {
-		await new Promise((r) => setTimeout(r, 50));
-		try {
-			const pong = await callMcpProxyEndpoint(endpoint, { op: "ping" }, 1_000);
-			if (pong["ok"] === true) return endpoint;
-		} catch {
-			continue;
-		}
-	}
-	throw new McpError(`persistent MCP daemon for ${name} did not become ready`);
+	if (await isMcpProxyAlive(endpoint, 1_500)) return endpoint;
+
+	const lockPath = mcpEndpointLockPath(name, spec, homeDir);
+	return await withFileLock(
+		lockPath,
+		async () => {
+			if (await isMcpProxyAlive(endpoint, 1_500)) return endpoint;
+			const entry = cliEntryPath ?? process.argv[1];
+			if (!entry) {
+				throw new McpError("cannot locate the FreeHandTS CLI entrypoint for persistent MCP daemon");
+			}
+			const child = spawn(process.execPath, [entry, "mcp", "_daemon", name], {
+				env: { ...process.env, FREEHANDTS_HOME: homeDir },
+				stdio: "ignore",
+				detached: true,
+			});
+			let childExited = false;
+			child.once("exit", () => {
+				childExited = true;
+			});
+			child.unref();
+			for (let i = 0; i < 120; i += 1) {
+				await new Promise((r) => setTimeout(r, 50));
+				if (await isMcpProxyAlive(endpoint, 1_000)) return endpoint;
+				if (childExited) {
+					if (await isMcpProxyAlive(endpoint, 1_000)) return endpoint;
+					break;
+				}
+			}
+			throw new McpError(`persistent MCP daemon for ${name} did not become ready`);
+		},
+		{ timeoutMs: 20_000 },
+	);
 }
 
 async function handleMcpCommand(
