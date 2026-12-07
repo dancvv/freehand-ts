@@ -1,9 +1,14 @@
 import type { ProviderName, ReasoningEffort } from "@freehandts/core";
 import type { DefaultConnectionSummary, DesktopBridge, Meter, Settings, Workspace } from "./protocol.js";
 
-const FAVORITES_KEY = "freehand.modelPicker.favorites";
-const RECENT_KEY = "freehand.modelPicker.recent";
+const LEGACY_FAVORITES_KEY = "freehand.modelPicker.favorites";
+const LEGACY_RECENT_KEY = "freehand.modelPicker.recent";
+const FAVORITES_BY_CONNECTION_KEY = "freehand.modelPicker.favoritesByConnection";
+const RECENT_BY_CONNECTION_KEY = "freehand.modelPicker.recentByConnection";
 const EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
+const FORBIDDEN_MAP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export type ModelListKind = "favorites" | "recent";
 
 type BrandKind = "openai" | "anthropic" | "gemini" | "deepseek" | "generic";
 
@@ -53,20 +58,94 @@ function brandSvg(brand: BrandKind): SVGSVGElement {
 	return svg;
 }
 
-function readStringList(key: string): string[] {
+function defaultStorage(): Pick<Storage, "getItem" | "setItem"> | null {
 	try {
-		const raw = localStorage.getItem(key);
+		return typeof localStorage !== "undefined" ? localStorage : null;
+	} catch {
+		return null;
+	}
+}
+
+function cleanStringList(value: unknown): string[] {
+	if (!Array.isArray(value)) return [];
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const item of value) {
+		if (typeof item !== "string") continue;
+		const trimmed = item.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+	}
+	return out;
+}
+
+function readStringList(key: string, storage: Pick<Storage, "getItem"> | null = defaultStorage()): string[] {
+	try {
+		const raw = storage?.getItem(key);
 		if (!raw) return [];
-		const parsed: unknown = JSON.parse(raw);
-		return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
+		return cleanStringList(JSON.parse(raw));
 	} catch {
 		return [];
 	}
 }
 
-function writeStringList(key: string, items: readonly string[]): void {
+function readScopedModelMap(
+	key: string,
+	storage: Pick<Storage, "getItem"> | null = defaultStorage(),
+): Record<string, string[]> {
+	const out: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
 	try {
-		localStorage.setItem(key, JSON.stringify(items));
+		const raw = storage?.getItem(key);
+		if (!raw) return out;
+		const parsed: unknown = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+		for (const [scopeKey, list] of Object.entries(parsed as Record<string, unknown>)) {
+			if (!scopeKey || FORBIDDEN_MAP_KEYS.has(scopeKey) || !Array.isArray(list)) continue;
+			out[scopeKey] = cleanStringList(list);
+		}
+	} catch {
+		return out;
+	}
+	return out;
+}
+
+function scopedKeys(kind: ModelListKind): readonly [string, string] {
+	return kind === "favorites"
+		? [FAVORITES_BY_CONNECTION_KEY, LEGACY_FAVORITES_KEY]
+		: [RECENT_BY_CONNECTION_KEY, LEGACY_RECENT_KEY];
+}
+
+export function readScopedModelList(
+	kind: ModelListKind,
+	scopeKey: string,
+	storage: Pick<Storage, "getItem"> | null = defaultStorage(),
+): string[] {
+	const [mapKey, legacyKey] = scopedKeys(kind);
+	const normalizedScope = scopeKey && !FORBIDDEN_MAP_KEYS.has(scopeKey) ? scopeKey : "current";
+	const map = readScopedModelMap(mapKey, storage);
+	if (Object.hasOwn(map, normalizedScope)) {
+		return [...map[normalizedScope]!];
+	}
+	return readStringList(legacyKey, storage);
+}
+
+export function writeScopedModelList(
+	kind: ModelListKind,
+	scopeKey: string,
+	items: readonly string[],
+	storage: Pick<Storage, "getItem" | "setItem"> | null = defaultStorage(),
+): void {
+	const [mapKey] = scopedKeys(kind);
+	const normalizedScope = scopeKey && !FORBIDDEN_MAP_KEYS.has(scopeKey) ? scopeKey : "current";
+	try {
+		const map = readScopedModelMap(mapKey, storage);
+		map[normalizedScope] = cleanStringList(items);
+		const plain: Record<string, string[]> = {};
+		for (const [k, v] of Object.entries(map)) {
+			if (!FORBIDDEN_MAP_KEYS.has(k)) plain[k] = v;
+		}
+		storage?.setItem(mapKey, JSON.stringify(plain));
 	} catch {}
 }
 
@@ -102,6 +181,7 @@ export class ModelPicker {
 	private currentEffort: ReasoningEffort = "high";
 	private currentConnectionId: string | null = null;
 	private currentConnectionName: string | null = null;
+	private currentConnectionScope: string | null = null;
 	private defaultReady = true;
 	private profileCount = 0;
 	private hasSession = false;
@@ -109,8 +189,6 @@ export class ModelPicker {
 	private showSeq = 0;
 	private profileTargets: ProfileTarget[] = [];
 	private knownModels: string[] = [];
-	private favorites: string[] = readStringList(FAVORITES_KEY);
-	private recent: string[] = readStringList(RECENT_KEY);
 	private rows: PickerRow[] = [];
 	private activeIdx = 0;
 
@@ -200,13 +278,21 @@ export class ModelPicker {
 		return this.open;
 	}
 
+	private activeScopeKey(): string {
+		return this.currentConnectionScope ?? this.currentConnectionId ?? "current";
+	}
+
 	public updateMeter(meter: Meter | null): void {
 		this.hasSession = meter !== null;
 		this.currentModel = meter?.model ?? "";
 		this.currentEffort = meter?.reasoningEffort ?? "high";
-		if (!meter) {
+		if (meter) {
+			this.currentConnectionId = meter.connectionId;
+			this.currentConnectionScope = meter.connectionScope;
+		} else {
 			this.currentConnectionId = null;
 			this.currentConnectionName = null;
+			this.currentConnectionScope = null;
 		}
 		this.renderTrigger();
 		if (this.open) {
@@ -219,6 +305,7 @@ export class ModelPicker {
 		this.hasSession = false;
 		this.currentConnectionId = summary?.connectionId ?? null;
 		this.currentConnectionName = summary?.connectionName ?? null;
+		this.currentConnectionScope = summary?.connectionId ?? null;
 		this.currentModel = summary?.model ?? "";
 		this.currentEffort = summary?.reasoningEffort ?? "high";
 		this.defaultReady = summary?.ready ?? false;
@@ -275,6 +362,7 @@ export class ModelPicker {
 		};
 		if (this.isDefaultsScope()) {
 			this.currentConnectionId = settings.activeConnection;
+			this.currentConnectionScope = settings.activeConnection;
 			const activeProfile = settings.connections.find((item) => item.id === settings.activeConnection);
 			this.currentConnectionName = activeProfile?.name ?? settings.defaults.connectionName ?? null;
 			this.profileCount = settings.connections.length;
@@ -292,6 +380,8 @@ export class ModelPicker {
 			this.profileTargets = [];
 			this.currentConnectionId = settings.session?.connectionId ?? null;
 			this.currentConnectionName = settings.session?.connectionName ?? null;
+			this.currentConnectionScope =
+				settings.session?.connectionScope ?? settings.session?.connectionId ?? this.currentConnectionScope;
 			add(this.currentModel);
 			add(settings.session?.model);
 			if (settings.session?.connectionId) {
@@ -404,9 +494,12 @@ export class ModelPicker {
 				}))
 			: [];
 
-		const favList = this.favorites.filter((m) => matches(m));
+		const currentScope = this.activeScopeKey();
+		const favorites = readScopedModelList("favorites", currentScope);
+		const recent = readScopedModelList("recent", currentScope);
+		const favList = favorites.filter((m) => matches(m));
 		const favSet = new Set(favList);
-		const recList = this.recent.filter((m) => !favSet.has(m) && matches(m));
+		const recList = recent.filter((m) => !favSet.has(m) && matches(m));
 		const shownSet = new Set([...favList, ...recList]);
 		const restList = all.filter((m) => !shownSet.has(m) && matches(m));
 
@@ -431,6 +524,15 @@ export class ModelPicker {
 			frag.append(empty);
 		} else {
 			let lastGroup: string | null = null;
+			const favCache = new Map<string, Set<string>>([[currentScope, new Set(favorites)]]);
+			const isStarredInScope = (scopeKey: string, model: string): boolean => {
+				let set = favCache.get(scopeKey);
+				if (!set) {
+					set = new Set(readScopedModelList("favorites", scopeKey));
+					favCache.set(scopeKey, set);
+				}
+				return set.has(model);
+			};
 			for (let i = 0; i < nextRows.length; i += 1) {
 				const row = nextRows[i]!;
 				if (row.group !== lastGroup) {
@@ -440,8 +542,9 @@ export class ModelPicker {
 					heading.textContent = row.group;
 					frag.append(heading);
 				}
+				const rowScope = row.connectionId ?? currentScope;
 				const isCurrent = this.isCurrentRow(row);
-				const isFav = Boolean(row.model) && this.favorites.includes(row.model);
+				const isFav = Boolean(row.model) && isStarredInScope(rowScope, row.model);
 				const item = document.createElement("div");
 				item.className = `model-picker-row${i === this.activeIdx ? " active" : ""}${isCurrent ? " current" : ""}`;
 				item.setAttribute("role", "option");
@@ -485,7 +588,7 @@ export class ModelPicker {
 					star.textContent = isFav ? "★" : "☆";
 					star.addEventListener("click", (ev) => {
 						ev.stopPropagation();
-						this.toggleFavorite(row.model);
+						this.toggleFavorite(row.model, rowScope, row.connectionId);
 					});
 					item.append(star);
 				}
@@ -496,21 +599,26 @@ export class ModelPicker {
 		this.listEl.querySelector<HTMLElement>(".model-picker-row.active")?.scrollIntoView({ block: "nearest" });
 	}
 
-	private toggleFavorite(model: string): void {
+	private toggleFavorite(model: string, scopeKey: string = this.activeScopeKey(), rowConnectionId?: string): void {
 		if (!model) return;
-		if (this.favorites.includes(model)) {
-			this.favorites = this.favorites.filter((m) => m !== model);
-		} else {
-			this.favorites = [model, ...this.favorites.filter((m) => m !== model)].slice(0, 20);
-		}
-		writeStringList(FAVORITES_KEY, this.favorites);
+		const existing = readScopedModelList("favorites", scopeKey);
+		const next = existing.includes(model)
+			? existing.filter((m) => m !== model)
+			: [model, ...existing.filter((m) => m !== model)].slice(0, 20);
+		writeScopedModelList("favorites", scopeKey, next);
 		this.renderList();
+		const nextIdx = this.rows.findIndex((r) => r.model === model && r.connectionId === rowConnectionId);
+		if (nextIdx >= 0 && nextIdx !== this.activeIdx) {
+			this.activeIdx = nextIdx;
+			this.renderList();
+		}
 	}
 
-	private recordRecent(model: string): void {
+	private recordRecent(model: string, scopeKey: string = this.activeScopeKey()): void {
 		if (!model) return;
-		this.recent = [model, ...this.recent.filter((m) => m !== model)].slice(0, 6);
-		writeStringList(RECENT_KEY, this.recent);
+		const existing = readScopedModelList("recent", scopeKey);
+		const next = [model, ...existing.filter((m) => m !== model)].slice(0, 6);
+		writeScopedModelList("recent", scopeKey, next);
 	}
 
 	private async applyChange(change: {
@@ -544,8 +652,21 @@ export class ModelPicker {
 			this.opts.onError(reply.error);
 			return;
 		}
-		if (model) this.recordRecent(model);
-		if (connectionId !== undefined) this.currentConnectionId = connectionId;
+		if (connectionId !== undefined) {
+			this.currentConnectionId = connectionId;
+			this.currentConnectionScope = connectionId;
+		} else if (isDefaults && reply.data.defaultConnection?.connectionId) {
+			this.currentConnectionId = reply.data.defaultConnection.connectionId;
+			this.currentConnectionScope = reply.data.defaultConnection.connectionId;
+		} else if (!isDefaults && reply.data.session) {
+			this.currentConnectionId = reply.data.session.meter.connectionId;
+			this.currentConnectionScope = reply.data.session.meter.connectionScope;
+		}
+		const targetScope = isDefaults
+			? (connectionId ?? reply.data.defaultConnection?.connectionId ?? this.activeScopeKey())
+			: (reply.data.session?.meter.connectionScope ?? reply.data.session?.meter.connectionId ?? this.activeScopeKey());
+		const appliedModel = model || (connectionId !== undefined ? reply.data.defaultConnection?.model ?? "" : "");
+		if (appliedModel) this.recordRecent(appliedModel, targetScope);
 		if (reasoningEffort !== undefined) this.currentEffort = reasoningEffort;
 		this.opts.onApplied(reply.data);
 		if (model !== undefined || connectionId !== undefined) this.close(true);
@@ -578,7 +699,9 @@ export class ModelPicker {
 		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d") {
 			event.preventDefault();
 			const active = this.rows[this.activeIdx];
-			if (active?.model) this.toggleFavorite(active.model);
+			if (active?.model) {
+				this.toggleFavorite(active.model, active.connectionId ?? this.activeScopeKey(), active.connectionId);
+			}
 			return;
 		}
 		if (event.key === "Enter" && document.activeElement === this.searchInput) {

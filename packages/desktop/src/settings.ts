@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	AuthStore,
 	DEFAULT_COMPACTION,
@@ -173,6 +173,69 @@ function matchSessionProfile(
 		: null;
 }
 
+function sanitizeEndpointForScope(rawBase: string): string {
+	const trimmed = rawBase.trim();
+	if (!trimmed) return "";
+	try {
+		const url = new URL(trimmed);
+		if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+		// Never include embedded credentials, query strings, or fragments in scope keys.
+		const path = url.pathname.replace(/\/+$/, "");
+		return `${url.protocol.toLowerCase()}//${url.host.toLowerCase()}${path}`;
+	} catch {
+		return "";
+	}
+}
+
+function sanitizeKeyNameForScope(rawKeyName: string): string {
+	const trimmed = rawKeyName.trim();
+	return keyNamePattern.test(trimmed) ? trimmed : "";
+}
+
+export function adhocConnectionScope(config: JsonObject): string {
+	const gw = gatewaySetting(config);
+	let tuple: readonly string[];
+	if (gw !== null) {
+		const gwBase = sanitizeEndpointForScope(typeof gw["api_base"] === "string" ? gw["api_base"] : "");
+		const gwAnthropic = sanitizeEndpointForScope(typeof gw["anthropic_api_base"] === "string" ? gw["anthropic_api_base"] : "");
+		const gwEnv = sanitizeKeyNameForScope(typeof gw["api_key_env"] === "string" ? gw["api_key_env"] : "");
+		tuple = ["gateway", gwBase, gwAnthropic, gwEnv, effectiveAuthMode(config)];
+	} else {
+		const [prov, rawBase, rawEnv] = connectionIdentityBase(config);
+		const safeBase = sanitizeEndpointForScope(rawBase);
+		const safeEnv = sanitizeKeyNameForScope(rawEnv);
+		tuple = [prov, safeBase, safeEnv, effectiveAuthMode(config)];
+	}
+	const digest = createHash("sha256").update(JSON.stringify(tuple)).digest("hex").slice(0, 16);
+	return `adhoc:${digest}`;
+}
+
+export interface SessionConnectionIdentity {
+	readonly connectionId: string | null;
+	readonly connectionScope: string;
+}
+
+export function resolveSessionConnectionScope(
+	sessionCfg: JsonObject,
+	home: string,
+	rawSettings?: JsonObject,
+): SessionConnectionIdentity {
+	try {
+		const settings = rawSettings ?? readSettings(home);
+		const { profiles } = materializeProfiles(settings);
+		const matched = matchSessionProfile(sessionCfg, profiles);
+		if (matched) {
+			return { connectionId: matched.id, connectionScope: matched.id };
+		}
+	} catch {
+		/* fall back to deterministic adhoc scope if settings are unreadable or corrupt */
+	}
+	return {
+		connectionId: null,
+		connectionScope: adhocConnectionScope(sessionCfg),
+	};
+}
+
 export function sessionMatchesActiveProfile(sessionCfg: JsonObject, settings: JsonObject): boolean {
 	try {
 		const { active, profiles } = materializeProfiles(settings);
@@ -198,6 +261,15 @@ function profileLabel(config: JsonObject): string {
 interface StoredProfile {
 	readonly name: string;
 	readonly config: MutableJsonObject;
+	readonly models?: readonly string[];
+}
+
+function readSavedProfileModels(raw: unknown): readonly string[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const clean = raw
+		.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+		.map((item) => item.trim());
+	return clean.length > 0 ? clean : undefined;
 }
 
 function materializeProfiles(settings: JsonObject): {
@@ -214,9 +286,11 @@ function materializeProfiles(settings: JsonObject): {
 			if (!isJsonObject(entry) || typeof entry["name"] !== "string" || !isJsonObject(entry["config"])) {
 				throw new Error("Each saved connection needs an ID, a name and a configuration object.");
 			}
+			const models = readSavedProfileModels(entry["models"]);
 			profiles[cid] = {
 				name: entry["name"],
 				config: cloneJsonObject(entry["config"]),
+				...(models !== undefined ? { models } : {}),
 			};
 		}
 	}
@@ -231,9 +305,11 @@ function materializeProfiles(settings: JsonObject): {
 	} else {
 		const topLevel = extractConnectionConfig(settings);
 		if (Object.keys(topLevel).length > 0) {
+			const existingActive = profiles[active]!;
 			profiles[active] = {
-				name: profiles[active]!.name,
+				name: existingActive.name,
 				config: topLevel,
+				...(existingActive.models !== undefined ? { models: existingActive.models } : {}),
 			};
 		}
 	}
@@ -243,7 +319,11 @@ function materializeProfiles(settings: JsonObject): {
 function serializeProfiles(profiles: Record<string, StoredProfile>): MutableJsonObject {
 	const out: MutableJsonObject = {};
 	for (const [cid, profile] of Object.entries(profiles)) {
-		out[cid] = { name: profile.name, config: profile.config };
+		out[cid] = {
+			name: profile.name,
+			config: profile.config,
+			...(profile.models !== undefined && profile.models.length > 0 ? { models: [...profile.models] } : {}),
+		};
 	}
 	return out;
 }
@@ -299,6 +379,7 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 			...connectionView(resolveProfilePreviewConfig(profile.config), store, profile.config),
 			connectionId: id,
 			connectionName: profile.name,
+			connectionScope: id,
 		},
 	}));
 	const activeProfile = profiles[active];
@@ -317,11 +398,13 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 			...connectionView(defaultsConfig, store, rawSettings),
 			connectionId: active,
 			connectionName: activeProfile?.name ?? profileLabel(rawSettings),
+			connectionScope: active,
 		},
 		session: session && {
 			...connectionView(session, store, session),
 			connectionId: matchedSession?.id ?? null,
 			connectionName: matchedSession?.name ?? null,
+			connectionScope: matchedSession?.id ?? adhocConnectionScope(session),
 		},
 		activeConnection: active,
 		connections,
@@ -759,7 +842,12 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 			const target = profiles[cid];
 			if (!target) throw new Error("Connection not found.");
 			const nextSettings: MutableJsonObject = { ...settings };
-			profiles[active] = { name: profiles[active]!.name, config: extractConnectionConfig(nextSettings) };
+			const prevActive = profiles[active]!;
+			profiles[active] = {
+				name: prevActive.name,
+				config: extractConnectionConfig(nextSettings),
+				...(prevActive.models !== undefined ? { models: prevActive.models } : {}),
+			};
 			const targetConfig = cloneJsonObject(profiles[cid]!.config);
 			if (change.model) {
 				targetConfig["model"] = change.model;
@@ -775,7 +863,11 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 			if (!hasModel) {
 				throw new Error("Choose a default model before using this connection for new conversations.");
 			}
-			profiles[cid] = { name: target.name, config: targetConfig };
+			profiles[cid] = {
+				name: target.name,
+				config: targetConfig,
+				...(target.models !== undefined ? { models: target.models } : {}),
+			};
 			applyProfileToTopLevel(nextSettings, targetConfig);
 			nextSettings["active_connection"] = cid;
 			nextSettings["connections"] = serializeProfiles(profiles);
@@ -889,7 +981,11 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		await saveKey(home, resolvedNext, change.apiKey);
 
 		const name = change.connectionName ?? existingProfile?.name ?? profileLabel(baseConfig);
-		profiles[cid] = { name, config: baseConfig };
+		profiles[cid] = {
+			name,
+			config: baseConfig,
+			...(existingProfile?.models !== undefined ? { models: existingProfile.models } : {}),
+		};
 		const nextSettings: MutableJsonObject = { ...settings };
 		nextSettings["active_connection"] = active;
 		nextSettings["connections"] = serializeProfiles(profiles);
