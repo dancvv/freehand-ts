@@ -88,8 +88,9 @@ export function ensureEnvProxy(): void {
 
 ensureEnvProxy();
 
-export const CORE_VERSION = "0.1.2";
-export const USER_AGENT = `freehand/${CORE_VERSION}`;
+export const CORE_VERSION = "0.1.3";
+// Match the upstream runtime pinned by check-reference independently of npm releases.
+export const USER_AGENT = "freehand/0.1.2";
 
 export const IMAGE_REMOVED_NOTE =
 	"[harness] an attached image was removed because the API rejected it as invalid image data]";
