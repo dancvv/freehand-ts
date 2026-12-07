@@ -315,9 +315,23 @@ export class AnthropicProvider implements ModelProvider {
 					}
 				}
 				if (blocks.length > 0) {
-					items.splice(i + 1, 0, { role: "user", content: blocks });
+					let insertAt = i + 1;
+					while (insertAt < items.length) {
+						const next = items[insertAt]!;
+						const content = next["content"];
+						if (
+							next["role"] !== "user" ||
+							!Array.isArray(content) ||
+							content.length === 0 ||
+							!content.every((part) => isJsonObject(part) && part["type"] === "tool_result")
+						) {
+							break;
+						}
+						insertAt += 1;
+					}
+					items.splice(insertAt, 0, { role: "user", content: blocks });
 					added += blocks.length;
-					i += 1;
+					i = insertAt;
 				}
 			}
 			i += 1;
