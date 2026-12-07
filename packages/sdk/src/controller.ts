@@ -909,6 +909,20 @@ export class FreehandSession {
 
 	public statusSnapshot(): SessionStatusSnapshot {
 		const m = this.agent.meta;
+		const validCost = typeof m.cost_usd === "number" && Number.isFinite(m.cost_usd) && m.cost_usd >= 0;
+		const hasUsage =
+			m.model_calls > 0 ||
+			m.input_tokens > 0 ||
+			m.cached_tokens > 0 ||
+			m.cache_write_tokens > 0 ||
+			m.output_tokens > 0 ||
+			m.reasoning_tokens > 0;
+		const costKnown =
+			m.cost_known === false
+				? false
+				: m.cost_known === true
+					? validCost || !hasUsage
+					: !hasUsage || (m.cost_known === undefined && validCost);
 		return {
 			sessionId: basename(this.sessionDir),
 			sessionDir: this.sessionDir,
@@ -924,8 +938,8 @@ export class FreehandSession {
 			outputTokens: m.output_tokens,
 			lastContextTokens: m.last_context_tokens,
 			contextWindow: this.agent.cfg.context_window,
-			costUsd: typeof m.cost_usd === "number" && Number.isFinite(m.cost_usd) ? m.cost_usd : 0,
-			costKnown: m.cost_known !== false,
+			costUsd: validCost ? m.cost_usd : 0,
+			costKnown,
 		};
 	}
 }
