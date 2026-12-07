@@ -545,18 +545,30 @@ try {
 	await pageDupCleared.close();
 
 	// Duplicate Tab B: BOTH sessionStorage AND window.name cloned while page1 is still alive (tests Web Lock + BroadcastChannel)
-	const pageDupClonedName = await context.newPage();
-	trackPage("pageDupClonedName", pageDupClonedName);
-	await pageDupClonedName.addInitScript((clonedId) => {
-		window.sessionStorage.setItem("freehand_web_window_id", clonedId);
-		window.name = `freehand_win:${clonedId}`;
-	}, page1ClientId);
-	await pageDupClonedName.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
-	await expect(pageDupClonedName.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
-	const dupClonedNameId = await readClientWindowId(pageDupClonedName);
-	assert.ok(dupClonedNameId && dupClonedNameId !== page1ClientId && dupClonedNameId !== page2ClientId && dupClonedNameId !== dupClearedId);
-	assert.equal(seenRpcWindowIds.get("pageDupClonedName").has(page1ClientId), false, "cloned window.name duplicate must never send page1 windowId");
-	await pageDupClonedName.close();
+	const seenDupClonedIds = new Set([page1ClientId, page2ClientId, dupClearedId]);
+	for (let dupAttempt = 0; dupAttempt < 3; dupAttempt += 1) {
+		const label = `pageDupClonedName_${dupAttempt}`;
+		const pageDupClonedName = await context.newPage();
+		trackPage(label, pageDupClonedName);
+		await pageDupClonedName.addInitScript((clonedId) => {
+			window.sessionStorage.setItem("freehand_web_window_id", clonedId);
+			window.name = `freehand_win:${clonedId}`;
+		}, page1ClientId);
+		await pageDupClonedName.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
+		await expect(pageDupClonedName.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+		const dupClonedNameId = await readClientWindowId(pageDupClonedName);
+		assert.ok(dupClonedNameId && !seenDupClonedIds.has(dupClonedNameId), `Expected fresh windowId on duplicate attempt #${dupAttempt + 1}, got ${dupClonedNameId}`);
+		seenDupClonedIds.add(dupClonedNameId);
+		assert.equal(seenRpcWindowIds.get(label).has(page1ClientId), false, "cloned window.name duplicate must never send page1 windowId");
+		const dupLocks = await pageDupClonedName.evaluate(() => navigator.locks.query());
+		assert.deepEqual(dupLocks.pending, [], `Duplicate Tab B must leave zero pending Web Locks, got ${JSON.stringify(dupLocks.pending)}`);
+		await pageDupClonedName.close();
+	}
+	// Reload page1 after Duplicate Tab B opens/closes -> page1 must keep its exact ID and session cleanly
+	await page.reload({ waitUntil: "domcontentloaded" });
+	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	assert.equal(await readClientWindowId(page), page1ClientId);
+	assert.equal((await readServerView(page)).session?.meter.sessionId, sessionA);
 
 	// Duplicate Tab C: non-secure origin simulation (no navigator.locks), BOTH sessionStorage AND window.name cloned (tests BroadcastChannel fallback)
 	const pageDupNoLocks = await context.newPage();
