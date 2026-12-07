@@ -228,7 +228,17 @@ test("TUI /undo preserves disjoint user edits, asks with No-first on conflict, a
 	await live.see("Restored 1 file(s)", forceStart);
 	assert.equal(readFileSync(join(cwd, "keep.txt"), "utf8"), "original\n");
 
-	// Next /undo offers to put back the overwritten changes!
+	// Post-revert overlapping edit stops /undo put-back cleanly and keeps the backup for retry!
+	writeFileSync(join(cwd, "keep.txt"), "post-revert-edit\n", "utf8");
+	const putBackConflictStart = live.output().length;
+	live.send("/undo\r");
+	await live.see("Put back your changes to keep.txt", putBackConflictStart);
+	live.send("\x1b[B\r"); // Move down to "Yes, put them back" and Enter
+	await live.see("changed after the forced revert", putBackConflictStart);
+	assert.equal(readFileSync(join(cwd, "keep.txt"), "utf8"), "post-revert-edit\n");
+
+	// Once user puts keep.txt back to the reverted baseline, the retained backup puts back cleanly!
+	writeFileSync(join(cwd, "keep.txt"), "original\n", "utf8");
 	const putBackStart = live.output().length;
 	live.send("/undo\r");
 	await live.see("Put back your changes to keep.txt", putBackStart);
