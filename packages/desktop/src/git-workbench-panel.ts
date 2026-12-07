@@ -1,3 +1,5 @@
+import { button as btn, el, ensureStylesheet, errorMessage } from "./dom.js";
+import { scopeKey } from "./project-workbench.js";
 import { parseReviewPatch } from "./review-patch.js";
 import type {
 	DesktopBridge,
@@ -39,41 +41,6 @@ interface PendingConfirm {
 	readonly confirmLabel: string;
 	readonly danger?: boolean;
 	readonly run: () => Promise<void>;
-}
-
-let stylesheetInjected = false;
-
-function ensureStylesheet(): void {
-	if (stylesheetInjected || typeof document === "undefined") return;
-	stylesheetInjected = true;
-	const link = document.createElement("link");
-	link.rel = "stylesheet";
-	link.href = "git-workbench.css";
-	document.head.append(link);
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-	tag: K,
-	text?: string,
-	className?: string,
-): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (text !== undefined) node.textContent = text;
-	if (className) node.className = className;
-	return node;
-}
-
-function btn(text: string, className = "outline"): HTMLButtonElement {
-	const node = el("button", text, className);
-	node.type = "button";
-	return node;
-}
-
-function scopeKey(context: ProjectWorkbenchContext | null): string {
-	if (!context) return "none";
-	const t = context.target;
-	const targetPart = t.kind === "session" ? `session:${t.sessionId}:${t.selection}` : `folder:${t.selection}`;
-	return `${targetPart}::${context.cwd}`;
 }
 
 function fileStatusCode(file: GitFileEntry): string {
@@ -140,7 +107,7 @@ export class GitWorkbenchPanel {
 	private readonly commitDrafts = new Map<string, string>();
 
 	public constructor(options: GitWorkbenchPanelOptions) {
-		ensureStylesheet();
+		ensureStylesheet("git-workbench.css");
 		this.api = options.api;
 		this.panel = options.panel;
 		this.insertPath = options.insertPath;
@@ -255,7 +222,7 @@ export class GitWorkbenchPanel {
 		} catch (error) {
 			if (seq !== this.loadSeq || key !== this.currentKey) return;
 			this.loading = false;
-			this.errorText = error instanceof Error ? error.message : String(error);
+			this.errorText = errorMessage(error);
 			this.paint();
 		}
 	}
@@ -283,7 +250,7 @@ export class GitWorkbenchPanel {
 		} catch (error) {
 			if (seq !== this.diffSeq || key !== this.currentKey) return;
 			this.activeDiffResult = null;
-			this.activeDiffError = error instanceof Error ? error.message : String(error);
+			this.activeDiffError = errorMessage(error);
 			if (this.subTab === "changes") this.paint();
 		}
 	}
@@ -310,7 +277,7 @@ export class GitWorkbenchPanel {
 			if (this.subTab === "history") this.paint();
 		} catch (error) {
 			if (seq !== this.commitSeq || key !== this.currentKey) return;
-			this.activeCommitPatch = error instanceof Error ? error.message : String(error);
+			this.activeCommitPatch = errorMessage(error);
 			if (this.subTab === "history") this.paint();
 		}
 	}
@@ -367,7 +334,7 @@ export class GitWorkbenchPanel {
 			return true;
 		} catch (error) {
 			this.acting = false;
-			this.errorText = error instanceof Error ? error.message : String(error);
+			this.errorText = errorMessage(error);
 			this.paint();
 			return false;
 		}

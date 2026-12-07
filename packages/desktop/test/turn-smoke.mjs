@@ -128,9 +128,9 @@ async function launch() {
 	return { app, page };
 }
 
-async function send(page, message) {
+async function send(page, message, steer = false) {
 	await page.locator("#prompt").fill(message);
-	await page.locator("#prompt").press("Enter");
+	await page.locator("#prompt").press(steer ? "Control+Enter" : "Enter");
 }
 
 async function release(name) {
@@ -204,10 +204,10 @@ try {
 	await expect(page.locator("#prompt")).toBeEditable();
 	const badTarget = await page.evaluate(() => window.freehand.steer({ sessionId: "another-session", text: "Misroute this." }));
 	assert.equal(badTarget.ok, false);
-	await send(page, "Withdraw this before delivery.");
+	await send(page, "Withdraw this before delivery.", true);
 	await page.getByRole("button", { name: "Move to draft" }).click();
 	await expect(page.locator("#prompt")).toHaveValue("Withdraw this before delivery.");
-	await send(page, "Include the correction.");
+	await send(page, "Include the correction.", true);
 	await expect(page.locator(".turn-queue")).toContainText("This turn");
 	await page.screenshot({ path: join(output, "01-active-queued.png") });
 	await writeFile(join(project, "release"), "");

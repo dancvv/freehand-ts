@@ -1,3 +1,4 @@
+import { localizePhrase } from "./i18n.js";
 import type { DesktopBridge, Reply, Workspace } from "./protocol.js";
 import { renderHighlightedText } from "./search-highlight.js";
 import {
@@ -15,7 +16,7 @@ export type SessionLibraryTab = "open" | "pinned" | "no-project" | "projects" | 
 
 export interface SessionLibraryPanelOptions {
 	readonly api: DesktopBridge;
-	readonly sidebarAnchor: HTMLElement;
+	readonly sidebarActions: HTMLElement;
 	readonly sessionMenuItems: HTMLElement;
 	readonly sessionMenuStatus: HTMLElement;
 	readonly sessionMenuTrigger: HTMLElement;
@@ -138,23 +139,29 @@ export class SessionLibraryPanel {
 	private jumpDeferredRedraw = false;
 
 	public constructor(private readonly opts: SessionLibraryPanelOptions) {
-		// 1. Sidebar compact action bar (Library + New without project)
+
 		const bar = el("div", undefined, "session-library-bar");
 		this.openLibraryBtn = el("button", "Library", "quiet");
 		this.openLibraryBtn.id = "open-session-library";
 		this.openLibraryBtn.type = "button";
-		this.openLibraryBtn.title = "Open Session Library (Open, Pinned, No project, Archived, Trash)";
-		this.openLibraryBtn.addEventListener("click", () => void this.openLibrary("open"));
+
+		this.openLibraryBtn.addEventListener("click", () => {
+			bar.closest("details")?.removeAttribute("open");
+			void this.openLibrary("open");
+		});
 
 		this.newNoProjectBtn = el("button", "+ No project", "quiet");
 		this.newNoProjectBtn.id = "new-no-project-session";
 		this.newNoProjectBtn.type = "button";
-		this.newNoProjectBtn.title = "Start a new conversation outside any project folder";
-		this.newNoProjectBtn.addEventListener("click", () => void this.createNoProjectSession());
-		bar.append(this.openLibraryBtn, this.newNoProjectBtn);
-		opts.sidebarAnchor.insertAdjacentElement("afterend", bar);
 
-		// 2. Session Library Dialog
+		this.newNoProjectBtn.addEventListener("click", () => {
+			bar.closest("details")?.removeAttribute("open");
+			void this.createNoProjectSession();
+		});
+		this.refreshRailCopy();
+		bar.append(this.openLibraryBtn, this.newNoProjectBtn);
+		opts.sidebarActions.append(bar);
+
 		this.libraryDialog = el("dialog", undefined, "settings-dialog session-library-dialog");
 		this.libraryDialog.id = "session-library-dialog";
 		this.libraryDialog.setAttribute("aria-labelledby", "session-library-title");
@@ -214,7 +221,6 @@ export class SessionLibraryPanel {
 		this.libraryDialog.append(shell);
 		document.body.append(this.libraryDialog);
 
-		// 4. Rename Dialog
 		this.renameDialog = el("dialog", undefined, "settings-dialog");
 		this.renameDialog.id = "session-rename-dialog";
 		this.renameDialog.setAttribute("aria-labelledby", "session-rename-title");
@@ -255,7 +261,6 @@ export class SessionLibraryPanel {
 		this.renameDialog.append(this.renameForm);
 		document.body.append(this.renameDialog);
 
-		// 5. Move to Trash Confirm Dialog
 		this.trashDialog = el("dialog", undefined, "settings-dialog");
 		this.trashDialog.id = "session-trash-dialog";
 		this.trashDialog.setAttribute("aria-labelledby", "session-trash-title");
@@ -282,7 +287,6 @@ export class SessionLibraryPanel {
 		this.trashDialog.append(trashHead, trashFields, trashFoot);
 		document.body.append(this.trashDialog);
 
-		// 6. Purge / Empty Trash Confirm Dialog (explicit confirmation required!)
 		this.purgeDialog = el("dialog", undefined, "settings-dialog");
 		this.purgeDialog.id = "session-purge-dialog";
 		this.purgeDialog.setAttribute("aria-labelledby", "session-purge-title");
@@ -327,7 +331,6 @@ export class SessionLibraryPanel {
 		this.purgeDialog.append(purgeForm);
 		document.body.append(this.purgeDialog);
 
-		// 7. Toast banner with Undo support
 		this.toastBox = el("div", undefined, "session-library-toast");
 		this.toastBox.id = "session-library-toast";
 		this.toastBox.setAttribute("role", "status");
@@ -349,7 +352,6 @@ export class SessionLibraryPanel {
 		this.toastBox.append(this.toastText, this.toastActionBtn, toastDismiss);
 		document.body.append(this.toastBox);
 
-		// 8. Pointer protection on #jump-list so async search results cannot remove a pressed row
 		opts.jumpList.addEventListener("pointerdown", () => {
 			this.jumpPointerDown = true;
 		});
@@ -371,6 +373,13 @@ export class SessionLibraryPanel {
 		if (this.libraryDialog.open) {
 			void this.refreshSnapshot();
 		}
+	}
+
+	public refreshRailCopy(): void {
+		this.openLibraryBtn.textContent = localizePhrase("Library");
+		this.openLibraryBtn.title = localizePhrase("Open Session Library (Open, Pinned, No project, Archived, Trash)");
+		this.newNoProjectBtn.textContent = localizePhrase("+ No project");
+		this.newNoProjectBtn.title = localizePhrase("Start a new conversation outside any project folder");
 	}
 
 	public syncControls(workspace: Workspace): void {
@@ -496,10 +505,8 @@ export class SessionLibraryPanel {
 			});
 		};
 
-		// 1. Open tabs first
 		for (const tab of view.tabs) pushLocalSession(tab, "tab");
 
-		// 2. Server full-text search hits (including archived sessions & body snippets!)
 		if (query && this.jumpServerHits && this.jumpServerHits.query.toLowerCase() === query.toLowerCase()) {
 			for (const hit of this.jumpServerHits.hits) {
 				if (seenSessionIds.has(hit.item.id)) {
@@ -544,7 +551,6 @@ export class SessionLibraryPanel {
 			}
 		}
 
-		// 3. Local project groups & recent sessions
 		for (const group of view.projectGroups) {
 			for (const s of group.sessions) pushLocalSession(s, "session");
 		}
@@ -561,7 +567,6 @@ export class SessionLibraryPanel {
 			});
 		}
 
-		// 5. Actions (official Global Search actions)
 		const currentSession = view.session;
 		const actions: PaletteEntry[] = [
 			{

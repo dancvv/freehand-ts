@@ -133,8 +133,7 @@ try {
 	await get("settings-close").click();
 	await expect(group).toBeVisible();
 
-	// Verify orthogonal bottom terminal drawer alongside chat + side-split toggle on Files panel.
-	await get("view-more-button").click();
+	// Verify orthogonal bottom terminal drawer alongside chat (1-click) + side-split toggle on Files panel.
 	await get("view-terminal").click();
 	await expect(get("human-terminal-panel")).toBeVisible();
 	await expect(get("terminal-drawer-resizer")).toBeVisible();
@@ -165,6 +164,9 @@ try {
 	await expect(get("sidebar")).toBeHidden();
 	await expect(get("inspector")).toBeHidden();
 	await expect(summary).toBeInViewport();
+	await expect(get("compose-meter-summary")).toBeVisible();
+	await expect(get("compose-context")).toBeHidden();
+	await get("compose-meter-summary").click();
 	const contextWindow = await page.evaluate(() => new Intl.NumberFormat().format(16000));
 	await expect(get("compose-context")).toContainText(` / ${contextWindow}`);
 	await expect(get("compose-cost")).toHaveText(/Est\. cost (?:.*\p{N}|Unknown)/u);

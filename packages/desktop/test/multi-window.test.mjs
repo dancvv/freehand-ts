@@ -429,7 +429,7 @@ test("historyActionsHost isolates restored rewind drafts and selection checks pe
 	assert.equal(readDraft(sessionDirA, home, winB).text, "Original user prompt\n\nWinB existing draft");
 });
 
-test("IPC frame authorization, session target binding, and New Window shortcut stay strict", () => {
+test("IPC frame authorization, session target binding, and shortcut stays single-window", () => {
 	const pageUrl = "file:///app/dist/index.html";
 	assert.equal(
 		authorizeIpcFrame({
@@ -473,11 +473,11 @@ test("IPC frame authorization, session target binding, and New Window shortcut s
 
 	assert.equal(
 		resolveGlobalShortcut({ key: "N", code: "KeyN", ctrlKey: false, metaKey: true, shiftKey: true, altKey: false, scheme: "freehand" }),
-		"new-window",
+		"none",
 	);
 	assert.equal(
 		resolveGlobalShortcut({ key: "n", code: "KeyN", ctrlKey: true, metaKey: false, shiftKey: true, altKey: false, scheme: "orca" }),
-		"new-window",
+		"none",
 	);
 	assert.equal(
 		resolveGlobalShortcut({ key: "n", code: "KeyN", ctrlKey: false, metaKey: true, shiftKey: false, altKey: false, scheme: "freehand" }),
@@ -585,7 +585,7 @@ test("SessionUiStore and LocalQuoteStore isolate state per window with legacy fa
 	assert.ok(backing.has(quoteStorageKey("window-2")));
 });
 
-test("WindowLifecycleCoordinator coalesces close->reopen bursts across webContents.destroyed, async unregister, secondary-as-last-window draft promotion, and preserves explicit New Window", async (t) => {
+test("WindowLifecycleCoordinator keeps one window across repeated activation and async close/reopen", async (t) => {
 	const dir = makeTempDir(t, "freehand-lifecycle-");
 	const project = join(dir, "project");
 	const stateFile = join(dir, "workspace.json");
@@ -617,8 +617,8 @@ test("WindowLifecycleCoordinator coalesces close->reopen bursts across webConten
 	};
 
 	const coordinator = new WindowLifecycleCoordinator({
-		createWindow: (seedFromWindowId) => {
-			const id = workspace.registerWindow(seedFromWindowId);
+		createWindow: () => {
+			const id = workspace.registerWindow();
 			const handle = makeHandle(id);
 			coordinator.register(handle);
 			currentFocusedKey = handle.key;
@@ -686,50 +686,33 @@ test("WindowLifecycleCoordinator coalesces close->reopen bursts across webConten
 	assert.deepEqual(reopenedView.tabs.map((tab) => tab.id), [sessionA]);
 	assert.equal(reopenedView.session?.draft?.text, "Main unsent draft");
 
-	// 3. Explicit New Window while main is open MUST still create a secondary window seeded with project & selected=null.
-	const win2 = coordinator.openNewWindow("main");
-	assert.ok(win2);
-	assert.equal(win2.id, "window-2");
-	const win2Initial = workspace.view("window-2");
-	assert.equal(win2Initial.project, projectPath(project));
-	assert.equal(win2Initial.session, null);
+	// Opening the app again must focus the existing conversation rather than create another BrowserWindow.
+	assert.equal(coordinator.openOrFocus(), reopenedMain);
+	assert.equal(coordinator.openOrFocus(), reopenedMain);
+	assert.equal(created.length, 2);
+	assert.deepEqual(coordinator.activeWindows(), [reopenedMain]);
+	assert.equal(focused.at(-1), "main");
 
-	// Select session B in window-2 and save a private window-2 draft, then close main so window-2 is the LAST open window.
-	const viewB = workspace.runInWindow("window-2", () => workspace.newSession());
-	const sessionB = viewB.session.meter.sessionId;
-	await workspace.runInWindow("window-2", () =>
-		workspace.saveDraft({
-			sessionId: sessionB,
-			version: 0,
-			content: { text: "Window-2 last-window draft", images: [], comments: [] },
-		}),
-	);
-	coordinator.markClosing(reopenedMain.key);
-	reopenedMain.destroyBrowser();
-	await coordinator.finishClose(reopenedMain.key);
-	assert.deepEqual(coordinator.activeWindows().map((w) => w.id), ["window-2"]);
-
-	// 4. Close secondary window-2 (the last open window) while gating async unregisterWindow:
-	//    Reopen bursts arriving while unregisterWindow("window-2") is in-flight MUST wait for nav & draft promotion!
+	// Reopening waits for window state and draft persistence to finish.
 	let releaseFn;
 	releaseUnregisterGate = { promise: new Promise((resolve) => { releaseFn = resolve; }) };
 	coordinator.markAllActiveClosing();
-	win2.destroyBrowser();
-	const finishWin2 = coordinator.finishClose(win2.key);
+	reopenedMain.destroyBrowser();
+	const finishMain = coordinator.finishClose(reopenedMain.key);
 	assert.equal(coordinator.hasInFlightTeardown(), true);
 	assert.equal(coordinator.openOrFocus(), null);
 	assert.equal(coordinator.openOrFocus(), null);
-	assert.equal(created.length, 3, "must wait for async unregisterWindow before reopening");
+	assert.equal(created.length, 2, "must wait for async unregisterWindow before reopening");
 
 	releaseFn();
 	releaseUnregisterGate = null;
-	await finishWin2;
-	assert.equal(created.length, 4, "must reopen exactly once after secondary-as-last-window finishes draft promotion");
-	const promotedMain = created[3];
+	await finishMain;
+	assert.equal(created.length, 3, "reopen requests must coalesce into one window");
+	const promotedMain = created[2];
 	assert.equal(promotedMain.id, "main");
 	const promotedView = workspace.view("main");
-	assert.equal(promotedView.session?.meter.sessionId, sessionB);
-	assert.equal(promotedView.session?.draft?.text, "Window-2 last-window draft");
+	assert.equal(promotedView.session?.meter.sessionId, sessionA);
+	assert.equal(promotedView.session?.draft?.text, "Main unsent draft");
 
 	// 5. Stop-all-and-quit cancels pending reopen so teardown does NOT reopen a window while quitting.
 	coordinator.markAllActiveClosing();
@@ -739,7 +722,7 @@ test("WindowLifecycleCoordinator coalesces close->reopen bursts across webConten
 	coordinator.cancelPendingReopen();
 	promotedMain.destroyBrowser();
 	await coordinator.finishClose(promotedMain.key);
-	assert.equal(created.length, 4, "cancelled reopen during quit must not spawn a window");
+	assert.equal(created.length, 3, "cancelled reopen during quit must not spawn a window");
 	assert.ok(openedCalls > 0);
 });
 

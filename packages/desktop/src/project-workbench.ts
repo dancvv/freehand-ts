@@ -1,4 +1,5 @@
 import type { DesktopBridge, ProjectWorkbenchContext, ProjectWorkbenchTarget } from "./protocol.js";
+import { requireSelector as req } from "./dom.js";
 import { ProjectWorkbenchFiles } from "./project-workbench-files.js";
 import { ProjectWorkbenchInstructions } from "./project-workbench-instructions.js";
 
@@ -92,12 +93,6 @@ function cloneHeader(): DocumentFragment {
 	return headerTemplate.content.cloneNode(true) as DocumentFragment;
 }
 
-function req<T extends Element>(root: ParentNode, selector: string): T {
-	const node = root.querySelector<T>(selector);
-	if (!node) throw new Error(`Missing workbench element: ${selector}`);
-	return node;
-}
-
 export function targetKey(target: ProjectWorkbenchTarget | null): string {
 	if (!target) return "none";
 	return target.kind === "session"
@@ -131,7 +126,7 @@ function formatShortPath(fullPath: string): { display: string; truncated: boolea
 	};
 }
 
-function scopeKey(context: ProjectWorkbenchContext | null): string {
+export function scopeKey(context: ProjectWorkbenchContext | null): string {
 	if (!context) return "none";
 	return `${targetKey(context.target)}::${context.cwd}`;
 }

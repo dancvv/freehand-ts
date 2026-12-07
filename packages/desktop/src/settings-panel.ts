@@ -1,6 +1,13 @@
 import type { AuthMode, CompactionSettings } from "@freehandts/core";
 import type { SandboxMode } from "@freehandts/host";
-import { activeUiLanguage } from "./i18n.js";
+import { activeUiLanguage, t } from "./i18n.js";
+import {
+	manufacturerGroups,
+	manufacturerLabel,
+	manufacturerOf,
+	modelMatchesSearch,
+	syncManufacturerSelect,
+} from "./model-manufacturer.js";
 import { WorkspaceDataPanel } from "./workspace-data-panel.js";
 import type {
 	Connection,
@@ -23,6 +30,7 @@ export type SettingsSectionId =
 
 export interface SettingsShowOptions {
 	readonly section?: SettingsSectionId;
+	readonly modelListConnection?: string | null | undefined;
 }
 
 const TIER_CHOICES: readonly (readonly [string, string])[] = [
@@ -78,6 +86,7 @@ export class SettingsPanel {
 	private readonly modelListWrap = field("settings-model-list-wrap", HTMLElement);
 	private readonly modelListStatus = field("settings-model-list-status", HTMLElement);
 	private readonly modelListFilter = field("settings-model-list-filter", HTMLInputElement);
+	private readonly modelListManufacturer = document.createElement("select");
 	private readonly modelListAddInput = field("settings-model-list-add-input", HTMLInputElement);
 	private readonly modelListAddBtn = field("settings-model-list-add-btn", HTMLButtonElement);
 	private readonly modelListSave = field("settings-model-list-save", HTMLButtonElement);
@@ -121,9 +130,11 @@ export class SettingsPanel {
 	private readonly mcpSave = field("settings-mcp-save", HTMLButtonElement);
 	private readonly mcpCancel = field("settings-mcp-cancel", HTMLButtonElement);
 	private readonly nav = field("settings-nav", HTMLElement);
+	private readonly scrollBody = field("settings-scroll-body", HTMLElement);
 	private readonly workspaceData: WorkspaceDataPanel;
 
 	private data: Settings | null = null;
+	private activeSection: SettingsSectionId = "settings-sec-general";
 	private selectedProfileId = "current";
 	private creatingProfile = false;
 	private editingSkillName: string | null = null;
@@ -131,6 +142,7 @@ export class SettingsPanel {
 	private readonly modelListDrafts = new Map<string, ModelListDraft>();
 	private readonly discoveredModelsByConnection = new Map<string, readonly string[]>();
 	private saving = false;
+	private loadSeq = 0;
 	private probeSeq = 0;
 
 	public constructor(private readonly api: DesktopBridge, private readonly onSaved: (view: Workspace) => void) {
@@ -151,16 +163,28 @@ export class SettingsPanel {
 			}
 		});
 		this.dialog.addEventListener("close", () => {
+			this.loadSeq += 1;
 			this.resetProbeState();
 			this.key.value = "";
 			this.modelListFilter.value = "";
+			this.modelListManufacturer.value = "";
 			this.modelListAddInput.value = "";
 			this.nextQuestionConsent.hidden = true;
 			this.skillEditor.hidden = true;
 			this.mcpEditor.hidden = true;
 			this.workspaceData.resetForms();
 		});
+		this.nav.addEventListener("click", (event) => {
+			const btn = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("[data-settings-section]") : null;
+			const targetId = btn?.dataset.settingsSection as SettingsSectionId | undefined;
+			if (!targetId) return;
+			this.activateSection(targetId);
+		});
+		this.modelListManufacturer.id = "settings-model-manufacturer";
+		this.modelListManufacturer.hidden = true;
+		this.modelListFilter.after(this.modelListManufacturer);
 		this.modelListFilter.addEventListener("input", () => this.renderModelList());
+		this.modelListManufacturer.addEventListener("change", () => this.renderModelList());
 		this.modelListAddBtn.addEventListener("click", () => this.addCustomModelId());
 		this.modelListAddInput.addEventListener("keydown", (event) => {
 			if (event.key === "Enter") {
@@ -207,6 +231,9 @@ export class SettingsPanel {
 			this.creatingProfile = false;
 			this.nextQuestionConsent.hidden = true;
 			if (this.data) this.selectedProfileId = this.data.activeConnection;
+			this.modelListFilter.value = "";
+			this.modelListManufacturer.value = "";
+			this.modelListAddInput.value = "";
 			this.resetProbeState();
 			this.fill();
 		});
@@ -214,6 +241,7 @@ export class SettingsPanel {
 			this.creatingProfile = false;
 			this.selectedProfileId = this.profileSelect.value;
 			this.modelListFilter.value = "";
+			this.modelListManufacturer.value = "";
 			this.modelListAddInput.value = "";
 			this.resetProbeState();
 			this.fill();
@@ -353,12 +381,20 @@ export class SettingsPanel {
 
 	public async show(scope: SettingsChange["scope"], options?: SettingsShowOptions): Promise<void> {
 		if (this.dialog.open) {
-			if (options?.section) this.activateSection(options.section);
+			if (options?.section) {
+				const navBtn = this.activateSection(options.section, true);
+				if (options.section === "settings-controls" && !this.controls.disabled) {
+					(scope === "session" && !this.key.disabled ? this.key : this.model).focus();
+				} else navBtn?.focus({ preventScroll: true });
+			}
 			return;
 		}
 		this.data = null;
 		this.creatingProfile = false;
 		this.editingSkillName = null;
+		this.modelListFilter.value = "";
+		this.modelListManufacturer.value = "";
+		this.modelListAddInput.value = "";
 		this.nextQuestionConsent.hidden = true;
 		this.skillEditor.hidden = true;
 		this.mcpEditor.hidden = true;
@@ -367,18 +403,27 @@ export class SettingsPanel {
 		this.controls.disabled = true;
 		this.save.disabled = true;
 		this.dialog.showModal();
-		this.activateSection(options?.section ?? "settings-sec-general", false);
+		const initialFocus = this.activateSection(options?.section ?? "settings-sec-general", true);
+		initialFocus?.focus({ preventScroll: true });
 		void this.workspaceData.refresh();
-		await this.loadSettings(scope, options?.section);
+		await this.loadSettings(scope, options, initialFocus);
 	}
 
-	private activateSection(sectionId: SettingsSectionId, scroll = true): void {
+	private activateSection(sectionId: SettingsSectionId, scroll = true): HTMLButtonElement | null {
+		this.activeSection = sectionId;
+		let activeBtn: HTMLButtonElement | null = null;
 		for (const item of this.nav.querySelectorAll<HTMLButtonElement>(".settings-nav-item")) {
-			item.classList.toggle("is-active", item.dataset.settingsSection === sectionId);
+			const active = item.dataset.settingsSection === sectionId;
+			item.classList.toggle("is-active", active);
+			if (active) {
+				item.setAttribute("aria-current", "location");
+				activeBtn = item;
+			} else {
+				item.removeAttribute("aria-current");
+			}
 		}
-		if (scroll) {
-			document.getElementById(sectionId)?.scrollIntoView({ behavior: "auto", block: "start" });
-		}
+		if (scroll) document.getElementById(sectionId)?.scrollIntoView({ block: "start" });
+		return activeBtn;
 	}
 
 	private resetProbeState(): void {
@@ -387,24 +432,38 @@ export class SettingsPanel {
 		this.testConnection.disabled = false;
 	}
 
-	private async loadSettings(scope: SettingsChange["scope"], section?: SettingsSectionId): Promise<void> {
+	private async loadSettings(scope: SettingsChange["scope"], options?: SettingsShowOptions, initialFocus: HTMLElement | null = null): Promise<void> {
+		const reqId = ++this.loadSeq;
+		const initialScrollTop = this.scrollBody.scrollTop;
 		this.error.hidden = true;
 		try {
 			const result = await this.api.settings();
 			if (!result.ok) throw new Error(result.error);
-			if (!this.dialog.open) return;
+			if (!this.dialog.open || reqId !== this.loadSeq) return;
 			this.data = result.data;
-			this.selectedProfileId = this.data.activeConnection;
-			this.scope.value = scope === "session" && this.data.session ? "session" : "defaults";
 			this.current.disabled = this.data.session === null;
+			const focusUnchanged = initialFocus !== null && document.activeElement === initialFocus;
+			const userScrolled = Math.abs(this.scrollBody.scrollTop - initialScrollTop) > 1;
+			const manage = options?.modelListConnection !== undefined;
+			const targetId = options?.modelListConnection ?? (scope === "defaults" ? this.data.activeConnection : null);
+			const profile = manage && this.data.persisted ? this.data.connections.find((c) => c.id === targetId) : undefined;
+			this.selectedProfileId = profile?.id ?? this.data.activeConnection;
+			this.scope.value = !profile && scope === "session" && this.data.session ? "session" : "defaults";
 			this.controls.disabled = false;
 			this.save.disabled = false;
 			this.fill();
-			if (section) {
-				this.activateSection(section, true);
+			const section = options?.section;
+			if (section && this.activeSection === section && focusUnchanged && !userScrolled) {
+				if (profile && !this.modelListWrap.hidden) {
+					this.modelListWrap.scrollIntoView({ block: "start" });
+					(this.modelListFilter.hidden ? this.modelListAddInput : this.modelListFilter).focus({ preventScroll: true });
+				} else {
+					document.getElementById(section)?.scrollIntoView({ block: "start" });
+					if (section === "settings-controls") (this.existing && !manage && !this.key.disabled ? this.key : this.model).focus();
+				}
 			}
-			(scope === "session" && !this.key.disabled ? this.key : this.model).focus({ preventScroll: Boolean(section && section !== "settings-controls") });
 		} catch (error) {
+			if (!this.dialog.open || reqId !== this.loadSeq) return;
 			this.showError(error);
 		}
 	}
@@ -480,6 +539,9 @@ export class SettingsPanel {
 		if (!this.data || this.existing) return;
 		this.creatingProfile = true;
 		this.error.hidden = true;
+		this.modelListFilter.value = "";
+		this.modelListManufacturer.value = "";
+		this.modelListAddInput.value = "";
 		this.resetProbeState();
 		this.fillProfileOptions();
 		this.profileName.value = "";
@@ -786,8 +848,14 @@ export class SettingsPanel {
 			if (!refreshed.ok) throw new Error(refreshed.error);
 			this.data = refreshed.data;
 			this.creatingProfile = false;
+			const prevProfileId = this.selectedProfileId;
 			if (request.operation === "delete" || !this.data.connections.some((item) => item.id === this.selectedProfileId)) {
 				this.selectedProfileId = this.data.activeConnection;
+			}
+			if (this.selectedProfileId !== prevProfileId) {
+				this.modelListFilter.value = "";
+				this.modelListManufacturer.value = "";
+				this.modelListAddInput.value = "";
 			}
 			onSuccess?.();
 			this.fill();
@@ -931,6 +999,7 @@ export class SettingsPanel {
 		const request = this.buildProbeRequest();
 		if (!request) return;
 		const seq = ++this.probeSeq;
+		const targetConnectionId = request.scope === "defaults" ? request.connectionId : undefined;
 		this.testConnection.disabled = true;
 		this.probeStatus.textContent = "Checking model list…";
 		try {
@@ -945,7 +1014,7 @@ export class SettingsPanel {
 				: `Connection check failed: ${res.data.error ?? "unreachable"}`;
 			if (res.data.ok && Array.isArray(res.data.models) && !this.existing && !this.creatingProfile) {
 				const profile = this.selectedProfile();
-				if (profile && this.matchesSavedProfileIdentity(profile)) {
+				if (profile && targetConnectionId === profile.id && this.matchesSavedProfileIdentity(profile)) {
 					this.discoveredModelsByConnection.set(profile.id, [...res.data.models]);
 					this.renderModelList();
 				}
@@ -1019,6 +1088,13 @@ export class SettingsPanel {
 		}
 		draft.checked.add(name);
 		this.modelListAddInput.value = "";
+		if (this.modelListManufacturer.value && manufacturerOf(name) !== this.modelListManufacturer.value) {
+			this.modelListManufacturer.value = "";
+		}
+		const query = this.modelListFilter.value.trim();
+		if (query && !modelMatchesSearch(name, query)) {
+			this.modelListFilter.value = "";
+		}
 		this.renderModelList();
 	}
 
@@ -1048,6 +1124,8 @@ export class SettingsPanel {
 		this.modelListWrap.hidden = !show;
 		if (!show || !profile) {
 			this.modelListChecklist.replaceChildren();
+			this.modelListManufacturer.value = "";
+			this.modelListManufacturer.hidden = true;
 			return;
 		}
 		const zh = activeUiLanguage() === "zh-CN";
@@ -1058,7 +1136,9 @@ export class SettingsPanel {
 		const draft = this.modelListDrafts.get(profile.id);
 		const addedSet = new Set(draft?.added ?? []);
 		const all = this.candidateModelNames(profile);
-		const query = this.modelListFilter.value.trim().toLowerCase();
+		const allGroups = manufacturerGroups(all, (name) => name);
+		const selectedMaker = syncManufacturerSelect(this.modelListManufacturer, allGroups.keys());
+		const query = this.modelListFilter.value.trim();
 
 		const activeEl = document.activeElement;
 		const focusedName = activeEl instanceof HTMLInputElement && this.modelListChecklist.contains(activeEl)
@@ -1066,9 +1146,7 @@ export class SettingsPanel {
 			: null;
 		const prevScrollTop = this.modelListChecklist.scrollTop;
 
-		const frag = document.createDocumentFragment();
-		for (const name of all) {
-			if (query && !name.toLowerCase().includes(query)) continue;
+		const renderRow = (name: string): HTMLLabelElement => {
 			const row = document.createElement("label");
 			row.className = "settings-model-checklist-row";
 			const box = document.createElement("input");
@@ -1099,8 +1177,54 @@ export class SettingsPanel {
 				mark.textContent = zh ? "服务未列出" : "not listed by the service";
 				row.append(mark);
 			}
-			frag.append(row);
+			return row;
+		};
+
+		const frag = document.createDocumentFragment();
+		for (const [maker, names] of allGroups) {
+			if (selectedMaker && maker !== selectedMaker) continue;
+			const visible = names.filter((name) => modelMatchesSearch(name, query));
+			if (!visible.length) continue;
+			const rows = visible.map(renderRow);
+			if (allGroups.size === 1) {
+				frag.append(...rows);
+				continue;
+			}
+			const group = document.createElement("div");
+			group.className = "settings-model-checklist-group";
+			group.dataset.manufacturer = maker;
+			group.setAttribute("role", "group");
+			group.setAttribute("aria-label", manufacturerLabel(maker));
+			const heading = document.createElement("label");
+			heading.className = "section-label settings-model-checklist-group-label";
+			const toggle = document.createElement("input");
+			toggle.type = "checkbox";
+			toggle.className = "settings-model-group-toggle";
+			toggle.setAttribute("aria-label", t(`Select visible ${maker} models`, `选择可见的 ${manufacturerLabel(maker)} 模型`));
+			heading.append(toggle, manufacturerLabel(maker));
+			group.append(heading, ...rows);
+			const boxes = group.querySelectorAll<HTMLInputElement>("input[data-model-name]:enabled");
+			const syncToggle = () => {
+				const checked = [...boxes].filter((box) => box.checked).length;
+				toggle.disabled = boxes.length === 0;
+				toggle.checked = checked === boxes.length;
+				toggle.indeterminate = checked > 0 && checked < boxes.length;
+			};
+			toggle.addEventListener("change", () => {
+				const draft = this.getOrCreateModelListDraft(profile);
+				for (const box of boxes) {
+					const name = box.dataset.modelName!;
+					box.checked = toggle.checked;
+					if (box.checked) draft.checked.add(name);
+					else draft.checked.delete(name);
+				}
+				this.updateModelListButtons(profile);
+			});
+			group.addEventListener("change", syncToggle);
+			syncToggle();
+			frag.append(group);
 		}
+		if (!frag.childElementCount) frag.append(t("No matching models", "没有匹配的模型"));
 		this.modelListChecklist.replaceChildren(frag);
 		if (focusedName) {
 			for (const input of this.modelListChecklist.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
@@ -1111,7 +1235,7 @@ export class SettingsPanel {
 			}
 			this.modelListChecklist.scrollTop = prevScrollTop;
 		}
-		this.modelListFilter.hidden = all.length <= 10;
+		this.modelListFilter.hidden = all.length <= 10 && allGroups.size <= 1 && !query;
 		this.modelListStatus.textContent = savedSet.size > 0
 			? (zh
 				? `已保存列表：${savedSet.size} 个模型 —— 选择器无需询问服务即可使用`

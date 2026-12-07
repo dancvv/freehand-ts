@@ -186,7 +186,8 @@ try {
 	const requestsAfterSetup = requests.length;
 	assert.equal(requestsAfterSetup, 2);
 
-	// 2. Create a No-project session via sidebar "+ No project" and plant a workspace artifact
+	// 2. Create a No-project session via sidebar footer More -> "+ No project" and plant a workspace artifact
+	await page.locator("#rail-more-summary").click();
 	await page.locator("#new-no-project-session").click();
 	const looseId = await page.locator("#tabs .tab-unit").evaluateAll((els) => els.at(-1)?.dataset.tabSessionId);
 	assert.ok(looseId && looseId !== alphaId && looseId !== betaId);
@@ -229,6 +230,7 @@ try {
 	assert.ok(mdText.includes("cerulean-lantern-4091"));
 
 	// 4. Pin beta session, Archive alpha session -> verify library categories & active-owner UI guard
+	await page.locator("#rail-more-summary").click();
 	await page.locator("#open-session-library").click();
 	await expect(page.locator("#session-library-dialog")).toBeVisible();
 

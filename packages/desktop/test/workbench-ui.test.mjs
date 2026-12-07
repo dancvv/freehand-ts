@@ -28,7 +28,7 @@ function memoryStorage() {
 	};
 }
 
-test("composer keymap defaults to FreeHandTS semantics and supports optional Orca alternate", () => {
+test("both desktop shortcut schemes queue follow-ups by default", () => {
 	const storage = memoryStorage();
 	assert.equal(loadKeymapScheme(storage), "freehand");
 	saveKeymapScheme("orca", storage);
@@ -41,13 +41,13 @@ test("composer keymap defaults to FreeHandTS semantics and supports optional Orc
 	assert.equal(resolvePromptEnter({ ...base, shiftKey: true, running: false, scheme: "freehand" }), "none");
 	assert.equal(resolvePromptEnter({ ...base, composing: true, running: false, scheme: "freehand" }), "none");
 
-	// Running in official FreeHand default: Enter steers, Cmd/Ctrl+Enter queues.
-	assert.equal(resolvePromptEnter({ ...base, running: true, scheme: "freehand" }), "steer");
-	assert.equal(resolvePromptEnter({ ...base, ctrlKey: true, running: true, scheme: "freehand" }), "queue");
-	assert.equal(resolvePromptEnter({ ...base, metaKey: true, running: true, scheme: "freehand" }), "queue");
+	// Running: both schemes queue on Enter and steer on Cmd/Ctrl+Enter.
+	assert.equal(resolvePromptEnter({ ...base, running: true, scheme: "freehand" }), "queue");
+	assert.equal(resolvePromptEnter({ ...base, ctrlKey: true, running: true, scheme: "freehand" }), "steer");
+	assert.equal(resolvePromptEnter({ ...base, metaKey: true, running: true, scheme: "freehand" }), "steer");
 	assert.equal(resolvePromptEnter({ ...base, composing: true, running: true, scheme: "freehand" }), "none");
 
-	// Running in optional Orca alternate: Enter queues, Cmd/Ctrl+Enter steers.
+	// An existing Orca shortcut preference does not change sending behavior.
 	assert.equal(resolvePromptEnter({ ...base, running: true, scheme: "orca" }), "queue");
 	assert.equal(resolvePromptEnter({ ...base, ctrlKey: true, running: true, scheme: "orca" }), "steer");
 	assert.equal(resolvePromptEnter({ ...base, metaKey: true, running: true, scheme: "orca" }), "steer");
@@ -63,14 +63,14 @@ test("composer keymap defaults to FreeHandTS semantics and supports optional Orc
 
 	// Composer hints clearly distinguish steer and next-turn targets.
 	const officialHints = composerHints({ running: true, externalLocked: false, scheme: "freehand", mac: true });
-	assert.equal(officialHints.sendLabel, "Add to turn");
-	assert.equal(officialHints.queueLabel, "Queue next");
+	assert.equal(officialHints.sendLabel, "Queue next");
+	assert.equal(officialHints.steerLabel, "Steer now");
 	assert.match(officialHints.sendTitle, /\(Enter\)/);
-	assert.match(officialHints.queueTitle, /\(⌘Enter\)/);
+	assert.match(officialHints.steerTitle, /\(⌘Enter\)/);
 
 	const orcaHints = composerHints({ running: true, externalLocked: false, scheme: "orca", mac: false });
-	assert.match(orcaHints.sendTitle, /\(Ctrl\+Enter\)/);
-	assert.match(orcaHints.queueTitle, /\(Enter\)/);
+	assert.match(orcaHints.sendTitle, /\(Enter\)/);
+	assert.match(orcaHints.steerTitle, /\(Ctrl\+Enter\)/);
 });
 
 test("quote formatting preserves Chinese punctuation, existing drafts, removal, and per-session local origins", () => {

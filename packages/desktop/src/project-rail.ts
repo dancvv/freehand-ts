@@ -1,3 +1,4 @@
+import { localizePhrase, t } from "./i18n.js";
 import type { ProjectGroup, RecentSession, Reply, Workspace } from "./protocol.js";
 import { renderHighlightedText } from "./search-highlight.js";
 import type { SessionSearchResponse } from "./session-library-protocol.js";
@@ -54,6 +55,8 @@ export interface RailModelInput {
 export interface ProjectRailOptions {
 	readonly sidebar: HTMLElement;
 	readonly filterInput: HTMLInputElement;
+	readonly filterWrap?: HTMLElement;
+	readonly filterToggle?: HTMLButtonElement;
 	readonly list: HTMLElement;
 	readonly scopeLabel: HTMLElement;
 	readonly listHeading: HTMLElement;
@@ -62,9 +65,6 @@ export interface ProjectRailOptions {
 	readonly projectTools: HTMLElement;
 	readonly projectTrust: HTMLButtonElement;
 	readonly clearProject: HTMLButtonElement;
-	readonly newSession: HTMLButtonElement;
-	readonly newSessionTarget: HTMLElement;
-	readonly isMac: boolean;
 	readonly isProjectExpanded: (path: string) => boolean;
 	readonly setProjectExpanded: (path: string, expanded: boolean) => void;
 	readonly isRunning: (sessionId: string) => boolean;
@@ -321,7 +321,23 @@ export class ProjectRail {
 		if (this.activeMenu) this.closeMenu(false);
 	};
 
+	private readonly handleFilterToggleClick = (): void => {
+		if (!this.opts.filterWrap) {
+			this.openFilter(true);
+			return;
+		}
+		if (this.opts.filterWrap.hidden) {
+			this.openFilter(true);
+			return;
+		}
+		if (this.opts.filterInput.value.length > 0) this.clearFilter();
+		this.closeFilter(true);
+	};
+
 	private readonly handleFilterInput = (): void => {
+		if (this.opts.filterWrap?.hidden && this.opts.filterInput.value.length > 0) {
+			this.opts.filterWrap.hidden = false;
+		}
 		const trimmed = this.opts.filterInput.value.trim();
 		const nextQuery = trimmed.toLowerCase();
 		const changed = nextQuery !== this.lastQuery;
@@ -330,6 +346,7 @@ export class ProjectRail {
 			this.filterCollapsedPaths.clear();
 			this.opts.list.scrollTop = 0;
 		}
+		this.syncFilterUi();
 		if (!nextQuery) {
 			this.resetSearchState();
 			if (this.currentView) {
@@ -374,11 +391,19 @@ export class ProjectRail {
 
 	private readonly handleFilterKeydown = (event: KeyboardEvent): void => {
 		if (event.isComposing || event.keyCode === 229) return;
-		if (event.key === "Escape" && this.opts.filterInput.value.length > 0) {
-			event.preventDefault();
-			event.stopPropagation();
-			this.clearFilter();
-			return;
+		if (event.key === "Escape") {
+			if (this.opts.filterInput.value.length > 0) {
+				event.preventDefault();
+				event.stopPropagation();
+				this.clearFilter();
+				return;
+			}
+			if (this.opts.filterWrap && !this.opts.filterWrap.hidden) {
+				event.preventDefault();
+				event.stopPropagation();
+				this.closeFilter(true);
+				return;
+			}
 		}
 		if (event.key === "ArrowDown") {
 			const firstRow = this.focusableRows()[0];
@@ -397,6 +422,12 @@ export class ProjectRail {
 		const isFolder = target.matches(".project-group-select, .project-group-toggle");
 		const isSession = target.matches(".session-item");
 		if (!isFolder && !isSession) return;
+
+		if (event.key === "/") {
+			event.preventDefault();
+			this.openFilter(true);
+			return;
+		}
 
 		if (event.key === "ArrowDown" || event.key === "ArrowUp") {
 			const rows = this.focusableRows();
@@ -460,11 +491,37 @@ export class ProjectRail {
 	public constructor(private readonly opts: ProjectRailOptions) {
 		this.opts.filterInput.addEventListener("input", this.handleFilterInput);
 		this.opts.filterInput.addEventListener("keydown", this.handleFilterKeydown);
+		this.opts.filterToggle?.addEventListener("click", this.handleFilterToggleClick);
 		this.opts.list.addEventListener("keydown", this.handleListKeydown);
 		this.opts.list.addEventListener("scroll", this.handleListScroll, { passive: true });
 		document.addEventListener("pointerdown", this.handleDocumentPointerDown, true);
 		document.addEventListener("keydown", this.handleDocumentKeydown, true);
 		window.addEventListener("resize", this.handleWindowResize);
+		this.syncFilterUi();
+	}
+
+	public openFilter(select = true): void {
+		if (this.opts.filterWrap) this.opts.filterWrap.hidden = false;
+		this.syncFilterUi();
+		this.opts.filterInput.focus({ preventScroll: true });
+		if (select) this.opts.filterInput.select();
+	}
+
+	public closeFilter(restoreFocus = false): void {
+		if (this.opts.filterWrap) this.opts.filterWrap.hidden = true;
+		this.syncFilterUi();
+		if (restoreFocus && this.opts.filterToggle?.isConnected && this.opts.filterToggle.getClientRects().length > 0) {
+			this.opts.filterToggle.focus({ preventScroll: true });
+		}
+	}
+
+	private syncFilterUi(): void {
+		const toggle = this.opts.filterToggle;
+		if (!toggle) return;
+		const expanded = this.opts.filterWrap ? !this.opts.filterWrap.hidden : true;
+		toggle.setAttribute("aria-expanded", String(expanded));
+		if (this.opts.filterInput.value.trim().length > 0) toggle.dataset.active = "true";
+		else delete toggle.dataset.active;
 	}
 
 	public dispose(): void {
@@ -472,6 +529,7 @@ export class ProjectRail {
 		this.resetSearchState();
 		this.opts.filterInput.removeEventListener("input", this.handleFilterInput);
 		this.opts.filterInput.removeEventListener("keydown", this.handleFilterKeydown);
+		this.opts.filterToggle?.removeEventListener("click", this.handleFilterToggleClick);
 		this.opts.list.removeEventListener("keydown", this.handleListKeydown);
 		this.opts.list.removeEventListener("scroll", this.handleListScroll);
 		document.removeEventListener("pointerdown", this.handleDocumentPointerDown, true);
@@ -518,9 +576,15 @@ export class ProjectRail {
 
 		const fragment = document.createDocumentFragment();
 
+		const noProjectLabel = localizePhrase("No project");
+		const runningLabel = localizePhrase("Running");
+		const updatedLabel = localizePhrase("Updated");
+		const pinnedLabel = localizePhrase("Pinned");
+
 		const createSessionRow = (item: RecentSession, groupPath?: string): HTMLButtonElement => {
 			const button = el("button", undefined, "session-item");
 			button.type = "button";
+
 			button.dataset.sessionId = item.id;
 			const selected = item.id === activeId;
 			const isRunning = this.opts.isRunning(item.id);
@@ -534,21 +598,21 @@ export class ProjectRail {
 			const shownTitle = this.opts.displayTitle(item.id, item.title);
 			const itemRoot = item.project === null ? null : (item.cwd || item.project);
 			const itemDepth = itemRoot ? (itemDepths.get(itemRoot) ?? 1) : 1;
-			const where = itemRoot ? this.opts.formatHint(itemRoot, itemDepth, 28) : "No project";
+			const where = itemRoot ? this.opts.formatHint(itemRoot, itemDepth, 28) : noProjectLabel;
 			const dateLabel = dateFormatter.format(new Date(item.updated * 1000));
 			const fullRoot = item.project === null
-				? "No project"
+				? noProjectLabel
 				: item.cwd
-					? (item.project && item.project !== item.cwd ? `${item.cwd} · Project ${item.project}` : item.cwd)
-					: (item.project ?? "No project");
-			const stateHint = isRunning ? "Running" : isUnread ? "Updated" : dateLabel;
+					? (item.project && item.project !== item.cwd ? `${item.cwd} · ${t(`Project ${item.project}`, `项目 ${item.project}`)}` : item.cwd)
+					: (item.project ?? noProjectLabel);
+			const stateHint = isRunning ? runningLabel : isUnread ? updatedLabel : dateLabel;
 			button.title = `${shownTitle}\n${fullRoot}\n${stateHint}`;
 
 			const body = el("span", undefined, "session-item-body");
 			const titleRow = el("span", undefined, "session-title-row");
 			if (item.pinned) {
 				const pin = el("span", "★", "session-pin-badge");
-				pin.setAttribute("aria-label", "Pinned");
+				pin.setAttribute("aria-label", pinnedLabel);
 				titleRow.append(pin);
 			}
 			const titleEl = el("span", undefined, "session-title");
@@ -559,9 +623,9 @@ export class ProjectRail {
 			}
 			titleRow.append(titleEl);
 			if (isRunning) {
-				titleRow.append(el("span", "Running", "session-status-badge is-running"));
+				titleRow.append(el("span", runningLabel, "session-status-badge is-running"));
 			} else if (isUnread) {
-				titleRow.append(el("span", "Updated", "session-status-badge is-unread"));
+				titleRow.append(el("span", updatedLabel, "session-status-badge is-unread"));
 			}
 			body.append(titleRow);
 
@@ -579,7 +643,7 @@ export class ProjectRail {
 			if (showSecondaryMeta) {
 				const showHeading = model.folders.length > 0 || workspace.projectGroups.length > 0;
 				const redundantNoProject = groupPath === undefined && item.project === null && showHeading && model.ungroupedHeading === "No project";
-				const statusOrDate = isRunning ? "Running" : isUnread ? "Updated" : dateLabel;
+				const statusOrDate = isRunning ? runningLabel : isUnread ? updatedLabel : dateLabel;
 				const metaText = groupPath === undefined
 					? (redundantNoProject ? statusOrDate : `${where} · ${statusOrDate}`)
 					: where;
@@ -605,15 +669,19 @@ export class ProjectRail {
 			const head = el("div", undefined, "project-group-head");
 			const toggleBtn = el("button", undefined, "project-group-toggle");
 			toggleBtn.type = "button";
+
 			toggleBtn.setAttribute("aria-expanded", String(folder.expanded));
-			toggleBtn.title = `${folder.expanded ? "Collapse" : "Expand"} ${folder.label.fullLabel}`;
+			toggleBtn.title = folder.expanded
+				? t(`Collapse ${folder.label.fullLabel}`, `折叠 ${folder.label.fullLabel}`)
+				: t(`Expand ${folder.label.fullLabel}`, `展开 ${folder.label.fullLabel}`);
 			toggleBtn.setAttribute("aria-label", toggleBtn.title);
 			toggleBtn.append(chevronSvg(folder.expanded));
 
 			const selectBtn = el("button", undefined, "project-group-select");
 			selectBtn.type = "button";
+
 			selectBtn.title = folder.path;
-			selectBtn.setAttribute("aria-label", `Open folder ${folder.label.fullLabel}`);
+			selectBtn.setAttribute("aria-label", t(`Open folder ${folder.label.fullLabel}`, `打开目录 ${folder.label.fullLabel}`));
 			selectBtn.setAttribute("aria-current", String(folder.isActiveProject));
 
 			const folderIcon = el("span", undefined, "folder-icon");
@@ -633,13 +701,15 @@ export class ProjectRail {
 
 			if (!folder.expanded && folder.hasRunningSession) {
 				const collapsedDot = el("span", undefined, "run-dot project-group-status-dot");
-				collapsedDot.title = "Running task";
-				collapsedDot.setAttribute("aria-label", "Running task");
+				const label = localizePhrase("Running task");
+				collapsedDot.title = label;
+				collapsedDot.setAttribute("aria-label", label);
 				selectBtn.append(collapsedDot);
 			} else if (!folder.expanded && folder.hasUnreadSession) {
 				const collapsedDot = el("span", undefined, "unread-dot project-group-status-dot");
-				collapsedDot.title = "Updated task";
-				collapsedDot.setAttribute("aria-label", "Updated task");
+				const label = localizePhrase("Updated task");
+				collapsedDot.title = label;
+				collapsedDot.setAttribute("aria-label", label);
 				selectBtn.append(collapsedDot);
 			}
 
@@ -658,10 +728,12 @@ export class ProjectRail {
 
 			const overflowBtn = el("button", "⋯", "quiet icon-button project-group-overflow");
 			overflowBtn.type = "button";
+
 			overflowBtn.setAttribute("aria-haspopup", "menu");
 			overflowBtn.setAttribute("aria-expanded", "false");
-			overflowBtn.setAttribute("aria-label", `Folder actions for ${folder.label.fullLabel}`);
-			overflowBtn.title = `Folder actions for ${folder.label.fullLabel}`;
+			const menuLabel = t(`Folder actions for ${folder.label.fullLabel}`, `${folder.label.fullLabel} 目录操作`);
+			overflowBtn.setAttribute("aria-label", menuLabel);
+			overflowBtn.title = menuLabel;
 			overflowBtn.disabled = this.busy;
 			overflowBtn.addEventListener("click", (event) => {
 				event.stopPropagation();
@@ -674,8 +746,10 @@ export class ProjectRail {
 
 			const addSessionBtn = el("button", "+", "quiet icon-button project-group-add");
 			addSessionBtn.type = "button";
-			addSessionBtn.title = `New session in ${folder.label.fullLabel}`;
-			addSessionBtn.setAttribute("aria-label", `New session in ${folder.label.fullLabel}`);
+
+			const addLabel = t(`New session in ${folder.label.fullLabel}`, `在 ${folder.label.fullLabel} 新建会话`);
+			addSessionBtn.title = addLabel;
+			addSessionBtn.setAttribute("aria-label", addLabel);
 			addSessionBtn.disabled = this.busy;
 			addSessionBtn.addEventListener("click", (event) => {
 				event.stopPropagation();
@@ -705,13 +779,13 @@ export class ProjectRail {
 			if (folder.expanded) {
 				const listWrap = el("div", undefined, "project-group-list");
 				listWrap.setAttribute("role", "group");
-				listWrap.setAttribute("aria-label", `${folder.label.fullLabel} tasks`);
+				listWrap.setAttribute("aria-label", t(`${folder.label.fullLabel} tasks`, `${folder.label.fullLabel} 的任务`));
 				if (folder.sessions.length > 0) {
 					for (const item of folder.sessions) {
 						listWrap.append(createSessionRow(item, folder.path));
 					}
 				} else {
-					const emptyText = model.hasQuery && folder.totalCount > 0 ? "No matching tasks." : "No sessions yet.";
+					const emptyText = localizePhrase(model.hasQuery && folder.totalCount > 0 ? "No matching tasks." : "No sessions yet.");
 					listWrap.append(el("p", emptyText, "project-group-empty"));
 				}
 				section.append(listWrap);
@@ -723,7 +797,7 @@ export class ProjectRail {
 		if (model.ungrouped.length > 0) {
 			const ungroupedSection = el("section", undefined, "ungrouped-section");
 			if (model.folders.length > 0 || workspace.projectGroups.length > 0) {
-				ungroupedSection.append(el("div", model.ungroupedHeading, "standalone-heading"));
+				ungroupedSection.append(el("div", localizePhrase(model.ungroupedHeading), "standalone-heading"));
 			}
 			const listWrap = el("div", undefined, "ungrouped-list");
 			for (const item of model.ungrouped) {
@@ -736,11 +810,12 @@ export class ProjectRail {
 		if (model.isEmpty) {
 			const emptyBox = el("div", undefined, "rail-empty");
 			emptyBox.append(
-				el("p", model.hasQuery ? "No matching folders or tasks." : "No folders added yet.", "empty-list"),
+				el("p", localizePhrase(model.hasQuery ? "No matching folders or tasks." : "No folders added yet."), "empty-list"),
 			);
 			if (model.hasQuery) {
-				const clearBtn = el("button", "Clear filter", "quiet rail-empty-action");
+				const clearBtn = el("button", localizePhrase("Clear filter"), "quiet rail-empty-action");
 				clearBtn.type = "button";
+
 				clearBtn.addEventListener("click", () => {
 					this.clearFilter();
 					this.opts.filterInput.focus({ preventScroll: true });
@@ -774,11 +849,11 @@ export class ProjectRail {
 		const headingDepths = this.opts.computePathDepths(visiblePaths, 2);
 		const newSessionDepths = this.opts.computePathDepths(visiblePaths, 1);
 
-		this.opts.scopeLabel.textContent = project ? "Current folder" : "No project";
+		this.opts.scopeLabel.textContent = localizePhrase(project ? "Current folder" : "No project");
 		this.opts.projectName.textContent = project
 			? this.opts.formatHint(project, newSessionDepths.get(project) ?? 1, 36)
-			: "Choose a folder";
-		this.opts.projectName.title = project ?? "Add project folder";
+			: localizePhrase("Choose a folder");
+		this.opts.projectName.title = project ?? localizePhrase("Add project folder");
 
 		const projectHint = project && pathSegments(project).length > 1
 			? this.opts.formatHint(project, headingDepths.get(project) ?? 2, 30)
@@ -790,29 +865,20 @@ export class ProjectRail {
 		this.opts.projectTools.hidden = project === null;
 		this.opts.clearProject.hidden = project === null;
 		this.opts.projectTrust.hidden = project === null;
-		this.opts.projectTrust.textContent = workspace.projectTrust === null
-			? "Choose project trust"
-			: workspace.projectTrust
-				? "Instructions trusted"
-				: "Instructions off";
+		this.opts.projectTrust.textContent = localizePhrase(
+			workspace.projectTrust === null
+				? "Choose project trust"
+				: workspace.projectTrust
+					? "Instructions trusted"
+					: "Instructions off",
+		);
 		this.opts.projectTrust.dataset.trust = workspace.projectTrust === null
 			? "unset"
 			: workspace.projectTrust
 				? "trusted"
 				: "off";
 
-		if (project) {
-			const targetHint = this.opts.formatHint(project, newSessionDepths.get(project) ?? 1, 20);
-			this.opts.newSessionTarget.textContent = `in ${targetHint}`;
-			this.opts.newSession.title = `New session in ${project} (${this.opts.isMac ? "⌘N" : "Ctrl+N"})`;
-			this.opts.newSession.setAttribute("aria-label", `New session in ${targetHint}`);
-		} else {
-			this.opts.newSessionTarget.textContent = "No project";
-			this.opts.newSession.title = `New session without a project folder (${this.opts.isMac ? "⌘N" : "Ctrl+N"})`;
-			this.opts.newSession.setAttribute("aria-label", "New session (no project)");
-		}
-
-		this.opts.listHeading.textContent = workspace.projectGroups.length > 0 ? "Projects" : "Sessions";
+		this.opts.listHeading.textContent = localizePhrase(workspace.projectGroups.length > 0 ? "Projects" : "Sessions");
 	}
 
 	private resetSearchState(): void {
@@ -831,6 +897,7 @@ export class ProjectRail {
 		this.resetSearchState();
 		this.filterCollapsedPaths.clear();
 		this.opts.list.scrollTop = 0;
+		this.syncFilterUi();
 		if (this.currentView) {
 			this.renderTree(this.currentView, { busy: this.busy });
 		}
@@ -855,7 +922,7 @@ export class ProjectRail {
 		const menu = el("div", undefined, "rail-folder-menu");
 		menu.id = menuId;
 		menu.setAttribute("role", "menu");
-		menu.setAttribute("aria-label", `Actions for ${folder.label.fullLabel}`);
+		menu.setAttribute("aria-label", t(`Actions for ${folder.label.fullLabel}`, `${folder.label.fullLabel} 的操作`));
 
 		const pathNote = el("div", folder.displayPath.display, "rail-menu-path");
 		pathNote.title = folder.path;
@@ -864,7 +931,7 @@ export class ProjectRail {
 		const actions: MenuAction[] = [
 			{
 				id: "new-session",
-				label: "New session",
+				label: localizePhrase("New session"),
 				run: () => {
 					this.opts.setProjectExpanded(folder.path, true);
 					this.filterCollapsedPaths.delete(folder.path);
@@ -873,21 +940,21 @@ export class ProjectRail {
 			},
 			{
 				id: "trust",
-				label: "Project trust…",
+				label: localizePhrase("Project trust…"),
 				run: () => {
 					this.opts.onTrustProject(folder.path);
 				},
 			},
 			{
 				id: "copy-path",
-				label: "Copy folder path",
+				label: localizePhrase("Copy folder path"),
 				run: () => {
 					this.opts.onCopyPath(folder.path);
 				},
 			},
 			{
 				id: "remove",
-				label: "Remove from sidebar",
+				label: localizePhrase("Remove from sidebar"),
 				danger: true,
 				separatorBefore: true,
 				run: () => {

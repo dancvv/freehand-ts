@@ -115,14 +115,18 @@ try {
 	let pageA;
 	({ app, page: pageA } = await launch());
 
-	// 1. Verify native Application Menu exposes File -> New Window with CmdOrCtrl+Shift+N.
-	const menuInfo = await app.evaluate(({ Menu }) => {
-		const menu = Menu.getApplicationMenu();
-		const fileMenu = menu?.items.find((item) => item.label === "File");
-		const newWin = fileMenu?.submenu?.items.find((item) => item.label === "New Window");
-		return { hasFile: Boolean(fileMenu), label: newWin?.label ?? null, accelerator: newWin?.accelerator ?? null };
+	// No app command creates another window. Activation focuses the existing workbench.
+	assert.equal(await app.evaluate(({ Menu }) => Menu.getApplicationMenu()?.items.some((item) => item.submenu?.items.some((action) => action.label === "New Window"))), false);
+	await expect(pageA.locator("#new-window")).toHaveCount(0);
+	await expect(pageA.locator("#new-tab")).toHaveCount(0);
+	await expect(pageA.locator("#new-session")).toBeVisible();
+	assert.equal(await pageA.evaluate(() => typeof window.freehand.newWindow), "undefined");
+	await pageA.keyboard.press(process.platform === "darwin" ? "Meta+Shift+N" : "Control+Shift+N");
+	await app.evaluate(({ app: electronApp }) => {
+		electronApp.emit("activate");
+		electronApp.emit("second-instance");
 	});
-	assert.deepEqual(menuInfo, { hasFile: true, label: "New Window", accelerator: "CmdOrCtrl+Shift+N" });
+	assert.equal(app.windows().length, 1);
 
 	// Pick project and create two sessions: sessionS (shared CLI-locked session) and sessionOther.
 	await app.evaluate(({ dialog }, dir) => {
@@ -143,30 +147,6 @@ try {
 	await pageA.locator(`[data-session-id="${sessionS}"]`).click();
 	await expect.poll(() => activeSessionId(pageA)).toBe(sessionS);
 
-	// 2. Open a second real Electron window via visible UI button (#new-window), verify count, close it,
-	//    then open via standard shortcut (Cmd/Ctrl+Shift+N) and verify exactly 2 windows exist.
-	const secondWinPromise = app.waitForEvent("window");
-	await pageA.locator("#new-window").click();
-	const tempWin = await secondWinPromise;
-	tempWin.on("pageerror", (err) => errors.push(err));
-	await expect(tempWin.locator("#phase")).toHaveText("Ready");
-	assert.equal(app.windows().length, 2);
-	const tempClosed = tempWin.waitForEvent("close");
-	await tempWin.close();
-	await tempClosed;
-	assert.equal(app.windows().length, 1);
-
-	const shortcutWinPromise = app.waitForEvent("window");
-	await pageA.bringToFront();
-	await pageA.keyboard.press(process.platform === "darwin" ? "Meta+Shift+N" : "Control+Shift+N");
-	const pageB = await shortcutWinPromise;
-	pageB.on("pageerror", (err) => errors.push(err));
-	await expect(pageB.locator("#phase")).toHaveText("Ready");
-	assert.equal(app.windows().length, 2);
-
-	// Window B opens the SAME sessionS.
-	await pageB.locator(`[data-session-id="${sessionS}"]`).click();
-	await expect.poll(() => activeSessionId(pageB)).toBe(sessionS);
 
 	// 3. Start real external CLI/SDK owner process holding session.lock on sessionS with live observation stream.
 	cliChild = spawn(process.execPath, ["--input-type=module", "-e", `
@@ -182,37 +162,18 @@ try {
 	const emitPart2 = await waitHeld("cli-part2");
 	const finishCli = await waitHeld("cli-finish");
 
-	// Both windows see external CLI owner and can observe concurrently.
+	// Observe the external owner, then preserve a private unsent draft across conversation switching.
 	await expect(pageA.locator("#follow-external")).toBeVisible({ timeout: 10_000 });
-	await expect(pageB.locator("#follow-external")).toBeVisible({ timeout: 10_000 });
 	await pageA.locator("#follow-external").click();
 	await expect(pageA.locator("#external-log")).toContainText("CLI progress part 1.");
-	await pageB.locator("#follow-external").click();
-	await expect(pageB.locator("#external-log")).toContainText("CLI progress part 1.");
-
-	// Close observer dialog in A so A can write draft and switch sessions while B keeps observing + drafting!
+	emitPart2();
+	await expect(pageA.locator("#external-log")).toContainText("CLI progress part 2.");
 	await pageA.getByRole("button", { name: "Close observer" }).click();
-	await pageA.locator("#prompt").fill("Window A isolated unsent draft");
-	await pageB.getByRole("button", { name: "Close observer" }).click();
-	await pageB.locator("#prompt").fill("Window B isolated unsent draft");
-
-	// Re-open B's observer so B actively streams while A switches away!
-	await pageB.locator("#follow-external").click();
-	await expect(pageB.locator("#external-log")).toContainText("CLI progress part 1.");
-
-	// Neither window shows a draft conflict, and each preserves its own unsent text.
-	await expect(pageA.locator("#prompt")).toHaveValue("Window A isolated unsent draft");
-	await expect(pageB.locator("#prompt")).toHaveValue("Window B isolated unsent draft");
-	await expect(pageA.getByRole("button", { name: "Load saved draft" })).toHaveCount(0);
-	await expect(pageB.getByRole("button", { name: "Load saved draft" })).toHaveCount(0);
-
-	// 4. Switch Window A to sessionOther: must NOT affect Window B or send anything to CLI.
+	await pageA.locator("#prompt").fill("Isolated unsent draft");
 	await pageA.locator(`[data-session-id="${sessionOther}"]`).click();
 	await expect.poll(() => activeSessionId(pageA)).toBe(sessionOther);
-	assert.equal(await activeSessionId(pageB), sessionS);
-	await expect(pageB.locator("#prompt")).toHaveValue("Window B isolated unsent draft");
+	await expect(pageA.locator("#prompt")).toHaveValue("");
 
-	// Verify IPC session-target binding rejects wrong-session writes/submits from Window A.
 	const misroutedDraft = await pageA.evaluate(
 		(sid) => window.freehand.saveDraft({ sessionId: sid, version: 0, content: { text: "Wrong session", images: [], comments: [] } }),
 		sessionS,
@@ -223,43 +184,14 @@ try {
 		sessionS,
 	);
 	assert.equal(misroutedSubmit.ok, false);
-
-	// Emit part 2 from CLI owner: Window B sees live update while Window A is on sessionOther.
-	emitPart2();
-	await expect(pageB.locator("#external-log")).toContainText("CLI progress part 2.");
-	assert.equal(requests.length, 1, "Switching Window A and drafting must emit zero extra model requests");
-
-	// Switch Window A back to sessionS: Window A still has its own draft, Window B still has its own draft.
+	assert.equal(requests.length, 1);
 	await pageA.locator(`[data-session-id="${sessionS}"]`).click();
 	await expect.poll(() => activeSessionId(pageA)).toBe(sessionS);
-	await expect(pageA.locator("#prompt")).toHaveValue("Window A isolated unsent draft");
-	await expect(pageB.locator("#prompt")).toHaveValue("Window B isolated unsent draft");
-
-	// Finish CLI turn and verify neither window's unsent draft leaked into journal.jsonl.
+	await expect(pageA.locator("#prompt")).toHaveValue("Isolated unsent draft");
 	finishCli();
-	await expect(pageB.locator("#external-status")).toHaveText("External turn finished");
 	assert.equal((await cliExited)[0], 0);
-	await pageB.getByRole("button", { name: "Close observer" }).click();
 	const journalS = await readFile(join(home, "sessions", sessionS, "log", "journal.jsonl"), "utf8");
-	assert.equal(journalS.includes("Window A isolated unsent draft"), false);
-	assert.equal(journalS.includes("Window B isolated unsent draft"), false);
-
-	// 5. Close Window B: Window B's draft is preserved as recoverable unsent draft without clobbering Window A's draft,
-	//    and a late stale-version saveDraft on Window A returns conflict without overwriting.
-	const bClosed = pageB.waitForEvent("close");
-	await pageB.close();
-	await bClosed;
-	await expect(pageA.locator("#prompt")).toHaveValue("Window A isolated unsent draft");
-	await expect(pageA.locator(".turn-queue")).toContainText("Window B isolated unsent draft");
-	await expect(pageA.locator(".turn-queue")).toContainText("Saved from a closed window");
-
-	const staleReply = await pageA.evaluate(
-		(sid) => window.freehand.saveDraft({ sessionId: sid, version: 0, content: { text: "Late stale write", images: [], comments: [] } }),
-		sessionS,
-	);
-	assert.equal(staleReply.ok, true);
-	assert.equal(staleReply.data.kind, "conflict");
-	assert.equal(staleReply.data.current.text, "Window A isolated unsent draft");
+	assert.equal(journalS.includes("Isolated unsent draft"), false);
 
 	// 6. Reproduce exact lifecycle QA scenario: MARK_LIVERUN runs with MARK_CHAIN + MARK_TAIL queued for next turn.
 	//    MARK_LIVERUN completes -> MARK_CHAIN reaches provider & returns first delta -> queue one steering item -> SIGKILL!
@@ -271,11 +203,11 @@ try {
 	await expect(pageA.locator("#timeline")).toContainText("Live run streaming.");
 
 	await pageA.locator("#prompt").fill("MARK_CHAIN");
-	await pageA.locator("#queue-next").click();
+	await pageA.locator("#send").click();
 	await expect(pageA.locator(".turn-queue")).toContainText("MARK_CHAIN");
 
 	await pageA.locator("#prompt").fill("MARK_TAIL");
-	await pageA.locator("#queue-next").click();
+	await pageA.locator("#send").click();
 	await expect(pageA.locator(".turn-queue")).toContainText("MARK_TAIL");
 
 	// Complete MARK_LIVERUN so MARK_CHAIN starts and streams its first delta while MARK_TAIL remains queued.
@@ -286,7 +218,7 @@ try {
 
 	// Also queue one in-turn steering message that has NOT been journaled yet.
 	await pageA.locator("#prompt").fill("In-flight steering before crash");
-	await pageA.locator("#prompt").press("Enter");
+	await pageA.locator("#steer-now").click();
 	await expect(pageA.locator(".turn-queue-badge", { hasText: "This turn" })).toBeVisible();
 
 	// Trigger explicit app.quit() while running and choose Cancel (index 2): verify buttons and app stays alive!
@@ -400,80 +332,6 @@ try {
 	await expect(pageA.locator("#prompt")).toHaveValue("Unsent draft during background race");
 	assert.equal(requests.length, requestsBeforeBackground, "Clean background reopen must trigger zero extra model requests");
 
-	// 7c. Two-window close-order regression: main A (focused on live session) + empty secondary B closing slower ->
-	//     empty B closing last MUST NOT overwrite main's active session or draft!
-	const emptyWinPromise = app.waitForEvent("window");
-	await pageA.locator("#new-window").click();
-	const emptyPageB = await emptyWinPromise;
-	emptyPageB.on("pageerror", (err) => errors.push(err));
-	await expect(emptyPageB.locator("#phase")).toHaveText("Ready");
-	const winAId = await app.browserWindow(pageA).then(async (h) => { const id = await h.evaluate((b) => b.id); await h.dispose(); return id; });
-	await app.evaluate(({ BrowserWindow }, id) => {
-		const win = BrowserWindow.fromId(id);
-		win?.focus();
-		if (win && !win.isFocused()) win.emit("focus");
-	}, winAId);
-	await emptyPageB.evaluate(() => {
-		window.addEventListener("beforeunload", () => {
-			const end = performance.now() + 120;
-			while (performance.now() < end) {}
-		}, { once: true });
-	});
-	const bothEmptyClosed = Promise.all([pageA.waitForEvent("close"), emptyPageB.waitForEvent("close")]);
-	await app.evaluate(({ app: electronApp, dialog }) => {
-		dialog.showMessageBox = async () => ({ response: 0 });
-		electronApp.quit();
-	});
-	await bothEmptyClosed;
-	const afterEmptyPromise = app.waitForEvent("window");
-	await app.evaluate(({ app: electronApp }) => {
-		electronApp.emit("activate");
-	});
-	pageA = await afterEmptyPromise;
-	pageA.on("pageerror", (err) => errors.push(err));
-	await expect(pageA.locator("#timeline")).toContainText("Quit turn running.");
-	await expect(pageA.locator("#prompt")).toHaveValue("Unsent draft during background race");
-	assert.equal(await activeSessionId(pageA), sessionOther, "Empty secondary closing last must not wipe focused main session");
-
-	// 7d. Same-session private drafts A/B, focused secondary B -> reopen MUST show focused B draft in #prompt
-	//     and keep A's displaced draft recoverable in .turn-queue!
-	const sameWinPromise = app.waitForEvent("window");
-	await pageA.locator("#new-window").click();
-	const samePageB = await sameWinPromise;
-	samePageB.on("pageerror", (err) => errors.push(err));
-	await expect(samePageB.locator("#phase")).toHaveText("Ready");
-	await samePageB.locator(`[data-session-id="${sessionOther}"]`).click();
-	await expect.poll(() => activeSessionId(samePageB)).toBe(sessionOther);
-	await samePageB.locator("#prompt").fill("Focused B private draft");
-	await expect.poll(async () => (await samePageB.evaluate(async () => (await window.freehand.view()).data.session?.draft?.text))).toBe("Focused B private draft");
-	const winBId = await app.browserWindow(samePageB).then(async (h) => { const id = await h.evaluate((b) => b.id); await h.dispose(); return id; });
-	await app.evaluate(({ BrowserWindow }, id) => {
-		const win = BrowserWindow.fromId(id);
-		win?.focus();
-		if (win && !win.isFocused()) win.emit("focus");
-	}, winBId);
-	await pageA.evaluate(() => {
-		window.addEventListener("beforeunload", () => {
-			const end = performance.now() + 120;
-			while (performance.now() < end) {}
-		}, { once: true });
-	});
-	const bothSameClosed = Promise.all([pageA.waitForEvent("close"), samePageB.waitForEvent("close")]);
-	await app.evaluate(({ app: electronApp, dialog }) => {
-		dialog.showMessageBox = async () => ({ response: 0 });
-		electronApp.quit();
-	});
-	await bothSameClosed;
-	const afterSamePromise = app.waitForEvent("window");
-	await app.evaluate(({ app: electronApp }) => {
-		electronApp.emit("activate");
-	});
-	pageA = await afterSamePromise;
-	pageA.on("pageerror", (err) => errors.push(err));
-	await expect(pageA.locator("#timeline")).toContainText("Quit turn running.");
-	await expect(pageA.locator("#prompt")).toHaveValue("Focused B private draft");
-	await expect(pageA.locator(".turn-queue")).toContainText("Unsent draft during background race");
-	assert.equal(requests.length, requestsBeforeBackground, "Two-window background reopens must trigger zero extra model requests");
 
 	const cleanExit = once(app.process(), "exit", { signal: AbortSignal.timeout(15_000) });
 	await app.evaluate(({ app: electronApp, dialog }) => {
@@ -484,7 +342,7 @@ try {
 	app = undefined;
 
 	assert.deepEqual(errors, []);
-	process.stdout.write("Multi-window CLI-owner + lifecycle Electron smoke passed.\n");
+	process.stdout.write("Single-window CLI-owner + lifecycle Electron smoke passed.\n");
 } finally {
 	for (const release of held.values()) {
 		try { release(); } catch {}

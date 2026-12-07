@@ -12,6 +12,25 @@ import {
 	saveDefaults,
 } from "../dist/settings.js";
 import { DesktopWorkspace } from "../dist/workspace.js";
+import { manufacturerGroups, manufacturerOf, modelMatchesSearch } from "../dist/model-manufacturer.js";
+
+test("manufacturer browsing keeps gateway IDs intact and treats private deployment names as unknown", () => {
+	const anthropic = "openrouter/anthropic/claude-sonnet-4.5";
+	const distilled = "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B";
+	assert.equal(manufacturerOf("eu.anthropic.claude-sonnet-4:0"), "Anthropic");
+	assert.equal(manufacturerOf("omni-moderation-latest"), "OpenAI");
+	assert.equal(manufacturerOf("tts-1-hd"), "OpenAI");
+	assert.equal(manufacturerOf(distilled), "DeepSeek");
+	assert.equal(manufacturerOf("constructor/custom"), "Other");
+	assert.equal(manufacturerOf("my-not-anthropic-alias"), "Other");
+	assert.equal(modelMatchesSearch(anthropic, "Anthropic sonnet"), true);
+	assert.equal(modelMatchesSearch("gemini-3-pro", "谷歌 pro"), true);
+	assert.equal(modelMatchesSearch("qwen3-coder", "阿里"), true);
+	assert.equal(modelMatchesSearch("gpt-4o", "gpt-5"), false);
+	const groups = manufacturerGroups(["private", distilled, anthropic], (model) => model);
+	assert.deepEqual([...groups.keys()], ["Anthropic", "DeepSeek", "Other"]);
+	assert.deepEqual(groups.get("Anthropic"), [anthropic]);
+});
 
 function makeHome(t, prefix = "fh-picker-scope-") {
 	const root = mkdtempSync(join(tmpdir(), prefix));
@@ -42,6 +61,27 @@ function makeMemoryStorage(initial = {}) {
 		},
 	};
 }
+
+test("a queued model change applies to the originating session after the active session changes", async (t) => {
+	const { home, stateFile } = makeHome(t);
+	writeSettings({ sandbox: "host", model: "gpt-6.1-sol", reasoning_effort: "medium", auth: "none" }, home);
+	const workspace = new DesktopWorkspace(stateFile);
+	const sessionA = workspace.newSession().session.meter.sessionId;
+	const request = { scope: "session", sessionId: sessionA, model: "gpt-6.2-sol", reasoningEffort: "high" };
+	const sessionB = workspace.newSession().session.meter.sessionId;
+	const configB = () => readSessionConfig(join(home, "sessions", sessionB));
+	const originalB = configB();
+	const defaults = readSettings(home);
+
+	const response = await workspace.saveSettings(request);
+
+	assert.equal(response.session.meter.sessionId, sessionB);
+	const updatedA = readSessionConfig(join(home, "sessions", sessionA));
+	assert.equal(updatedA.model, request.model);
+	assert.equal(updatedA.reasoning_effort, request.reasoningEffort);
+	assert.deepEqual(configB(), originalB);
+	assert.deepEqual(readSettings(home), defaults);
+});
 
 test("#186 profile safety: StoredProfile preserves saved models across Settings toggles, rename, activation, and delete", async (t) => {
 	const { home } = makeHome(t);

@@ -14,7 +14,7 @@
 <body>
 	<header class="windowbar">
 		<div class="workspace-brand">
-			<button type="button" id="toggle-sidebar" class="quiet icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Sessions sidebar" title="Sessions sidebar">
+			<button type="button" id="toggle-sidebar" class="quiet icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Sidebar" title="Sidebar">
 				<span class="panel-icon" aria-hidden="true"></span>
 			</button>
 			<button type="button" class="product" commandfor="about-dialog" command="show-modal" aria-label="About FreeHandTS" title="About FreeHandTS">
@@ -23,34 +23,53 @@
 		</div>
 		<div class="tabbar" id="tabbar" hidden>
 			<div id="tabs" class="tabs" role="tablist" aria-label="Open task tabs"></div>
-			<button type="button" id="new-tab" class="quiet tab-add" aria-label="New task tab" title="New task tab">
-				<span class="tab-add-plus" aria-hidden="true">+</span>
-				<span id="new-tab-target" class="tab-add-target"></span>
-			</button>
 		</div>
+		<nav class="workbench-views" id="workbench-views" aria-label="Workspace views" hidden>
+			<div class="conversation-heading">
+				<h1 id="conversation-title">Sessions</h1>
+				<p id="conversation-folder">No project</p>
+			</div>
+			<div class="workbench-views-tabs">
+				<button type="button" class="quiet" id="view-chat" aria-controls="scroll" aria-pressed="true" aria-label="Chat" title="Chat"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v10H9l-4 3v-3H3z"/></svg><span>Chat</span></button>
+				<button type="button" class="quiet" id="view-review" aria-controls="turn-review" aria-pressed="false" aria-label="Changes" title="Changes"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v12H3z M9 4v12"/></svg><span>Changes</span></button>
+				<button type="button" class="quiet" id="view-files" aria-controls="project-files-panel" aria-pressed="false" aria-label="Files" title="Files"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h5l2 2h7v9H3z"/></svg><span>Files</span></button>
+				<button type="button" class="quiet" id="view-terminal" aria-controls="human-terminal-panel" aria-pressed="false" aria-label="Terminal" title="Terminal"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5l5 5-5 5 M10 15h7"/></svg><span>Terminal</span><kbd id="view-terminal-kbd"></kbd></button>
+				<div class="view-more-wrap" id="view-more-wrap">
+					<button type="button" class="quiet view-more-trigger" id="view-more-button" aria-haspopup="menu" aria-expanded="false" aria-controls="view-more-menu" aria-label="Tools" title="Tools"><span id="view-more-label">Tools</span><span class="menu-caret" aria-hidden="true">▾</span></button>
+					<div id="view-more-menu" class="view-more-menu" role="menu" aria-label="Tools" hidden>
+						<button type="button" class="view-more-item" id="view-instructions" role="menuitem" aria-controls="project-instructions-panel" aria-pressed="false" aria-label="Instructions" title="Instructions"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M5 3h10v14H5z M7 7h6 M7 10h5"/></svg><span>Instructions</span></button>
+						<button type="button" class="view-more-item" id="view-git" role="menuitem" aria-controls="git-workbench-panel" aria-pressed="false" aria-label="Git &amp; worktrees" title="Git &amp; worktrees"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M6 5v9 M7 12c5 0 7-2 7-6 M6 3a1.5 1.5 0 1 0 .1 0 M6 14a1.5 1.5 0 1 0 .1 0 M14 3a1.5 1.5 0 1 0 .1 0"/></svg><span>Git &amp; worktrees</span></button>
+						<button type="button" class="view-more-item" id="view-web-preview" role="menuitem" aria-controls="web-preview-panel" aria-pressed="false" aria-label="Web preview" title="Web preview"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h16v12H2z M2 8h16"/></svg><span>Web preview</span></button>
+						<div class="session-menu-sep" id="view-more-sep" role="separator" hidden></div>
+					</div>
+				</div>
+				<button type="button" class="quiet split-toggle-btn" id="toggle-split-pane" aria-pressed="true" aria-label="Split pane" title="Split pane (Ctrl/⌘+\)"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v12H3z M11 4v12"/></svg><span>Split</span></button>
+			</div>
+			<div class="workbench-views-actions" id="workbench-views-actions">
+				<div class="session-menu-wrap" id="session-menu-wrap" hidden>
+					<button type="button" id="session-menu-button" class="outline session-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-controls="session-menu" aria-label="Actions" title="Actions">
+						<span>Actions</span><span class="menu-caret" aria-hidden="true">▾</span>
+					</button>
+					<div id="session-menu" class="session-menu" role="menu" aria-label="Actions" hidden>
+						<div id="session-menu-summary" class="session-menu-summary" hidden></div>
+						<div id="session-menu-status" class="session-menu-status" hidden></div>
+						<button type="button" id="menu-open-context" class="session-menu-item" role="menuitem"><span>Model context</span></button>
+						<button type="button" id="menu-find-conversation" class="session-menu-item" role="menuitem"><span>Find in chat</span><kbd id="menu-find-kbd">⌘F</kbd></button>
+						<button type="button" id="menu-copy-resume" class="session-menu-item" role="menuitem"><span>Copy resume command</span></button>
+						<div class="session-menu-sep" role="separator"></div>
+						<div id="session-menu-library-items" class="session-menu-group" role="none"></div>
+					</div>
+				</div>
+			</div>
+		</nav>
 		<div class="window-actions">
-			<button type="button" class="running-pill" id="running-tasks" aria-label="Running tasks" title="View running tasks" hidden>
+			<button type="button" class="running-pill" id="running-tasks" aria-label="Running tasks" title="Running tasks" hidden>
 				<span class="run-dot" aria-hidden="true"></span><span id="running-tasks-label"></span>
 			</button>
 			<span id="phase" role="status" class="phase">Loading workspace</span>
 			<button type="button" class="quiet" id="follow-external" hidden>Watch external turn</button>
-			<div class="session-menu-wrap" id="session-menu-wrap" hidden>
-				<button type="button" id="session-menu-button" class="outline session-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-controls="session-menu" aria-label="Session actions" title="Session actions">
-					<span>Session</span><span class="menu-caret" aria-hidden="true">▾</span>
-				</button>
-				<div id="session-menu" class="session-menu" role="menu" aria-label="Session actions" hidden>
-					<div id="session-menu-summary" class="session-menu-summary" hidden></div>
-					<div id="session-menu-status" class="session-menu-status" hidden></div>
-					<button type="button" id="menu-open-context" class="session-menu-item" role="menuitem"><span>Look inside the model's context</span></button>
-					<button type="button" id="menu-find-conversation" class="session-menu-item" role="menuitem"><span>Find in conversation</span><kbd id="menu-find-kbd">⌘F</kbd></button>
-					<button type="button" id="menu-copy-resume" class="session-menu-item" role="menuitem"><span>Copy resume command</span></button>
-					<div class="session-menu-sep" role="separator"></div>
-					<div id="session-menu-library-items" class="session-menu-group" role="none"></div>
-				</div>
-			</div>
-			<button type="button" id="new-window" class="quiet" aria-label="New window" title="New window (Ctrl/⌘+Shift+N)">New window</button>
-			<button type="button" id="toggle-meter" class="quiet icon-button" aria-controls="inspector" aria-expanded="false" aria-label="Session details" title="Session details">
-				<span class="panel-icon panel-right" aria-hidden="true"></span>
+			<button type="button" id="toggle-meter" class="quiet details-trigger" aria-controls="inspector" aria-expanded="false" aria-label="Session details" title="Session details">
+				<span class="panel-icon panel-right" aria-hidden="true"></span><span class="details-label">Details</span>
 			</button>
 			<button type="button" id="open-settings" class="quiet icon-button" aria-label="Settings" title="Settings"><span aria-hidden="true">⚙︎</span></button>
 		</div>
@@ -58,18 +77,25 @@
 	<div class="layout">
 		<aside id="sidebar" class="sidebar" aria-label="Workspace" tabindex="-1">
 			<div class="rail-header">
+				<button type="button" id="new-session" class="rail-new-session" title="New session (Ctrl/⌘+N)">
+					<span class="new-session-main"><span class="new-session-plus" aria-hidden="true">+</span><span class="new-session-label">New session</span></span>
+					<span id="new-session-target" class="new-session-target">No project</span>
+				</button>
 				<div class="rail-top-actions">
-					<button type="button" id="jump-palette" class="rail-jump" title="Quick jump (Ctrl/⌘+K)" aria-label="Quick jump">
-						<span class="rail-jump-label">Jump</span>
+					<button type="button" id="jump-palette" class="rail-jump" title="Search &amp; jump (Ctrl/⌘+K)" aria-label="Search &amp; jump">
+						<span class="rail-jump-label">Search</span>
 						<kbd id="jump-kbd">⌘K</kbd>
 					</button>
-					<button type="button" id="pick-project" class="rail-add-folder" title="Add project folder or clone repo · Ctrl/⌘+O opens folder directly" aria-label="Add project">
+					<button type="button" id="toggle-sidebar-filter" class="quiet icon-button rail-filter-toggle" aria-controls="rail-filter-wrap" aria-expanded="false" aria-label="Filter list" title="Filter list (/)">
+						<svg aria-hidden="true" viewBox="0 0 16 16" width="13" height="13"><path d="M2 3h12L9.5 8.2v4.3l-3 1.2V8.2Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
+					</button>
+					<button type="button" id="pick-project" class="rail-add-folder" title="Add folder or clone repo · Ctrl/⌘+O" aria-label="Add project">
 						<span class="rail-add-plus" aria-hidden="true">+</span>
-						<span class="rail-add-label">Add project</span>
+						<span class="rail-add-label">Folder</span>
 					</button>
 				</div>
-				<div class="rail-filter-wrap">
-					<input id="sidebar-filter" type="search" placeholder="Filter folders, paths, or tasks…" aria-label="Filter folders, paths, or tasks" autocomplete="off">
+				<div id="rail-filter-wrap" class="rail-filter-wrap" hidden>
+					<input id="sidebar-filter" type="search" placeholder="Filter folders or tasks…" aria-label="Filter folders or tasks" autocomplete="off">
 				</div>
 				<div id="activity-strip" class="activity-strip" hidden>
 					<button type="button" id="activity-toggle" class="activity-toggle" aria-expanded="false" aria-controls="activity-inbox">
@@ -91,14 +117,14 @@
 					</div>
 					<div class="rail-scope-controls">
 						<button type="button" id="project-trust" class="trust-pill" aria-label="Project trust" hidden></button>
-						<button type="button" id="clear-project" class="quiet folder-action" title="Open sessions without a project folder" hidden>No project</button>
+						<button type="button" id="clear-project" class="quiet folder-action" title="Open sessions without a project folder" hidden>Leave folder</button>
 					</div>
 				</div>
-				<div class="rail-foot-row">
-					<button type="button" id="new-session" class="rail-new-session" title="New session (Ctrl/⌘+N)">
-						<span class="new-session-main"><span class="new-session-plus" aria-hidden="true">+</span><span class="new-session-label">New session</span></span>
-						<span id="new-session-target" class="new-session-target">No project</span>
-					</button>
+				<div class="rail-foot-row" id="rail-foot-row">
+					<details id="rail-more" class="rail-more">
+						<summary id="rail-more-summary" class="quiet" aria-label="More workspace actions">More</summary>
+						<div id="rail-more-actions" class="rail-more-actions" role="group" aria-label="More workspace actions"></div>
+					</details>
 					<button type="button" class="quiet icon-button rail-refresh" id="refresh" title="Refresh sessions" aria-label="Refresh sessions">↻</button>
 				</div>
 			</footer>
@@ -107,31 +133,8 @@
 			<div class="notice" id="notice" hidden role="alert">
 				<span id="notice-text"></span>
 				<button class="outline" type="button" id="notice-settings" hidden>Open settings</button>
-				<button class="quiet icon-button" type="button" id="dismiss" aria-label="Dismiss error">×</button>
+				<button class="quiet icon-button" type="button" id="dismiss" aria-label="Dismiss">×</button>
 			</div>
-			<nav class="workbench-views" id="workbench-views" aria-label="Workspace views" hidden>
-				<div class="conversation-heading">
-					<h1 id="conversation-title">Sessions</h1>
-					<p id="conversation-folder">No project</p>
-				</div>
-				<div class="workbench-views-tabs">
-					<button type="button" class="quiet" id="view-chat" aria-controls="scroll" aria-pressed="true" aria-label="Chat" title="Chat"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v10H9l-4 3v-3H3z"/></svg><span>Chat</span></button>
-					<button type="button" class="quiet" id="view-review" aria-controls="turn-review" aria-pressed="false" aria-label="Changes" title="Review changes"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v12H3z M9 4v12"/></svg><span>Changes</span></button>
-					<button type="button" class="quiet" id="view-files" aria-controls="project-files-panel" aria-pressed="false" aria-label="Files" title="Files"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h5l2 2h7v9H3z"/></svg><span>Files</span></button>
-					<div class="view-more-wrap" id="view-more-wrap">
-						<button type="button" class="quiet view-more-trigger" id="view-more-button" aria-haspopup="menu" aria-expanded="false" aria-controls="view-more-menu" aria-label="More workspace views" title="More workspace views"><span id="view-more-label">More</span><span class="menu-caret" aria-hidden="true">▾</span></button>
-						<div id="view-more-menu" class="view-more-menu" role="menu" aria-label="More workspace views" hidden>
-							<button type="button" class="view-more-item" id="view-instructions" role="menuitem" aria-controls="project-instructions-panel" aria-pressed="false" aria-label="Instructions" title="Instructions"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M5 3h10v14H5z M7 7h6 M7 10h5"/></svg><span>Instructions</span></button>
-							<button type="button" class="view-more-item" id="view-git" role="menuitem" aria-controls="git-workbench-panel" aria-pressed="false" aria-label="Git &amp; worktrees" title="Git &amp; worktrees"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M6 5v9 M7 12c5 0 7-2 7-6 M6 3a1.5 1.5 0 1 0 .1 0 M6 14a1.5 1.5 0 1 0 .1 0 M14 3a1.5 1.5 0 1 0 .1 0"/></svg><span>Git &amp; worktrees</span></button>
-							<button type="button" class="view-more-item" id="view-web-preview" role="menuitem" aria-controls="web-preview-panel" aria-pressed="false" aria-label="Web preview" title="Web preview"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 4h16v12H2z M2 8h16"/></svg><span>Web preview</span></button>
-							<div class="session-menu-sep" id="view-more-sep" role="separator"></div>
-							<button type="button" class="view-more-item" id="view-terminal" role="menuitem" aria-controls="human-terminal-panel" aria-pressed="false" aria-label="Terminal" title="Terminal"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5l5 5-5 5 M10 15h7"/></svg><span>Terminal</span><kbd id="view-terminal-kbd"></kbd></button>
-						</div>
-					</div>
-					<button type="button" class="quiet split-toggle-btn" id="toggle-split-pane" aria-pressed="true" aria-label="Split side panel" title="Dock workspace panel beside conversation (Ctrl/⌘+\)"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 4h14v12H3z M11 4v12"/></svg><span>Split</span></button>
-				</div>
-				<div class="workbench-views-actions" id="workbench-views-actions" data-slot="context-action"></div>
-			</nav>
 			<div id="workbench-resizer" class="workbench-resizer" role="separator" aria-orientation="vertical" aria-label="Resize side panel" tabindex="0" hidden></div>
 			<section id="project-files-panel" class="session-panel" aria-label="Project files" hidden></section>
 			<section id="project-instructions-panel" class="session-panel" aria-label="Project instructions" hidden></section>
@@ -142,61 +145,28 @@
 			<section id="web-preview-panel" class="session-panel" aria-label="Web preview" hidden></section>
 			<div class="scroll" id="scroll" tabindex="0" aria-label="Conversation">
 				<div class="empty" id="empty">
-					<div class="empty-brand">
-						<span class="empty-mark" aria-hidden="true">
-							<svg viewBox="0 0 1024 1024" aria-hidden="true">
-								<rect x="0" y="0" width="1024" height="1024" rx="232" fill="#1B3A63"/>
-								<path d="M 321 232 L 462 232 L 460 332 L 429 504 L 420 552 L 296 584 L 259 584 Z" fill="#FF7B38"/>
-								<path d="M 216 832 L 259 584 C 271 516 314 504 388 504 C 500 504 610 502 716 494 L 664 626 C 572 634 498 636 440 636 C 410 636 404 652 397 692 L 372 832 Z" fill="#F8F5F0"/>
-								<path d="M 321 232 C 327 198 348 192 400 192 C 548 192 684 190 816 182 L 760 320 C 656 328 556 332 460 332 Z" fill="#F8F5F0"/>
-							</svg>
-						</span>
-						<span class="empty-brand-name">FreeHandTS</span>
-						<span class="empty-tagline">Give the model a freehand!</span>
-					</div>
-					<h2 id="empty-title">Choose a working folder</h2>
-					<p id="empty-copy">Start typing below to open a conversation immediately, or pick a folder from the sidebar.</p>
-					<form id="start-composer" class="start-composer" autocomplete="off">
-						<label class="sr-only" for="start-prompt">Start a conversation</label>
-						<textarea id="start-prompt" rows="3" maxlength="1000000" placeholder="Ask anything to start a conversation immediately…"></textarea>
-						<div class="start-composer-bar">
-							<button type="button" id="start-env" class="compose-env-chip" title="Add or switch working folder">No project</button>
-							<div class="compose-model-wrap start-model-wrap">
-								<button type="button" id="start-model" class="compose-model compose-model-btn start-model-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="start-model-popover"></button>
-								<div id="start-model-popover" class="model-picker-popover start-model-popover" role="dialog" aria-label="Switch default connection and model" hidden></div>
-							</div>
-							<span class="compose-spacer" aria-hidden="true"></span>
-							<span class="start-hint"><kbd>Enter</kbd> to start</span>
-							<button type="submit" class="primary icon-button" id="start-send" aria-label="Start conversation" title="Start conversation (Enter)" disabled><span aria-hidden="true">↑</span></button>
-						</div>
-					</form>
-					<div class="empty-actions">
-						<button type="button" class="outline" id="empty-action">Open project folder</button>
-						<button type="button" class="outline" id="empty-files" hidden>Project files</button>
-						<button type="button" class="outline" id="empty-instructions" hidden>Project instructions</button>
-						<button type="button" class="outline" id="empty-git" hidden>Git &amp; worktrees</button>
-					</div>
+					<h2 id="empty-title">Start a conversation</h2>
 				</div>
 				<div id="timeline" class="timeline" aria-label="Transcript"></div>
 				<div id="user-shell-feed" class="user-shell-feed" aria-label="Shell commands" hidden></div>
 				<div id="selection-quote-bar" class="selection-quote-bar" role="toolbar" aria-label="Quote selection" hidden>
-					<button type="button" id="selection-quote-btn" class="outline quote-selection-btn">Quote selection to draft</button>
+					<button type="button" id="selection-quote-btn" class="outline quote-selection-btn">Quote to draft</button>
 				</div>
 			</div>
-			<form id="composer" class="composer" hidden>
+			<form id="composer" class="composer" data-mode="pre-session" autocomplete="off">
 				<div id="draft-warning" hidden>
 					<p id="draft-warning-text" role="alert"></p>
 					<button type="button" class="outline" id="recover-draft">Archive unreadable draft and reopen</button>
 				</div>
 				<div id="composer-held-send" class="composer-banner composer-held-send" role="status" hidden>
-					<span id="held-send-text">Waiting for attachments to finish reading…</span>
+					<span id="held-send-text">Waiting for attachments…</span>
 					<button type="button" class="quiet" id="held-send-cancel">Cancel</button>
 				</div>
 				<div id="composer-edit-banner" class="composer-banner composer-edit-banner" role="status" hidden>
-					<span id="edit-queue-text">Editing pending message · Enter saves · Esc restores your draft</span>
+					<span id="edit-queue-text">Editing pending message · Enter saves · Esc cancels</span>
 					<div class="composer-banner-actions">
 						<button type="button" class="quiet" id="edit-queue-cancel">Cancel</button>
-						<button type="button" class="primary" id="edit-queue-save">Save edit</button>
+						<button type="button" class="primary" id="edit-queue-save">Save</button>
 					</div>
 				</div>
 				<label class="sr-only" for="prompt">Message</label>
@@ -207,31 +177,34 @@
 					<textarea id="prompt" rows="2" maxlength="1000000" placeholder="Message FreeHandTS…" aria-describedby="compose-shortcuts"></textarea>
 					<div id="next-question" class="next-question" tabindex="-1" hidden>
 						<span id="next-question-text" class="next-question-text"></span>
-						<span class="next-question-hint" aria-hidden="true"><kbd>Tab</kbd> to fill draft</span>
+						<span class="next-question-hint" aria-hidden="true"><kbd>Tab</kbd></span>
 					</div>
 					<div class="compose-tools">
-						<button type="button" id="attach-image" class="quiet compose-attach-btn" title="Attach images or files"><span aria-hidden="true">+</span> Attach</button>
+						<button type="button" id="attach-image" class="quiet compose-attach-btn" title="Attach images or files" hidden><span aria-hidden="true">+</span> Attach</button>
 						<input type="file" id="image-picker" multiple hidden>
-						<button type="button" id="compose-env" class="quiet compose-env-chip" title="Current workspace &amp; Git branch / worktrees" hidden></button>
+						<button type="button" id="compose-env" class="quiet compose-env-chip" title="Add or switch working folder">No project</button>
 						<span class="compose-spacer" aria-hidden="true"></span>
 						<div class="compose-model-wrap">
 							<button type="button" id="compose-model" class="compose-model compose-model-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-picker-popover"></button>
-							<div id="model-picker-popover" class="model-picker-popover" role="dialog" aria-label="Switch model and reasoning effort" hidden></div>
+							<div id="model-picker-popover" class="model-picker-popover" role="dialog" aria-label="Model and reasoning effort" hidden></div>
 						</div>
 						<div class="compose-actions">
-							<button type="button" id="queue-next" class="outline compose-target" title="Queue next turn (Ctrl/⌘+Enter)" hidden>Queue next</button>
-							<button type="submit" class="primary icon-button" id="send" aria-label="Send message" title="Send message (Enter)"><span aria-hidden="true">↑</span></button>
-							<button type="button" class="stop icon-button" id="stop" aria-label="Stop" title="Stop turn (Esc)" hidden><span aria-hidden="true"></span></button>
+							<button type="button" id="steer-now" class="outline compose-target" title="Steer at safe boundary (Ctrl/⌘+Enter)" hidden>Steer now</button>
+							<button type="submit" class="primary icon-button" id="send" aria-label="Send" title="Send (Enter)" disabled><span aria-hidden="true">↑</span></button>
+							<button type="button" class="stop label-button" id="stop" aria-label="Stop" title="Stop turn (Esc)" hidden><span class="stop-icon" aria-hidden="true"></span>Stop</button>
 						</div>
 					</div>
 				</div>
 				<div class="compose-foot">
-					<div class="compose-meter" aria-label="Session usage and Bash mode">
-						<span id="compose-context"></span>
-						<span id="compose-cost"></span>
-						<span id="compose-bash"></span>
-					</div>
-					<span id="compose-shortcuts" class="key-guide"><kbd>Enter</kbd> to send <span aria-hidden="true">·</span> <kbd>Shift Enter</kbd> for a new line</span>
+					<details id="compose-meter" class="compose-meter" aria-label="Session usage and Bash mode" hidden>
+						<summary id="compose-meter-summary" class="compose-meter-summary">Usage</summary>
+						<div class="compose-meter-body">
+							<span id="compose-context"></span>
+							<span id="compose-cost"></span>
+							<span id="compose-bash"></span>
+						</div>
+					</details>
+					<span id="compose-shortcuts" class="key-guide"><kbd>Enter</kbd> send <span aria-hidden="true">·</span> <kbd>Shift Enter</kbd> new line</span>
 				</div>
 			</form>
 			<div id="terminal-drawer-resizer" class="terminal-drawer-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize terminal drawer" tabindex="0" hidden></div>
@@ -287,7 +260,7 @@
 			</div>
 			<div class="about-update-status" id="about-update-status" role="status" hidden></div>
 			<p>An unofficial, community-maintained TypeScript port of Microsoft FreeHand. Microsoft maintains the original Python project and does not sponsor or endorse this port.</p>
-			<p>The agent design comes from <cite>Freehand: The Bitter Lesson Comes to Agent Harnesses</cite> by Zezi Zeng and coauthors (2026). This port targets upstream commit <code>6d09ca7</code>.</p>
+			<p>The agent design comes from <cite>Freehand: The Bitter Lesson Comes to Agent Harnesses</cite> by Zezi Zeng and coauthors (2026). This port targets upstream commit <code>a60d2bf0</code>.</p>
 			<details><summary>Project license · MIT</summary><pre tabindex="0">{{LICENSE}}</pre></details>
 			<details><summary>Third-party notices</summary>
 				<p>Electron includes FFmpeg under the GNU LGPL v2.1 or later. Sources, patches and license files are in <code>licenses/ffmpeg/</code> inside the packaged app.</p>
@@ -360,12 +333,12 @@
 		</div>
 		<p id="add-project-error" class="settings-error" role="alert" hidden></p>
 		<form id="add-project-local-form" class="settings-fields">
-			<label for="add-project-path-input">Folder path (supports <code>~/</code>)</label>
+			<label for="add-project-path-input"><span id="add-project-path-label">Folder path</span> (<code>~/</code>)</label>
 			<div class="add-project-path-row">
 				<input id="add-project-path-input" type="text" spellcheck="false" placeholder="~/Projects/my-app" autocomplete="off">
 				<button type="button" class="outline" id="add-project-browse">Browse…</button>
 			</div>
-			<p class="field-hint">Adds the folder to your sidebar without automatically trusting project instructions.</p>
+			<p id="add-project-local-hint" class="field-hint">Adds the folder without automatically trusting project instructions.</p>
 			<footer class="settings-actions">
 				<button type="button" class="quiet" id="add-project-local-cancel">Cancel</button>
 				<button type="submit" class="primary" id="add-project-local-submit">Add folder</button>
@@ -375,8 +348,8 @@
 			<label for="add-project-url-input">Repository URL</label>
 			<input id="add-project-url-input" type="text" spellcheck="false" placeholder="https://github.com/org/repo.git" autocomplete="off">
 			<div class="settings-grid">
-				<label>Destination parent<input id="add-project-parent-input" type="text" spellcheck="false" placeholder="~/Projects" autocomplete="off"></label>
-				<label>Folder name (optional)<input id="add-project-name-input" type="text" spellcheck="false" placeholder="Derived from URL" autocomplete="off"></label>
+				<label><span id="add-project-parent-label">Destination parent</span><input id="add-project-parent-input" type="text" spellcheck="false" placeholder="~/Projects" autocomplete="off"></label>
+				<label><span id="add-project-name-label">Folder name (optional)</span><input id="add-project-name-input" type="text" spellcheck="false" placeholder="Derived from URL" autocomplete="off"></label>
 			</div>
 			<footer class="settings-actions">
 				<button type="button" class="quiet" id="add-project-clone-cancel">Cancel</button>
@@ -434,10 +407,10 @@
 							</select>
 						</div>
 						<div class="appearance">
-							<label for="keymap-scheme">Running Enter key</label>
-							<select id="keymap-scheme" aria-label="Running Enter key">
-								<option value="freehand">FreeHandTS default (Enter steers · ⌘/Ctrl+Enter queues)</option>
-								<option value="orca">Alternate (Enter queues · ⌘/Ctrl+Enter steers)</option>
+							<label for="keymap-scheme">Keyboard shortcuts</label>
+							<select id="keymap-scheme" aria-label="Keyboard shortcuts">
+								<option value="freehand">Default (⌘/Ctrl+K quick jump · ⌘/Ctrl+J terminal)</option>
+								<option value="orca">Alternate (⌘/Ctrl+J quick jump)</option>
 							</select>
 						</div>
 						<div class="appearance">

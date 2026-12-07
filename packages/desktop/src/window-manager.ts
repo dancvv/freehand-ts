@@ -59,10 +59,9 @@ export class DesktopWindowManager {
 			() => this.openOrFocusWindow(),
 			() => this.stopAllAndQuit(),
 			options.iconPath,
-			() => { this.createWindow(); },
 		);
 		this.lifecycle = new WindowLifecycleCoordinator<ManagedWindow>({
-			createWindow: (seedFromWindowId) => this.spawnWindow(seedFromWindowId),
+			createWindow: () => this.spawnWindow(),
 			focusWindow: (target) => {
 				if (target.browser.isMinimized()) target.browser.restore();
 				if (process.env["FREEHANDTS_DESKTOP_NO_FOCUS"] !== "1") target.browser.focus();
@@ -79,9 +78,6 @@ export class DesktopWindowManager {
 	}
 
 	public registerCoreChannels(): void {
-		this.handle(windowChannels.newWindow, (_value, win) => {
-			this.createWindow(win.id);
-		});
 		this.handle(windowChannels.dismissFollowUp, (value, win) => {
 			assertSessionTargetField(this.options.workspace.selectedSession(win.id), value);
 			return this.options.workspace.dismissFollowUp(value);
@@ -144,18 +140,10 @@ export class DesktopWindowManager {
 		};
 	}
 
-	public createWindow(seedFromWindowId?: string): ManagedWindow | null {
-		return this.lifecycle.openNewWindow(seedFromWindowId);
-	}
-
-	private spawnWindow(seedFromWindowId?: string): ManagedWindow {
+	private spawnWindow(): ManagedWindow {
 		this.background.opened();
-		const seedWindow = seedFromWindowId
-			? this.openWindows().find((item) => item.id === seedFromWindowId)
-			: this.focusedManagedWindow();
-		const id = this.options.workspace.registerWindow(seedWindow?.id);
+		const id = this.options.workspace.registerWindow();
 		const mac = process.platform === "darwin";
-		const seedBounds = seedWindow && !seedWindow.browser.isDestroyed() ? seedWindow.browser.getBounds() : null;
 		const browser = new BrowserWindow({
 			title: "FreeHandTS",
 			icon: this.options.iconPath,
@@ -163,7 +151,6 @@ export class DesktopWindowManager {
 			height: 820,
 			minWidth: 750,
 			minHeight: 560,
-			...(seedBounds ? { x: seedBounds.x + 28, y: seedBounds.y + 28 } : {}),
 			show: false,
 			backgroundColor: nativeTheme.shouldUseDarkColors ? "#1a1d1c" : "#fcfcfb",
 			titleBarStyle: mac ? "hiddenInset" : "default",
@@ -304,13 +291,6 @@ export class DesktopWindowManager {
 
 	public installApplicationMenu(): void {
 		const mac = process.platform === "darwin";
-		const newWindowItem: MenuItemConstructorOptions = {
-			label: "New Window",
-			accelerator: "CmdOrCtrl+Shift+N",
-			click: () => {
-				this.createWindow(this.lifecycle.lastFocusedWindowId() ?? undefined);
-			},
-		};
 		const closeWindowItem: MenuItemConstructorOptions = {
 			label: "Close Window",
 			accelerator: "CmdOrCtrl+Shift+W",
@@ -348,7 +328,6 @@ export class DesktopWindowManager {
 			{
 				label: "File",
 				submenu: [
-					newWindowItem,
 					closeWindowItem,
 					...(mac ? [] : [{ type: "separator" as const }, { role: "quit" as const }]),
 				],
@@ -378,8 +357,6 @@ export class DesktopWindowManager {
 			{
 				label: "Window",
 				submenu: [
-					{ label: "New Window", click: () => { this.createWindow(this.lifecycle.lastFocusedWindowId() ?? undefined); } },
-					{ type: "separator" },
 					{ role: "minimize" },
 					...(mac
 						? [{ role: "zoom" as const }, { type: "separator" as const }, { role: "front" as const }]

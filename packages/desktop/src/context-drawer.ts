@@ -1,3 +1,4 @@
+import { el, errorMessage } from "./dom.js";
 import type { DesktopBridge, Meter, ModelContextItem, ModelContextKind, ModelContextSnapshot } from "./protocol.js";
 
 const KIND_ORDER: readonly ModelContextKind[] = ["user", "assistant", "reasoning", "call", "result", "note"];
@@ -31,13 +32,6 @@ export function formatContextTokens(count: number): string {
 
 function plural(count: number, word: string): string {
 	return `${count} ${word}${count === 1 ? "" : "s"}`;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (text !== undefined) node.textContent = text;
-	if (className) node.className = className;
-	return node;
 }
 
 export interface ContextDrawerOptions {
@@ -233,8 +227,7 @@ export class ContextDrawer {
 			this.renderSnapshot(reply.data);
 		} catch (error) {
 			if (request !== this.requestSeq || sessionId !== this.sessionId || !this.isOpen()) return;
-			const message = error instanceof Error ? error.message : String(error);
-			this.renderFailure("Model context unavailable", message);
+			this.renderFailure("Model context unavailable", errorMessage(error));
 		} finally {
 			if (request === this.requestSeq) {
 				this.ui.refreshButton.disabled = false;

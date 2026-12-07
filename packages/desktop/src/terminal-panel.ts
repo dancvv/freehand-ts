@@ -1,5 +1,6 @@
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
+import { ensureStylesheet, errorMessage } from "./dom.js";
 import type {
 	TerminalAttachment,
 	TerminalCapability,
@@ -19,17 +20,8 @@ interface TerminalRuntimeModules {
 
 let terminalRuntimePromise: Promise<TerminalRuntimeModules> | null = null;
 
-function ensureXtermStylesheet(): void {
-	if (typeof document === "undefined" || !document.head) return;
-	if (document.head.querySelector('link[rel="stylesheet"][href="xterm.css"]')) return;
-	const link = document.createElement("link");
-	link.rel = "stylesheet";
-	link.href = "xterm.css";
-	document.head.append(link);
-}
-
 function loadTerminalRuntime(): Promise<TerminalRuntimeModules> {
-	ensureXtermStylesheet();
+	ensureStylesheet("xterm.css");
 	if (!terminalRuntimePromise) {
 		terminalRuntimePromise = Promise.all([
 			import("@xterm/xterm"),
@@ -277,7 +269,7 @@ export class TerminalPanel {
 					this.pendingInput = null;
 				}
 				if (this.sessionId === next.sessionId && this.attachment?.id === next.id && this.attachment.exitCode === null) {
-					this.errorText = error instanceof Error ? error.message : String(error);
+					this.errorText = errorMessage(error);
 					this.showStatus();
 				}
 				if (this.pendingInput) this.flushInput();
@@ -340,7 +332,7 @@ export class TerminalPanel {
 			if (gen !== this.generation || this.sessionId !== sessionId) return;
 			this.pending = null;
 			if (!this.attachment) this.clearTerminal();
-			const message = error instanceof Error ? error.message : String(error);
+			const message = errorMessage(error);
 			if (message.startsWith(UNAVAILABLE_PREFIX)) {
 				this.errorText = null;
 				this.setCapability({ available: false, reason: message });
@@ -479,7 +471,7 @@ export class TerminalPanel {
 			if (gen !== this.generation || this.sessionId !== sessionId) return;
 			this.pending = null;
 			if (!this.attachment) this.clearTerminal();
-			const message = error instanceof Error ? error.message : String(error);
+			const message = errorMessage(error);
 			if (message.startsWith(UNAVAILABLE_PREFIX)) {
 				this.errorText = null;
 				this.setCapability({ available: false, reason: message });
@@ -512,7 +504,7 @@ export class TerminalPanel {
 		} catch (error) {
 			this.closingIds.delete(id);
 			if (this.sessionId !== sessionId) return;
-			this.errorText = error instanceof Error ? error.message : String(error);
+			this.errorText = errorMessage(error);
 			this.renderTabs();
 			this.showStatus();
 		}

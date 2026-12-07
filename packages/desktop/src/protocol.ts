@@ -222,6 +222,7 @@ export interface DefaultConnectionSummary {
 
 export interface ProbeConnectionRequest {
 	readonly scope: "defaults" | "session";
+	readonly sessionId?: string;
 	readonly connectionId?: string;
 	readonly provider?: ProviderName;
 	readonly endpoint?: string;
@@ -328,6 +329,7 @@ export interface Settings {
 
 export type SettingsChange = {
 	readonly scope: "defaults" | "session";
+	readonly sessionId?: string;
 	readonly operation?: "save" | "activate" | "delete" | "models";
 	readonly connectionId?: string;
 	readonly connectionName?: string;

@@ -1,3 +1,5 @@
+import { el } from "./dom.js";
+
 export interface TextMatchSpan {
 	readonly start: number;
 	readonly end: number;
@@ -113,17 +115,6 @@ function getHighlightRegistry(): { readonly registry: HighlightRegistryLike; rea
 	const HighlightCtor = (globalThis as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight;
 	if (!cssObj?.highlights || typeof HighlightCtor !== "function") return null;
 	return { registry: cssObj.highlights, HighlightCtor };
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-	tag: K,
-	text?: string,
-	className?: string,
-): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (text !== undefined) node.textContent = text;
-	if (className) node.className = className;
-	return node;
 }
 
 export class ConversationFind {

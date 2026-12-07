@@ -203,7 +203,6 @@ try {
 	const sessionB = (await getView()).session.meter.sessionId;
 	await expect(panel).toBeHidden();
 	await expect(page.locator("#prompt")).toHaveValue("");
-	await page.locator("#view-more-button").click();
 	await page.locator("#view-terminal").click();
 	await expect(panel).toBeVisible();
 	await expect(page.locator("#scroll")).toBeVisible();
@@ -243,47 +242,23 @@ try {
 	await typeCmd(windows ? "echo AFTER_RELOAD_OK" : "printf 'AFTER_%s_OK\\n' RELOAD");
 	await expect(screen).toContainText("AFTER_RELOAD_OK");
 
-	// 8. Real two-window Electron test: open Window 2, attach to Session A, sync tabs via broadcast, close Window 1 while PTYs survive in service.
-	const secondWindowPromise = app.waitForEvent("window");
-	await page.getByRole("button", { name: "New window", exact: true }).click();
-	const page2 = await secondWindowPromise;
-	page2.on("pageerror", (error) => problems.push(error));
-	await expect(page2.locator("#phase")).toHaveText("Ready");
-	// Open Session A in Window 2 so both windows observe the same session's PTYs.
-	await page2.locator(`#sessions button[data-session-id="${sessionA}"]`).click();
-	await expect.poll(() => page2.evaluate(async () => (await window.freehand.view()).data.session?.meter.sessionId)).toBe(sessionA);
-	await page2.locator("#view-more-button").click();
-	await page2.locator("#view-terminal").click();
-	const panel2 = page2.locator("#human-terminal-panel");
-	const tabs2 = panel2.locator(".terminal-tab");
-	const screen2 = panel2.locator(".xterm-rows");
-	await expect(tabs2).toHaveCount(1);
-	await expect(screen2).toContainText("AFTER_RELOAD_OK");
-
-	// Start another PTY in Window 1 -> Window 2 receives broadcast and shows 2 tabs without dropping its view.
+	// 8. Add a second PTY in the same workbench, switch between sessions, and keep both PTYs.
 	await panel.getByRole("button", { name: "New terminal", exact: true }).click();
 	await expect(tabs).toHaveCount(2);
-	await expect(tabs2).toHaveCount(2);
-
-	// Close Window 1 completely -> both PTYs survive in the main service and remain usable in Window 2.
-	const win1Closed = page.waitForEvent("close");
-	await page.close();
-	await win1Closed;
-	await expect(tabs2).toHaveCount(2);
-	const shell2 = panel2.locator(".xterm-helper-textarea");
-	await shell2.focus();
-	await page2.keyboard.type(windows ? "echo MULTIWIN_SURVIVED" : "printf 'MULTIWIN_%s\\n' SURVIVED");
-	await page2.keyboard.press("Enter");
-	await expect(screen2).toContainText("MULTIWIN_SURVIVED");
-
-	// Close one PTY tab in Window 2 -> the other PTY tab remains open & running.
-	await tabs2.nth(1).locator(".terminal-tab-close").click();
-	await expect(tabs2).toHaveCount(1);
-	await expect(screen2).toContainText("MULTIWIN_SURVIVED");
+	await typeCmd(windows ? "echo SAME_WINDOW_SURVIVED" : "printf 'SAME_WINDOW_%s\\n' SURVIVED");
+	await expect(screen).toContainText("SAME_WINDOW_SURVIVED");
+	await page.locator(`#tabs .tab-unit[data-tab-session-id="${sessionB}"] [role="tab"]`).click();
+	await expect(panel).toBeHidden();
+	await page.locator(`#tabs .tab-unit[data-tab-session-id="${sessionA}"] [role="tab"]`).click();
+	await expect(tabs).toHaveCount(2);
+	await expect(screen).toContainText("SAME_WINDOW_SURVIVED");
+	assert.equal(app.windows().length, 1);
+	await tabs.nth(1).locator(".terminal-tab-close").click();
+	await expect(tabs).toHaveCount(1);
 
 	assert.equal(requests.length, 0, `Expected zero model requests, got ${requests.length}`);
 	assert.deepEqual(problems, []);
-	process.stdout.write(`Electron multi-PTY + multi-window terminal smoke passed (${process.platform}-${process.arch}, 0 model requests).\n`);
+	process.stdout.write(`Electron multi-PTY + single-window terminal smoke passed (${process.platform}-${process.arch}, 0 model requests).\n`);
 } finally {
 	try {
 		if (app) await app.close();

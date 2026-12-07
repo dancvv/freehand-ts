@@ -110,6 +110,12 @@ export function orderQuotesByDraft(
 	return indexed.map((entry) => entry.quote);
 }
 
+export function leadingQuotePrefix(draftText: string, quotes: readonly DraftQuoteOrigin[]): string {
+	if (!quotes.length) return "";
+	const prefix = quotes.map((quote) => quote.blockText).join("\n\n") + "\n\n";
+	return draftText.startsWith(prefix) ? prefix : "";
+}
+
 export function resolveQuotedEntry(
 	quote: DraftQuoteOrigin,
 	candidates: readonly QuotedEntryCandidate[],
@@ -217,10 +223,185 @@ export type MessageSelectionResult =
 	| { readonly kind: "outside" }
 	| { readonly kind: "none" };
 
+const INLINE_MARK: Record<string, string> = { STRONG: "**", EM: "*", DEL: "~~" };
+const ENCLOSING_TAGS = /^(STRONG|EM|DEL|CODE|PRE|H[1-6]|BLOCKQUOTE|UL|OL|TABLE|TBODY|THEAD|TR)$/;
+
+function wrapInline(text: string, marker: string): string {
+	const match = /^(\s*)([\s\S]*?)(\s*)$/.exec(text);
+	return match?.[2] ? `${match[1] ?? ""}${marker}${match[2]}${marker}${match[3] ?? ""}` : text;
+}
+
+function wrapCodeSpan(text: string): string {
+	if (!text) return "";
+	const runs = text.match(/`+/g);
+	const fence = "`".repeat((runs ? Math.max(...runs.map((r) => r.length)) : 0) + 1);
+	const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ") && text.trim().length > 0);
+	return pad ? `${fence} ${text} ${fence}` : `${fence}${text}${fence}`;
+}
+
+function wrapCodeFence(text: string, lang = ""): string {
+	const body = text.replace(/\n$/, "");
+	const runs = body.match(/`{3,}/g);
+	const fence = "`".repeat(Math.max(3, (runs ? Math.max(...runs.map((r) => r.length)) : 0) + 1));
+	return `${fence}${lang}\n${body}\n${fence}`;
+}
+
+function isIgnoredElement(el: HTMLElement): boolean {
+	return el.tagName === "FIGCAPTION" || el.classList.contains("markdown-image-figure");
+}
+
+function escapeMarkdownText(text: string): string {
+	return text
+		.replace(/\\(?=[\\`*_{}[\]()#+\-.!~|<>&"']|$)/g, "\\\\")
+		.replace(/([`*~[<])/g, "\\$1")
+		.replace(/&(?=#\d+;|#x[\da-fA-F]+;|[a-zA-Z]+;)/g, "\\&")
+		.replace(/(?<=^|[^a-zA-Z0-9])_|_(?=[^a-zA-Z0-9]|$)/g, "\\_");
+}
+
+function escapeLineStarts(text: string): string {
+	return text
+		.split("\n")
+		.map((line) => {
+			if (/^(?: {4}| {0,3}\t)/.test(line)) {
+				return (line[0] === "\t" ? "&#9;" : "&#32;") + line.slice(1);
+			}
+			return line
+				.replace(/^( {0,3})(#{1,6}(?=[ \t]|$)|>|[-+](?=[ \t]|$)|(?:-+|=+)[ \t]*$)/, "$1\\$2")
+				.replace(/^( {0,3})(\d{1,9})([.)])(?=[ \t]|$)/, "$1$2\\$3");
+		})
+		.join("\n");
+}
+
+function olStartOffset(ol: HTMLOListElement, range: Range): number {
+	let preceding = 0;
+	let child: Node | null = range.startContainer;
+	if (child === ol) {
+		for (let i = 0; i < range.startOffset && i < ol.childNodes.length; i++) {
+			const node = ol.childNodes[i];
+			if (node?.nodeType === 1 && (node as HTMLElement).tagName === "LI") preceding++;
+		}
+		return preceding;
+	}
+	while (child && child.parentNode !== ol) child = child.parentNode;
+	for (let prev = child?.previousSibling ?? null; prev; prev = prev.previousSibling) {
+		if (prev.nodeType === 1 && (prev as HTMLElement).tagName === "LI") preceding++;
+	}
+	return preceding;
+}
+
+function serializeNodes(parent: Node, inlineOnly = false): string {
+	const blocks: string[] = [];
+	let inline = "";
+	const flush = () => {
+		if (!inline) return;
+		const cleaned = inlineOnly ? inline : escapeLineStarts(inline);
+		if (inlineOnly || cleaned.trim()) blocks.push(cleaned);
+		inline = "";
+	};
+	for (const node of Array.from(parent.childNodes)) {
+		if (node.nodeType === 3) {
+			inline += escapeMarkdownText(node.textContent ?? "");
+			continue;
+		}
+		if (node.nodeType !== 1) continue;
+		const el = node as HTMLElement;
+		const tag = el.tagName;
+		if (isIgnoredElement(el)) continue;
+		const marker = INLINE_MARK[tag];
+		if (tag === "BR") inline += "  \n";
+		else if (tag === "CODE") inline += wrapCodeSpan(el.textContent ?? "");
+		else if (marker) inline += wrapInline(serializeNodes(el, true), marker);
+		else if (inlineOnly) inline += serializeNodes(el, true);
+		else if (tag === "PRE" || (tag === "FIGURE" && el.classList.contains("markdown-code"))) {
+			const pre = tag === "PRE" ? el : el.querySelector<HTMLElement>("pre");
+			if (pre?.textContent?.trim()) {
+				flush();
+				blocks.push(wrapCodeFence(pre.textContent, pre.dataset.language ?? ""));
+			}
+		} else if (tag === "P" || /^H[1-6]$/.test(tag)) {
+			flush();
+			const raw = serializeNodes(el);
+			const content = tag === "P" ? raw.replace(/^\n+|\n+$/g, "") : raw.trim();
+			if (content.trim()) blocks.push(tag === "P" ? content : `${"#".repeat(Number(tag.slice(1)))} ${content}`);
+		} else if (tag === "HR") {
+			flush();
+			blocks.push("---");
+		} else if (tag === "BLOCKQUOTE") {
+			flush();
+			const inner = serializeNodes(el);
+			if (inner) blocks.push(inner.split("\n").map((line) => (line ? `> ${line}` : ">")).join("\n"));
+		} else if (tag === "UL" || tag === "OL") {
+			flush();
+			const start = tag === "OL" ? Math.max(1, Number((el as HTMLOListElement).start) || 1) : 1;
+			const items = Array.from(el.children)
+				.filter((c): c is HTMLElement => c.tagName === "LI")
+				.map((li, i) => {
+					const box = li.firstElementChild?.tagName === "INPUT" ? (li.firstElementChild as HTMLInputElement) : null;
+					const prefix = tag === "OL" ? `${start + i}. ` : box ? (box.checked ? "- [x] " : "- [ ] ") : "- ";
+					const body = serializeNodes(li);
+					return body ? prefix + body.replace(/\n/g, `\n${" ".repeat(prefix.length)}`) : "";
+				})
+				.filter(Boolean);
+			if (items.length) blocks.push(items.join("\n"));
+		} else if ((tag === "DIV" && el.classList.contains("markdown-table")) || /^(TABLE|TBODY|THEAD|TR)$/.test(tag)) {
+			flush();
+			const trs = tag === "TR" ? [el] : Array.from(el.querySelectorAll("tr"));
+			const rows = trs
+				.map((tr) => Array.from(tr.children, (cell) => serializeNodes(cell).trim()).join(" | "))
+				.filter((row) => row.trim());
+			if (rows.length) blocks.push(rows.join("\n"));
+		} else {
+			inline += serializeNodes(el, true);
+		}
+	}
+	flush();
+	return blocks.join("\n\n");
+}
+
+function serializeSelectionMarkdown(range: Range, messageBody: HTMLElement): string {
+	const ancestor = range.commonAncestorContainer;
+	const startEl = ancestor.nodeType === 1 ? (ancestor as HTMLElement) : ancestor.parentElement;
+	const wrappers: HTMLElement[] = [];
+	for (let el = startEl; el && el !== messageBody; el = el.parentElement) {
+		if (isIgnoredElement(el)) return "";
+		if (ENCLOSING_TAGS.test(el.tagName)) wrappers.push(el);
+	}
+	let current: Node = range.cloneContents();
+	const innerChain: HTMLElement[] = [];
+	const rangeStartEl = range.startContainer.nodeType === 1 ? (range.startContainer as HTMLElement) : range.startContainer.parentElement;
+	for (let el = rangeStartEl; el && el !== ancestor && el !== messageBody; el = el.parentElement) {
+		innerChain.push(el);
+	}
+	let cloneNode: Element | null = current instanceof DocumentFragment ? current.firstElementChild : null;
+	for (let i = innerChain.length - 1; i >= 0 && cloneNode; i--) {
+		const orig = innerChain[i]!;
+		if (cloneNode.tagName !== orig.tagName) break;
+		if (orig.tagName === "OL") {
+			(cloneNode as HTMLOListElement).start = Math.max(1, (orig as HTMLOListElement).start || 1) + olStartOffset(orig as HTMLOListElement, range);
+		}
+		cloneNode = cloneNode.firstElementChild;
+	}
+	for (const el of wrappers) {
+		if ((el.tagName === "UL" || el.tagName === "OL") && !Array.from(current.childNodes).some((c) => c.nodeType === 1 && (c as HTMLElement).tagName === "LI")) {
+			continue;
+		}
+		const shell = el.cloneNode(false) as HTMLElement;
+		if (el.tagName === "OL") {
+			(shell as HTMLOListElement).start = Math.max(1, (el as HTMLOListElement).start || 1) + olStartOffset(el as HTMLOListElement, range);
+		}
+		shell.append(current);
+		current = shell;
+	}
+	const root = messageBody.ownerDocument.createDocumentFragment();
+	root.append(current);
+	return serializeNodes(root).replace(/^\n+|\n+$/g, "");
+}
+
 export function extractMessageSelection(
 	messageBody: HTMLElement,
 	timeline: HTMLElement,
 	selection: Selection | null,
+	source: string,
 ): MessageSelectionResult {
 	if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
 		return { kind: "none" };
@@ -229,7 +410,14 @@ export function extractMessageSelection(
 	const startsInside = messageBody.contains(range.startContainer);
 	const endsInside = messageBody.contains(range.endContainer);
 	if (startsInside && endsInside) {
-		const text = selection.toString();
+		const full = messageBody.ownerDocument.createRange();
+		full.selectNodeContents(messageBody);
+		const text =
+			range.toString() === full.toString()
+				? source
+				: messageBody.classList.contains("markdown")
+					? serializeSelectionMarkdown(range, messageBody)
+					: selection.toString();
 		return text.trim() ? { kind: "selected", text } : { kind: "none" };
 	}
 	if (timeline.contains(range.startContainer) || timeline.contains(range.endContainer)) {

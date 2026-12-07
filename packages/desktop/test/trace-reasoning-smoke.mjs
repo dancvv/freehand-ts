@@ -441,7 +441,7 @@ try {
 	// Quote the live streaming assistant reply BEFORE settled re-render!
 	await retriedArticle.locator("button.message-quote").click();
 	await expect(page.locator("#composer-quotes .quote-pill")).toHaveCount(1);
-	await expect(page.locator("#prompt")).toHaveValue(/FINAL_RETRIED_QUOTE_TARGET/);
+	await expect(page.locator("#composer-quotes")).toContainText("FINAL_RETRIED_QUOTE_TARGET");
 
 	// Release Turn 3 completion and wait for settled re-render
 	releaseRetriedStream();

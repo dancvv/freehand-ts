@@ -180,7 +180,7 @@ test("reload waits briefly when previous document releases its Web Lock a few ms
 	claim2.release();
 });
 
-test("?newWindow=1 strips only newWindow param and forces a fresh ID even if storage and window.name were cloned", async () => {
+test("?newWindow=1 strips obsolete newWindow param without changing the active session identity", async () => {
 	const locks = createFakeLockManager();
 	const existing = "web_existing_12345678";
 	const tab = makeTabEnv({
@@ -192,7 +192,7 @@ test("?newWindow=1 strips only newWindow param and forces a fresh ID even if sto
 	});
 	const claim = await claimWebWindowId(tab.env);
 	assert.deepEqual(tab.replacedUrls, ["/?foo=bar#section"]);
-	assert.notEqual(claim.windowId, existing);
+	assert.equal(claim.windowId, existing);
 	assert.equal(tab.storage.get(WEB_WINDOW_ID_STORAGE_KEY), claim.windowId);
 	assert.equal(tab.getName(), `${WEB_WINDOW_NAME_PREFIX}${claim.windowId}`);
 	claim.release();

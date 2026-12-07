@@ -504,6 +504,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		throw new Error("Choose which connection to edit.");
 	}
 	const {
+		sessionId,
 		operation,
 		connectionId,
 		connectionName,
@@ -529,6 +530,15 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		mcp,
 		sandbox,
 	} = value;
+	if (sessionId !== undefined) {
+		if (value["scope"] !== "session") {
+			throw new Error("Default settings do not accept a session ID.");
+		}
+		if (typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 120 || /[\r\n\x00]/.test(sessionId)) {
+			throw new Error("Invalid session ID.");
+		}
+	}
+	const parsedSessionId = typeof sessionId === "string" ? sessionId.trim() : undefined;
 	if (operation !== undefined && operation !== "save" && operation !== "activate" && operation !== "delete" && operation !== "models") {
 		throw new Error("Unknown connection operation.");
 	}
@@ -654,6 +664,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 	if (featureOnly) {
 		return {
 			scope: value["scope"],
+			...(parsedSessionId !== undefined ? { sessionId: parsedSessionId } : {}),
 			model: "",
 			...(parsedEffort !== undefined ? { reasoningEffort: parsedEffort } : {}),
 			...(parsedTheme !== undefined ? { theme: parsedTheme } : {}),
@@ -683,6 +694,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 	const parsedOverrides = parseModelTierOverrides(modelTierOverrides);
 	return {
 		scope: value["scope"],
+		...(parsedSessionId !== undefined ? { sessionId: parsedSessionId } : {}),
 		...(operation !== undefined ? { operation } : {}),
 		...(connectionId !== undefined ? { connectionId } : {}),
 		...(connectionName !== undefined ? { connectionName: connectionName.trim() } : {}),

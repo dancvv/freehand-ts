@@ -646,25 +646,31 @@ export class DesktopWorkspace {
 	public async saveSettings(value: unknown): Promise<Workspace> {
 		const change = parseSettingsChange(value);
 		return await this.edit(async () => {
-			if (this.selected) this.requireSessionIdle(this.selected);
 			if (change.scope === "defaults") {
+				if (this.selected) this.requireSessionIdle(this.selected);
 				await saveDefaults(this.home, change);
 			} else {
-				if (!this.selected) throw new Error("Open a session first.");
-				const selectedId = this.selected;
-				await this.editSession(selectedId, async (session, edit) => {
+				const targetId = change.sessionId !== undefined ? desktopSessionId(change.sessionId) : this.selected;
+				if (!targetId) throw new Error("Open a session first.");
+				this.requireSessionIdle(targetId);
+				await this.editSession(targetId, async (session, edit) => {
 					await applySessionSettings(this.home, session, edit, change);
 				});
 				if (change.model || change.nextQuestion === false) {
-					this.suggestions.cancel(selectedId, sessionPath(this.root, selectedId));
+					this.suggestions.cancel(targetId, sessionPath(this.root, targetId));
 				}
 			}
+			this.revision++;
 			return this.view();
 		});
 	}
 
 	public async probeConnection(value?: unknown): Promise<ConnectionProbeResult> {
-		const selectedSessionCfg = this.selected ? readSessionConfig(sessionPath(this.root, this.selected)) : null;
+		const requestedId =
+			isJsonObject(value) && value["scope"] === "session" && value["sessionId"] !== undefined
+				? desktopSessionId(value["sessionId"])
+				: this.selected;
+		const selectedSessionCfg = requestedId ? readSessionConfig(sessionPath(this.root, requestedId)) : null;
 		return await probeDesktopConnection(this.home, selectedSessionCfg, value, 5_000);
 	}
 
@@ -1498,6 +1504,7 @@ export class DesktopWorkspace {
 				nav.selection = previous.selection + Number(nav.project !== previous.project || nav.selected !== previous.selected);
 			}
 			this.saveState();
+			this.revision++;
 		} catch (error) {
 			this.projects = previousProjects;
 			for (const { nav, ...snapshot } of before) Object.assign(nav, snapshot);

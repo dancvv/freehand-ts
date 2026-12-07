@@ -8,7 +8,6 @@ export class BackgroundTurn {
 		private readonly open: () => void,
 		private readonly stop: () => void,
 		private readonly icon: string,
-		private readonly openNewWindow?: () => void,
 	) {}
 
 	public show(runningCount = 1): void {
@@ -16,7 +15,6 @@ export class BackgroundTurn {
 		const count = Math.max(1, runningCount);
 		const menu = Menu.buildFromTemplate([
 			{ label: "Open FreeHandTS", click: this.open },
-			...(this.openNewWindow ? [{ label: "New Window", click: this.openNewWindow }] : []),
 			{ label: count > 1 ? "Stop all running turns" : "Stop current turn", click: this.stop },
 		]);
 		if (app.dock) {

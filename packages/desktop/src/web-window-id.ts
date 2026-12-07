@@ -1,8 +1,8 @@
 export const WEB_WINDOW_ID_STORAGE_KEY = "freehand_web_window_id";
+export const WEB_WINDOW_HISTORY_STATE_KEY = "freehandWebWindowId";
 export const WEB_WINDOW_NAME_PREFIX = "freehand_win:";
 export const WEB_WINDOW_LOCK_PREFIX = "freehand_web_window:";
 export const WEB_WINDOW_CHANNEL_NAME = "freehand_web_window_claim";
-export const WEB_NEW_WINDOW_PARAM = "newWindow";
 export const WEB_WINDOW_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 
 const DEFAULT_LOCK_TIMEOUT_MS = 50;
@@ -30,6 +30,8 @@ export interface WebWindowIdEnv {
 	readonly writeStorage: (key: string, value: string) => void;
 	readonly getWindowName: () => string;
 	readonly setWindowName: (value: string) => void;
+	readonly readHistoryWindowId?: () => string | null;
+	readonly writeHistoryWindowId?: (value: string) => void;
 	readonly generateId: () => string;
 	readonly generateNonce?: () => string;
 	readonly locks?: LockManagerLike | null;
@@ -75,24 +77,14 @@ function defaultGenerateId(): string {
 		: `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
 }
 
-function consumeNewWindowFlag(href: string, replaceUrl: (cleanUrl: string) => void): boolean {
+function stripLegacyWindowFlag(href: string, replaceUrl: (cleanUrl: string) => void): void {
 	try {
 		const url = new URL(href);
-		if (!url.searchParams.has(WEB_NEW_WINDOW_PARAM)) return false;
-		const raw = url.searchParams.get(WEB_NEW_WINDOW_PARAM);
-		const forced = raw !== "0" && raw !== "false";
-		url.searchParams.delete(WEB_NEW_WINDOW_PARAM);
+		if (!url.searchParams.has("newWindow")) return;
+		url.searchParams.delete("newWindow");
 		const search = url.searchParams.toString();
-		const cleanUrl = `${url.pathname}${search ? `?${search}` : ""}${url.hash}`;
-		try {
-			replaceUrl(cleanUrl);
-		} catch {
-			/* ignore restricted history.replaceState */
-		}
-		return forced;
-	} catch {
-		return false;
-	}
+		replaceUrl(`${url.pathname}${search ? `?${search}` : ""}${url.hash}`);
+	} catch {}
 }
 
 function tryAcquireLock(locks: LockManagerLike, windowId: string): Promise<LockResult> {
@@ -155,21 +147,23 @@ function openChannel(env: WebWindowIdEnv): BroadcastChannelLike | null {
 }
 
 export async function claimWebWindowId(env: WebWindowIdEnv): Promise<WebWindowIdClaim> {
-	const forcedNew = consumeNewWindowFlag(env.href, env.replaceUrl);
+	stripLegacyWindowFlag(env.href, env.replaceUrl);
 	const lockTimeoutMs = env.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
 	const broadcastProbeMs = env.broadcastProbeMs ?? DEFAULT_BROADCAST_PROBE_MS;
 	const nonceFactory = env.generateNonce ?? env.generateId;
 
 	let candidate: string | null = null;
-	if (!forcedNew) {
-		try {
-			const stored = env.readStorage(WEB_WINDOW_ID_STORAGE_KEY);
-			if (stored && WEB_WINDOW_ID_RE.test(stored) && env.getWindowName() === `${WEB_WINDOW_NAME_PREFIX}${stored}`) {
-				candidate = stored;
-			}
-		} catch {
-			candidate = null;
+	try {
+		const stored = env.readStorage(WEB_WINDOW_ID_STORAGE_KEY);
+		if (
+			stored &&
+			WEB_WINDOW_ID_RE.test(stored) &&
+			(env.getWindowName() === `${WEB_WINDOW_NAME_PREFIX}${stored}` || env.readHistoryWindowId?.() === stored)
+		) {
+			candidate = stored;
 		}
+	} catch {
+		candidate = null;
 	}
 
 	let channel = openChannel(env);
@@ -344,6 +338,11 @@ export async function claimWebWindowId(env: WebWindowIdEnv): Promise<WebWindowId
 	} catch {
 		/* ignore */
 	}
+	try {
+		env.writeHistoryWindowId?.(claimed);
+	} catch {
+		/* ignore */
+	}
 
 	const release = (): void => {
 		ownedId = null;
@@ -377,6 +376,22 @@ export async function claimWebWindowId(env: WebWindowIdEnv): Promise<WebWindowId
 	return { windowId: claimed, release, reacquire };
 }
 
+function readBrowserHistoryWindowId(): string | null {
+	const state: unknown = window.history.state;
+	if (!state || typeof state !== "object" || !(WEB_WINDOW_HISTORY_STATE_KEY in state)) return null;
+	const value: unknown = (state as Record<string, unknown>)[WEB_WINDOW_HISTORY_STATE_KEY];
+	return typeof value === "string" ? value : null;
+}
+
+function writeBrowserHistoryWindowId(windowId: string): void {
+	const state: unknown = window.history.state;
+	const nextState =
+		state && typeof state === "object" && !Array.isArray(state)
+			? { ...(state as Record<string, unknown>), [WEB_WINDOW_HISTORY_STATE_KEY]: windowId }
+			: { [WEB_WINDOW_HISTORY_STATE_KEY]: windowId };
+	window.history.replaceState(nextState, "");
+}
+
 export function claimBrowserWebWindowId(): Promise<WebWindowIdClaim> {
 	const locks =
 		typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function"
@@ -391,6 +406,8 @@ export function claimBrowserWebWindowId(): Promise<WebWindowIdClaim> {
 		setWindowName: (value) => {
 			window.name = value;
 		},
+		readHistoryWindowId: readBrowserHistoryWindowId,
+		writeHistoryWindowId: writeBrowserHistoryWindowId,
 		generateId: defaultGenerateId,
 		locks,
 		createChannel: (name) =>

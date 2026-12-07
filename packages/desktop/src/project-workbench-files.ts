@@ -1,3 +1,4 @@
+import { el, errorMessage, requireSelector as req } from "./dom.js";
 import type { DesktopBridge, ProjectPreview, ProjectWorkbenchTarget } from "./protocol.js";
 import type { ProjectWorkbenchState } from "./project-workbench.js";
 
@@ -71,23 +72,6 @@ function cloneBody(): DocumentFragment {
 	return bodyTemplate.content.cloneNode(true) as DocumentFragment;
 }
 
-function req<T extends Element>(root: ParentNode, selector: string): T {
-	const node = root.querySelector<T>(selector);
-	if (!node) throw new Error(`Missing files workbench element: ${selector}`);
-	return node;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-	tag: K,
-	text?: string,
-	className?: string,
-): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (text !== undefined) node.textContent = text;
-	if (className) node.className = className;
-	return node;
-}
-
 function pathBase(path: string): string {
 	return path.split(/[/\\]/).filter(Boolean).at(-1) ?? path;
 }
@@ -95,10 +79,6 @@ function pathBase(path: string): string {
 function pathParent(path: string): string {
 	const slash = path.lastIndexOf("/");
 	return slash === -1 ? "" : path.slice(0, slash);
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 export class ProjectWorkbenchFiles {

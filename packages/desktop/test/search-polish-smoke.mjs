@@ -128,7 +128,8 @@ try {
 	await page.goto(webServer.launchUrl, { waitUntil: "domcontentloaded" });
 	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 
-	// 1. Sidebar search (#174): short match, long-line trimming, HTML/XSS safety, Unicode, and title highlight
+	// 1. Sidebar search (#174): open on-demand filter, check short match, long-line trimming, HTML/XSS safety, Unicode, and title highlight
+	await page.locator("#toggle-sidebar-filter").click();
 	const filter = page.locator("#sidebar-filter");
 	await filter.fill("nothing else");
 	const sidebarShortLine = page.locator(`#sessions button[data-session-id="${shortHitId}"].hit .session-search-line`);

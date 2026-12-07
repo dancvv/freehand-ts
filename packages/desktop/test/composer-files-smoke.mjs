@@ -329,7 +329,7 @@ try {
 	await page.locator("#attach-image").click();
 	await expect(page.locator("#composer-chips")).toContainText("quarterly report.pdf");
 	await page.locator("#prompt").fill("Follow-up with files");
-	await page.locator("#queue-next").click();
+	await page.locator("#send").click();
 	await expect(page.locator(".turn-queue")).toContainText("Follow-up with files");
 
 	// Stop Session A and restore the unsent follow-up back into Session A's composer.

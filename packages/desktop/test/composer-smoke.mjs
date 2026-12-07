@@ -139,11 +139,11 @@ try {
 	await expect(page.locator("#prompt")).toHaveValue("");
 	assert.ok(requests[0].input.some((i) => i.role === "user" && i.content.some((p) => p.type === "input_text" && p.text.endsWith(documentText)) && i.content.some((p) => p.image_url === "data:image/png;base64," + png.toString("base64"))));
 	await page.locator("#prompt").fill("发起下一轮");
-	await page.locator("#queue-next").click();
+	await page.locator("#send").click();
 	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
 	await page.getByRole("button", { name: "Move to draft" }).click();
 	await expect(page.locator("#prompt")).toHaveValue("发起下一轮");
-	await page.locator("#prompt").press("Control+Enter");
+	await page.locator("#prompt").press("Enter");
 	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
 	assert.equal(requests.length, 1);
 	await page.screenshot({ path: join(shots, "next-turn-queued.png") });
@@ -151,6 +151,8 @@ try {
 	await expect(page.locator("#timeline")).toContainText("Next answer complete.");
 	await expect(page.locator("#phase")).toHaveText("Ready");
 	assert.equal(requests.length, 2);
+	assert.ok(requests[1].input.some((i) => i.role === "user" && i.content.some((p) => p.type === "input_text" && p.text.endsWith(documentText))));
+	assert.ok(requests[1].input.some((i) => i.role === "assistant" && i.content.some((p) => p.text === "First answer complete.")), "Queued request includes the completed earlier reply.");
 	assert.ok(requests[1].input.findLast((i) => i.role === "user").content.some((p) => p.text === "发起下一轮"));
 	await page.locator("#prompt").fill("Run the two commands.");
 	await page.locator("#send").click();
@@ -205,7 +207,7 @@ try {
 	async function queueImage(n) {
 		await page.locator("#image-picker").setInputFiles({ name: "follow-" + n + ".png", mimeType: "image/png", buffer: bodies[n] });
 		await expect(page.locator("#composer-chips")).toContainText("follow-" + n + ".png");
-		await page.locator("#send").click();
+		await page.locator("#steer-now").click();
 		await expect(page.locator(".turn-queue")).toContainText("follow-" + n + ".png");
 		const pending = await page.evaluate(async () => (await window.freehand.view()).data.followUps);
 		queuedIds.push(pending.at(-1).id);

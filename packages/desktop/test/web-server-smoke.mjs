@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -180,7 +180,7 @@ try {
 	assert.equal((await rawHttp(webServer.port, "GET", "/?newWindow=1")).status, 401);
 	const newWinTokenResp = await rawHttp(webServer.port, "GET", `/?token=${encodeURIComponent(webServer.token)}&newWindow=1`);
 	assert.equal(newWinTokenResp.status, 302);
-	assert.equal(newWinTokenResp.headers.location, "/?newWindow=1");
+	assert.equal(newWinTokenResp.headers.location, "/");
 	assert.match(String(newWinTokenResp.headers["set-cookie"] ?? ""), /freehand_web_token=/);
 	assert.equal((await rawHttp(webServer.port, "GET", "/web-bridge.js")).status, 401);
 	assert.equal((await rawHttp(webServer.port, "GET", "/api/events")).status, 401);
@@ -231,7 +231,7 @@ try {
 	await expect(page.locator("#view-chat")).toHaveText("Chat");
 	await expect(page.locator("#view-review")).toContainText("Changes");
 	await expect(page.locator("#view-files")).toContainText("Files");
-	await expect(page.locator("#view-more-button")).toContainText("More");
+	await expect(page.locator("#view-more-button")).toContainText("Tools");
 
 	// Verify bare '/' shows the exact 8 unified core commands
 	await page.locator("#prompt").fill("/");
@@ -255,7 +255,7 @@ try {
 	// Run streaming turn 1 and inspect HTML relative-asset preview inside browser
 	await page.locator("#prompt").fill("Hello from browser web mode");
 	await page.locator("#prompt").press("Enter");
-	await expect(page.locator(".assistant .message-text")).toContainText("Web mode ready.");
+	await expect(page.locator(".assistant .message-text")).toContainText("Web mode ready.", { timeout: 15_000 });
 	await expect(page.locator("#phase")).toHaveText("Ready");
 
 	await page.locator('.assistant .message-text button[data-artifact-path="page.html"]').click();
@@ -278,10 +278,12 @@ try {
 	await page.locator("#ui-language").selectOption("zh-CN");
 	await expect(page.locator("#settings-title")).toHaveText("设置");
 	await expect(page.locator("#view-chat")).toHaveText("对话");
+	await expect(page.locator("#compose-model .compose-model-scope")).toContainText("当前会话");
 	await expect(page.locator("#phase")).toHaveText("就绪");
 	await page.locator("#ui-language").selectOption("en");
 	await expect(page.locator("#settings-title")).toHaveText("Settings");
 	await expect(page.locator("#view-chat")).toHaveText("Chat");
+	await expect(page.locator("#compose-model .compose-model-scope")).toContainText("This session");
 	await expect(page.locator("#phase")).toHaveText("Ready");
 	await page.locator("#settings-close").click();
 
@@ -290,7 +292,7 @@ try {
 	await page.locator("#prompt").press("Enter");
 	await expect(page.locator(".assistant .message-text").last()).toContainText("Working on slow turn...");
 	await page.locator("#prompt").fill("Queued check in web mode");
-	await page.locator("#prompt").press("Control+Enter");
+	await page.locator("#prompt").press("Enter");
 	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
 	await expect(page.locator(".turn-queue")).toContainText("Queued check in web mode");
 	await page.locator("#prompt").fill("Unsent browser draft");
@@ -303,8 +305,7 @@ try {
 	holdSecondTurn?.();
 	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 
-	// Test live interactive PTY terminal drawer in browser via More -> Terminal
-	await page.locator("#view-more-button").click();
+	// Test live interactive PTY terminal drawer in browser via 1-click Terminal button
 	await page.locator("#view-terminal").click();
 	const termDrawer = page.locator("#human-terminal-panel");
 	await expect(termDrawer).toBeVisible();
@@ -318,7 +319,7 @@ try {
 	await termDrawer.locator('button[aria-label="Hide terminal"]').click();
 	await expect(termDrawer).toBeHidden();
 
-	// 2b. Multi-window isolation: #new-window, cookie auth, reload preservation, duplicate tab (cleared & cloned window.name, with & without navigator.locks), and concurrent independent sends
+	// 2b. Independent browser tabs and cookie auth, reload preservation, duplicate tab (cleared & cloned window.name, with & without navigator.locks), and concurrent independent sends
 	const readClientWindowId = (targetPage) =>
 		targetPage.evaluate(() => window.sessionStorage.getItem("freehand_web_window_id"));
 	const readServerView = (targetPage) =>
@@ -351,18 +352,15 @@ try {
 	assert.equal(page1View.windowId, "main");
 	assert.equal(await page.evaluate(() => window.name), `freehand_win:${page1ClientId}`);
 
-	// Open page2 via visible #new-window button (uses window.open("/?newWindow=1", "_blank", "noopener"))
-	const [page2] = await Promise.all([
-		context.waitForEvent("page"),
-		page.locator("#new-window").click(),
-	]);
+	// The app does not open a new browser tab; the user can still open its URL manually.
+	await expect(page.locator("#new-window")).toHaveCount(0);
+	assert.equal(await page.evaluate(() => typeof window.freehand.newWindow), "undefined");
+	const page2 = await context.newPage();
 	trackPage("page2", page2);
+	await page2.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
 	await expect(page2.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
-	assert.ok(!page2.url().includes("token="), `Expected no token in page2 URL: ${page2.url()}`);
-	assert.ok(!page2.url().includes("newWindow="), `Expected newWindow stripped from page2 URL: ${page2.url()}`);
-	assert.equal(await page2.evaluate(() => Boolean(window.opener)), false, "Expected noopener on #new-window popup");
-	// Ensure page1 showed no false popup-blocked error notice (noopener always returns null).
-	await expect(page.locator("#notice")).toBeHidden();
+	assert.ok(!page2.url().includes("token="));
+	assert.equal(await page2.evaluate(() => Boolean(window.opener)), false);
 
 	const page2ClientId = await readClientWindowId(page2);
 	const page2View = await readServerView(page2);
@@ -439,6 +437,7 @@ try {
 	assert.equal(await page2.locator(".assistant .message-text", { hasText: "After SSE drop recovered cleanly." }).count(), 0);
 
 	// 2d. P6b: Real Playwright browser downloads for Session Library HTML, Markdown, and Workspace Data Drafts!
+	await page.locator("#rail-more-summary").click();
 	await page.locator("#open-session-library").click();
 	const libDialog = page.locator("#session-library-dialog");
 	await expect(libDialog).toBeVisible({ timeout: 10_000 });
@@ -585,29 +584,32 @@ try {
 	assert.equal(seenRpcWindowIds.get("pageDupNoLocks").has(page1ClientId), false, "no-locks duplicate must never send page1 windowId");
 	await pageDupNoLocks.close();
 
-	// Focused-window seeding: switch page2 to demo-project-2, then click #new-window in page2 -> page3 seeds demo-project-2 while page1 stays on demo-project.
+	// Independent clients: page2 can switch projects and a manually opened page3 can select its own project.
 	await page2.evaluate(async (dir) => {
 		const res = await window.freehand.addProjectPath(dir);
 		if (!res.ok) throw new Error(res.error);
 	}, project2);
 	await page2.reload({ waitUntil: "domcontentloaded" });
 	await expect(page2.locator("#project-name")).toHaveText("demo-project-2", { timeout: 15_000 });
-	const [page3] = await Promise.all([
-		context.waitForEvent("page"),
-		page2.locator("#new-window").click(),
-	]);
+	const page3 = await context.newPage();
 	trackPage("page3", page3);
+	await page3.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
 	await expect(page3.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	await page3.evaluate(async (dir) => {
+		const res = await window.freehand.selectProject(dir);
+		if (!res.ok) throw new Error(res.error);
+	}, await realpath(project2));
+	await page3.reload({ waitUntil: "domcontentloaded" });
 	await expect(page3.locator("#project-name")).toHaveText("demo-project-2");
 	assert.notEqual(await readClientWindowId(page3), page2ClientId);
 	assert.equal((await readServerView(page)).session?.meter.sessionId, sessionA);
 	await expect(page.locator("#project-name")).toHaveText("demo-project");
 
-	// Cross-feature UX + window isolation: independent pre-session #start-prompt drafts survive reload per window and never leak into a Duplicate Tab.
-	await expect(page2.locator("#start-prompt")).toBeVisible({ timeout: 15_000 });
-	await expect(page3.locator("#start-prompt")).toBeVisible({ timeout: 15_000 });
-	await page2.locator("#start-prompt").fill("START_DRAFT_WINDOW_2");
-	await page3.locator("#start-prompt").fill("START_DRAFT_WINDOW_3");
+	// Cross-feature UX + window isolation: independent pre-session #prompt drafts survive reload per window and never leak into a Duplicate Tab.
+	await expect(page2.locator("#composer")).toHaveAttribute("data-mode", "pre-session", { timeout: 15_000 });
+	await expect(page3.locator("#composer")).toHaveAttribute("data-mode", "pre-session", { timeout: 15_000 });
+	await page2.locator("#prompt").fill("START_DRAFT_WINDOW_2");
+	await page3.locator("#prompt").fill("START_DRAFT_WINDOW_3");
 	const page2ServerWinId = (await readServerView(page2)).windowId;
 	const page3ServerWinId = (await readServerView(page3)).windowId;
 	assert.notEqual(page2ServerWinId, page3ServerWinId);
@@ -615,8 +617,8 @@ try {
 		page2.reload({ waitUntil: "domcontentloaded" }),
 		page3.reload({ waitUntil: "domcontentloaded" }),
 	]);
-	await expect(page2.locator("#start-prompt")).toHaveValue("START_DRAFT_WINDOW_2", { timeout: 15_000 });
-	await expect(page3.locator("#start-prompt")).toHaveValue("START_DRAFT_WINDOW_3", { timeout: 15_000 });
+	await expect(page2.locator("#prompt")).toHaveValue("START_DRAFT_WINDOW_2", { timeout: 15_000 });
+	await expect(page3.locator("#prompt")).toHaveValue("START_DRAFT_WINDOW_3", { timeout: 15_000 });
 	const pageDupDraft = await context.newPage();
 	trackPage("pageDupDraft", pageDupDraft);
 	await pageDupDraft.addInitScript(({ clonedClientId, clonedServerWinId }) => {
@@ -625,10 +627,10 @@ try {
 		window.name = "";
 	}, { clonedClientId: page2ClientId, clonedServerWinId: page2ServerWinId });
 	await pageDupDraft.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
-	await expect(pageDupDraft.locator("#start-prompt")).toBeVisible({ timeout: 15_000 });
+	await expect(pageDupDraft.locator("#composer")).toHaveAttribute("data-mode", "pre-session", { timeout: 15_000 });
 	assert.notEqual(await readClientWindowId(pageDupDraft), page2ClientId);
 	assert.notEqual((await readServerView(pageDupDraft)).windowId, page2ServerWinId);
-	await expect(pageDupDraft.locator("#start-prompt")).toHaveValue("");
+	await expect(pageDupDraft.locator("#prompt")).toHaveValue("");
 	await pageDupDraft.close();
 
 	await page3.close();

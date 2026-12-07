@@ -193,18 +193,18 @@ try {
 	assert.equal(existsSync(join(cloneParent, "cloned-repo", "hello.txt")), true);
 	assert.equal(await app.evaluate(() => globalThis.__trustPromptCount), 0);
 
-	// 2. Start-page inline composer (#start-composer): IME Enter ignored, normal Enter lazily creates session + sends.
-	await expect(page.locator("#start-composer")).toBeVisible();
-	await expect(page.locator("#prompt")).toBeHidden();
-	await page.locator("#start-prompt").fill("Hero start prompt");
-	await page.locator("#start-prompt").evaluate((input) => {
+	// 2. Unified composer in pre-session mode: IME Enter ignored, normal Enter lazily creates session + sends.
+	await expect(page.locator("#composer")).toHaveAttribute("data-mode", "pre-session");
+	await expect(page.locator("#prompt")).toBeVisible();
+	await page.locator("#prompt").fill("Hero start prompt");
+	await page.locator("#prompt").evaluate((input) => {
 		input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
 		input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, keyCode: 229, bubbles: true, cancelable: true }));
 		input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
 	});
 	assert.equal(requests.length, 0);
-	await page.locator("#start-prompt").press("Enter");
-	await expect(page.locator("#prompt")).toBeVisible();
+	await page.locator("#prompt").press("Enter");
+	await expect(page.locator("#composer")).toHaveAttribute("data-mode", "session");
 	assert.equal(await app.evaluate(() => globalThis.__trustPromptCount), 1);
 	await expect(page.locator("#timeline")).toContainText("Reply #1: Hero start prompt");
 	await expect(page.locator("#phase")).toHaveText("Ready");
@@ -246,9 +246,9 @@ try {
 	await expect.poll(() => typeof releaseHeldTurn).toBe("function");
 
 	await page.locator("#prompt").fill("Queued alpha");
-	await page.locator("#queue-next").click();
+	await page.locator("#send").click();
 	await page.locator("#prompt").fill("Queued beta");
-	await page.locator("#queue-next").click();
+	await page.locator("#send").click();
 	await expect(page.locator(".turn-queue-item")).toHaveCount(2);
 
 	await page.locator("#prompt").fill("Unsent composer draft");
@@ -293,7 +293,8 @@ try {
 	await page.locator("#prompt").focus();
 	await page.keyboard.press("Alt+q");
 	await expect(page.locator("#composer-quotes")).toBeVisible();
-	await page.locator("#prompt").fill("");
+	await page.getByRole("button", { name: "Remove quote" }).click();
+	await page.locator("#prompt").focus();
 	await expect(page.locator("#composer-quotes")).toBeHidden();
 	await page.keyboard.press("Escape");
 	await page.keyboard.press("Escape");

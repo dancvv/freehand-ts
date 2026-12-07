@@ -337,13 +337,13 @@ export function formatQueueHeaderHint(options: {
 	readonly active: boolean;
 	readonly hasResumable: boolean;
 	readonly hasNeedsCheck: boolean;
-	readonly scheme: "freehand" | "orca";
+	readonly enterAction: "queue" | "steer";
 	readonly mac: boolean;
 }): string {
 	const mod = options.mac ? "⌘" : "Ctrl+";
 	if (options.active) {
 		const keys =
-			options.scheme === "orca"
+			options.enterAction === "queue"
 				? `Enter queues next turn · ${mod}Enter adds to this turn`
 				: `Enter adds to this turn · ${mod}Enter queues next turn`;
 		return `${options.count} pending · ${keys}`;
