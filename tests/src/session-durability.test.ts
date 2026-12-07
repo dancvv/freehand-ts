@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,14 +11,21 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	AnthropicProvider,
+	appendBatchCheckpointResult,
 	BATCH_CHECKPOINT_FILENAME,
+	BATCH_CHECKPOINT_READ_CHUNK_BYTES,
+	BatchCheckpointRecoveryError,
 	CancelledError,
 	GeminiProvider,
 	getProvider,
 	isJsonObject,
+	loadBatchCheckpoint,
 	OpenAIChatProvider,
 	OpenAIResponsesProvider,
+	readBatchCheckpoint,
 	withFileLock,
+	writeBatchCheckpointStart,
+	type BatchCheckpointMeta,
 	type JsonObject,
 	type NormalizedModelResponse,
 	type ProviderName,
@@ -1501,11 +1508,11 @@ test("legacy no-sidecar recoveries, truncated/corrupt sidecars, and stale post-c
 		assert.deepEqual(new OpenAIResponsesProvider().openCalls(resumed.agent.items), []);
 	}
 
-	// 3. Corrupt line-1 sidecar is ignored and cleaned up without crashing.
+	// 3. Corrupt line-1 sidecar is preserved as durable evidence rather than silently cleared.
 	{
 		const { homeDir, cwd } = fixture(t);
 		await setFolderTrust(cwd, true, homeDir);
-		const server = await startLoopbackResponsesServer(t, "Recovered corrupt sidecar.");
+		const server = await startLoopbackResponsesServer(t, "Should not run over corrupt sidecar.");
 		const { dir: sessionDir } = createSession({
 			homeDir,
 			cwd,
@@ -1523,11 +1530,15 @@ test("legacy no-sidecar recoveries, truncated/corrupt sidecars, and stale post-c
 		});
 		const cpPath = join(sessionDir, ".state", BATCH_CHECKPOINT_FILENAME);
 		mkdirSync(join(sessionDir, ".state"), { recursive: true });
-		writeFileSync(cpPath, "{not valid json\n", "utf8");
+		writeFileSync(cpPath, "{not valid json\n", { encoding: "utf8", mode: 0o600 });
+		// open() stays read-only and does not touch or delete the sidecar.
 		const resumed = FreehandSession.open({ sessionDir, homeDir, cwd, sandbox: "host", hooks: false });
-		const res = await resumed.submit("hello with corrupt sidecar");
-		assert.equal(res.status, "replied");
-		assert.equal(existsSync(cpPath), false);
+		assert.equal(readFileSync(cpPath, "utf8"), "{not valid json\n");
+		await assert.rejects(() => resumed.submit("hello with corrupt sidecar"), BatchCheckpointRecoveryError);
+		assert.equal(existsSync(cpPath), true);
+		assert.equal(readFileSync(cpPath, "utf8"), "{not valid json\n");
+		assert.equal(existsSync(join(sessionDir, ".state", "session.lock")), false);
+		assert.equal(server.requests.length, 0);
 	}
 
 	// 4. Stale sidecar left after saveTranscript() already committed the batch never duplicates calls/results.
@@ -1624,5 +1635,299 @@ test("legacy no-sidecar recoveries, truncated/corrupt sidecars, and stale post-c
 			false,
 			"post-saveTranscript pre-saveMeta recovery must not emit a spurious edit note",
 		);
+	}
+});
+
+test("incremental JSONL checkpoint recovers >32 MiB records, many-record batches, UTF-8 chunk boundaries, and genuinely torn tails while preserving unrecoverable evidence", async (t) => {
+	const sampleMeta: BatchCheckpointMeta = {
+		turn: 1,
+		model_calls: 1,
+		input_tokens: 25,
+		cached_tokens: 0,
+		cache_write_tokens: 0,
+		output_tokens: 10,
+		reasoning_tokens: 0,
+		cost_usd: 0,
+		cost_known: true,
+		last_context_tokens: 25,
+		model_latency_s: 0.1,
+		tool_calls: 0,
+		bash_calls: 0,
+	};
+
+	// 1. Valid 32 MiB record b between a and c (total > 33.5 MiB), UTF-8 straddling 64 KiB chunk boundary,
+	//    plus genuinely torn trailing record d (including incomplete UTF-8 lead bytes), recovered via public SDK resume.
+	{
+		const { homeDir, cwd } = fixture(t);
+		await setFolderTrust(cwd, true, homeDir);
+		const server = await startLoopbackResponsesServer(t, "Recovered >32 MiB batch.");
+		const { dir: sessionDir } = createSession({
+			homeDir,
+			cwd,
+			surface: "graphical",
+			sandbox: "host",
+			overrides: {
+				provider: "openai-responses",
+				model: "fake-local",
+				api_base: server.url,
+				auth: "none",
+				stream: false,
+				mid_turn_steering: false,
+				progress_updates: false,
+			},
+		});
+		const init = FreehandSession.open({ sessionDir, homeDir, cwd, sandbox: "host", hooks: false });
+		init.agent.items = [{ type: "message", role: "user", content: [{ type: "input_text", text: "large batch task" }] }];
+		init.agent.meta.context_sent = true;
+		init.agent.saveTranscript();
+		init.agent.saveMeta();
+
+		const cpPath = join(sessionDir, ".state", BATCH_CHECKPOINT_FILENAME);
+		writeBatchCheckpointStart(cpPath, {
+			v: 1,
+			kind: "batch_start",
+			batch_id: "batch-large-32m",
+			provider: "openai-responses",
+			base_transcript_sha: init.agent.transcriptSha,
+			prefix_items: [],
+			digest_items: [
+				responsesBashCall("a", "echo a"),
+				responsesBashCall("b", "echo b"),
+				responsesBashCall("c", "echo c"),
+				responsesBashCall("d", "echo d"),
+			],
+			call_ids: ["a", "b", "c", "d"],
+			notes: [],
+			meta: sampleMeta,
+		});
+		appendBatchCheckpointResult(cpPath, {
+			v: 1,
+			kind: "tool_result",
+			batch_id: "batch-large-32m",
+			call_id: "a",
+			item: { type: "function_call_output", call_id: "a", output: "RESULT_A_OK" },
+			tool_calls: 1,
+			bash_calls: 1,
+		});
+		// Place multi-byte UTF-8 sequence ("🌲中文") right across the 64 KiB chunk boundary inside a 32 MiB payload.
+		const boundaryMarker = "🌲中文";
+		const prefixPad = "B".repeat(BATCH_CHECKPOINT_READ_CHUNK_BYTES - 10);
+		const largePayload = `${prefixPad}${boundaryMarker}${"B".repeat(32 * 1024 * 1024 - prefixPad.length - boundaryMarker.length)}`;
+		appendBatchCheckpointResult(cpPath, {
+			v: 1,
+			kind: "tool_result",
+			batch_id: "batch-large-32m",
+			call_id: "b",
+			item: { type: "function_call_output", call_id: "b", output: largePayload },
+			tool_calls: 2,
+			bash_calls: 2,
+		});
+		appendBatchCheckpointResult(cpPath, {
+			v: 1,
+			kind: "tool_result",
+			batch_id: "batch-large-32m",
+			call_id: "c",
+			item: { type: "function_call_output", call_id: "c", output: "RESULT_C_OK" },
+			tool_calls: 3,
+			bash_calls: 3,
+		});
+		// Append genuinely torn final line for d (no trailing newline, plus split UTF-8 bytes at EOF).
+		appendFileSync(
+			cpPath,
+			Buffer.concat([
+				Buffer.from('{"v":1,"kind":"tool_result","batch_id":"batch-large-32m","call_id":"d","item":{"output":"partial', "utf8"),
+				Buffer.from([0xf0, 0x9f]),
+			]),
+		);
+
+		assertPrivate(cpPath);
+		assert.ok(statSync(cpPath).size > 33_555_000, "fixture must exceed old 32 MiB cap");
+
+		const directRead = readBatchCheckpoint(cpPath);
+		assert.ok(directRead);
+		assert.deepEqual(directRead.results.map((r) => r.call_id), ["a", "b", "c"]);
+		assert.equal(directRead.results[0]?.item["output"], "RESULT_A_OK");
+		assert.equal(directRead.results[1]?.item["output"], largePayload);
+		assert.equal(directRead.results[2]?.item["output"], "RESULT_C_OK");
+
+		// FreehandSession.open() stays read-only and leaves checkpoint untouched until locked submit().
+		const resumed = FreehandSession.open({ sessionDir, homeDir, cwd, sandbox: "host", hooks: false });
+		assert.equal(existsSync(cpPath), true);
+
+		const res = await resumed.submit("continue after 32 MiB batch");
+		assert.equal(res.status, "replied");
+		assert.equal(existsSync(cpPath), false);
+
+		assert.equal(server.requests.length, 1);
+		const reqInput = (server.requests[0]?.["input"] as JsonObject[]).filter(isJsonObject);
+		const outById = new Map(
+			reqInput
+				.filter((it) => it["type"] === "function_call_output" && typeof it["call_id"] === "string")
+				.map((it) => [String(it["call_id"]), String(it["output"] ?? "")]),
+		);
+		assert.equal(outById.get("a"), "RESULT_A_OK");
+		assert.equal(outById.get("b"), largePayload);
+		assert.equal(outById.get("c"), "RESULT_C_OK");
+		assert.equal(outById.get("d"), INTERRUPTED_TOOL_RESULT);
+		assert.deepEqual(new OpenAIResponsesProvider().openCalls(resumed.agent.items), []);
+	}
+
+	// 2. Many small valid records totaling > 34 MiB (with UTF-8 across chunk boundaries) all recover incrementally.
+	{
+		const { homeDir } = fixture(t);
+		const cpPath = join(homeDir, BATCH_CHECKPOINT_FILENAME);
+		const count = 1100;
+		const callIds = Array.from({ length: count }, (_, idx) => `small_${idx}`);
+		writeBatchCheckpointStart(cpPath, {
+			v: 1,
+			kind: "batch_start",
+			batch_id: "batch-many-small",
+			provider: "openai-responses",
+			base_transcript_sha: "base",
+			prefix_items: [],
+			digest_items: [],
+			call_ids: callIds,
+			notes: [],
+			meta: sampleMeta,
+		});
+		const chunkText = `🌲${"x".repeat(32_000)}中文`;
+		for (let i = 0; i < count; i += 1) {
+			appendBatchCheckpointResult(cpPath, {
+				v: 1,
+				kind: "tool_result",
+				batch_id: "batch-many-small",
+				call_id: `small_${i}`,
+				item: { type: "function_call_output", call_id: `small_${i}`, output: `${i}:${chunkText}` },
+				tool_calls: i + 1,
+				bash_calls: i + 1,
+			});
+		}
+		assertPrivate(cpPath);
+		assert.ok(statSync(cpPath).size > 32 * 1024 * 1024, "many small records must exceed 32 MiB total");
+		const loaded = readBatchCheckpoint(cpPath);
+		assert.ok(loaded);
+		assert.equal(loaded.results.length, count);
+		assert.equal(loaded.results[0]?.item["output"], `0:${chunkText}`);
+		assert.equal(loaded.results[count - 1]?.item["output"], `${count - 1}:${chunkText}`);
+	}
+
+	// 3. Writer/reader line-limit contract symmetry and durable evidence preservation on unrecoverable mid-batch records.
+	{
+		const { homeDir, cwd } = fixture(t);
+		await setFolderTrust(cwd, true, homeDir);
+		const cpPath = join(homeDir, "limit-check.jsonl");
+		const startRecord = {
+			v: 1 as const,
+			kind: "batch_start" as const,
+			batch_id: "batch-limit",
+			provider: "openai-responses" as const,
+			base_transcript_sha: "sha0",
+			prefix_items: [] as readonly JsonObject[],
+			digest_items: [responsesBashCall("a", "echo a"), responsesBashCall("b", "echo b"), responsesBashCall("c", "echo c")],
+			call_ids: ["a", "b", "c"],
+			notes: [] as readonly string[],
+			meta: sampleMeta,
+		};
+		assert.throws(() => writeBatchCheckpointStart(cpPath, startRecord, { maxLineBytes: 64 }), RangeError);
+		assert.equal(existsSync(cpPath), false);
+		assert.equal(readdirSync(homeDir).some((name) => name.endsWith(".tmp")), false);
+
+		writeBatchCheckpointStart(cpPath, startRecord);
+		appendBatchCheckpointResult(cpPath, {
+			v: 1,
+			kind: "tool_result",
+			batch_id: "batch-limit",
+			call_id: "a",
+			item: { type: "function_call_output", call_id: "a", output: "ok-a" },
+			tool_calls: 1,
+			bash_calls: 1,
+		});
+		const oversizedResult = {
+			v: 1 as const,
+			kind: "tool_result" as const,
+			batch_id: "batch-limit",
+			call_id: "b",
+			item: { type: "function_call_output", call_id: "b", output: "Y".repeat(2048) },
+			tool_calls: 2,
+			bash_calls: 2,
+		};
+		assert.throws(() => appendBatchCheckpointResult(cpPath, oversizedResult, { maxLineBytes: 512 }), RangeError);
+		appendBatchCheckpointResult(cpPath, oversizedResult);
+		appendBatchCheckpointResult(cpPath, {
+			v: 1,
+			kind: "tool_result",
+			batch_id: "batch-limit",
+			call_id: "c",
+			item: { type: "function_call_output", call_id: "c", output: "ok-c" },
+			tool_calls: 3,
+			bash_calls: 3,
+		});
+		// Reading with a tighter maxLineBytes reports unrecoverable rather than returning only [a].
+		const restricted = loadBatchCheckpoint(cpPath, { maxLineBytes: 1024 });
+		assert.equal(restricted.status, "unrecoverable");
+		assert.equal(restricted.lineNumber, 3);
+		assert.throws(() => readBatchCheckpoint(cpPath, { maxLineBytes: 1024 }), BatchCheckpointRecoveryError);
+
+		// End-to-end session: a corrupt newline-terminated middle record before c must preserve the checkpoint on disk
+		// and refuse to mislabel b/c as interrupted or send a model request.
+		const server = await startLoopbackResponsesServer(t, "Should not send.");
+		const { dir: sessionDir } = createSession({
+			homeDir,
+			cwd,
+			surface: "graphical",
+			sandbox: "host",
+			overrides: {
+				provider: "openai-responses",
+				model: "fake-local",
+				api_base: server.url,
+				auth: "none",
+				stream: false,
+				mid_turn_steering: false,
+				progress_updates: false,
+			},
+		});
+		const init = FreehandSession.open({ sessionDir, homeDir, cwd, sandbox: "host", hooks: false });
+		init.agent.items = [{ type: "message", role: "user", content: [{ type: "input_text", text: "preserve evidence" }] }];
+		init.agent.meta.context_sent = true;
+		init.agent.saveTranscript();
+		init.agent.saveMeta();
+		const transcriptBefore = readFileSync(join(sessionDir, "transcript.json"), "utf8");
+
+		const sessionCp = join(sessionDir, ".state", BATCH_CHECKPOINT_FILENAME);
+		writeBatchCheckpointStart(sessionCp, {
+			...startRecord,
+			batch_id: "batch-corrupt-mid",
+			base_transcript_sha: init.agent.transcriptSha,
+		});
+		appendBatchCheckpointResult(sessionCp, {
+			v: 1,
+			kind: "tool_result",
+			batch_id: "batch-corrupt-mid",
+			call_id: "a",
+			item: { type: "function_call_output", call_id: "a", output: "COMPLETED_A" },
+			tool_calls: 1,
+			bash_calls: 1,
+		});
+		appendFileSync(sessionCp, "{corrupt middle record\n", { encoding: "utf8", mode: 0o600 });
+		appendBatchCheckpointResult(sessionCp, {
+			v: 1,
+			kind: "tool_result",
+			batch_id: "batch-corrupt-mid",
+			call_id: "c",
+			item: { type: "function_call_output", call_id: "c", output: "COMPLETED_C" },
+			tool_calls: 3,
+			bash_calls: 3,
+		});
+		const checkpointBefore = readFileSync(sessionCp, "utf8");
+
+		const reopened = FreehandSession.open({ sessionDir, homeDir, cwd, sandbox: "host", hooks: false });
+		assert.equal(readFileSync(sessionCp, "utf8"), checkpointBefore);
+		await assert.rejects(() => reopened.submit("attempt resume"), BatchCheckpointRecoveryError);
+		assert.equal(existsSync(sessionCp), true, "unrecoverable checkpoint must be preserved as durable evidence");
+		assert.equal(readFileSync(sessionCp, "utf8"), checkpointBefore);
+		assertPrivate(sessionCp);
+		assert.equal(readFileSync(join(sessionDir, "transcript.json"), "utf8"), transcriptBefore, "must not mislabel completed calls as interrupted");
+		assert.equal(existsSync(join(sessionDir, ".state", "session.lock")), false);
+		assert.equal(server.requests.length, 0);
 	}
 });
