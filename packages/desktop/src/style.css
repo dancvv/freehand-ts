@@ -535,12 +535,10 @@ button { -webkit-app-region: no-drag; }
 	width: 56px;
 	height: 56px;
 	margin-bottom: 6px;
-	border: 1px solid var(--line);
-	border-radius: 16px;
-	background: var(--surface);
-	box-shadow: 0 6px 20px -12px rgba(0, 0, 0, .45);
+	border-radius: 22.65%;
+	box-shadow: 0 8px 22px -12px rgba(0, 0, 0, .5), 0 0 0 1px color-mix(in srgb, var(--line) 75%, transparent);
 }
-.empty-mark svg { width: 38px; height: 38px; display: block; }
+.empty-mark svg { width: 100%; height: 100%; display: block; border-radius: inherit; }
 .empty-brand-name {
 	font-size: 15px;
 	font-weight: 700;
