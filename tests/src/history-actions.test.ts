@@ -951,7 +951,17 @@ test("SDK and JSONL RPC support line-aware disjoint preservation, conflict refus
 	assert.equal(readFileSync(join(cwd, "story.txt"), "utf8"), lines.replace("line 8\n", "user 8\n"));
 	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "base\n");
 
-	// 5. put_back restores conflict.txt without undoing story.txt's clean line-aware revert!
+	// 5. Post-revert overlapping edit stops put_back with snapshot_conflict and retains backup!
+	writeFileSync(join(cwd, "conflict.txt"), "edited-after-revert\n");
+	const pbConflict = await sendAndWait({ id: "pb0", op: "put_back" });
+	assert.equal(pbConflict["type"], "error");
+	assert.equal(pbConflict["code"], "snapshot_conflict");
+	assert.deepEqual(pbConflict["conflictPaths"], ["conflict.txt"]);
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "edited-after-revert\n");
+	assert.deepEqual(session.overwrittenBackup()?.paths, ["conflict.txt"]);
+
+	// Reset conflict.txt to the reverted baseline; put_back now restores human-conflict-v2!
+	writeFileSync(join(cwd, "conflict.txt"), "base\n");
 	const putBackResp = await sendAndWait({ id: "pb1", op: "put_back" });
 	assert.equal(putBackResp["ok"], true);
 	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "human-conflict-v2\n");

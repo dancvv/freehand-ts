@@ -391,3 +391,187 @@ test("partial failure during restore rolls back earlier touched files and keeps 
 	assert.equal(snaps.entries().length, 1, "checkpoint must be preserved on failed restore");
 	assert.equal(snaps.overwritten, null, "clean rollback leaves no dangling backup");
 });
+
+test("putBack on the 3-line adjacent post-revert edit fixture stops cleanly, preserves newer edit and backup across restart", async (t) => {
+	const { work, snaps, reopen, turn } = makeTurnsFixture(t, { "file.txt": "one\nbase\nthree\n" });
+	const c1 = await turn("turn 1", { "file.txt": "one\nagent\nthree\n" });
+	writeFileSync(join(work, "file.txt"), "one\nhuman\nthree\n");
+
+	const preview = await snaps.previewRestoreTo(c1);
+	assert.deepEqual(preview.conflicts, ["file.txt"]);
+	await snaps.restoreTo(c1, { requireEnd: true, force: true, expectedPreviewToken: preview.token });
+	assert.equal(readFileSync(join(work, "file.txt"), "utf8"), "one\nbase\nthree\n");
+	assert.ok(snaps.overwritten?.baseCommit);
+
+	// User edits last line after the forced revert (adjacent to middle line in 3-line file).
+	writeFileSync(join(work, "file.txt"), "one\nbase\nuser after revert\n");
+
+	const restarted = reopen();
+	await assert.rejects(
+		restarted.putBack(),
+		(err: unknown) =>
+			err instanceof SnapshotConflict &&
+			err.paths.length === 1 &&
+			err.paths[0] === "file.txt" &&
+			/changed after the forced revert/i.test(err.message),
+	);
+	assert.equal(readFileSync(join(work, "file.txt"), "utf8"), "one\nbase\nuser after revert\n");
+	assert.deepEqual(restarted.overwritten?.paths, ["file.txt"]);
+
+	// Once user reverts the conflicting post-revert edit, retained backup still puts back cleanly.
+	writeFileSync(join(work, "file.txt"), "one\nbase\nthree\n");
+	const done = await restarted.putBack();
+	assert.deepEqual(done.map(([, p]) => p), ["file.txt"]);
+	assert.equal(readFileSync(join(work, "file.txt"), "utf8"), "one\nhuman\nthree\n");
+	assert.equal(restarted.overwritten, null);
+});
+
+test("putBack safely merges disjoint post-revert edits, ignores unrelated files, and survives restart", async (t) => {
+	const { work, snaps, reopen, turn } = makeTurnsFixture(t, {
+		"file.txt": "one\nbase\nmiddle\nthree\n",
+		"unrelated.txt": "u0\n",
+	});
+	const c1 = await turn("turn 1", { "file.txt": "one\nagent\nmiddle\nthree\n" });
+	writeFileSync(join(work, "file.txt"), "one\nhuman\nmiddle\nthree\n");
+
+	const preview = await snaps.previewRestoreTo(c1);
+	await snaps.restoreTo(c1, { requireEnd: true, force: true, expectedPreviewToken: preview.token });
+	assert.equal(readFileSync(join(work, "file.txt"), "utf8"), "one\nbase\nmiddle\nthree\n");
+
+	// User makes a disjoint edit to the last line AND modifies an unrelated file.
+	writeFileSync(join(work, "file.txt"), "one\nbase\nmiddle\nuser after revert\n");
+	writeFileSync(join(work, "unrelated.txt"), "u1-unrelated\n");
+
+	const restarted = reopen();
+	const done = await restarted.putBack();
+	assert.deepEqual(done.map(([, p]) => p), ["file.txt"]);
+	assert.equal(readFileSync(join(work, "file.txt"), "utf8"), "one\nhuman\nmiddle\nuser after revert\n");
+	assert.equal(readFileSync(join(work, "unrelated.txt"), "utf8"), "u1-unrelated\n");
+	assert.equal(restarted.overwritten, null);
+});
+
+test("putBack stops on genuinely overlapping post-revert edit and preserves multi-file all-or-nothing preflight", async (t) => {
+	const { work, snaps, turn } = makeTurnsFixture(t, {
+		"a.txt": "a0\n",
+		"b.txt": "one\nbase\nmiddle\nthree\n",
+	});
+	const c1 = await turn("turn 1", {
+		"a.txt": "a-agent\n",
+		"b.txt": "one\nagent\nmiddle\nthree\n",
+	});
+	writeFileSync(join(work, "a.txt"), "a-human\n");
+	writeFileSync(join(work, "b.txt"), "one\nhuman\nmiddle\nthree\n");
+
+	const preview = await snaps.previewRestoreTo(c1);
+	await snaps.restoreTo(c1, { requireEnd: true, force: true, expectedPreviewToken: preview.token });
+	assert.equal(readFileSync(join(work, "a.txt"), "utf8"), "a0\n");
+	assert.equal(readFileSync(join(work, "b.txt"), "utf8"), "one\nbase\nmiddle\nthree\n");
+
+	// a.txt stays untouched since forced revert, while b.txt gets a genuinely overlapping edit on line 2!
+	writeFileSync(join(work, "b.txt"), "one\nnewer-human\nmiddle\nthree\n");
+
+	await assert.rejects(
+		snaps.putBack(),
+		(err: unknown) => err instanceof SnapshotConflict && err.paths.length === 1 && err.paths[0] === "b.txt",
+	);
+	// All-or-nothing preflight: a.txt MUST NOT have been written when b.txt conflicted, and full backup stays!
+	assert.equal(readFileSync(join(work, "a.txt"), "utf8"), "a0\n");
+	assert.equal(readFileSync(join(work, "b.txt"), "utf8"), "one\nnewer-human\nmiddle\nthree\n");
+	assert.deepEqual(snaps.overwritten?.paths, ["a.txt", "b.txt"]);
+});
+
+test("putBack handles already-restored files cleanly without unnecessary writes", async (t) => {
+	const { work, snaps, turn } = makeTurnsFixture(t, { "a.txt": "a0\n", "b.txt": "b0\n" });
+	const c1 = await turn("turn 1", { "a.txt": "a1\n", "b.txt": "b1\n" });
+	writeFileSync(join(work, "a.txt"), "a-human\n");
+	writeFileSync(join(work, "b.txt"), "b-human\n");
+
+	const preview = await snaps.previewRestoreTo(c1);
+	await snaps.restoreTo(c1, { requireEnd: true, force: true, expectedPreviewToken: preview.token });
+
+	// User already restored a.txt manually; only b.txt needs restoration.
+	writeFileSync(join(work, "a.txt"), "a-human\n");
+	const partial = await snaps.putBack();
+	assert.deepEqual(partial.map(([, p]) => p), ["b.txt"]);
+	assert.equal(readFileSync(join(work, "a.txt"), "utf8"), "a-human\n");
+	assert.equal(readFileSync(join(work, "b.txt"), "utf8"), "b-human\n");
+	assert.equal(snaps.overwritten, null);
+
+	// All files already restored -> returns [] cleanly and clears backup.
+	const c2 = await turn("turn 2", { "a.txt": "a2\n" });
+	writeFileSync(join(work, "a.txt"), "a-human-2\n");
+	const preview2 = await snaps.previewRestoreTo(c2);
+	await snaps.restoreTo(c2, { requireEnd: true, force: true, expectedPreviewToken: preview2.token });
+	writeFileSync(join(work, "a.txt"), "a-human-2\n");
+	assert.deepEqual(await snaps.putBack(), []);
+	assert.equal(snaps.overwritten, null);
+});
+
+test("legacy backup without baseCommit is never silently consumed on ambiguous writes and keeps recovery access", async (t) => {
+	const { work, sessionDir, snaps, reopen, turn } = makeTurnsFixture(t, { "a.txt": "a0\n" });
+	const c1 = await turn("turn 1", { "a.txt": "a-agent\n" });
+	writeFileSync(join(work, "a.txt"), "a-human\n");
+
+	const preview = await snaps.previewRestoreTo(c1);
+	await snaps.restoreTo(c1, { requireEnd: true, force: true, expectedPreviewToken: preview.token });
+	const backup = snaps.overwritten!;
+	assert.ok(backup.commit);
+
+	// Simulate a legacy snapshot-overwritten.json without baseCommit.
+	const metaFile = join(sessionDir, ".state", "snapshot-overwritten.json");
+	writeFileSync(metaFile, JSON.stringify({ commit: backup.commit, paths: backup.paths, workdir: work }, null, 1));
+	writeFileSync(join(work, "a.txt"), "a-after-revert\n");
+
+	const legacySnaps = reopen();
+	assert.equal(legacySnaps.overwritten?.baseCommit, undefined);
+	await assert.rejects(legacySnaps.putBack(), /no recorded post-revert baseline/i);
+	assert.equal(readFileSync(join(work, "a.txt"), "utf8"), "a-after-revert\n");
+	assert.equal(legacySnaps.overwritten?.commit, backup.commit, "legacy backup must remain accessible");
+
+	// Explicit restorePaths still recovers from the retained backup commit.
+	await legacySnaps.restorePaths(backup.commit, backup.paths);
+	assert.equal(readFileSync(join(work, "a.txt"), "utf8"), "a-human\n");
+
+	// When disk already matches backup.commit, legacy putBack clears cleanly with zero writes.
+	assert.deepEqual(await legacySnaps.putBack(), []);
+	assert.equal(legacySnaps.overwritten, null);
+});
+
+test("partial failure during putBack rolls back earlier touched files, retains backup, and succeeds on retry", {
+	skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async (t) => {
+	const { work, snaps, turn } = makeTurnsFixture(t, {
+		"a-first.txt": "one\nbase\nmiddle\nthree\n",
+		"locked/z-second.txt": "one\nbase\nmiddle\nthree\n",
+	});
+	const c1 = await turn("turn 1", {
+		"a-first.txt": "one\nagent\nmiddle\nthree\n",
+		"locked/z-second.txt": "one\nagent\nmiddle\nthree\n",
+	});
+	writeFileSync(join(work, "a-first.txt"), "one\nhuman\nmiddle\nthree\n");
+	writeFileSync(join(work, "locked/z-second.txt"), "one\nhuman\nmiddle\nthree\n");
+
+	const preview = await snaps.previewRestoreTo(c1);
+	await snaps.restoreTo(c1, { requireEnd: true, force: true, expectedPreviewToken: preview.token });
+	// Disjoint post-revert edits on both files.
+	writeFileSync(join(work, "a-first.txt"), "one\nbase\nmiddle\nafter-1\n");
+	writeFileSync(join(work, "locked/z-second.txt"), "one\nbase\nmiddle\nafter-2\n");
+
+	const backupBefore = snaps.overwritten!;
+	chmodSync(join(work, "locked"), 0o555);
+	try {
+		await assert.rejects(snaps.putBack(), SnapshotError);
+	} finally {
+		chmodSync(join(work, "locked"), 0o755);
+	}
+	assert.equal(readFileSync(join(work, "a-first.txt"), "utf8"), "one\nbase\nmiddle\nafter-1\n");
+	assert.equal(readFileSync(join(work, "locked/z-second.txt"), "utf8"), "one\nbase\nmiddle\nafter-2\n");
+	assert.deepEqual(snaps.overwritten, backupBefore, "backup must stay intact after partial putBack failure");
+
+	// Retrying putBack after fixing permissions succeeds cleanly!
+	const retried = await snaps.putBack();
+	assert.deepEqual(retried.map(([, p]) => p), ["a-first.txt", "locked/z-second.txt"]);
+	assert.equal(readFileSync(join(work, "a-first.txt"), "utf8"), "one\nhuman\nmiddle\nafter-1\n");
+	assert.equal(readFileSync(join(work, "locked/z-second.txt"), "utf8"), "one\nhuman\nmiddle\nafter-2\n");
+	assert.equal(snaps.overwritten, null);
+});
