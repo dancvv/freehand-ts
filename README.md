@@ -112,6 +112,14 @@ Interactive TUI shortcuts and slash commands:
 
 ## SDK Usage
 
+Install `freehandts` in your project (pass `--omit=optional` if you do not need the optional web PTY). JavaScript consumers need no extra packages; TypeScript projects compiling against the published ESM declarations (`strict` / `NodeNext`) also need Node's ambient types (`@types/node >= 22`, declared as an optional peer dependency so runtime and CLI installs remain dependency-free):
+
+```sh
+npm install freehandts
+# TypeScript projects:
+npm install -D @types/node
+```
+
 ```ts
 import { FreehandSession } from "freehandts";
 
