@@ -89,13 +89,22 @@ try {
 	await turns.selectOption({ index: 1 });
 	const undo = page.getByRole("button", { name: "Undo this turn’s file changes" });
 	const confirmUndo = page.getByRole("button", { name: "Confirm undo" });
+	const revertAnyway = page.getByRole("button", { name: "Revert anyway" });
+	const cancelUndo = page.getByRole("button", { name: "Cancel", exact: true });
 	await writeFile(join(cwd, "one.txt"), "later edit\n");
 	await undo.click();
-	await confirmUndo.click();
-	await expect(page.locator("#turn-review")).toContainText(/one\.txt.*Nothing was restored/);
+	await expect(revertAnyway).toBeEnabled();
+	await expect(confirmUndo).toHaveCount(0);
+	await expect(page.locator("#turn-review")).toContainText(
+		/one\.txt changed after this turn in the same places\. Reverting replaces those changes; you can put them back afterwards\./,
+	);
+	assert.equal(await readFile(join(cwd, "one.txt"), "utf8"), "later edit\n");
+	await cancelUndo.click();
+	await expect(page.locator("#turn-review")).toContainText("Undo canceled.");
+	await expect(undo).toBeVisible();
+	await expect(revertAnyway).toBeHidden();
 	assert.equal(await readFile(join(cwd, "one.txt"), "utf8"), "later edit\n");
 	await writeFile(join(cwd, "one.txt"), "after\n");
-	await page.getByRole("button", { name: "Cancel", exact: true }).click();
 	await addComment(page, "one.txt", "after", "Inspect overwritten content.");
 	await addComment(page, "two.txt", "new", "Inspect the added file.", "more");
 	await expect(page.locator("#composer-chips")).toContainText("one.txt");
