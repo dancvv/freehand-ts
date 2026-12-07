@@ -4,10 +4,10 @@ import { countUniqueFileAttachments, MAX_FILE_ATTACHMENTS, mergeFileAttachments,
 import { expandSlashCommand, type ComposerSessionContext } from "./composer-files-main.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { freehandHome, isJsonObject, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
-import { configuredSandboxMode, createSession, folderTrust, readSessionConfig, readSettings, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehandts/host";
+import { configuredSandboxMode, createSession, folderTrust, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehandts/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
@@ -892,15 +892,7 @@ export class DesktopWorkspace {
 		const root = resolveSessionRoot(directory, this.home);
 		const raw = readSessionConfig(directory);
 		const config = parseAgentConfig(raw);
-		let items: JsonObject[] = [];
-		try {
-			const transcript: unknown = JSON.parse(readFileSync(join(directory, "transcript.json"), "utf8"));
-			if (isJsonObject(transcript) && Array.isArray(transcript["items"])) {
-				items = transcript["items"].filter(isJsonObject);
-			}
-		} catch {
-			// The journal can still be read when no transcript snapshot is available.
-		}
+		const items = readTranscriptItems(directory);
 		const number = (name: string) => {
 			const value = info.meta[name];
 			return typeof value === "number" ? value : 0;

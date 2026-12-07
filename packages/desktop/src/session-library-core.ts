@@ -23,7 +23,7 @@ import {
 	type ProviderName,
 	type SessionId,
 } from "@freehandts/core";
-import { sessionInfo, sessionsRootDir, trashSession } from "@freehandts/host";
+import { normalizeTranscriptItems, sessionInfo, sessionsRootDir, trashSession } from "@freehandts/host";
 import { atomicWrite } from "./composer-store.js";
 import { liveOwner } from "./history.js";
 import { desktopSessionId } from "./paths.js";
@@ -548,10 +548,10 @@ function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "
 	} catch {
 		return [];
 	}
-	if (!isJsonObject(parsed) || !Array.isArray(parsed["items"])) return [];
+	const items = normalizeTranscriptItems(parsed);
+	if (!items) return [];
 	const cfg = readSafeJsonObject(join(sessionDir, "config.json"));
 	const provider: ProviderName = cfg && isProviderName(cfg["provider"]) ? cfg["provider"] : "openai-responses";
-	const items = parsed["items"].filter(isJsonObject);
 	let normalized: readonly JsonObject[];
 	try {
 		normalized = convertTranscript(items, provider, "openai-responses");
