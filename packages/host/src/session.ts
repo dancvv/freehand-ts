@@ -1126,10 +1126,21 @@ export function skillDirs(cwd: string, options?: { readonly project?: boolean; r
 	return dirs;
 }
 
+export function isModelInvocationEnabled(rawValue: string | undefined): boolean {
+	const stripped = (rawValue ?? "")
+		.replace(/(?:^|\s)#.*$/, "")
+		.trim()
+		.replace(/^['"]+|['"]+$/g, "")
+		.trim()
+		.toLowerCase();
+	return stripped !== "true" && stripped !== "yes" && stripped !== "1";
+}
+
 export interface DiscoveredSkill {
 	readonly name: string;
 	readonly description: string;
 	readonly path: string;
+	readonly modelInvocation: boolean;
 }
 
 export function discoverSkills(
@@ -1147,7 +1158,8 @@ export function discoverSkills(
 				const meta = parseSkillFrontMatter(raw);
 				const name = meta["name"] || child;
 				const description = (meta["description"] ?? "").replace(/\s+/g, " ").trim().slice(0, 500);
-				found.set(name, { name, description, path: skillFile });
+				const modelInvocation = isModelInvocationEnabled(meta["disable-model-invocation"]);
+				found.set(name, { name, description, path: skillFile, modelInvocation });
 			} catch {
 				continue;
 			}
@@ -1195,7 +1207,7 @@ export function buildContextBlock(
 		parts.push(`<${tag} path="${filePath}">\n${text.trim()}\n</${tag}>`);
 	}
 
-	const listedSkills = discoverSkills(cwd, { project, homeDir });
+	const listedSkills = discoverSkills(cwd, { project, homeDir }).filter((s) => s.modelInvocation);
 	if (listedSkills.length > 0) {
 		const rows = listedSkills.map((s) => `- ${s.name}: ${s.description} (${s.path})`).join("\n");
 		parts.push(
