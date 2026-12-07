@@ -21,15 +21,23 @@ import {
 	credentialsProblem,
 	discoverSkills,
 	discoverSlashCommands,
+	effortLabel,
+	effortsText,
 	expandSlashCommand,
 	findSession,
+	fitEffort,
 	folderTrust,
 	loadSettings,
+	lookupModelMetadata,
+	modelEfforts,
+	normalizeEffortInput,
 	readModelsCache,
 	readSessionConfig,
 	readSettings,
+	savedModelsForConfig,
 	saveSetting,
 	SERVICES,
+	sessionMatchesActiveConnection,
 	sessionsForCwd,
 	setFolderTrust,
 	SnapshotError,
@@ -328,6 +336,12 @@ function parseToolVisibility(raw: unknown): ToolVisibilityMode {
 	return "show_all";
 }
 
+function sessionEffortDisplay(session: FreehandSession): string {
+	const cfg = session.agent.cfg;
+	const offered = modelEfforts({ provider: cfg.provider, api_base: cfg.api_base, model: cfg.model }, cfg.model, session.homeDir);
+	return offered.length > 0 ? effortLabel(cfg.reasoning_effort, offered) : "";
+}
+
 function buildFooterLine(
 	session: FreehandSession,
 	columns: number,
@@ -336,7 +350,8 @@ function buildFooterLine(
 	rightHint: string,
 ): string {
 	const snap = session.statusSnapshot();
-	const left = `  ${terminalText(snap.model)} · ${snap.reasoningEffort} · in ${formatCompactTokens(snap.inputTokens)} · out ${formatCompactTokens(snap.outputTokens)}`;
+	const effortText = sessionEffortDisplay(session);
+	const left = `  ${terminalText(snap.model)}${effortText ? ` · ${effortText}` : ""} · in ${formatCompactTokens(snap.inputTokens)} · out ${formatCompactTokens(snap.outputTokens)}`;
 	const rightCost = snap.costKnown
 		? ` · $${snap.costUsd.toFixed(snap.costUsd >= 0.01 ? 2 : 4)}`
 		: " · cost unknown";
@@ -350,8 +365,37 @@ function buildFooterLine(
 	return renderStatusFooter(`${left}${ctxPart}`, null, rightCost, rightHint, palette, columns);
 }
 
-function availableModelItems(session: FreehandSession): OverlayPickerItem[] {
+export function availableModelItems(session: FreehandSession): OverlayPickerItem[] {
 	const current = session.agent.cfg.model;
+	const cache = readModelsCache(session.homeDir);
+	const cachedModels = isJsonObject(cache["models"]) ? cache["models"] : {};
+	const detailForSlug = (slug: string): string => {
+		const info = isJsonObject(cachedModels[slug]) ? cachedModels[slug] : null;
+		const cw = info && typeof info["context_window"] === "number"
+			? `${formatCompactTokens(info["context_window"])} ctx`
+			: CONTEXT_WINDOWS[slug]
+				? `${formatCompactTokens(CONTEXT_WINDOWS[slug])} ctx`
+				: lookupModelMetadata(slug)?.context_window
+					? `${formatCompactTokens(lookupModelMetadata(slug)!.context_window!)} ctx`
+					: "";
+		const name = info && typeof info["display_name"] === "string" && info["display_name"] !== slug ? info["display_name"] : "";
+		return [name, cw].filter(Boolean).join(" · ");
+	};
+	let savedList: string[] | null = null;
+	try {
+		savedList = savedModelsForConfig(readSessionConfig(session.sessionDir), session.homeDir);
+	} catch {
+		savedList = null;
+	}
+	if (savedList !== null) {
+		return savedList.map((slug) => ({
+			id: slug,
+			label: slug,
+			detail: detailForSlug(slug),
+			active: slug === current,
+		}));
+	}
+
 	const seen = new Set<string>();
 	const items: OverlayPickerItem[] = [];
 	const add = (slug: string, detail: string) => {
@@ -385,8 +429,6 @@ function availableModelItems(session: FreehandSession): OverlayPickerItem[] {
 		}
 	}
 
-	const cache = readModelsCache(session.homeDir);
-	const cachedModels = isJsonObject(cache["models"]) ? cache["models"] : {};
 	for (const [slug, info] of Object.entries(cachedModels)) {
 		if (!isJsonObject(info)) continue;
 		const cw = typeof info["context_window"] === "number" ? `${formatCompactTokens(info["context_window"])} ctx` : cwText(slug);
@@ -422,6 +464,9 @@ async function applyConnectionToSessionAndDefaults(
 
 	await withSettingsLock(() => {
 		const data: MutableJsonObject = { ...readSettings(session.homeDir) };
+		if (patch.activeConnectionId) {
+			syncConnection(data);
+		}
 		data["model"] = patch.model;
 		data["provider"] = patch.provider;
 		data["api_base"] = apiBase;
@@ -443,10 +488,17 @@ async function applyConnectionToSessionAndDefaults(
 		saved["api_base"] = apiBase;
 		saved["api_key_env"] = apiKeyEnv;
 		saved["auth"] = authMode;
+		if (patch.activeConnectionId) {
+			saved["connection_id"] = patch.activeConnectionId;
+		}
+		const offered = modelEfforts({ provider: patch.provider, api_base: apiBase, model: patch.model }, patch.model, session.homeDir);
+		const fitted = fitEffort(session.agent.cfg.reasoning_effort, offered);
+		saved["reasoning_effort"] = fitted;
 		writeSessionConfig(session.sessionDir, saved);
 		session.agent.cfg.api_base = apiBase;
 		session.agent.cfg.api_key_env = apiKeyEnv;
 		session.agent.cfg.auth = authMode;
+		session.agent.cfg.reasoning_effort = fitted;
 	});
 }
 
@@ -583,9 +635,10 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	const showSession = (resumed: boolean): void => {
 		const snap = session.statusSnapshot();
 		const cfg = session.agent.cfg;
+		const effortText = sessionEffortDisplay(session);
 		const metaParts = [
 			snap.model,
-			snap.reasoningEffort,
+			effortText,
 			snap.provider !== "openai-responses" ? snap.provider : "",
 			`sandbox:${snap.sandboxMode}`,
 		].filter(Boolean);
@@ -1094,6 +1147,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	};
 
 	const switchModelSlug = async (rawChoice: string): Promise<void> => {
+		const beforeEffort = session.agent.cfg.reasoning_effort;
 		if (rawChoice.startsWith("conn:")) {
 			const cid = rawChoice.slice(5);
 			const latest = loadSettings(session.homeDir);
@@ -1113,10 +1167,16 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					auth,
 					activeConnectionId: cid,
 				});
+				const afterOffered = modelEfforts(readSessionConfig(session.sessionDir), session.agent.cfg.model, session.homeDir);
+				if (session.agent.cfg.reasoning_effort !== beforeEffort && afterOffered.length > 0) {
+					printRaw(`  ${styleText(`Reasoning effort: ${effortLabel(beforeEffort, afterOffered)} → ${effortLabel(session.agent.cfg.reasoning_effort, afterOffered)} (${session.agent.cfg.model} takes ${effortsText(afterOffered)})`, { fg: palette.dim })}`);
+				}
 				return;
 			}
 		}
-		const matchedService = Object.values(SERVICES).find((s) => s.model === rawChoice);
+		const sessionCfgBefore = readSessionConfig(session.sessionDir);
+		const hasSavedList = savedModelsForConfig(sessionCfgBefore, session.homeDir) !== null;
+		const matchedService = !hasSavedList ? Object.values(SERVICES).find((s) => s.model === rawChoice) : undefined;
 		if (matchedService && matchedService.provider !== session.agent.cfg.provider) {
 			const store = new AuthStore(session.homeDir);
 			if (store.resolveApiKey(matchedService.api_key_env)) {
@@ -1127,11 +1187,22 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					apiKeyEnv: matchedService.api_key_env,
 					auth: "api_key",
 				});
+				const afterOffered = modelEfforts(readSessionConfig(session.sessionDir), session.agent.cfg.model, session.homeDir);
+				if (session.agent.cfg.reasoning_effort !== beforeEffort && afterOffered.length > 0) {
+					printRaw(`  ${styleText(`Reasoning effort: ${effortLabel(beforeEffort, afterOffered)} → ${effortLabel(session.agent.cfg.reasoning_effort, afterOffered)} (${session.agent.cfg.model} takes ${effortsText(afterOffered)})`, { fg: palette.dim })}`);
+				}
 				return;
 			}
 		}
 		await session.switchModel(rawChoice);
-		await saveSetting("model", rawChoice, session.homeDir);
+		const sessionCfgAfter = readSessionConfig(session.sessionDir);
+		if (sessionMatchesActiveConnection(sessionCfgAfter, undefined, session.homeDir)) {
+			await saveSetting("model", rawChoice, session.homeDir);
+		}
+		const afterOffered = modelEfforts(sessionCfgAfter, session.agent.cfg.model, session.homeDir);
+		if (session.agent.cfg.reasoning_effort !== beforeEffort && afterOffered.length > 0) {
+			printRaw(`  ${styleText(`Reasoning effort: ${effortLabel(beforeEffort, afterOffered)} → ${effortLabel(session.agent.cfg.reasoning_effort, afterOffered)} (${session.agent.cfg.model} takes ${effortsText(afterOffered)})`, { fg: palette.dim })}`);
+		}
 	};
 
 	const openInteractiveModelPicker = async (): Promise<void> => {
@@ -1353,8 +1424,9 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			}
 			case "/status": {
 				const s = session.statusSnapshot();
+				const effortText = sessionEffortDisplay(session);
 				write(
-					`Session ${s.sessionId} · turn ${s.turn} · ${s.provider} ${s.model} (${s.reasoningEffort}) · sandbox:${s.sandboxMode}\n` +
+					`Session ${s.sessionId} · turn ${s.turn} · ${s.provider} ${s.model}${effortText ? ` (${effortText})` : ""} · sandbox:${s.sandboxMode}\n` +
 						`Tokens: in ${s.inputTokens.toLocaleString("en-US")} (cached ${s.cachedTokens.toLocaleString("en-US")}), out ${s.outputTokens.toLocaleString("en-US")}` +
 						(s.costKnown ? ` · $${s.costUsd.toFixed(2)}` : " · cost unknown"),
 				);
@@ -1469,29 +1541,47 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				return "continue";
 			}
 			case "/effort": {
-				const valid: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max", "none", "off"];
+				const sessionCfg = readSessionConfig(session.sessionDir);
+				const offered = modelEfforts(
+					{ ...sessionCfg, provider: session.agent.cfg.provider, api_base: session.agent.cfg.api_base, model: session.agent.cfg.model },
+					session.agent.cfg.model,
+					session.homeDir,
+				);
+				if (offered.length === 0) {
+					write(`The reasoning effort of ${session.agent.cfg.model} cannot be set.`);
+					return "continue";
+				}
 				if (!arg && terminal) {
-					const current = session.agent.cfg.reasoning_effort;
+					const current = session.agent.cfg.reasoning_effort === "off" ? "none" : session.agent.cfg.reasoning_effort;
 					const picked = await terminal.pickOverlay({
 						title: "Reasoning effort",
-						items: valid.map((lvl) => ({ id: lvl, label: lvl, active: lvl === current })),
+						items: offered.map((lvl) => ({ id: lvl, label: effortLabel(lvl, offered), active: lvl === current })),
 					});
 					if (picked.kind !== "selected") return "continue";
 					const chosen = picked.item.id as ReasoningEffort;
 					await session.editSession((edit) => edit.setReasoningEffort(chosen));
-					await saveSetting("reasoning_effort", chosen, session.homeDir);
-					printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Reasoning effort set to ${chosen}.`, { fg: palette.accent, bold: true })}`);
+					if (sessionMatchesActiveConnection(readSessionConfig(session.sessionDir), undefined, session.homeDir)) {
+						await saveSetting("reasoning_effort", chosen, session.homeDir);
+					}
+					printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Reasoning effort set to ${effortLabel(chosen, offered)}.`, { fg: palette.accent, bold: true })}`);
 					return "continue";
 				}
-				const effort = valid.find((level) => level === arg);
-				if (!effort) {
+				if (!arg) {
 					await session.editSession(() => {});
-					write(`Current effort: ${session.agent.cfg.reasoning_effort}. Options: ${valid.join(", ")}`);
+					write(`Current effort: ${effortLabel(session.agent.cfg.reasoning_effort, offered)}. Options: ${effortsText(offered)}`);
+					return "continue";
+				}
+				const effort = normalizeEffortInput(arg, offered);
+				if (!effort || !offered.includes(effort)) {
+					await session.editSession(() => {});
+					write(`${session.agent.cfg.model} takes the effort ${effortsText(offered)}.`);
 					return "continue";
 				}
 				await session.editSession((edit) => edit.setReasoningEffort(effort));
-				await saveSetting("reasoning_effort", arg, session.homeDir);
-				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Reasoning effort set to ${arg}.`, { fg: palette.accent, bold: true })}`);
+				if (sessionMatchesActiveConnection(readSessionConfig(session.sessionDir), undefined, session.homeDir)) {
+					await saveSetting("reasoning_effort", effort, session.homeDir);
+				}
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${styleText(`Reasoning effort set to ${effortLabel(effort, offered)}.`, { fg: palette.accent, bold: true })}`);
 				return "continue";
 			}
 			case "/thinking": {
@@ -1547,9 +1637,10 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				const saved = loadSettings(session.homeDir);
 				const savedTheme = String(saved["theme"] ?? "auto");
 				const savedLang = saved["language"] === "zh-CN" ? "zh-CN" : "en";
+				const effortText = sessionEffortDisplay(session);
 				if (!terminal) {
 					write(
-						`Settings · model: ${snap.model} (${snap.reasoningEffort}) · theme: ${savedTheme} · language: ${savedLang} · tools: ${toolVisibility} · sandbox: ${snap.sandboxMode}\n` +
+						`Settings · model: ${snap.model}${effortText ? ` (${effortText})` : ""} · theme: ${savedTheme} · language: ${savedLang} · tools: ${toolVisibility} · sandbox: ${snap.sandboxMode}\n` +
 							"Configure via /model, /effort, /theme, /tools, /login, or /status.",
 					);
 					return "continue";
@@ -1557,7 +1648,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				const picked = await terminal.pickOverlay({
 					title: "Settings",
 					items: [
-						{ id: "/model", label: "Model & effort", detail: `${snap.model} · ${snap.reasoningEffort}` },
+						{ id: "/model", label: "Model & effort", detail: effortText ? `${snap.model} · ${effortText}` : snap.model },
 						{ id: "/tools", label: "Tool calls in chat", detail: TOOL_LABELS[toolVisibility] },
 						{ id: "/theme", label: "Theme", detail: `${savedTheme} (${palette.mode})` },
 						{ id: "__language__", label: "Language (shared with Desktop & Web)", detail: savedLang === "zh-CN" ? "简体中文 (zh-CN)" : "English (en)" },
