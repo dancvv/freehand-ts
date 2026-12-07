@@ -72,11 +72,15 @@ import {
 	modelChanges,
 	createBashExecutor,
 	createSession,
+	effortsText,
 	exportSessionHtml,
 	exportSessionMarkdown,
+	fitEffort,
 	forkSession,
 	gatewayRoute,
 	gatewaySetting,
+	modelEfforts,
+	normalizeEffortInput,
 	sessionSandboxConfig,
 	readSessionConfig,
 	resumeConfig,
@@ -413,8 +417,17 @@ export class FreehandSession {
 		if (options?.sessionDir && agent.cfg.workdir) {
 			workdir = resolve(agent.cfg.workdir);
 		}
-		if (options?.sessionDir && options.overrides) {
-			agent.cfg = resumeConfig(agent.cfg, options.overrides);
+		if (options?.sessionDir) {
+			if (options.overrides) {
+				agent.cfg = resumeConfig(agent.cfg, options.overrides, homeDir);
+			} else {
+				const offered = modelEfforts(
+					{ provider: agent.cfg.provider, api_base: agent.cfg.api_base, model: agent.cfg.model },
+					agent.cfg.model,
+					homeDir,
+				);
+				agent.cfg.reasoning_effort = fitEffort(agent.cfg.reasoning_effort, offered);
+			}
 		}
 
 		const hooks = options?.hooks === false ? null :
@@ -658,8 +671,21 @@ export class FreehandSession {
 				},
 				switchModel: (model, options) => this.applyModelSwitch(model, options),
 				setReasoningEffort: (effort) => {
-					this.updateConfig({ reasoning_effort: effort });
-					this.agent.cfg.reasoning_effort = effort;
+					const savedCfg = readSessionConfig(this.sessionDir);
+					const offered = modelEfforts(
+						{ ...savedCfg, provider: this.agent.cfg.provider, api_base: this.agent.cfg.api_base, model: this.agent.cfg.model },
+						this.agent.cfg.model,
+						this.homeDir,
+					);
+					if (offered.length === 0) {
+						throw new Error(`The reasoning effort of ${this.agent.cfg.model} cannot be set.`);
+					}
+					const normalized = normalizeEffortInput(effort, offered);
+					if (!normalized || !offered.includes(normalized)) {
+						throw new Error(`${this.agent.cfg.model} takes the effort ${effortsText(offered)}.`);
+					}
+					this.updateConfig({ reasoning_effort: normalized });
+					this.agent.cfg.reasoning_effort = normalized;
 				},
 				addSharedShellOutput: (command, output, exitCode = 0, options) => {
 					this.agent.addUserContext(formatSharedShellOutput(command, output, exitCode, options));
@@ -772,10 +798,39 @@ export class FreehandSession {
 		const changingProvider = nextProvider !== this.agent.cfg.provider;
 		const provider = getProvider(nextProvider);
 		const explicitProviderSwitch = Boolean(options?.provider) && changingProvider;
-		const modelPatch = explicitProviderSwitch
-			? modelChanges({}, model, this.homeDir)
-			: modelChanges(saved, model, this.homeDir);
-		const changes: JsonObject = {
+		const targetApiBase =
+			typeof route["api_base"] === "string" && route["api_base"]
+				? route["api_base"]
+				: changingProvider
+					? provider.defaultApiBase
+					: (typeof saved["api_base"] === "string" && saved["api_base"] ? saved["api_base"] : this.agent.cfg.api_base);
+		const modelChangesBase: JsonObject = explicitProviderSwitch
+			? {
+				provider: nextProvider,
+				api_base: targetApiBase,
+				reasoning_effort: this.agent.cfg.reasoning_effort,
+			}
+			: {
+				...saved,
+				...route,
+				provider: nextProvider,
+				api_base: targetApiBase,
+				reasoning_effort: this.agent.cfg.reasoning_effort,
+			};
+		const modelPatch = modelChanges(modelChangesBase, model, this.homeDir);
+		let validatedEffort: ReasoningEffort | undefined;
+		if (options?.reasoningEffort !== undefined) {
+			const offered = modelEfforts({ provider: nextProvider, api_base: targetApiBase, model }, model, this.homeDir);
+			if (offered.length === 0) {
+				throw new Error(`The reasoning effort of ${model} cannot be set.`);
+			}
+			const normalized = normalizeEffortInput(options.reasoningEffort, offered);
+			if (!normalized || !offered.includes(normalized)) {
+				throw new Error(`${model} takes the effort ${effortsText(offered)}.`);
+			}
+			validatedEffort = normalized;
+		}
+		const changes: Record<string, JsonValue | undefined> = {
 			...(changingProvider ? {
 				api_base: provider.defaultApiBase,
 				api_key_env: provider.defaultApiKeyEnv,
@@ -792,19 +847,27 @@ export class FreehandSession {
 			...(explicitProviderSwitch ? {
 				model_options: null,
 				model_defaults: {
-					reasoning_effort: options?.reasoningEffort ?? this.agent.cfg.reasoning_effort,
+					reasoning_effort: validatedEffort ?? this.agent.cfg.reasoning_effort,
 					context_window: null,
 					max_output_tokens: null,
 					request_extra: null,
 					service_tier: null,
 				},
 			} : {}),
-			...(options?.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
+			...(validatedEffort !== undefined ? { reasoning_effort: validatedEffort } : {}),
 			...(options?.provider ? { gateway: null } : {}),
 		};
 		const next = parseAgentConfig({ ...this.agent.cfg, ...changes });
 		if (changingProvider && !next.api_base) {
 			throw new Error(`Provide an API base for ${nextProvider} in a new session or use a configured gateway.`);
+		}
+		if (validatedEffort === undefined) {
+			const offered = modelEfforts({ provider: next.provider, api_base: next.api_base, model: next.model }, next.model, this.homeDir);
+			const fitted = fitEffort(next.reasoning_effort, offered);
+			if (fitted !== next.reasoning_effort) {
+				next.reasoning_effort = fitted;
+				changes["reasoning_effort"] = fitted;
+			}
 		}
 		if (changingProvider) this.agent.switchApi(model, nextProvider, next);
 		else this.agent.cfg = next;

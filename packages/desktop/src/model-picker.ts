@@ -1,11 +1,17 @@
 import type { ProviderName, ReasoningEffort } from "@freehandts/core";
+import {
+	canonicalizeEffort,
+	DEFAULT_EFFORTS,
+	effortUiLabel,
+	formatEffortChangeNotice,
+	type CanonicalEffort,
+} from "./effort-ui.js";
 import type { DefaultConnectionSummary, DesktopBridge, Meter, Settings, Workspace } from "./protocol.js";
 
 const LEGACY_FAVORITES_KEY = "freehand.modelPicker.favorites";
 const LEGACY_RECENT_KEY = "freehand.modelPicker.recent";
 const FAVORITES_BY_CONNECTION_KEY = "freehand.modelPicker.favoritesByConnection";
 const RECENT_BY_CONNECTION_KEY = "freehand.modelPicker.recentByConnection";
-const EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const FORBIDDEN_MAP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export type ModelListKind = "favorites" | "recent";
@@ -154,7 +160,7 @@ export interface ModelPickerOptions {
 	readonly popover: HTMLElement;
 	readonly api: DesktopBridge;
 	readonly scope?: "session" | "defaults";
-	readonly onApplied: (workspace: Workspace) => void;
+	readonly onApplied: (workspace: Workspace, infoNotice?: string) => void;
 	readonly onError: (message: string) => void;
 	readonly onCloseFocus: () => void;
 	readonly onOpenSettings?: () => void;
@@ -179,6 +185,12 @@ interface PickerRow {
 export class ModelPicker {
 	private currentModel = "";
 	private currentEffort: ReasoningEffort = "high";
+	private currentEfforts: readonly CanonicalEffort[] = [...DEFAULT_EFFORTS];
+	private defaultEfforts: readonly CanonicalEffort[] = [...DEFAULT_EFFORTS];
+	private modelEffortsMap: Record<string, readonly CanonicalEffort[]> = {};
+	private savedModels: readonly string[] | null = null;
+	private discoveredModels: readonly string[] | null = null;
+	private loadedScopeKey: string | null = null;
 	private currentConnectionId: string | null = null;
 	private currentConnectionName: string | null = null;
 	private currentConnectionScope: string | null = null;
@@ -282,10 +294,23 @@ export class ModelPicker {
 		return this.currentConnectionScope ?? this.currentConnectionId ?? "current";
 	}
 
+	private effortsFor(model: string): readonly CanonicalEffort[] {
+		const trimmed = model.trim();
+		if (trimmed && trimmed === this.currentModel) {
+			return this.currentEfforts;
+		}
+		if (trimmed && Object.hasOwn(this.modelEffortsMap, trimmed)) {
+			return this.modelEffortsMap[trimmed]!;
+		}
+		return this.defaultEfforts;
+	}
+
 	public updateMeter(meter: Meter | null): void {
+		const prevScope = this.currentConnectionScope;
 		this.hasSession = meter !== null;
 		this.currentModel = meter?.model ?? "";
 		this.currentEffort = meter?.reasoningEffort ?? "high";
+		this.currentEfforts = meter?.efforts ? [...meter.efforts] : [...this.defaultEfforts];
 		if (meter) {
 			this.currentConnectionId = meter.connectionId;
 			this.currentConnectionScope = meter.connectionScope;
@@ -293,6 +318,12 @@ export class ModelPicker {
 			this.currentConnectionId = null;
 			this.currentConnectionName = null;
 			this.currentConnectionScope = null;
+		}
+		if (prevScope !== this.currentConnectionScope) {
+			this.savedModels = null;
+			this.discoveredModels = null;
+			this.loadedScopeKey = null;
+			this.modelEffortsMap = {};
 		}
 		this.renderTrigger();
 		if (this.open) {
@@ -302,14 +333,22 @@ export class ModelPicker {
 	}
 
 	public updateDefaultConnection(summary: DefaultConnectionSummary | null): void {
+		const prevCid = this.currentConnectionId;
 		this.hasSession = false;
 		this.currentConnectionId = summary?.connectionId ?? null;
 		this.currentConnectionName = summary?.connectionName ?? null;
 		this.currentConnectionScope = summary?.connectionId ?? null;
 		this.currentModel = summary?.model ?? "";
 		this.currentEffort = summary?.reasoningEffort ?? "high";
+		this.currentEfforts = summary?.efforts ? [...summary.efforts] : [...this.defaultEfforts];
 		this.defaultReady = summary?.ready ?? false;
 		this.profileCount = summary?.profileCount ?? 0;
+		if (prevCid !== this.currentConnectionId) {
+			this.savedModels = null;
+			this.discoveredModels = null;
+			this.loadedScopeKey = null;
+			this.modelEffortsMap = {};
+		}
 		this.renderTrigger();
 		if (this.open) {
 			this.renderEfforts();
@@ -328,6 +367,11 @@ export class ModelPicker {
 		}
 		const seq = ++this.showSeq;
 		this.open = true;
+		this.discoveredModels = null;
+		if (this.loadedScopeKey !== this.activeScopeKey()) {
+			this.savedModels = null;
+			this.modelEffortsMap = {};
+		}
 		this.opts.popover.hidden = false;
 		this.opts.trigger.setAttribute("aria-expanded", "true");
 		this.searchInput.value = "";
@@ -339,7 +383,35 @@ export class ModelPicker {
 		const reply = await this.opts.api.settings();
 		if (!this.open || seq !== this.showSeq || !reply.ok) return;
 		this.ingestSettings(reply.data);
+		this.loadedScopeKey = this.activeScopeKey();
+		this.renderTrigger();
+		this.renderEfforts();
 		this.renderList();
+
+		// When a connection has a saved model list, offer that exact list with zero network discovery requests.
+		if (this.savedModels !== null) return;
+		if (this.isDefaultsScope() && !this.defaultReady) return;
+		const probeRequest = this.isDefaultsScope()
+			? { scope: "defaults" as const, connectionId: reply.data.activeConnection }
+			: { scope: "session" as const };
+		try {
+			const probe = await this.opts.api.probeConnection(probeRequest);
+			if (!this.open || seq !== this.showSeq) return;
+			if (probe.ok && probe.data.ok && Array.isArray(probe.data.models) && probe.data.models.length > 0) {
+				this.discoveredModels = [...probe.data.models];
+				if (probe.data.efforts) {
+					this.modelEffortsMap = { ...this.modelEffortsMap, ...probe.data.efforts };
+					if (this.currentModel && Object.hasOwn(probe.data.efforts, this.currentModel)) {
+						this.currentEfforts = [...probe.data.efforts[this.currentModel]!];
+					}
+				}
+				this.renderTrigger();
+				this.renderEfforts();
+				this.renderList();
+			}
+		} catch {
+			// Offline or service without /models: keep knownModels fallback quietly.
+		}
 	}
 
 	public close(restoreFocus: boolean): void {
@@ -352,6 +424,7 @@ export class ModelPicker {
 	}
 
 	private ingestSettings(settings: Settings): void {
+		this.defaultEfforts = settings.defaultEfforts ? [...settings.defaultEfforts] : [...DEFAULT_EFFORTS];
 		const seen = new Set<string>();
 		const list: string[] = [];
 		const add = (m: string | undefined) => {
@@ -373,6 +446,14 @@ export class ModelPicker {
 				provider: conn.connection.provider,
 				active: conn.active,
 			}));
+			this.savedModels = settings.defaultModels ? [...settings.defaultModels] : null;
+			this.modelEffortsMap = settings.defaultModelEfforts ? { ...settings.defaultModelEfforts } : {};
+			if (settings.defaults.efforts) {
+				this.currentEfforts = [...settings.defaults.efforts];
+			}
+			if (settings.defaults.reasoningEffort) {
+				this.currentEffort = settings.defaults.reasoningEffort;
+			}
 			add(this.currentModel);
 			add(settings.defaults.model);
 			for (const m of settings.knownModels ?? []) add(m);
@@ -382,6 +463,14 @@ export class ModelPicker {
 			this.currentConnectionName = settings.session?.connectionName ?? null;
 			this.currentConnectionScope =
 				settings.session?.connectionScope ?? settings.session?.connectionId ?? this.currentConnectionScope;
+			this.savedModels = settings.sessionModels ? [...settings.sessionModels] : null;
+			this.modelEffortsMap = settings.sessionModelEfforts ? { ...settings.sessionModelEfforts } : {};
+			if (settings.session?.efforts) {
+				this.currentEfforts = [...settings.session.efforts];
+			}
+			if (settings.session?.reasoningEffort) {
+				this.currentEffort = settings.session.reasoningEffort;
+			}
 			add(this.currentModel);
 			add(settings.session?.model);
 			if (settings.session?.connectionId) {
@@ -395,6 +484,8 @@ export class ModelPicker {
 
 	private renderTrigger(): void {
 		const btn = this.opts.trigger;
+		const offered = this.effortsFor(this.currentModel);
+		const effortText = offered.length > 0 ? effortUiLabel(this.currentEffort, offered) : "";
 		if (this.opts.scope === "defaults") {
 			btn.dataset.ready = String(this.defaultReady);
 			btn.classList.toggle("needs-setup", !this.defaultReady);
@@ -419,15 +510,20 @@ export class ModelPicker {
 					: `${labelText} · configure a model connection (Alt+P)`;
 				return;
 			}
-			const effort = document.createElement("span");
-			effort.className = "compose-model-effort";
-			effort.textContent = this.currentEffort;
 			const caret = document.createElement("span");
 			caret.className = "compose-model-caret";
 			caret.setAttribute("aria-hidden", "true");
 			caret.textContent = "▾";
-			btn.replaceChildren(icon, name, effort, caret);
-			btn.title = `${labelText} · ${this.currentEffort} (Alt+P to switch)`;
+			if (effortText) {
+				const effort = document.createElement("span");
+				effort.className = "compose-model-effort";
+				effort.textContent = effortText;
+				btn.replaceChildren(icon, name, effort, caret);
+				btn.title = `${labelText} · ${effortText} (Alt+P to switch)`;
+			} else {
+				btn.replaceChildren(icon, name, caret);
+				btn.title = `${labelText} (Alt+P to switch)`;
+			}
 			return;
 		}
 		if (!this.currentModel) {
@@ -439,25 +535,40 @@ export class ModelPicker {
 		const name = document.createElement("span");
 		name.className = "compose-model-name";
 		name.textContent = this.currentModel;
-		const effort = document.createElement("span");
-		effort.className = "compose-model-effort";
-		effort.textContent = this.currentEffort;
 		const caret = document.createElement("span");
 		caret.className = "compose-model-caret";
 		caret.setAttribute("aria-hidden", "true");
 		caret.textContent = "▾";
-		btn.replaceChildren(icon, name, effort, caret);
-		btn.title = `${this.currentModel} · ${this.currentEffort} (Alt+P to switch)`;
+		if (effortText) {
+			const effort = document.createElement("span");
+			effort.className = "compose-model-effort";
+			effort.textContent = effortText;
+			btn.replaceChildren(icon, name, effort, caret);
+			btn.title = `${this.currentModel} · ${effortText} (Alt+P to switch)`;
+		} else {
+			btn.replaceChildren(icon, name, caret);
+			btn.title = `${this.currentModel} (Alt+P to switch)`;
+		}
 	}
 
 	private renderEfforts(): void {
-		const buttons = EFFORTS.map((level) => {
+		const offered = this.effortsFor(this.currentModel);
+		if (offered.length === 0) {
+			const fixed = document.createElement("span");
+			fixed.className = "model-effort-fixed";
+			fixed.textContent = "Set by the model";
+			this.effortRow.replaceChildren(fixed);
+			return;
+		}
+		const currentCanonical = canonicalizeEffort(this.currentEffort);
+		const buttons = offered.map((level) => {
 			const b = document.createElement("button");
 			b.type = "button";
 			b.className = "model-effort-pill";
-			b.textContent = level;
+			b.dataset.effort = level;
+			b.textContent = effortUiLabel(level, offered);
 			b.setAttribute("role", "radio");
-			b.setAttribute("aria-checked", String(level === this.currentEffort));
+			b.setAttribute("aria-checked", String(level === currentCanonical));
 			b.addEventListener("click", () => void this.applyChange({ reasoningEffort: level }));
 			return b;
 		});
@@ -476,7 +587,13 @@ export class ModelPicker {
 
 	private renderList(): void {
 		const query = this.searchInput.value.trim().toLowerCase();
-		const all = [...new Set([this.currentModel, ...this.knownModels].filter(Boolean))];
+		const exactList = this.savedModels !== null
+			? [...this.savedModels]
+			: this.discoveredModels !== null && this.discoveredModels.length > 0
+				? [...this.discoveredModels]
+				: null;
+		const exactSet = exactList ? new Set(exactList) : null;
+		const all = exactList ?? [...new Set([this.currentModel, ...this.knownModels].filter(Boolean))];
 		const matches = (m: string) => !query || m.toLowerCase().includes(query);
 
 		const connectionRows: PickerRow[] = this.isDefaultsScope()
@@ -497,9 +614,10 @@ export class ModelPicker {
 		const currentScope = this.activeScopeKey();
 		const favorites = readScopedModelList("favorites", currentScope);
 		const recent = readScopedModelList("recent", currentScope);
-		const favList = favorites.filter((m) => matches(m));
+		const allowed = (m: string) => (exactSet ? exactSet.has(m) : true) && matches(m);
+		const favList = favorites.filter((m) => allowed(m));
 		const favSet = new Set(favList);
-		const recList = recent.filter((m) => !favSet.has(m) && matches(m));
+		const recList = recent.filter((m) => !favSet.has(m) && allowed(m));
 		const shownSet = new Set([...favList, ...recList]);
 		const restList = all.filter((m) => !shownSet.has(m) && matches(m));
 
@@ -628,6 +746,7 @@ export class ModelPicker {
 	}): Promise<void> {
 		const isDefaults = this.isDefaultsScope();
 		const { model, connectionId, reasoningEffort } = change;
+		const beforeEffort = this.currentEffort;
 		const reply = isDefaults
 			? connectionId !== undefined
 				? await this.opts.api.saveSettings({
@@ -653,12 +772,30 @@ export class ModelPicker {
 			return;
 		}
 		if (connectionId !== undefined) {
+			if (connectionId !== this.currentConnectionId) {
+				this.savedModels = null;
+				this.discoveredModels = null;
+				this.loadedScopeKey = null;
+				this.modelEffortsMap = {};
+			}
 			this.currentConnectionId = connectionId;
 			this.currentConnectionScope = connectionId;
 		} else if (isDefaults && reply.data.defaultConnection?.connectionId) {
+			if (reply.data.defaultConnection.connectionId !== this.currentConnectionId) {
+				this.savedModels = null;
+				this.discoveredModels = null;
+				this.loadedScopeKey = null;
+				this.modelEffortsMap = {};
+			}
 			this.currentConnectionId = reply.data.defaultConnection.connectionId;
 			this.currentConnectionScope = reply.data.defaultConnection.connectionId;
 		} else if (!isDefaults && reply.data.session) {
+			if (reply.data.session.meter.connectionScope !== this.currentConnectionScope) {
+				this.savedModels = null;
+				this.discoveredModels = null;
+				this.loadedScopeKey = null;
+				this.modelEffortsMap = {};
+			}
 			this.currentConnectionId = reply.data.session.meter.connectionId;
 			this.currentConnectionScope = reply.data.session.meter.connectionScope;
 		}
@@ -667,10 +804,27 @@ export class ModelPicker {
 			: (reply.data.session?.meter.connectionScope ?? reply.data.session?.meter.connectionId ?? this.activeScopeKey());
 		const appliedModel = model || (connectionId !== undefined ? reply.data.defaultConnection?.model ?? "" : "");
 		if (appliedModel) this.recordRecent(appliedModel, targetScope);
-		if (reasoningEffort !== undefined) this.currentEffort = reasoningEffort;
-		this.opts.onApplied(reply.data);
+		const afterModel = isDefaults
+			? (reply.data.defaultConnection?.model ?? appliedModel ?? this.currentModel)
+			: (reply.data.session?.meter.model ?? appliedModel ?? this.currentModel);
+		const afterEffort = isDefaults
+			? (reply.data.defaultConnection?.reasoningEffort ?? reasoningEffort ?? this.currentEffort)
+			: (reply.data.session?.meter.reasoningEffort ?? reasoningEffort ?? this.currentEffort);
+		const afterOffered = isDefaults
+			? (reply.data.defaultConnection?.efforts ?? this.defaultEfforts)
+			: (reply.data.session?.meter.efforts ?? this.defaultEfforts);
+		this.currentModel = afterModel;
+		this.currentEffort = afterEffort;
+		this.currentEfforts = [...afterOffered];
+		const infoNotice = (model !== undefined || connectionId !== undefined) && reasoningEffort === undefined
+			? formatEffortChangeNotice(beforeEffort, afterEffort, afterModel, afterOffered)
+			: null;
+		this.opts.onApplied(reply.data, infoNotice ?? undefined);
 		if (model !== undefined || connectionId !== undefined) this.close(true);
-		else this.renderEfforts();
+		else {
+			this.renderTrigger();
+			this.renderEfforts();
+		}
 	}
 
 	private onKeyDown(event: KeyboardEvent): void {

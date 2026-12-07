@@ -11,6 +11,7 @@ import type { ComposerContent, ComposerDraft, DraftSaved, ImageReference } from 
 import type { ObservationCursor, ObservationFrame, ObservationOwner, SessionStatusSnapshot } from "@freehandts/sdk";
 import type { AuthMode, CompactionSettings, ProviderName, ReasoningEffort, SessionId } from "@freehandts/core";
 import type {
+	CanonicalEffort,
 	InstructionEntry,
 	NativeSandbox,
 	SandboxMode,
@@ -154,6 +155,8 @@ export interface Connection {
 	readonly gateway: boolean;
 	readonly serviceTier: string | null;
 	readonly modelOptions: Readonly<Record<string, ModelOptionView>>;
+	readonly reasoningEffort?: ReasoningEffort;
+	readonly efforts?: readonly CanonicalEffort[];
 }
 
 export interface DefaultConnectionSummary {
@@ -162,6 +165,7 @@ export interface DefaultConnectionSummary {
 	readonly provider: ProviderName;
 	readonly model: string;
 	readonly reasoningEffort: ReasoningEffort;
+	readonly efforts: readonly CanonicalEffort[];
 	readonly auth: AuthMode;
 	readonly ready: boolean;
 	readonly profileCount: number;
@@ -181,6 +185,8 @@ export interface ProbeConnectionRequest {
 export interface ConnectionProbeResult {
 	readonly ok: boolean;
 	readonly count: number;
+	readonly models?: readonly string[];
+	readonly efforts?: Readonly<Record<string, readonly CanonicalEffort[]>>;
 	readonly error?: string;
 }
 
@@ -189,6 +195,8 @@ export interface ConnectionProfile {
 	readonly name: string;
 	readonly active: boolean;
 	readonly connection: Connection;
+	readonly models: readonly string[] | null;
+	readonly modelEfforts?: Readonly<Record<string, readonly CanonicalEffort[]>>;
 }
 
 export interface UserSkill {
@@ -258,6 +266,12 @@ export interface Settings {
 		readonly keyName: string;
 	}[];
 	readonly knownModels?: readonly string[];
+	readonly persisted?: boolean;
+	readonly defaultModels?: readonly string[] | null;
+	readonly defaultModelEfforts?: Readonly<Record<string, readonly CanonicalEffort[]>>;
+	readonly sessionModels?: readonly string[] | null;
+	readonly sessionModelEfforts?: Readonly<Record<string, readonly CanonicalEffort[]>>;
+	readonly defaultEfforts?: readonly CanonicalEffort[];
 	readonly theme?: "dark" | "light" | "system";
 	readonly toolVisibility?: ToolVisibilityMode;
 	readonly language?: UiLanguage;
@@ -265,11 +279,12 @@ export interface Settings {
 
 export type SettingsChange = {
 	readonly scope: "defaults" | "session";
-	readonly operation?: "save" | "activate" | "delete";
+	readonly operation?: "save" | "activate" | "delete" | "models";
 	readonly connectionId?: string;
 	readonly connectionName?: string;
 	readonly makeDefault?: boolean;
 	readonly confirm?: boolean;
+	readonly models?: readonly string[];
 	readonly model: string;
 	readonly reasoningEffort?: ReasoningEffort;
 	readonly theme?: "dark" | "light" | "system";
@@ -385,6 +400,7 @@ export interface TurnTarget {
 export interface Meter extends Omit<SessionStatusSnapshot, "sessionDir"> {
 	readonly connectionId: string | null;
 	readonly connectionScope: string;
+	readonly efforts: readonly CanonicalEffort[];
 }
 
 export type Update =
