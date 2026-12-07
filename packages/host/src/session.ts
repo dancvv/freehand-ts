@@ -1525,33 +1525,54 @@ function clipTitle(line: string, limit: number = 80): string {
 	return `${cut.replace(/[ ,;:-]+$/, "")}…`;
 }
 
-export function firstUserText(sessionDir: string): string {
+export function normalizeTranscriptItems(
+	parsed: unknown,
+	options?: { readonly strict?: boolean },
+): JsonObject[] | null {
+	const candidate = isJsonObject(parsed) ? parsed["items"] : parsed;
+	if (!Array.isArray(candidate)) return null;
+	if (options?.strict) {
+		return candidate.every(isJsonObject) ? [...candidate] : null;
+	}
+	return candidate.filter(isJsonObject);
+}
+
+export function readTranscriptItemsOrNull(
+	sessionDir: string,
+	options?: { readonly strict?: boolean },
+): JsonObject[] | null {
+	const file = join(sessionDir, "transcript.json");
+	if (!existsSync(file)) return null;
 	try {
-		const raw: unknown = JSON.parse(readFileSync(join(sessionDir, "transcript.json"), "utf8"));
-		if (!isJsonObject(raw) || !Array.isArray(raw["items"])) return "";
-		for (const it of raw["items"]) {
-			if (!isJsonObject(it) || it["role"] !== "user") continue;
-			const content = it["content"];
-			let text = "";
-			if (typeof content === "string") {
-				text = content;
-			} else if (Array.isArray(content)) {
-				text = content
-					.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
-					.join("");
-			} else if (Array.isArray(it["parts"])) {
-				text = it["parts"]
-					.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
-					.join("");
-			}
-			if (text.trim()) {
-				const afterCtx = text.includes("</context>") ? (text.split("</context>").at(-1) ?? text) : text;
-				const firstLine = afterCtx.trim().split(/\r?\n/, 1)[0] ?? "";
-				return clipTitle(firstLine);
-			}
-		}
+		return normalizeTranscriptItems(JSON.parse(readFileSync(file, "utf8")), options);
 	} catch {
-		return "";
+		return null;
+	}
+}
+
+export function readTranscriptItems(sessionDir: string): JsonObject[] {
+	return readTranscriptItemsOrNull(sessionDir) ?? [];
+}
+
+export function firstUserText(sessionDir: string): string {
+	for (const it of readTranscriptItems(sessionDir)) {
+		if (it["role"] !== "user") continue;
+		const content = it["content"];
+		let text = "";
+		if (typeof content === "string") {
+			text = content;
+		} else if (Array.isArray(content)) {
+			text = content
+				.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
+				.join("");
+		} else if (Array.isArray(it["parts"])) {
+			text = it["parts"]
+				.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
+				.join("");
+		}
+		const afterCtx = text.includes("</context>") ? (text.split("</context>").at(-1) ?? "") : text;
+		const trimmed = afterCtx.trim();
+		return trimmed ? clipTitle(trimmed.split(/\r?\n/, 1)[0] ?? "") : "";
 	}
 	return "";
 }
@@ -1566,10 +1587,14 @@ export function sessionInfo(sessionDir: string): SessionSummary | null {
 		let meta: JsonObject = {};
 		let updated = statSync(sessFile).mtimeMs / 1000;
 		if (existsSync(metaFile)) {
-			const rawMeta: unknown = JSON.parse(readFileSync(metaFile, "utf8"));
-			if (isJsonObject(rawMeta)) {
-				meta = rawMeta;
-				updated = statSync(metaFile).mtimeMs / 1000;
+			try {
+				const rawMeta: unknown = JSON.parse(readFileSync(metaFile, "utf8"));
+				if (isJsonObject(rawMeta)) {
+					meta = rawMeta;
+					updated = statSync(metaFile).mtimeMs / 1000;
+				}
+			} catch {
+				// Corrupt or unreadable runtime metadata must not hide an otherwise valid session.
 			}
 		}
 		let asked = 0;
@@ -1683,11 +1708,18 @@ export function forkSession(
 	let messages = options?.messages;
 	if (messages === undefined) {
 		const srcMessages = join(sourceDir, "messages.json");
-		const parsed: unknown = existsSync(srcMessages) ? JSON.parse(readFileSync(srcMessages, "utf8")) : [];
-		if (!Array.isArray(parsed) || !parsed.every(isJsonObject)) {
-			throw new Error("Session messages must be an array of JSON objects.");
+		let parsedMessages: JsonObject[] = [];
+		if (existsSync(srcMessages)) {
+			try {
+				const parsed: unknown = JSON.parse(readFileSync(srcMessages, "utf8"));
+				if (Array.isArray(parsed)) {
+					parsedMessages = parsed.filter(isJsonObject);
+				}
+			} catch {
+				parsedMessages = [];
+			}
 		}
-		messages = parsed;
+		messages = parsedMessages;
 	}
 	atomicWriteJson(join(targetDir, "messages.json"), messages);
 	for (const folder of ["images", "snapshots.git"]) {
@@ -1725,19 +1757,7 @@ export function forkSession(
 	delete childMeta["failed_request"];
 	atomicWriteJson(join(targetDir, ".state", "meta.json"), childMeta);
 
-	let items: JsonObject[] = [];
-	if (options?.items !== undefined) {
-		items = [...options.items];
-	} else if (existsSync(join(sourceDir, "transcript.json"))) {
-		try {
-			const parsed: unknown = JSON.parse(readFileSync(join(sourceDir, "transcript.json"), "utf8"));
-			if (isJsonObject(parsed) && Array.isArray(parsed["items"])) {
-				items = parsed["items"].filter(isJsonObject);
-			}
-		} catch {
-			items = [];
-		}
-	}
+	const items: JsonObject[] = options?.items !== undefined ? [...options.items] : readTranscriptItems(sourceDir);
 
 	const copyAgent = new Agent({ sessionDir: targetDir, homeDir, logToStderr: false });
 	copyAgent.start();
