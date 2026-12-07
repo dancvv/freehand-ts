@@ -282,8 +282,10 @@
 		<div class="about-body">
 			<div class="about-product">
 				<span class="product-mark" aria-hidden="true"></span>
-				<div><strong>FreeHandTS</strong><p>Version {{VERSION}}</p></div>
+				<div class="about-product-meta"><strong>FreeHandTS</strong><p>Version {{VERSION}}</p></div>
+				<button type="button" class="outline about-update-btn" id="about-check-updates">Check for updates</button>
 			</div>
+			<div class="about-update-status" id="about-update-status" role="status" hidden></div>
 			<p>An unofficial, community-maintained TypeScript port of Microsoft FreeHand. Microsoft maintains the original Python project and does not sponsor or endorse this port.</p>
 			<p>The agent design comes from <cite>Freehand: The Bitter Lesson Comes to Agent Harnesses</cite> by Zezi Zeng and coauthors (2026). This port targets upstream commit <code>6d09ca7</code>.</p>
 			<details><summary>Project license · MIT</summary><pre tabindex="0">{{LICENSE}}</pre></details>

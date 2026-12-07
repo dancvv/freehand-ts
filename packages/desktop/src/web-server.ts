@@ -12,6 +12,7 @@ import { projectPath } from "./paths.js";
 import { channels, type DesktopUpdate, type Reply, type Workspace } from "./protocol.js";
 import { decodeRpcValue, encodeRpcValue } from "./rpc-wire.js";
 import { SettingsRequiredError } from "./settings.js";
+import { createWebUpdates } from "./updates.js";
 import { webPreviewChannels, type WebPreviewConfig } from "./web-preview-protocol.js";
 import { parseBlockedPortsEnv, parseLocalPreviewUrl } from "./web-preview-url.js";
 import { windowChannels } from "./window-protocol.js";
@@ -393,6 +394,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			openExternal: async () => {
 				// Browser opens validated external links directly in a new tab.
 			},
+			checkUpdates: createWebUpdates({ currentVersion: options.appVersion ?? CORE_VERSION }),
 		},
 	});
 
