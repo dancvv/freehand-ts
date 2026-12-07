@@ -29,7 +29,7 @@ export const TUI_PALETTES: Readonly<Record<"dark" | "light", TuiPalette>> = {
 		err: "#FF6B6B",
 		warn: "#F2B84B",
 		code: "#8FB6FF",
-		shell: "#FF4D8D",
+		shell: "#FF7B38",
 		str: "#9AD9AE",
 		num: "#EDC27A",
 		addBg: "#14361F",
@@ -37,7 +37,7 @@ export const TUI_PALETTES: Readonly<Record<"dark" | "light", TuiPalette>> = {
 		add: "#7EE2A8",
 		del: "#FFA8B4",
 		band: "#26262B",
-		spectrum: ["#FFC42E", "#FF8A2A", "#FF4A4A", "#FF4D8D", "#D43DD0", "#7A4DFF", "#3A78FF", "#22C3F3"],
+		spectrum: ["#FF7B38", "#F8F5F0", "#8CBAF0"],
 	},
 	light: {
 		mode: "light",
@@ -49,7 +49,7 @@ export const TUI_PALETTES: Readonly<Record<"dark" | "light", TuiPalette>> = {
 		err: "#CF222E",
 		warn: "#8F5F00",
 		code: "#2A5FD1",
-		shell: "#D92A5E",
+		shell: "#C85216",
 		str: "#22723F",
 		num: "#8A5300",
 		addBg: "#DCF3E0",
@@ -57,7 +57,7 @@ export const TUI_PALETTES: Readonly<Record<"dark" | "light", TuiPalette>> = {
 		add: "#1A7F37",
 		del: "#CF222E",
 		band: "#E9E9E4",
-		spectrum: ["#D49400", "#E86A0C", "#EC3B3B", "#EC3A7C", "#C232BE", "#6B3FF2", "#2F6BF0", "#0FA3D6"],
+		spectrum: ["#E05E1B", "#1B3A63", "#285E95"],
 	},
 };
 
@@ -369,38 +369,35 @@ export function wrapCjkText(text: string, maxWidth: number): string[] {
 }
 
 const BRAND_MARK = [
-	"   ⢰⠋⢳",
-	"   ⢸ ⡼",
-	"   ⣼⠞⠁",
-	"⣠⠴⠚⣇⣠⠤⠖⠒⠂",
-	" ⡴⢋⡇",
-	" ⢧⡼",
+	"  ██████▛",
+	" ▐█▌     ",
+	" ██      ",
+	" █████▛  ",
+	"▐█▌      ",
+	"██       ",
 ] as const;
 
-const BRAND_ALONG = [
-	"   eca",
-	"   g 7",
-	"   i55",
-	"123wwxyzz",
-	" tvv",
-	" ro",
+const BRAND_TONE = [
+	"  rrrrrrr",
+	" fff     ",
+	" ff      ",
+	" rrrrrr  ",
+	"rrr      ",
+	"rr       ",
 ] as const;
 
-const BRAND_SCALE = "0123456789abcdefghijklmnopqrstuvwxyz";
 const BRAND_WIDTH = Math.max(...BRAND_MARK.map((row) => row.length));
 
 export function renderBrandMark(palette: TuiPalette): string[] {
 	return BRAND_MARK.map((cells, rowIdx) => {
-		const along = BRAND_ALONG[rowIdx]!;
+		const tone = BRAND_TONE[rowIdx] ?? "";
 		let out = "";
 		for (let i = 0; i < cells.length; i += 1) {
-			const ch = cells[i]!;
-			const at = along[i] ?? "0";
+			const ch = cells[i] ?? " ";
 			if (ch === " ") {
 				out += " ";
 			} else {
-				const idx = BRAND_SCALE.indexOf(at);
-				const t = idx >= 0 ? idx / (BRAND_SCALE.length - 1) : 0;
+				const t = tone[i] === "f" ? 0 : 0.5;
 				out += styleText(ch, { fg: rampSpectrum(palette.spectrum, t) });
 			}
 		}
