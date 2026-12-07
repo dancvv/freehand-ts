@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
@@ -64,7 +64,7 @@ function runTscCheck(cwd, tsconfigPath) {
 	}
 }
 
-function verifyInstalledDeclarationsAgainstRuntime(installedPkgDir, sdkRuntime) {
+function verifyInstalledDeclarationsAgainstRuntime(installedPkgDir, typeRootsDir, sdkRuntime) {
 	const entryDts = join(installedPkgDir, "dist", "index.d.mts");
 	assert.ok(existsSync(entryDts), `Missing installed ESM declaration entrypoint: ${entryDts}`);
 	assert.ok(existsSync(join(installedPkgDir, "dist", "index.d.ts")), "Missing compat dist/index.d.ts re-export");
@@ -74,7 +74,7 @@ function verifyInstalledDeclarationsAgainstRuntime(installedPkgDir, sdkRuntime) 
 		module: ts.ModuleKind.NodeNext,
 		moduleResolution: ts.ModuleResolutionKind.NodeNext,
 		lib: ["lib.es2023.d.ts"],
-		typeRoots: [join(ROOT, "node_modules", "@types")],
+		typeRoots: [typeRootsDir],
 		strict: true,
 		skipLibCheck: false,
 		noEmit: true,
@@ -176,23 +176,73 @@ function verifyInstalledDeclarationsAgainstRuntime(installedPkgDir, sdkRuntime) 
 	}
 }
 
-function verifyIsolatedTypeScriptConsumer(stageRoot, installedPkgDir) {
+async function verifyDocumentedTypeScriptConsumer(stageRoot, packDir, mainPack, sdkRuntime) {
 	const consumerDir = join(stageRoot, "typecheck-consumer");
-	const consumerNodeModules = join(consumerDir, "node_modules");
-	mkdirSync(join(consumerNodeModules, "@types"), { recursive: true });
-	cpSync(installedPkgDir, join(consumerNodeModules, "freehandts"), { recursive: true });
-	cpSync(join(ROOT, "node_modules", "@types", "node"), join(consumerNodeModules, "@types", "node"), { recursive: true });
-	const undiciTypes = join(ROOT, "node_modules", "undici-types");
-	if (existsSync(undiciTypes)) {
-		cpSync(undiciTypes, join(consumerNodeModules, "undici-types"), { recursive: true });
-	}
-	assert.equal(existsSync(join(consumerNodeModules, "@freehandts")), false, "Consumer must not have @freehandts workspace packages");
+	const consumerCache = join(stageRoot, "cache-ts-consumer");
+	mkdirSync(consumerDir, { recursive: true });
+	mkdirSync(consumerCache, { recursive: true });
 
 	writeFileSync(
 		join(consumerDir, "package.json"),
 		JSON.stringify({ name: "freehandts-typecheck-consumer", private: true, type: "module" }, null, "\t") + "\n",
 		"utf8",
 	);
+
+	// Serve packed tarballs through a local loopback npm registry so the consumer
+	// installs via ordinary `npm install` without copying or symlinking workspace node_modules.
+	const typesNodeDir = join(ROOT, "node_modules", "@types", "node");
+	assert.ok(existsSync(join(typesNodeDir, "package.json")), `Missing ${typesNodeDir}. Run npm ci first.`);
+	const typesNodeManifest = JSON.parse(readFileSync(join(typesNodeDir, "package.json"), "utf8"));
+	const registryEntries = [
+		{ sourceDir: PKG_DIR, ...mainPack },
+		{ sourceDir: typesNodeDir, ...packTarball(typesNodeDir, packDir) },
+	];
+	const undiciTypesDir = join(ROOT, "node_modules", "undici-types");
+	if (existsSync(join(undiciTypesDir, "package.json"))) {
+		registryEntries.push({ sourceDir: undiciTypesDir, ...packTarball(undiciTypesDir, packDir) });
+	}
+	const tsRegistry = await startLocalRegistry(registryEntries);
+	try {
+		await runNpmInstall(
+			["--omit=optional", "--registry", tsRegistry.url, "--cache", consumerCache, "--no-audit", "--no-fund", `freehandts@${expectedVersion}`],
+			consumerDir,
+		);
+		await runNpmInstall(
+			["--save-dev", "--registry", tsRegistry.url, "--cache", consumerCache, "--no-audit", "--no-fund", `@types/node@${typesNodeManifest.version}`],
+			consumerDir,
+		);
+	} finally {
+		await tsRegistry.close();
+	}
+
+	const consumerNodeModules = join(consumerDir, "node_modules");
+	assert.equal(existsSync(join(consumerNodeModules, "@freehandts")), false, "Consumer must not have @freehandts workspace packages");
+	assert.equal(existsSync(join(consumerNodeModules, "@lydell")), false, "Consumer --omit=optional install must not include @lydell");
+	assert.equal(existsSync(join(consumerNodeModules, "freehandts", "dist", "index.d.mts")), true, "Consumer must install freehandts ESM declarations");
+	assert.equal(existsSync(join(consumerNodeModules, "@types", "node", "package.json")), true, "Consumer must install @types/node via npm");
+
+	verifyInstalledDeclarationsAgainstRuntime(
+		join(consumerNodeModules, "freehandts"),
+		join(consumerNodeModules, "@types"),
+		sdkRuntime,
+	);
+
+	// Verify the exact README SDK snippet compiles cleanly under strict NodeNext.
+	const readmeExampleSrc = [
+		'import { FreehandSession } from "freehandts";',
+		"",
+		"async function readmeExample(): Promise<void> {",
+		"\tconst session = FreehandSession.open({ cwd: process.cwd() });",
+		'\tfor await (const event of session.submitStream("Run the unit tests and summarize failures")) {',
+		'\t\tif (event.type === "text_delta") {',
+		"\t\t\tprocess.stdout.write(event.delta);",
+		"\t\t}",
+		"\t}",
+		"}",
+		"void readmeExample;",
+		"",
+	].join("\n");
+	writeFileSync(join(consumerDir, "readme-example.ts"), readmeExampleSrc, "utf8");
 
 	const positiveSrc = [
 		'import { PassThrough, type Readable, type Writable } from "node:stream";',
@@ -347,7 +397,7 @@ function verifyIsolatedTypeScriptConsumer(stageRoot, installedPkgDir) {
 					skipLibCheck: false,
 					noEmit: true,
 				},
-				files: ["positive.ts"],
+				files: ["positive.ts", "readme-example.ts"],
 			},
 		},
 		{
@@ -362,7 +412,7 @@ function verifyIsolatedTypeScriptConsumer(stageRoot, installedPkgDir) {
 					skipLibCheck: false,
 					noEmit: true,
 				},
-				files: ["positive.ts"],
+				files: ["positive.ts", "readme-example.ts"],
 			},
 		},
 		{
@@ -377,7 +427,7 @@ function verifyIsolatedTypeScriptConsumer(stageRoot, installedPkgDir) {
 					skipLibCheck: false,
 					noEmit: true,
 				},
-				files: ["positive.ts"],
+				files: ["positive.ts", "readme-example.ts"],
 			},
 		},
 	];
@@ -692,6 +742,8 @@ try {
 	assert.equal(pkgManifest.engines?.node, expectedNodeEngine);
 	assert.equal(pkgManifest.dependencies, undefined, "Published package must keep zero required dependencies");
 	assert.deepEqual(pkgManifest.optionalDependencies, { "@lydell/node-pty": expectedPtyVersion });
+	assert.deepEqual(pkgManifest.peerDependencies, { "@types/node": ">=22.0.0" });
+	assert.deepEqual(pkgManifest.peerDependenciesMeta, { "@types/node": { optional: true } });
 	assert.deepEqual(pkgManifest.bin, { freehandts: "dist/bin.mjs", fht: "dist/bin.mjs" });
 	assert.equal(pkgManifest.main, "./dist/index.mjs");
 	assert.equal(pkgManifest.types, "./dist/index.d.mts");
@@ -716,6 +768,8 @@ try {
 		omitInstallDir,
 	);
 	assert.equal(existsSync(join(omitInstallDir, "node_modules", "@lydell")), false, "Expected @lydell to be omitted with --omit=optional");
+	assert.equal(existsSync(join(omitInstallDir, "node_modules", "@types")), false, "Expected optional peer @types/node not to be installed automatically");
+	assert.equal(existsSync(join(omitInstallDir, "node_modules", "@freehandts")), false, "Expected zero workspace @freehandts packages in installed prefix");
 
 	const omitBinDir = join(omitInstallDir, "node_modules", ".bin");
 	const fhtOmit = join(omitBinDir, windows ? "fht.cmd" : "fht");
@@ -804,9 +858,20 @@ try {
 	assert.deepEqual(rpcFrames.find((f) => f.id === "verify-ping")?.data, { pong: true });
 	assert.equal(rpcFrames.find((f) => f.id === "verify-status")?.data?.sessionId, sdkSnap.sessionId);
 
-	verifyInstalledDeclarationsAgainstRuntime(installedPkgDir, sdk);
-	verifyIsolatedTypeScriptConsumer(stage, installedPkgDir);
-	console.log("Verified --omit=optional ESM SDK runtime, declaration parity, and isolated strict NodeNext positive/negative typechecks");
+	// Verify ordinary JS-only ESM bare-specifier import with zero optional deps and zero @types/node.
+	const jsConsumerOut = execFileSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			'import { FreehandSession, observeSession, runJsonlRpcServer, SESSION_PROTOCOL_VERSION } from "freehandts"; console.log(JSON.stringify({ ok: typeof FreehandSession === "function" && typeof observeSession === "function" && typeof runJsonlRpcServer === "function", version: SESSION_PROTOCOL_VERSION }));',
+		],
+		{ cwd: omitInstallDir, env: omitEnv, encoding: "utf8" },
+	).trim();
+	assert.deepEqual(JSON.parse(jsConsumerOut), { ok: true, version: 1 });
+
+	await verifyDocumentedTypeScriptConsumer(stage, packDir, mainPack, sdk);
+	console.log("Verified --omit=optional JS-only consumer, documented TS consumer install, declaration parity, and strict NodeNext positive/negative typechecks");
 
 	// 6. Verify live `fht web` on --omit=optional install serves UI and reports clean unavailable PTY capability.
 	const omitWeb = await startInstalledWeb(fhtOmit, omitWorkDir, omitEnv);
