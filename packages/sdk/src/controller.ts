@@ -8,6 +8,7 @@ import {
 	executeBranchSession,
 	executeRewindSession,
 	formatFileListing,
+	HistoryActionError,
 	previewRewindSession,
 	storeSessionImageParts,
 	TryAgainSendError,
@@ -17,6 +18,7 @@ import {
 	type HistorySelectionOptions,
 	type RecordedMessageHandle,
 	type RewindMode,
+	type RewindOptions,
 	type RewindPreview,
 	type RewindResult,
 } from "./history-actions.js";
@@ -42,6 +44,7 @@ export {
 	type HistorySelectionOptions,
 	type MessageRecord,
 	type RewindMode,
+	type RewindOptions,
 	type RewindPreview,
 	type RewindResult,
 	type StoredPicture,
@@ -80,13 +83,16 @@ import {
 	sessionSandboxConfig,
 	readSessionConfig,
 	resumeConfig,
+	SnapshotError,
 	Snapshots,
 	writeSessionConfig,
+	type OverwrittenBackup,
 	type SandboxConfig,
 	type SandboxMode,
 	type SessionSurface,
 	type SnapshotCheckpoint,
 	type SnapshotDiffResult,
+	type SnapshotRestorePreview,
 } from "@freehandts/host";
 
 export type SessionEvent =
@@ -175,6 +181,23 @@ export interface SessionEdit {
 type SessionTurn =
 	| { readonly kind: "submit"; readonly text: string; readonly images: readonly ResponseImagePart[]; readonly onAccepted?: () => void }
 	| { readonly kind: "retry"; readonly failureId: string };
+
+export interface UndoOptions {
+	readonly requireEnd?: boolean;
+	readonly expectedTurn?: string;
+	readonly force?: boolean;
+	readonly expectedPreviewToken?: string;
+}
+
+export interface UndoResult {
+	readonly checkpoint: SnapshotCheckpoint;
+	readonly changes: ReadonlyArray<readonly [string, string]>;
+	readonly overwritten: readonly string[];
+}
+
+export interface PutBackResult {
+	readonly files: ReadonlyArray<{ readonly status: string; readonly path: string }>;
+}
 
 export interface SessionStatusSnapshot {
 	readonly sessionId: string;
@@ -703,10 +726,7 @@ export class FreehandSession {
 		await this.editSession((edit) => edit.addSharedShellOutput(command, output, exitCode, options));
 	}
 
-	private async runUndo(options: { readonly requireEnd?: boolean; readonly expectedTurn?: string }): Promise<{
-		readonly checkpoint: SnapshotCheckpoint;
-		readonly changes: ReadonlyArray<readonly [string, string]>;
-	} | null> {
+	private async runUndo(options: UndoOptions): Promise<UndoResult | null> {
 		return await this.editSession(async () => {
 			const undone = await this.snapshots.undo(options);
 			if (undone && undone.changes.length > 0) {
@@ -721,15 +741,69 @@ export class FreehandSession {
 		});
 	}
 
-	public async undo(): Promise<{
-		readonly checkpoint: SnapshotCheckpoint;
-		readonly changes: ReadonlyArray<readonly [string, string]>;
-	} | null> {
-		return await this.runUndo({ requireEnd: true });
+	public overwrittenBackup(): OverwrittenBackup | null {
+		return this.snapshots.overwritten;
 	}
 
-	public async undoTurn(commit: string) {
-		return await this.runUndo({ requireEnd: true, expectedTurn: commit });
+	public async undoPreview(options?: {
+		readonly requireEnd?: boolean;
+		readonly expectedTurn?: string;
+	}): Promise<SnapshotRestorePreview | null> {
+		await this.pendingBoundaryWrite;
+		return await this.editSession(async () =>
+			await this.snapshots.previewUndo({
+				requireEnd: options?.requireEnd ?? true,
+				...(options?.expectedTurn !== undefined ? { expectedTurn: options.expectedTurn } : {}),
+			}),
+		);
+	}
+
+	public async undo(options?: {
+		readonly requireEnd?: boolean;
+		readonly force?: boolean;
+		readonly expectedPreviewToken?: string;
+	}): Promise<UndoResult | null> {
+		return await this.runUndo({
+			requireEnd: options?.requireEnd ?? true,
+			...(options?.force !== undefined ? { force: options.force } : {}),
+			...(options?.expectedPreviewToken !== undefined ? { expectedPreviewToken: options.expectedPreviewToken } : {}),
+		});
+	}
+
+	public async undoTurn(
+		commit: string,
+		options?: { readonly force?: boolean; readonly expectedPreviewToken?: string },
+	): Promise<UndoResult | null> {
+		return await this.runUndo({
+			requireEnd: true,
+			expectedTurn: commit,
+			...(options?.force !== undefined ? { force: options.force } : {}),
+			...(options?.expectedPreviewToken !== undefined ? { expectedPreviewToken: options.expectedPreviewToken } : {}),
+		});
+	}
+
+	public async putBack(): Promise<PutBackResult> {
+		await this.pendingBoundaryWrite;
+		return await this.editSession(async () => {
+			if (!this.snapshots.overwritten) {
+				throw new HistoryActionError("There are no overwritten changes to put back.", "no_overwritten_changes");
+			}
+			let done: ReadonlyArray<readonly [string, string]>;
+			try {
+				done = await this.snapshots.putBack();
+			} catch (error) {
+				if (error instanceof SnapshotError) {
+					throw new HistoryActionError(`The files could not be restored: ${error.message}`, "snapshot_error");
+				}
+				throw error;
+			}
+			if (done.length > 0) {
+				const note = `[harness] the user put back their own changes to these files: ${formatFileListing(done)}.`;
+				this.agent.notes.push(note);
+				appendPendingHarnessNote(this.sessionDir, note);
+			}
+			return { files: done.map(([status, path]) => ({ status, path })) };
+		});
 	}
 
 	public async diff(pathSpec?: string): Promise<SnapshotDiffResult | null> {
@@ -826,7 +900,7 @@ export class FreehandSession {
 		);
 	}
 
-	public async rewind(n: number, what: RewindMode, options?: HistorySelectionOptions): Promise<RewindResult> {
+	public async rewind(n: number, what: RewindMode, options?: RewindOptions): Promise<RewindResult> {
 		await this.pendingBoundaryWrite;
 		return await this.editSession(async () =>
 			await executeRewindSession({

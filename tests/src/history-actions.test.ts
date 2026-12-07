@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { imagePart, isJsonObject, SessionBusyError, type JsonObject, type ProviderName } from "@freehandts/core";
 import { createSession, saveSetting, setFolderTrust, setSessionTitle } from "@freehandts/host";
@@ -15,6 +16,7 @@ import {
 	HistoryActionError,
 	listStoredImages,
 	readMessageRecords,
+	runJsonlRpcServer,
 	TryAgainSendError,
 } from "@freehandts/sdk";
 
@@ -606,10 +608,11 @@ test("rewind blocks unsafe nested Git repo and subsequent external edits while k
 		assert.equal(readFileSync(join(cwd, "nested-repo", "secret.txt"), "utf8"), "keep-me\n");
 	}
 
-	// Case B: Subsequent external edit conflict blocks file restore while conversation-only succeeds.
+	// Case B: Subsequent external edit conflict marks file as conflict, blocks unforced file restore,
+	// allows conversation-only rewind, and allows explicit forced restore + putBack on current preview.
 	{
 		const { cwd, homeDir } = makeFixtureEnv(t);
-		const fake = await startOfficialFixtureServer(t, "openai-responses", ["text", "tool", "last"], cwd);
+		const fake = await startOfficialFixtureServer(t, "openai-responses", ["text", "tool", "last", "tail"], cwd);
 		const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url: fake.url });
 
 		await session.submit(PREFIX);
@@ -618,20 +621,57 @@ test("rewind blocks unsafe nested Git repo and subsequent external edits while k
 
 		const preview = await session.rewindPreview(1);
 		assert.equal(preview.canRevertConversation, true);
-		assert.equal(preview.canRevertFiles, false);
-		assert.ok(preview.off && /changed after this session's turn/i.test(preview.off), `unexpected preview.off: ${preview.off}`);
+		assert.equal(preview.canRevertFiles, true);
+		assert.equal(preview.off, null);
+		assert.deepEqual(preview.conflicts, [MARKER]);
+		assert.equal(preview.files[0]?.conflict, true);
+		assert.ok(preview.previewToken);
 
 		await assert.rejects(
 			() => session.rewind(1, "both"),
-			(err: unknown) => err instanceof HistoryActionError && err.code === "snapshot_error",
+			(err: unknown) =>
+				err instanceof HistoryActionError &&
+				err.code === "snapshot_conflict" &&
+				err.conflictPaths?.includes(MARKER) === true,
 		);
 		assert.equal(readFileSync(join(cwd, MARKER), "utf8"), "user edited later\n");
 		assert.equal(session.askedMessages().length, 2);
 
+		// Post-preview edit invalidates the old previewToken when force=true.
+		writeFileSync(join(cwd, MARKER), "user edited even later\n", "utf8");
+		await assert.rejects(
+			() => session.rewind(1, "code", { force: true, expectedPreviewToken: preview.previewToken! }),
+			(err: unknown) => err instanceof HistoryActionError && err.code === "stale_preview",
+		);
+		assert.equal(readFileSync(join(cwd, MARKER), "utf8"), "user edited even later\n");
+
+		// Fresh preview + explicit force overwrites the conflicting file and records putBack backup.
+		const freshPreview = await session.rewindPreview(1);
+		const forced = await session.rewind(1, "code", {
+			force: true,
+			expectedPreviewToken: freshPreview.previewToken!,
+		});
+		assert.deepEqual(forced.overwritten, [MARKER]);
+		assert.equal(existsSync(join(cwd, MARKER)), false);
+
+		// Put back restores the user's edited file and records a harness note for the next turn.
+		const putBack = await session.putBack();
+		assert.deepEqual(putBack.files.map((f) => f.path), [MARKER]);
+		assert.equal(readFileSync(join(cwd, MARKER), "utf8"), "user edited even later\n");
+		await assert.rejects(
+			() => session.putBack(),
+			(err: unknown) => err instanceof HistoryActionError && err.code === "no_overwritten_changes",
+		);
+
+		await session.submit("after put back");
+		const lastSent = JSON.stringify(responseItems(fake.requests.at(-1)!));
+		assert.ok(lastSent.includes(`put back their own changes to these files: ${MARKER}`));
+
+		// Conversation-only rewind still leaves files untouched.
 		const talkOnly = await session.rewind(1, "conversation");
 		assert.equal(talkOnly.conversation, true);
 		assert.equal(session.askedMessages().length, 1);
-		assert.equal(readFileSync(join(cwd, MARKER), "utf8"), "user edited later\n");
+		assert.equal(readFileSync(join(cwd, MARKER), "utf8"), "user edited even later\n");
 	}
 });
 
@@ -772,4 +812,156 @@ test("no-project session branch preserves its original workspace cwd", async (t)
 	assert.equal(childInfo["project"], null);
 	assert.equal(childInfo["cwd"], session.workdir);
 	assert.ok(readdirSync(join(homeDir, "sessions")).length >= 2);
+});
+
+test("SDK and JSONL RPC support line-aware disjoint preservation, conflict refusal, stale-preview guard, force override, and put_back", async (t) => {
+	const { cwd, homeDir } = makeFixtureEnv(t);
+	const lines = Array.from({ length: 8 }, (_, i) => `line ${i + 1}\n`).join("");
+	writeFileSync(join(cwd, "story.txt"), lines, "utf8");
+	writeFileSync(join(cwd, "conflict.txt"), "base\n", "utf8");
+
+	let callCount = 0;
+	const server = createServer(async (req, res) => {
+		await readBody(req);
+		const step = callCount++;
+		let out: JsonObject;
+		if (step === 0) {
+			// Turn 0: edit line 1 of story.txt and conflict.txt
+			const cmd = "python3 -c 'p=open(\"story.txt\").read().replace(\"line 1\\n\",\"agent 1\\n\"); open(\"story.txt\",\"w\").write(p); open(\"conflict.txt\",\"w\").write(\"agent-conflict\\n\")'";
+			out = {
+				type: "function_call",
+				call_id: "call_0",
+				name: "bash",
+				arguments: JSON.stringify({ command: cmd, description: "Edit story and conflict", timeout_s: 10 }),
+			};
+		} else {
+			out = {
+				type: "message",
+				role: "assistant",
+				content: [{ type: "output_text", text: `Reply ${step}` }],
+			};
+		}
+		sendResponsesSse(res, {
+			id: `resp_${step}`,
+			model: "fake",
+			status: "completed",
+			output: [out],
+			usage: { input_tokens: 20, output_tokens: 4 },
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+	const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url });
+
+	await session.submit("edit files");
+	assert.equal(readFileSync(join(cwd, "story.txt"), "utf8"), lines.replace("line 1\n", "agent 1\n"));
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "agent-conflict\n");
+
+	// User makes a disjoint edit to story.txt (line 8) and a conflicting edit to conflict.txt.
+	writeFileSync(join(cwd, "story.txt"), readFileSync(join(cwd, "story.txt"), "utf8").replace("line 8\n", "user 8\n"));
+	writeFileSync(join(cwd, "conflict.txt"), "human-conflict\n");
+
+	// Drive via JSONL RPC!
+	const rpcIn = new PassThrough();
+	const rpcOut = new PassThrough();
+	const linesOut: JsonObject[] = [];
+	let buf = "";
+	rpcOut.on("data", (chunk: Buffer) => {
+		buf += chunk.toString("utf8");
+		for (;;) {
+			const nl = buf.indexOf("\n");
+			if (nl < 0) break;
+			const raw = buf.slice(0, nl).trim();
+			buf = buf.slice(nl + 1);
+			if (raw) linesOut.push(JSON.parse(raw) as JsonObject);
+		}
+	});
+	const serverDone = runJsonlRpcServer(rpcIn, rpcOut, { session });
+
+	const sendAndWait = async (cmd: JsonObject): Promise<JsonObject> => {
+		const beforeLen = linesOut.length;
+		rpcIn.write(`${JSON.stringify(cmd)}\n`);
+		for (let i = 0; i < 200; i += 1) {
+			if (linesOut.length > beforeLen) {
+				const found = linesOut.slice(beforeLen).find((m) => m["id"] === cmd["id"]);
+				if (found) return found;
+			}
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		throw new Error(`Timed out waiting for RPC reply to ${JSON.stringify(cmd)}`);
+	};
+
+	// Wait for ready message.
+	for (let i = 0; i < 100 && linesOut.length === 0; i += 1) {
+		await new Promise((r) => setTimeout(r, 10));
+	}
+	assert.equal(linesOut[0]?.["type"], "ready");
+
+	// 1. rewind_preview reports story.txt as kept and conflict.txt as conflict.
+	const prevResp = await sendAndWait({ id: "p1", op: "rewind_preview", n: 0 });
+	assert.equal(prevResp["ok"], true);
+	const prevData = prevResp["data"] as {
+		files: Array<{ path: string; kept: boolean; conflict: boolean }>;
+		conflicts: string[];
+		previewToken: string;
+	};
+	assert.deepEqual(prevData.conflicts, ["conflict.txt"]);
+	const storyStat = prevData.files.find((f) => f.path === "story.txt");
+	const conflictStat = prevData.files.find((f) => f.path === "conflict.txt");
+	assert.equal(storyStat?.kept, true);
+	assert.equal(storyStat?.conflict, false);
+	assert.equal(conflictStat?.conflict, true);
+
+	// 2. Unforced rewind refuses with snapshot_conflict + conflictPaths.
+	const unforcedErr = await sendAndWait({ id: "r1", op: "rewind", n: 0, what: "code" });
+	assert.equal(unforcedErr["type"], "error");
+	assert.equal(unforcedErr["code"], "snapshot_conflict");
+	assert.deepEqual(unforcedErr["conflictPaths"], ["conflict.txt"]);
+	assert.equal(readFileSync(join(cwd, "story.txt"), "utf8"), lines.replace("line 1\n", "agent 1\n").replace("line 8\n", "user 8\n"));
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "human-conflict\n");
+
+	// 3. Edit conflict.txt after preview -> forced rewind with stale token is refused!
+	writeFileSync(join(cwd, "conflict.txt"), "human-conflict-v2\n");
+	const staleErr = await sendAndWait({
+		id: "r2",
+		op: "rewind",
+		n: 0,
+		what: "code",
+		force: true,
+		expected_preview_token: prevData.previewToken,
+	});
+	assert.equal(staleErr["type"], "error");
+	assert.equal(staleErr["code"], "stale_preview");
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "human-conflict-v2\n");
+
+	// 4. Refresh preview + force -> keeps story.txt user edit, overwrites conflict.txt!
+	const prev2 = await sendAndWait({ id: "p2", op: "rewind_preview", n: 0 });
+	const freshToken = (prev2["data"] as { previewToken: string }).previewToken;
+	const forcedResp = await sendAndWait({
+		id: "r3",
+		op: "rewind",
+		n: 0,
+		what: "code",
+		force: true,
+		expected_preview_token: freshToken,
+	});
+	assert.equal(forcedResp["ok"], true);
+	assert.deepEqual((forcedResp["data"] as { overwritten: string[] }).overwritten, ["conflict.txt"]);
+	assert.equal(readFileSync(join(cwd, "story.txt"), "utf8"), lines.replace("line 8\n", "user 8\n"));
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "base\n");
+
+	// 5. put_back restores conflict.txt without undoing story.txt's clean line-aware revert!
+	const putBackResp = await sendAndWait({ id: "pb1", op: "put_back" });
+	assert.equal(putBackResp["ok"], true);
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "human-conflict-v2\n");
+	assert.equal(readFileSync(join(cwd, "story.txt"), "utf8"), lines.replace("line 8\n", "user 8\n"));
+
+	// 6. Second put_back returns error cleanly.
+	const putBackAgain = await sendAndWait({ id: "pb2", op: "put_back" });
+	assert.equal(putBackAgain["type"], "error");
+	assert.equal(putBackAgain["code"], "no_overwritten_changes");
+
+	rpcIn.end();
+	await serverDone;
 });

@@ -23,7 +23,17 @@ import {
 	type ResponseImagePart,
 	type SessionId,
 } from "@freehandts/core";
-import { atomicWriteJson, forkSession, readTranscriptItems, readTranscriptItemsOrNull, SnapshotError, Snapshots, type SnapshotFileStat } from "@freehandts/host";
+import {
+	atomicWriteJson,
+	forkSession,
+	readTranscriptItems,
+	readTranscriptItemsOrNull,
+	SnapshotConflict,
+	SnapshotError,
+	Snapshots,
+	SnapshotStalePreviewError,
+	type SnapshotRestoreFileStat,
+} from "@freehandts/host";
 
 export type RewindMode = "conversation" | "code" | "both";
 
@@ -34,16 +44,25 @@ export type HistoryActionErrorCode =
 	| "transcript_missing"
 	| "no_file_changes"
 	| "snapshot_error"
+	| "snapshot_conflict"
+	| "stale_preview"
+	| "no_overwritten_changes"
 	| "image_missing"
 	| "invalid_mode";
 
 export class HistoryActionError extends Error {
 	public readonly code: HistoryActionErrorCode;
+	public readonly conflictPaths?: readonly string[];
 
-	public constructor(message: string, code: HistoryActionErrorCode) {
+	public constructor(
+		message: string,
+		code: HistoryActionErrorCode,
+		conflictPaths?: readonly string[],
+	) {
 		super(message);
 		this.name = "HistoryActionError";
 		this.code = code;
+		if (conflictPaths) this.conflictPaths = [...conflictPaths];
 	}
 }
 
@@ -63,6 +82,12 @@ export interface HistorySelectionOptions {
 	readonly expectedText?: string;
 	readonly expectedCount?: number;
 	readonly expectedTranscriptSha?: string;
+}
+
+export interface RewindOptions extends HistorySelectionOptions {
+	readonly force?: boolean;
+	readonly expectedPreviewToken?: string;
+	readonly requireEnd?: boolean;
 }
 
 export interface MessageRecord {
@@ -95,7 +120,9 @@ export interface RewindPreview {
 	readonly pictures: readonly string[];
 	readonly canRevertConversation: boolean;
 	readonly canRevertFiles: boolean;
-	readonly files: readonly SnapshotFileStat[];
+	readonly files: readonly SnapshotRestoreFileStat[];
+	readonly conflicts: readonly string[];
+	readonly previewToken: string | null;
 	readonly off: string | null;
 }
 
@@ -106,7 +133,8 @@ export interface RewindResult {
 	readonly text: string;
 	readonly pictures: readonly StoredPicture[];
 	readonly fileCount: number;
-	readonly files: readonly SnapshotFileStat[];
+	readonly files: readonly SnapshotRestoreFileStat[];
+	readonly overwritten: readonly string[];
 }
 
 export interface BranchResult {
@@ -662,29 +690,6 @@ export function formatFileListing(changes: ReadonlyArray<readonly [string, strin
 	return `${head}${more}`;
 }
 
-async function fileStatsForSafeChanges(
-	snapshots: Snapshots,
-	commit: string,
-	changes: ReadonlyArray<readonly [string, string]>,
-): Promise<SnapshotFileStat[]> {
-	if (changes.length === 0) return [];
-	const allowed = new Set(changes.map(([, path]) => path));
-	try {
-		const diff = await snapshots.diff(commit, { maxChars: 0 });
-		const matched = diff.files.filter((file) => allowed.has(file.path));
-		if (matched.length === allowed.size) return matched;
-		const seen = new Set(matched.map((file) => file.path));
-		return [
-			...matched,
-			...changes
-				.filter(([, path]) => !seen.has(path))
-				.map(([status, path]): SnapshotFileStat => ({ path, status, binary: false, added: 0, deleted: 0 })),
-		];
-	} catch {
-		return changes.map(([status, path]): SnapshotFileStat => ({ path, status, binary: false, added: 0, deleted: 0 }));
-	}
-}
-
 function resolvePicturesForMessage(
 	sessionDir: string,
 	target: AskedMessage,
@@ -747,20 +752,23 @@ export async function previewRewindSession(params: {
 			canRevertConversation,
 			canRevertFiles: false,
 			files: [],
+			conflicts: [],
+			previewToken: null,
 			off: snapshots.disabledReason ?? "No saved file checkpoint for this message.",
 		};
 	}
 
 	try {
-		const safeChanges = await snapshots.previewRestoreTo(commit);
-		const files = await fileStatsForSafeChanges(snapshots, commit, safeChanges);
+		const preview = await snapshots.previewRestoreTo(commit);
 		return {
 			n,
 			text: target.text,
 			pictures: target.pictures,
 			canRevertConversation,
-			canRevertFiles: files.length > 0,
-			files,
+			canRevertFiles: preview.files.length > 0,
+			files: preview.files,
+			conflicts: preview.conflicts,
+			previewToken: preview.token,
 			off: null,
 		};
 	} catch (error) {
@@ -772,6 +780,8 @@ export async function previewRewindSession(params: {
 				canRevertConversation,
 				canRevertFiles: false,
 				files: [],
+				conflicts: [],
+				previewToken: null,
 				off: error.message,
 			};
 		}
@@ -785,7 +795,7 @@ export async function executeRewindSession(params: {
 	readonly snapshots: Snapshots;
 	readonly n: number;
 	readonly what: RewindMode;
-	readonly options?: HistorySelectionOptions;
+	readonly options?: RewindOptions;
 	readonly verifyPicturesBeforeMutating?: boolean;
 }): Promise<RewindResult> {
 	const { sessionDir, agent, snapshots, n, what, options, verifyPicturesBeforeMutating } = params;
@@ -824,8 +834,10 @@ export async function executeRewindSession(params: {
 	}
 
 	const commit = target.record?.commit ?? null;
+	const requireEnd = options?.requireEnd ?? true;
 	let changes: ReadonlyArray<readonly [string, string]> = [];
-	let fileStats: SnapshotFileStat[] = [];
+	let fileStats: readonly SnapshotRestoreFileStat[] = [];
+	let overwritten: readonly string[] = [];
 
 	if (code) {
 		if (snapshots.disabledReason && !talk) {
@@ -833,16 +845,58 @@ export async function executeRewindSession(params: {
 		}
 		if (commit && !snapshots.disabledReason) {
 			try {
-				const previewChanges = await snapshots.previewRestoreTo(commit);
-				if (!talk && previewChanges.length === 0) {
-					throw new HistoryActionError("The files have not changed since this message.", "no_file_changes");
-				}
-				if (previewChanges.length > 0) {
-					fileStats = await fileStatsForSafeChanges(snapshots, commit, previewChanges);
-					changes = await snapshots.restoreTo(commit);
+				if (requireEnd) {
+					const preview = await snapshots.previewRestoreTo(commit);
+					if (options?.force && options.expectedPreviewToken && preview.token !== options.expectedPreviewToken) {
+						throw new SnapshotStalePreviewError(
+							preview.conflicts.length > 0 ? preview.conflicts : preview.files.map((f) => f.path),
+						);
+					}
+					if (!talk && preview.files.length === 0) {
+						throw new HistoryActionError("The files have not changed since this message.", "no_file_changes");
+					}
+					if (preview.files.length > 0) {
+						changes = await snapshots.restoreTo(commit, {
+							requireEnd: true,
+							force: options?.force === true,
+							...(options?.expectedPreviewToken ? { expectedPreviewToken: options.expectedPreviewToken } : {}),
+						});
+						overwritten = snapshots.overwritten ? [...snapshots.overwritten.paths] : [];
+						const appliedSet = new Set(changes.map(([, path]) => path));
+						fileStats = preview.files.filter((f) => appliedSet.has(f.path));
+					}
+				} else {
+					changes = await snapshots.restoreTo(commit, {
+						requireEnd: false,
+						force: options?.force === true,
+						...(options?.expectedPreviewToken ? { expectedPreviewToken: options.expectedPreviewToken } : {}),
+					});
+					if (!talk && changes.length === 0) {
+						throw new HistoryActionError("The files have not changed since this message.", "no_file_changes");
+					}
+					overwritten = snapshots.overwritten ? [...snapshots.overwritten.paths] : [];
+					fileStats = changes.map(([status, path]): SnapshotRestoreFileStat => ({
+						path,
+						status,
+						binary: false,
+						added: 0,
+						deleted: 0,
+						kept: false,
+						conflict: overwritten.includes(path),
+					}));
 				}
 			} catch (error) {
 				if (error instanceof HistoryActionError) throw error;
+				if (error instanceof SnapshotConflict) {
+					throw new HistoryActionError(
+						`The files could not be restored: ${error.message}`,
+						"snapshot_conflict",
+						error.paths,
+					);
+				}
+				if (error instanceof SnapshotStalePreviewError) {
+					throw new HistoryActionError(error.message, "stale_preview", error.paths);
+				}
 				if (error instanceof SnapshotError) {
 					throw new HistoryActionError(`The files could not be restored: ${error.message}`, "snapshot_error");
 				}
@@ -899,6 +953,7 @@ export async function executeRewindSession(params: {
 		pictures,
 		fileCount: code ? changes.length : 0,
 		files: code ? fileStats : [],
+		overwritten: code ? overwritten : [],
 	};
 }
 
