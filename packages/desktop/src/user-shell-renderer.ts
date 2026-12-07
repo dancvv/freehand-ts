@@ -1,3 +1,4 @@
+import { el } from "./dom.js";
 import type { UserShellBridge, UserShellEvent } from "./user-shell-protocol.js";
 
 interface ShellRecord {
@@ -17,17 +18,6 @@ export interface UserShellFeedOptions {
 	readonly host: HTMLElement;
 	readonly onStateChange: () => void;
 	readonly onScrollToEnd: () => void;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-	tag: K,
-	text?: string,
-	className?: string,
-): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (text !== undefined) node.textContent = text;
-	if (className) node.className = className;
-	return node;
 }
 
 export class UserShellFeed {

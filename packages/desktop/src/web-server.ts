@@ -329,7 +329,6 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 	};
 
 	// Register window & external-turn core channels
-	transport.handle(windowChannels.newWindow, () => undefined);
 	transport.handle(windowChannels.dismissFollowUp, (value, win) => {
 		assertSessionTargetField(workspace.selectedSession(win.id), value);
 		return workspace.dismissFollowUp(value);
@@ -455,7 +454,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 					sendText(res, 401, "Invalid FreeHandTS web token.");
 					return;
 				}
-				const redirectTarget = url.searchParams.get("newWindow") === "1" ? "/?newWindow=1" : "/";
+				const redirectTarget = "/";
 				res.writeHead(302, {
 					Location: redirectTarget,
 					"Set-Cookie": `${COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/`,

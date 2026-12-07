@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,6 +54,10 @@ async function launchBrowser() {
 	}
 }
 
+async function expectModelIds(rows, expected) {
+	await expect.poll(async () => (await rows.allTextContents()).sort()).toEqual([...expected].sort());
+}
+
 const root = await mkdtemp(join(tmpdir(), "freehand-wave2a-smoke-"));
 const problems = [];
 const consoleErrors = [];
@@ -96,8 +100,8 @@ try {
 
 		await page.goto(webServer.launchUrl, { waitUntil: "domcontentloaded" });
 		await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
-		await page.locator("#start-prompt").fill("Keep this first-run draft");
-		await page.locator("#start-model").click();
+		await page.locator("#prompt").fill("Keep this first-run draft");
+		await page.locator("#compose-model").click();
 		await expect(page.locator("#settings-dialog")).toBeVisible();
 		// Must NOT expose saved-model-list card on empty first-use path!
 		await expect(page.locator("#settings-model-list-wrap")).toBeHidden();
@@ -107,13 +111,13 @@ try {
 		await page.locator("#settings-model").fill("blank-m1");
 		await page.locator("#settings-save").click();
 		await expect(page.locator("#settings-dialog")).toBeHidden();
-		await expect(page.locator("#start-prompt")).toHaveValue("Keep this first-run draft");
+		await expect(page.locator("#prompt")).toHaveValue("Keep this first-run draft");
 		// After saving, reopening Settings DOES show the saved-model-list card.
 		await page.locator("#open-settings").click();
 		await expect(page.locator("#settings-dialog")).toBeVisible();
 		await expect(page.locator("#settings-model-list-wrap")).toBeVisible();
 		await page.locator("#settings-close").click();
-		await expect(page.locator("#start-prompt")).toHaveValue("Keep this first-run draft");
+		await expect(page.locator("#prompt")).toHaveValue("Keep this first-run draft");
 		await context.close();
 	}
 	await webServer.close();
@@ -131,7 +135,7 @@ try {
 	const serverA = await startLoopback((req, res) => {
 		if (req.url === "/v1/models") {
 			res.writeHead(200, { "content-type": "application/json" });
-			res.end(JSON.stringify({ data: [{ id: "shared-m" }, { id: "live-a1" }, { id: "live-a2" }] }));
+			res.end(JSON.stringify({ data: [{ id: "shared-m" }, { id: "gpt-5-mini" }, { id: "gpt-5" }, { id: "claude-sonnet-4" }] }));
 			return;
 		}
 		sendChatReply(res, req.json.model, `A reply (${req.json.model})`);
@@ -158,7 +162,7 @@ try {
 			"prof-a": {
 				name: "Endpoint A",
 				config: { provider: "openai-chat", api_base: serverA.url, auth: "none", model: "shared-m", reasoning_effort: "high" },
-				models: ["shared-m", "a-only"],
+				models: ["shared-m", "gemini-2.5-flash"],
 			},
 			"prof-b": {
 				name: "Endpoint B",
@@ -180,31 +184,28 @@ try {
 
 		await page.goto(webServer.launchUrl, { waitUntil: "domcontentloaded" });
 		await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
-		await page.locator("#start-prompt").fill("Draft survives list edits");
+		await page.locator("#prompt").fill("Draft survives list edits");
 
-		// Open start picker -> exact prof-a saved models, ZERO /v1/models discovery calls!
-		await page.locator("#start-model").click();
-		const startPopover = page.locator("#start-model-popover");
+		// Open defaults picker -> exact prof-a saved models, ZERO /v1/models discovery calls!
+		await page.locator("#compose-model").click();
+		const startPopover = page.locator("#model-picker-popover");
 		await expect(startPopover).toBeVisible();
-		await expect.poll(async () =>
-			await startPopover.locator('.model-picker-row:not([data-connection-id]) .model-picker-label').allTextContents(),
-		).toEqual(["shared-m", "a-only"]);
+		await expectModelIds(startPopover.locator('.model-picker-row[data-connection-id="prof-a"] .model-picker-label'), ["gemini-2.5-flash", "shared-m"]);
 		assert.equal(serverA.requests.filter((r) => r.url === "/v1/models").length, 0);
 		assert.equal(serverB.requests.filter((r) => r.url === "/v1/models").length, 0);
 
-		// Switch to prof-b -> draft survives -> start picker shows prof-b exact saved list, still ZERO discovery!
-		await startPopover.locator('.model-picker-row[data-connection-id="prof-b"] .model-picker-choose').click();
+		// Switch to prof-b -> draft survives -> picker shows prof-b exact saved list, still ZERO discovery!
+		await expect(startPopover.locator('[data-connection-id="prof-b"][data-model="b-only"]')).toBeVisible();
+		await startPopover.locator('[data-connection-id="prof-b"][data-model="shared-m"] .model-picker-choose').click();
 		await expect(startPopover).toBeHidden();
-		await expect(page.locator("#start-prompt")).toHaveValue("Draft survives list edits");
-		await page.locator("#start-model").click();
+		await expect(page.locator("#prompt")).toHaveValue("Draft survives list edits");
+		await page.locator("#compose-model").click();
 		await expect(startPopover).toBeVisible();
-		await expect.poll(async () =>
-			await startPopover.locator('.model-picker-row:not([data-connection-id]) .model-picker-label').allTextContents(),
-		).toEqual(["shared-m", "b-only"]);
+		await expectModelIds(startPopover.locator('.model-picker-row[data-connection-id="prof-b"] .model-picker-label'), ["shared-m", "b-only"]);
 		assert.equal(serverA.requests.filter((r) => r.url === "/v1/models").length, 0);
 		assert.equal(serverB.requests.filter((r) => r.url === "/v1/models").length, 0);
 		// Switch back to prof-a
-		await startPopover.locator('.model-picker-row[data-connection-id="prof-a"] .model-picker-choose').click();
+		await startPopover.locator('[data-connection-id="prof-a"][data-model="shared-m"] .model-picker-choose').click();
 		await expect(startPopover).toBeHidden();
 
 		// Open Settings -> Models: zero automatic probes on open!
@@ -215,7 +216,7 @@ try {
 
 		// Explicit Test connection discovers live models (unticked by default while default/saved stay ticked)
 		await page.locator("#settings-test-connection").click();
-		await expect(page.locator("#settings-probe-status")).toContainText("Connected · 3 model(s) discovered");
+		await expect(page.locator("#settings-probe-status")).toContainText("Connected · 4 model(s) discovered");
 		assert.equal(serverA.requests.filter((r) => r.url === "/v1/models").length, 1);
 
 		const checklistRows = await page.locator("#settings-model-list-checklist .settings-model-checklist-row").evaluateAll((els) =>
@@ -225,30 +226,52 @@ try {
 			]),
 		);
 		assert.deepEqual(checklistRows, [
+			["claude-sonnet-4", false],
+			["gemini-2.5-flash", true],
+			["gpt-5-mini", false],
+			["gpt-5", false],
 			["shared-m", true],
-			["a-only", true],
-			["live-a1", false],
-			["live-a2", false],
 		]);
 
-		// Tick live-a2, manually add custom model ID "hand-custom-1", and save
-		await page.locator('#settings-model-list-checklist input[data-model-name="live-a2"]').click();
+		const settingsVendor = page.locator("#settings-dialog").getByRole("combobox", { name: "Manufacturer" });
+		const checklist = page.locator("#settings-model-list-checklist");
+		const modelBoxes = checklist.locator(".settings-model-checklist-row input");
+		await settingsVendor.selectOption({ label: "Anthropic" });
+		await expect(modelBoxes).toHaveCount(1);
+		await checklist.getByRole("checkbox", { name: /claude-sonnet-4/ }).check();
+		await settingsVendor.selectOption({ label: "OpenAI" });
+		await expect(modelBoxes).toHaveCount(2);
+		const vendorToggle = checklist.locator(".settings-model-group-toggle");
+		await vendorToggle.click();
+		await expect(checklist.locator(".settings-model-checklist-row input:checked")).toHaveCount(2);
+		await vendorToggle.click();
+		await expect(checklist.locator(".settings-model-checklist-row input:checked")).toHaveCount(0);
+		await settingsVendor.selectOption({ label: "All manufacturers" });
+		await expect(checklist.getByRole("checkbox", { name: /claude-sonnet-4/ })).toBeChecked();
 		await page.locator("#settings-model-list-add-input").fill("hand-custom-1");
 		await page.locator("#settings-model-list-add-btn").click();
 		await expect(page.locator('#settings-model-list-checklist input[data-model-name="hand-custom-1"]')).toBeChecked();
+		const otherToggle = checklist.locator('[data-manufacturer="Other"] .settings-model-group-toggle');
+		await otherToggle.click();
+		const lockedDefault = checklist.locator('[data-model-name="shared-m"]');
+		await expect(lockedDefault).toBeChecked();
+		await expect(lockedDefault).toBeDisabled();
+		await expect(checklist.locator('[data-model-name="hand-custom-1"]')).not.toBeChecked();
+		await expect(checklist.locator('[data-model-name="claude-sonnet-4"]')).toBeChecked();
+		await otherToggle.click();
 		await page.locator("#settings-model-list-save").click();
 		await expect(page.locator("#settings-model-list-status")).toContainText("Saved list: 4 models");
 
 		const savedDisk = readSettings(savedHome);
-		assert.deepEqual(savedDisk.connections["prof-a"].models, ["shared-m", "a-only", "live-a2", "hand-custom-1"]);
+		assert.deepEqual(savedDisk.connections["prof-a"].models, ["shared-m", "gemini-2.5-flash", "claude-sonnet-4", "hand-custom-1"]);
 		assert.equal("models" in savedDisk, false);
 
 		await page.locator("#settings-close").click();
 		await expect(page.locator("#settings-dialog")).toBeHidden();
-		await expect(page.locator("#start-prompt")).toHaveValue("Draft survives list edits");
+		await expect(page.locator("#prompt")).toHaveValue("Draft survives list edits");
 
 		// Start a conversation (uses prof-a) and open session picker -> exact 4 saved models, 0 additional /v1/models!
-		await page.locator("#start-prompt").press("Enter");
+		await page.locator("#prompt").press("Enter");
 		await expect(page.locator("#timeline .message.assistant")).toContainText("A reply (shared-m)", { timeout: 15_000 });
 		await expect(page.locator("#phase")).toHaveText("Ready");
 
@@ -256,9 +279,16 @@ try {
 		await page.locator("#compose-model").click();
 		const sessionPopover = page.locator("#model-picker-popover");
 		await expect(sessionPopover).toBeVisible();
-		await expect.poll(async () =>
-			await sessionPopover.locator(".model-picker-row .model-picker-label").allTextContents(),
-		).toEqual(["shared-m", "a-only", "live-a2", "hand-custom-1"]);
+		await expectModelIds(sessionPopover.locator(".model-picker-row .model-picker-label"), ["claude-sonnet-4", "gemini-2.5-flash", "shared-m", "hand-custom-1"]);
+		await expect(sessionPopover.locator(".model-picker-group").filter({ hasText: /^Google$/ })).toBeVisible();
+		await expect(sessionPopover.locator(".model-picker-group").filter({ hasText: /^Anthropic$/ })).toBeVisible();
+		const pickerVendor = sessionPopover.getByRole("combobox", { name: "Manufacturer" });
+		await pickerVendor.selectOption({ label: "Google" });
+		await expect(sessionPopover.locator(".model-picker-label")).toHaveText(["gemini-2.5-flash"]);
+		await pickerVendor.selectOption({ label: "All manufacturers" });
+		await sessionPopover.getByRole("searchbox").fill("谷歌");
+		await expect(sessionPopover.locator(".model-picker-label")).toHaveText(["gemini-2.5-flash"]);
+		await sessionPopover.getByRole("searchbox").fill("");
 		assert.equal(
 			serverA.requests.filter((r) => r.url === "/v1/models").length,
 			probeCountBeforeSessionPicker,
@@ -280,14 +310,42 @@ try {
 
 		await page.locator("#compose-model").click();
 		await expect(sessionPopover).toBeVisible();
-		await expect.poll(async () =>
-			await sessionPopover.locator(".model-picker-row .model-picker-label").allTextContents(),
-		).toEqual(["shared-m", "live-a1", "live-a2"]);
+		await expectModelIds(sessionPopover.locator(".model-picker-row .model-picker-label"), ["claude-sonnet-4", "gpt-5-mini", "gpt-5", "shared-m"]);
 		assert.equal(
 			serverA.requests.filter((r) => r.url === "/v1/models").length,
 			probeCountBeforeSessionPicker + 1,
 			"After reset, session picker must discover live models from service",
 		);
+		await pickerVendor.selectOption({ label: "Anthropic" });
+		await expect(sessionPopover.locator(".model-picker-label")).toHaveText(["claude-sonnet-4"]);
+		await sessionPopover.getByRole("searchbox").press("Enter");
+		await expect(sessionPopover).toBeHidden();
+		await expect(page.locator("#compose-model")).toContainText("claude-sonnet-4");
+		const selected = await page.evaluate(async () => (await window.freehand.view()).data.session.meter);
+		assert.equal(selected.model, "claude-sonnet-4");
+		assert.equal(readSettings(savedHome).model, "shared-m");
+
+		await page.locator("#open-settings").click();
+		await page.locator('#settings-nav [data-settings-section="settings-sec-general"]').click();
+		await page.locator("#ui-language").selectOption("zh-CN");
+		await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+		await page.locator("#settings-close").click();
+		await page.locator("#compose-model").click();
+		const chineseVendor = sessionPopover.getByRole("combobox", { name: "厂商" });
+		await chineseVendor.selectOption({ label: "OpenAI" });
+		await expect(sessionPopover.locator(".model-picker-label")).toHaveText(["gpt-5-mini", "gpt-5"]);
+		await chineseVendor.selectOption({ label: "全部厂商" });
+		await expect(sessionPopover.locator(".model-picker-label")).toHaveCount(4);
+		await sessionPopover.getByRole("searchbox").fill("gpt-5");
+		await sessionPopover.getByRole("searchbox").press("Enter");
+		await expect(sessionPopover).toBeHidden();
+		const exact = await page.evaluate(async () => (await window.freehand.view()).data.session.meter.model);
+		assert.equal(exact, "gpt-5");
+		await page.locator("#compose-model").click();
+		const customId = "private/team-chat-9";
+		await sessionPopover.getByRole("searchbox").fill(customId);
+		await sessionPopover.getByRole("searchbox").press("Enter");
+		await expect(page.locator("#compose-model")).toContainText(customId);
 
 		await context.close();
 	}
@@ -352,8 +410,8 @@ try {
 		await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 
 		// Start a session on gpt-other (medium)
-		await page.locator("#start-prompt").fill("Start effort session");
-		await page.locator("#start-prompt").press("Enter");
+		await page.locator("#prompt").fill("Start effort session");
+		await page.locator("#prompt").press("Enter");
 		await expect(page.locator("#timeline .message.assistant")).toContainText("Effort ack (gpt-other)", { timeout: 15_000 });
 		await expect(page.locator("#phase")).toHaveText("Ready");
 
@@ -367,6 +425,7 @@ try {
 		const offeredLabels = async () => {
 			await page.locator("#compose-model").click();
 			await expect(pop).toBeVisible();
+			await expect(pop.getByRole("combobox", { name: "Manufacturer" })).toBeHidden();
 			const pills = await pop.locator(".model-effort-pill").allTextContents();
 			const fixedText = await pop.locator(".model-picker-efforts").textContent();
 			await page.keyboard.press("Escape");
@@ -379,6 +438,10 @@ try {
 		await expect(page.locator("#notice")).toBeVisible();
 		await expect(page.locator("#notice")).toContainText("Reasoning effort Medium → High (gpt-sol takes Low, High, Max)");
 		await expect(page.locator("#compose-model .compose-model-effort")).toHaveText("High");
+		await page.setViewportSize({ width: 780, height: 760 });
+		await expect(page.locator("#compose-model .compose-model-name")).toHaveText("gpt-sol");
+		await expect(page.locator("#compose-model .compose-model-effort")).toBeVisible();
+		await expect(page.locator("#compose-model .compose-model-scope")).toBeVisible();
 		assert.deepEqual((await offeredLabels()).pills, ["Low", "High", "Max"]);
 
 		// 2. Switch -> gpt-luna (Off, On): shows ["Off", "On"], chip shows "On"; clicking Off stores "none"!
@@ -394,8 +457,9 @@ try {
 		await expect(pop).toBeHidden();
 
 		// Verify persisted "none" on disk for this session
-		const rawSavedCfg = JSON.parse(await readFile(join(effortHome, "config.json"), "utf8"));
-		assert.equal(rawSavedCfg.reasoning_effort, "none");
+		const sessionId = await page.evaluate(async () => (await window.freehand.view()).data.session.meter.sessionId);
+		assert.equal(readSessionConfig(join(effortHome, "sessions", sessionId)).reasoning_effort, "none");
+		assert.equal(readSettings(effortHome).reasoning_effort, "medium");
 
 		// 3. Switch -> gpt-fixed (fixed by model): 0 pills, "Set by the model", no effort span on trigger!
 		await pickModel("gpt-fixed");

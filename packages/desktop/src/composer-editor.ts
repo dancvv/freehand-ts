@@ -11,6 +11,8 @@ import {
 } from "./composer-files-format.js";
 import type { PickedComposerFile } from "./composer-files-protocol.js";
 import { emptyContent, maxImages, maxImageBytes, type ComposerContent, type ComposerDraft, type ImageReference, type ReviewComment } from "./composer-types.js";
+import { button, el } from "./dom.js";
+import { t } from "./i18n.js";
 import type { DesktopBridge, Reply } from "./protocol.js";
 
 async function result<T>(request: Promise<Reply<T>>): Promise<T> {
@@ -82,6 +84,7 @@ function measureUtf8Bytes(text: string): number {
 
 export class ComposerEditor {
 	private sessionId: string | null = null;
+	private foldedPrefix = "";
 	private version = 0;
 	private generation = 0;
 	private images: ImageReference[] = [];
@@ -125,6 +128,10 @@ export class ComposerEditor {
 		form?.addEventListener("paste", (event) => {
 			const files = Array.from(event.clipboardData?.files ?? []);
 			if (files.length) {
+				if (!this.sessionId) {
+					this.hooks?.onNotice?.(t("Choose New session to attach files.", "点击「新建会话」即可添加文件。"));
+					return;
+				}
 				event.preventDefault();
 				this.attach(files);
 				return;
@@ -174,6 +181,7 @@ export class ComposerEditor {
 		this.generation++;
 		this.saving = null;
 		this.version = draft.version;
+		this.foldedPrefix = "";
 		this.prompt.value = draft.text;
 		this.images = [...draft.images];
 		this.files = [...(draft.files ?? [])];
@@ -227,12 +235,13 @@ export class ComposerEditor {
 		return this.sessionId !== null && this.reads.some((read) => read.sessionId === this.sessionId && !read.cancelled && Boolean(read.error));
 	}
 	public get hasMessage(): boolean {
-		return Boolean(this.prompt.value.trim() || this.images.length || this.files.length || this.comments.length);
+		return Boolean(this.text.trim() || this.images.length || this.files.length || this.comments.length);
 	}
+	public get text(): string { return this.foldedPrefix + this.prompt.value; }
 
 	public value(): ComposerContent {
 		return {
-			text: this.prompt.value,
+			text: this.text,
 			images: this.images,
 			comments: this.comments,
 			...(this.files.length > 0 ? { files: this.files } : {}),
@@ -245,6 +254,7 @@ export class ComposerEditor {
 
 	public applyContent(body: ComposerContent, expectedSessionId?: string, persist = true): boolean {
 		if (!this.canInsert(expectedSessionId)) return false;
+		this.foldedPrefix = "";
 		this.prompt.value = body.text;
 		this.images = [...body.images];
 		this.files = [...(body.files ?? [])];
@@ -267,6 +277,7 @@ export class ComposerEditor {
 			this.cancelSessionReads(activeId);
 			this.deferredBySession.delete(activeId);
 		}
+		this.foldedPrefix = "";
 		this.prompt.value = "";
 		this.images = [];
 		this.files = [];
@@ -282,19 +293,39 @@ export class ComposerEditor {
 
 	public selectionRange(): readonly [number, number] | null {
 		if (typeof this.prompt.selectionStart !== "number" || typeof this.prompt.selectionEnd !== "number") return null;
-		return [this.prompt.selectionStart, this.prompt.selectionEnd];
+		return [this.foldedPrefix.length + this.prompt.selectionStart, this.foldedPrefix.length + this.prompt.selectionEnd];
 	}
 
-	public restoreSelection(range: readonly [number, number] | null): void {
-		if (!range || typeof this.prompt.setSelectionRange !== "function") return;
-		const max = this.prompt.value.length;
-		const start = Math.max(0, Math.min(max, range[0]));
-		const end = Math.max(start, Math.min(max, range[1]));
+	private setSelection(start: number, end = start): void {
+		if (typeof this.prompt.setSelectionRange !== "function") return;
 		try {
 			this.prompt.setSelectionRange(start, end);
 		} catch {
 			// Ignore selection errors when textarea is hidden.
 		}
+	}
+
+	public restoreSelection(range: readonly [number, number] | null): void {
+		if (!range) return;
+		const max = this.prompt.value.length;
+		const start = Math.max(0, Math.min(max, range[0] - this.foldedPrefix.length));
+		const end = Math.max(start, Math.min(max, range[1] - this.foldedPrefix.length));
+		this.setSelection(start, end);
+	}
+
+	public foldPrefix(prefix: string): void {
+		const text = this.text;
+		if (prefix === this.foldedPrefix || !text.startsWith(prefix)) return;
+		const selection = this.selectionRange();
+		this.foldedPrefix = prefix;
+		this.prompt.value = text.slice(prefix.length);
+		this.restoreSelection(selection);
+	}
+
+	public replaceFullDraftText(text: string, caret: number, expectedSessionId: string): boolean {
+		if (!this.canInsert(expectedSessionId)) return false;
+		this.foldedPrefix = "";
+		return this.replaceDraftText(text, caret, expectedSessionId);
 	}
 
 	public insertText(text: string, expectedSessionId?: string): boolean {
@@ -308,13 +339,8 @@ export class ComposerEditor {
 	public replaceDraftText(text: string, caret?: number, expectedSessionId?: string): boolean {
 		if (!this.canInsert(expectedSessionId)) return false;
 		this.prompt.value = text;
-		if (typeof caret === "number" && typeof this.prompt.setSelectionRange === "function") {
-			const pos = Math.max(0, Math.min(text.length, caret));
-			try {
-				this.prompt.setSelectionRange(pos, pos);
-			} catch {
-				// Ignore selection errors when textarea is hidden.
-			}
+		if (typeof caret === "number") {
+			this.setSelection(Math.max(0, Math.min(text.length, caret)));
 		}
 		this.changed();
 		this.prompt.focus();
@@ -336,14 +362,7 @@ export class ComposerEditor {
 		} else {
 			this.prompt.value = before + inserted + after;
 		}
-		const caret = start + prefix.length + path.length + (suffix ? 1 : 0);
-		if (typeof this.prompt.setSelectionRange === "function") {
-			try {
-				this.prompt.setSelectionRange(caret, caret);
-			} catch {
-				// Ignore selection errors when textarea is hidden.
-			}
-		}
+		this.setSelection(start + prefix.length + path.length + (suffix ? 1 : 0));
 		this.changed();
 		this.prompt.focus?.();
 		return true;
@@ -422,29 +441,13 @@ export class ComposerEditor {
 		let changedActive = false;
 		for (const item of items) {
 			if (item.kind === "error") {
-				this.reads.push({
-					id: this.nextReadId++,
-					sessionId: targetSessionId,
-					name: item.name,
-					kind: "text",
-					cancelled: false,
-					error: item.error,
-					promise: null,
-				});
+				this.pushRead(targetSessionId, item.name, "text", item.error);
 				continue;
 			}
 			if (item.kind === "image") {
 				if (isActive) {
 					if (this.images.length >= maxImages) {
-						this.reads.push({
-							id: this.nextReadId++,
-							sessionId: targetSessionId,
-							name: item.name,
-							kind: "image",
-							cancelled: false,
-							error: "Eight images at most",
-							promise: null,
-						});
+						this.pushRead(targetSessionId, item.name, "image", "Eight images at most");
 						continue;
 					}
 					if (item.preview && /^data:image\/(png|jpeg|gif|webp);base64,/.test(item.preview)) {
@@ -473,15 +476,7 @@ export class ComposerEditor {
 					continue;
 				}
 				if (this.files.length >= MAX_FILE_ATTACHMENTS) {
-					this.reads.push({
-						id: this.nextReadId++,
-						sessionId: targetSessionId,
-						name: item.name,
-						kind: "text",
-						cancelled: false,
-						error: `At most ${MAX_FILE_ATTACHMENTS} files`,
-						promise: null,
-					});
+					this.pushRead(targetSessionId, item.name, "text", `At most ${MAX_FILE_ATTACHMENTS} files`);
 					continue;
 				}
 				this.files = [...this.files, attachment];
@@ -520,45 +515,20 @@ export class ComposerEditor {
 				file.size === 0 &&
 				typeof this.api.composerInspectDroppedPath === "function"
 			) {
-				const read: AttachmentRead = {
-					id: this.nextReadId++,
-					sessionId,
-					name,
-					kind: "binary",
-					cancelled: false,
-					error: null,
-					promise: null,
-				};
-				this.reads.push(read);
-				const op = (async () => {
+				const read = this.pushRead(sessionId, name, "binary");
+				read.promise = (async () => {
 					const inspected = await result(this.api.composerInspectDroppedPath(sessionId, nativePath));
 					if (read.cancelled) return;
 					this.removeRead(read);
 					this.attachPicked([inspected], sessionId);
-				})().catch((error: unknown) => {
-					if (read.cancelled) return;
-					read.error = error instanceof Error && error.message ? error.message : "Could not inspect dropped item";
-					if (this.sessionId === sessionId) {
-						this.paint();
-						this.onChange();
-					}
-				});
-				read.promise = op;
+				})().catch((error: unknown) => this.failRead(read, sessionId, error, "Could not inspect dropped item"));
 				continue;
 			}
 			if (kind === "binary") {
 				if (nativePath) {
 					if (this.files.some((item) => item.kind === "path" && item.path === nativePath)) continue;
 					if (this.files.length >= MAX_FILE_ATTACHMENTS) {
-						this.reads.push({
-							id: this.nextReadId++,
-							sessionId,
-							name,
-							kind: "binary",
-							cancelled: false,
-							error: `At most ${MAX_FILE_ATTACHMENTS} files`,
-							promise: null,
-						});
+						this.pushRead(sessionId, name, "binary", `At most ${MAX_FILE_ATTACHMENTS} files`);
 						continue;
 					}
 					const card: PathAttachment = {
@@ -572,29 +542,12 @@ export class ComposerEditor {
 					this.requestPathThumbnail(sessionId, card, file);
 					continue;
 				}
-				this.reads.push({
-					id: this.nextReadId++,
-					sessionId,
-					name,
-					kind: "binary",
-					cancelled: false,
-					error: "Requires a local file path",
-					promise: null,
-				});
+				this.pushRead(sessionId, name, "binary", "Requires a local file path");
 				continue;
 			}
 
 			if (kind === "text") {
-				const read: AttachmentRead = {
-					id: this.nextReadId++,
-					sessionId,
-					name,
-					kind: "text",
-					cancelled: false,
-					error: null,
-					promise: null,
-				};
-				this.reads.push(read);
+				const read = this.pushRead(sessionId, name, "text");
 				if (file.size > TEXT_FILE_MAX_BYTES) {
 					read.error = `Too large · limit ${fileSizeLabel(TEXT_FILE_MAX_BYTES)}`;
 					continue;
@@ -606,15 +559,11 @@ export class ComposerEditor {
 					read.error = `At most ${MAX_FILE_ATTACHMENTS} files`;
 					continue;
 				}
-				const operation = (async () => {
+				read.promise = (async () => {
 					const text = await file.text();
 					if (read.cancelled) return;
 					if (text.includes("\u0000")) {
-						read.error = "Not a text file";
-						if (this.sessionId === sessionId) {
-							this.paint();
-							this.onChange();
-						}
+						this.failRead(read, sessionId, "Not a text file", "Not a text file");
 						return;
 					}
 					this.removeRead(read);
@@ -626,29 +575,11 @@ export class ComposerEditor {
 					} else {
 						this.deferredFor(sessionId).files.push(attachment);
 					}
-				})().catch((error: unknown) => {
-					if (read.cancelled) return;
-					read.error = error instanceof Error && error.message ? error.message : "Could not read this file";
-					if (this.sessionId === sessionId) {
-						this.paint();
-						this.onChange();
-					}
-				});
-				read.promise = operation;
+				})().catch((error: unknown) => this.failRead(read, sessionId, error, "Could not read this file"));
 				continue;
 			}
 
-			// kind === "image"
-			const read: AttachmentRead = {
-				id: this.nextReadId++,
-				sessionId,
-				name: file.name || "image",
-				kind: "image",
-				cancelled: false,
-				error: null,
-				promise: null,
-			};
-			this.reads.push(read);
+			const read = this.pushRead(sessionId, file.name || "image", "image");
 			if (file.size > maxImageBytes) {
 				read.error = `Too large · limit ${fileSizeLabel(maxImageBytes)}`;
 				continue;
@@ -660,7 +591,7 @@ export class ComposerEditor {
 				read.error = "Eight images at most";
 				continue;
 			}
-			const operation = (async () => {
+			read.promise = (async () => {
 				const bytes = new Uint8Array(await file.arrayBuffer());
 				if (read.cancelled) return;
 				if (this.sessionId !== sessionId) {
@@ -679,15 +610,7 @@ export class ComposerEditor {
 				} else {
 					this.deferredFor(sessionId).images.push(image);
 				}
-			})().catch((error: unknown) => {
-				if (read.cancelled) return;
-				read.error = error instanceof Error && error.message ? error.message : "Could not read this image";
-				if (this.sessionId === sessionId) {
-					this.paint();
-					this.onChange();
-				}
-			});
-			read.promise = operation;
+			})().catch((error: unknown) => this.failRead(read, sessionId, error, "Could not read this image"));
 		}
 
 		if (pathsToInsert.length > 0) {
@@ -702,17 +625,8 @@ export class ComposerEditor {
 	}
 
 	private startImageUpload(sessionId: string, name: string, bytes: Uint8Array): void {
-		const read: AttachmentRead = {
-			id: this.nextReadId++,
-			sessionId,
-			name,
-			kind: "image",
-			cancelled: false,
-			error: null,
-			promise: null,
-		};
-		this.reads.push(read);
-		const operation = (async () => {
+		const read = this.pushRead(sessionId, name, "image");
+		read.promise = (async () => {
 			const image = await result(this.api.addImage({ sessionId, name, bytes }));
 			if (read.cancelled) return;
 			this.removeRead(read);
@@ -726,15 +640,7 @@ export class ComposerEditor {
 			} else {
 				this.deferredFor(sessionId).images.push(image);
 			}
-		})().catch((error: unknown) => {
-			if (read.cancelled) return;
-			read.error = error instanceof Error && error.message ? error.message : "Could not read this image";
-			if (this.sessionId === sessionId) {
-				this.paint();
-				this.onChange();
-			}
-		});
-		read.promise = operation;
+		})().catch((error: unknown) => this.failRead(read, sessionId, error, "Could not read this image"));
 		this.paint();
 		this.onChange();
 	}
@@ -788,6 +694,34 @@ export class ComposerEditor {
 		return entry;
 	}
 
+	private pushRead(
+		sessionId: string,
+		name: string,
+		kind: AttachmentRead["kind"],
+		error: string | null = null,
+	): AttachmentRead {
+		const read: AttachmentRead = {
+			id: this.nextReadId++,
+			sessionId,
+			name,
+			kind,
+			cancelled: false,
+			error,
+			promise: null,
+		};
+		this.reads.push(read);
+		return read;
+	}
+
+	private failRead(read: AttachmentRead, sessionId: string, error: unknown, fallback: string): void {
+		if (read.cancelled) return;
+		read.error = error instanceof Error && error.message ? error.message : fallback;
+		if (this.sessionId === sessionId) {
+			this.paint();
+			this.onChange();
+		}
+	}
+
 	private removeRead(read: AttachmentRead): void {
 		const index = this.reads.indexOf(read);
 		if (index >= 0) this.reads.splice(index, 1);
@@ -803,37 +737,33 @@ export class ComposerEditor {
 	private paint(): void {
 		const nodes: HTMLElement[] = [];
 		const makeButton = (label: string, act: () => void, className = "outline", ariaLabel?: string): HTMLButtonElement => {
-			const el = document.createElement("button");
-			el.type = "button";
-			el.className = className;
-			el.textContent = label;
-			if (ariaLabel && typeof el.setAttribute === "function") {
-				el.setAttribute("aria-label", ariaLabel);
+			const node = button(label, className);
+			if (ariaLabel && typeof node.setAttribute === "function") {
+				node.setAttribute("aria-label", ariaLabel);
 			}
-			el.onclick = act;
-			return el;
+			node.onclick = act;
+			return node;
 		};
-
+		const removeFile = (index: number, interactive: boolean): void => {
+			if (interactive) this.mutationSeq += 1;
+			this.files = this.files.filter((_, i) => i !== index);
+			this.paint();
+			this.changed();
+			if (interactive) this.prompt.focus?.();
+		};
 		const canComposeDom = typeof document.createElement("div").append === "function";
 
-		// 1. Attached text files and native local path cards
 		this.files.forEach((file, index) => {
 			if (!canComposeDom) {
-				nodes.push(makeButton(`Remove file: ${file.name}`, () => {
-					this.files = this.files.filter((_, i) => i !== index);
-					this.paint();
-					this.changed();
-				}));
+				nodes.push(makeButton(`Remove file: ${file.name}`, () => removeFile(index, false)));
 				return;
 			}
 			if (file.kind === "path") {
-				const card = document.createElement("figure");
-				card.className = file.isDirectory ? "file-card is-folder" : "file-card";
+				const card = el("figure", undefined, file.isDirectory ? "file-card is-folder" : "file-card");
 				card.title = file.path;
 				card.dataset.filePath = file.path;
 
-				const preview = document.createElement("img");
-				preview.className = "file-card-preview";
+				const preview = el("img", undefined, "file-card-preview");
 				preview.alt = "";
 				preview.hidden = true;
 				if (file.preview && isValidPreviewDataUrl(file.preview)) {
@@ -842,30 +772,19 @@ export class ComposerEditor {
 					preview.src = file.preview;
 				}
 
-				const caption = document.createElement("figcaption");
-				caption.className = "file-card-caption";
-
-				const info = document.createElement("div");
-				info.className = "file-card-info";
-				const nameEl = document.createElement("span");
-				nameEl.className = "file-card-name";
-				nameEl.textContent = file.isDirectory ? `📁 ${file.name}` : file.name;
-				const metaEl = document.createElement("small");
-				metaEl.className = "file-card-meta";
+				const caption = el("figcaption", undefined, "file-card-caption");
+				const info = el("div", undefined, "file-card-info");
 				const ext = fileExtensionLabel(file.name);
 				const details = [ext, typeof file.size === "number" && !file.isDirectory ? fileSizeLabel(file.size) : ""].filter(Boolean);
-				metaEl.textContent = file.isDirectory
+				const metaText = file.isDirectory
 					? "Folder · Local path"
 					: details.length > 0 ? `Local file · ${details.join(" · ")}` : "Local file";
-				info.append(nameEl, metaEl);
+				info.append(
+					el("span", file.isDirectory ? `📁 ${file.name}` : file.name, "file-card-name"),
+					el("small", metaText, "file-card-meta"),
+				);
 
-				const remove = makeButton("×", () => {
-					this.mutationSeq += 1;
-					this.files = this.files.filter((_, i) => i !== index);
-					this.paint();
-					this.changed();
-					this.prompt.focus?.();
-				}, "quiet icon-button file-card-remove", `Remove file: ${file.name}`);
+				const remove = makeButton("×", () => removeFile(index, true), "quiet icon-button file-card-remove", `Remove file: ${file.name}`);
 				remove.title = `Remove ${file.name}`;
 
 				caption.append(info, remove);
@@ -874,9 +793,7 @@ export class ComposerEditor {
 				return;
 			}
 
-			// Text file attachment: show filename, metadata, and visible content preview so user sees what will be sent.
-			const card = document.createElement("div");
-			card.className = this.hooks?.onPreview ? "composer-file-chip is-clickable" : "composer-file-chip";
+			const card = el("div", undefined, this.hooks?.onPreview ? "composer-file-chip is-clickable" : "composer-file-chip");
 			card.title = `${file.name} · ${file.text.length.toLocaleString()} characters · click to preview`;
 			card.dataset.fileName = file.name;
 			if (this.hooks?.onPreview) {
@@ -886,33 +803,18 @@ export class ComposerEditor {
 				});
 			}
 
-			const head = document.createElement("div");
-			head.className = "composer-file-head";
-			const nameEl = document.createElement("span");
-			nameEl.className = "composer-file-name";
-			nameEl.textContent = file.name;
-			const metaEl = document.createElement("small");
-			metaEl.className = "composer-file-meta";
-			metaEl.textContent = `Contents · ${file.size ? fileSizeLabel(file.size) : `${file.text.length} chars`}`;
-			const remove = makeButton("×", () => {
-				this.mutationSeq += 1;
-				this.files = this.files.filter((_, i) => i !== index);
-				this.paint();
-				this.changed();
-				this.prompt.focus?.();
-			}, "quiet icon-button composer-chip-remove", `Remove file: ${file.name}`);
+			const head = el("div", undefined, "composer-file-head");
+			const remove = makeButton("×", () => removeFile(index, true), "quiet icon-button composer-chip-remove", `Remove file: ${file.name}`);
 			remove.title = `Remove ${file.name}`;
-			head.append(nameEl, metaEl, remove);
-
-			const preview = document.createElement("pre");
-			preview.className = "composer-file-preview";
-			preview.textContent = textPreviewExcerpt(file.text);
-
-			card.append(head, preview);
+			head.append(
+				el("span", file.name, "composer-file-name"),
+				el("small", `Contents · ${file.size ? fileSizeLabel(file.size) : `${file.text.length} chars`}`, "composer-file-meta"),
+				remove,
+			);
+			card.append(head, el("pre", textPreviewExcerpt(file.text), "composer-file-preview"));
 			nodes.push(card);
 		});
 
-		// 2. Attached images
 		this.images.forEach(({ name, hash }, index) => {
 			if (!canComposeDom) {
 				nodes.push(makeButton(`Remove image: ${name}`, () => {
@@ -922,12 +824,10 @@ export class ComposerEditor {
 				}));
 				return;
 			}
-			const chip = document.createElement("figure");
 			const thumbUrl = this.imagePreviews.get(hash);
-			chip.className = thumbUrl && this.hooks?.onPreview ? "composer-image-chip is-clickable" : "composer-image-chip";
+			const chip = el("figure", undefined, thumbUrl && this.hooks?.onPreview ? "composer-image-chip is-clickable" : "composer-image-chip");
 			if (thumbUrl) {
-				const img = document.createElement("img");
-				img.className = "composer-image-thumb";
+				const img = el("img", undefined, "composer-image-thumb");
 				img.src = thumbUrl;
 				img.alt = name;
 				chip.append(img);
@@ -938,9 +838,6 @@ export class ComposerEditor {
 					});
 				}
 			}
-			const label = document.createElement("figcaption");
-			label.className = "composer-image-name";
-			label.textContent = name;
 			const remove = makeButton("×", () => {
 				this.mutationSeq += 1;
 				this.images = this.images.filter((_, i) => i !== index);
@@ -949,11 +846,10 @@ export class ComposerEditor {
 				this.prompt.focus?.();
 			}, "quiet icon-button composer-chip-remove", `Remove image: ${name}`);
 			remove.title = `Remove image: ${name}`;
-			chip.append(label, remove);
+			chip.append(el("figcaption", name, "composer-image-name"), remove);
 			nodes.push(chip);
 		});
 
-		// 3. Active pending reads and attachment errors for this session
 		const activeReads = this.sessionId
 			? this.reads.filter((read) => read.sessionId === this.sessionId && !read.cancelled)
 			: [];
@@ -970,15 +866,8 @@ export class ComposerEditor {
 				));
 				continue;
 			}
-			const chip = document.createElement("span");
-			chip.className = read.error ? "composer-file-chip is-error" : "composer-file-chip is-reading";
+			const chip = el("span", undefined, read.error ? "composer-file-chip is-error" : "composer-file-chip is-reading");
 			chip.dataset.readName = read.name;
-			const nameEl = document.createElement("span");
-			nameEl.className = "composer-file-name";
-			nameEl.textContent = read.name;
-			const statusEl = document.createElement("small");
-			statusEl.className = "composer-file-meta";
-			statusEl.textContent = read.error ?? "Reading contents…";
 			const cancel = makeButton(
 				"×",
 				() => {
@@ -993,21 +882,22 @@ export class ComposerEditor {
 				read.error ? `Remove failed attachment: ${read.name}` : `Cancel attachment: ${read.name}`,
 			);
 			cancel.title = read.error ? `Remove ${read.name}` : `Cancel ${read.name}`;
-			chip.append(nameEl, statusEl, cancel);
+			chip.append(
+				el("span", read.name, "composer-file-name"),
+				el("small", read.error ?? "Reading contents…", "composer-file-meta"),
+				cancel,
+			);
 			nodes.push(chip);
 		}
 
-		// 4. Review comments
 		this.comments.forEach((item, index) => {
-			const chip = makeButton(`Remove comment: ${item.path}:${item.startLine}-${item.endLine} · ${item.text}`, () => {
+			nodes.push(makeButton(`Remove comment: ${item.path}:${item.startLine}-${item.endLine} · ${item.text}`, () => {
 				this.comments = this.comments.filter((_, i) => i !== index);
 				this.paint();
 				this.changed();
-			});
-			nodes.push(chip);
+			}));
 		});
 
-		// 5. Draft conflict controls
 		if (this.conflict) {
 			const current = this.conflict;
 			nodes.push(

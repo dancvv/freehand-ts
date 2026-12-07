@@ -1,3 +1,4 @@
+import { button, el as element } from "./dom.js";
 import { parseReviewPatch, type ReviewHunk, type ReviewLine } from "./review-patch.js";
 import type { ReviewComment, ReviewTurn, TurnReview, WorkbenchBridge } from "./workbench-protocol.js";
 
@@ -40,19 +41,6 @@ function pairHunkForSplit(lines: readonly ReviewLine[]): SplitDiffPair[] {
 		}
 	}
 	return pairs;
-}
-
-function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = ""): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	node.textContent = text;
-	if (className) node.className = className;
-	return node;
-}
-
-function button(text: string): HTMLButtonElement {
-	const node = element("button", text, "outline");
-	node.type = "button";
-	return node;
 }
 
 function lineGutter(oldLine: number | null, newLine: number | null, sign: string): string {

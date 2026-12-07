@@ -1,3 +1,4 @@
+import { el, errorMessage, requireSelector as req } from "./dom.js";
 import type { DesktopBridge, ProjectRule, ProjectWorkbenchContext, WorkspaceInstructions } from "./protocol.js";
 import type { ProjectWorkbenchState } from "./project-workbench.js";
 
@@ -100,27 +101,6 @@ function cloneBody(): DocumentFragment {
 		bodyTemplate.innerHTML = INSTRUCTIONS_BODY_HTML;
 	}
 	return bodyTemplate.content.cloneNode(true) as DocumentFragment;
-}
-
-function req<T extends Element>(root: ParentNode, selector: string): T {
-	const node = root.querySelector<T>(selector);
-	if (!node) throw new Error(`Missing instructions workbench element: ${selector}`);
-	return node;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-	tag: K,
-	text?: string,
-	className?: string,
-): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (text !== undefined) node.textContent = text;
-	if (className) node.className = className;
-	return node;
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 function draftKey(context: ProjectWorkbenchContext | null): string | null {

@@ -131,13 +131,13 @@ test("Property: projectPendingItem enforces strict state-action invariants acros
 	}
 });
 
-test("formatQueueHeaderHint reflects the active keymap scheme truthfully", () => {
+test("formatQueueHeaderHint reflects the actual Enter action", () => {
 	const fhMac = formatQueueHeaderHint({
 		count: 2,
 		active: true,
 		hasResumable: false,
 		hasNeedsCheck: false,
-		scheme: "freehand",
+		enterAction: "steer",
 		mac: true,
 	});
 	assert.match(fhMac, /2 pending/);
@@ -149,7 +149,7 @@ test("formatQueueHeaderHint reflects the active keymap scheme truthfully", () =>
 		active: true,
 		hasResumable: false,
 		hasNeedsCheck: false,
-		scheme: "orca",
+		enterAction: "queue",
 		mac: false,
 	});
 	assert.match(orcaWin, /Enter queues next turn/);

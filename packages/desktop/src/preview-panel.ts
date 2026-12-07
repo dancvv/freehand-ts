@@ -1,3 +1,4 @@
+import { el } from "./dom.js";
 import { openImageLightbox, renderSafeMarkdown, type MessageActions } from "./message-content.js";
 import type { ArtifactAction, ArtifactPreview, ArtifactRootKind, DesktopBridge } from "./protocol.js";
 
@@ -66,17 +67,6 @@ function buildSandboxedHtmlSrcdoc(html: string): string {
 		return html.replace(/<head\b[^>]*>/iu, (match) => `${match}${csp}`);
 	}
 	return `<!doctype html><html><head><meta charset="utf-8">${csp}</head><body>${html}</body></html>`;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-	tag: K,
-	text?: string,
-	className?: string,
-): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (text !== undefined) node.textContent = text;
-	if (className) node.className = className;
-	return node;
 }
 
 function formatBytes(bytes: number): string {

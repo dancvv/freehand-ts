@@ -21,6 +21,19 @@
 .markdown hr { border: 0; border-top: 1px solid var(--line); }
 .markdown code { font: .92em var(--mono); }
 .markdown :not(pre) > code { padding: 2px 4px; border-radius: 3px; background: var(--chrome); }
+.quote-pill-preview {
+	grid-column: 1 / -1;
+	min-width: 0;
+	max-height: 5.5em;
+	overflow: auto;
+	overflow-wrap: anywhere;
+	line-height: 1.4;
+}
+.quote-pill-preview.markdown > :is(p, ul, ol, blockquote, pre) { margin-block: 0 4px; }
+.quote-pill-preview.markdown > :last-child { margin-bottom: 0; }
+.quote-pill-preview.markdown > :is(h1, h2, h3, h4, h5, h6) { font-size: 1em; margin-block: 6px 3px; }
+.quote-pill-preview.markdown > :first-child { margin-top: 0; }
+.quote-pill-preview pre { padding: 4px 6px; border-radius: 4px; background: var(--chrome); overflow: auto; }
 .markdown-code, .markdown-preview {
 	border: 1px solid var(--line);
 	border-radius: 7px;

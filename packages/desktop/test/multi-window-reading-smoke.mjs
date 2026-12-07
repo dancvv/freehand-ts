@@ -112,106 +112,37 @@ try {
 	await writeFile(join(longDir, "log", "journal.jsonl"), journalLines.join("\n") + "\n");
 	await writeFile(join(longDir, "transcript.json"), JSON.stringify({ items: transcriptItems }));
 
-	// Open longId in Window A, then open Window B on the SAME longId.
+	// Open the long conversation in the single workbench and verify its initial reading position.
 	await pageA.locator(`[data-session-id="${longId}"]`).click();
 	await expect(pageA.locator("#timeline")).toContainText("REPLY_MARKER_24");
-
-	const secondWin = app.waitForEvent("window");
-	await pageA.locator("#new-window").click();
-	const pageB = await secondWin;
-	pageB.on("pageerror", (err) => errors.push(err));
-	await expect(pageB.locator("#phase")).toHaveText("Ready");
-	await pageB.locator(`[data-session-id="${longId}"]`).click();
-	await expect(pageB.locator("#timeline")).toContainText("REPLY_MARKER_24");
-
-	// Verify both windows start at the bottom of the long conversation.
 	const metricsA = await pageA.locator("#scroll").evaluate((el) => ({ top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight }));
 	assert.ok(metricsA.height - metricsA.client > 400, "Long chat must overflow vertically");
 	assert.ok(metricsA.top > 300, "Initial load should follow bottom");
+	assert.equal(app.windows().length, 1);
 
-	// 1. Window A quotes Answer 1 (at top) and writes a draft; Window B quotes Answer 24 (at bottom) and writes its own draft.
 	await pageA.locator("article.message.assistant").first().locator(".message-quote").click();
 	await expect(pageA.locator("#composer-quotes")).toContainText("REPLY_MARKER_1");
 	await pageA.locator("#prompt").evaluate((el) => {
-		el.value += "Window A note";
+		el.value += "Reading note";
 		el.dispatchEvent(new Event("input", { bubbles: true }));
 	});
-
-	await pageB.locator("article.message.assistant").last().locator(".message-quote").click();
-	await expect(pageB.locator("#composer-quotes")).toContainText("REPLY_MARKER_24");
-	await pageB.locator("#prompt").evaluate((el) => {
-		el.value += "Window B note";
-		el.dispatchEvent(new Event("input", { bubbles: true }));
-	});
-
-	// 2. Window A intentionally scrolls ALL THE WAY UP to scrollTop=0 (first message).
-	//    Window B scrolls to the middle (360px).
 	await pageA.locator("#scroll").evaluate((el) => {
 		el.scrollTop = 0;
 		el.dispatchEvent(new Event("scroll"));
 	});
-	await pageB.locator("#scroll").evaluate((el) => {
-		el.scrollTop = 360;
-		el.dispatchEvent(new Event("scroll"));
-	});
-	// Wait for debounced persistence (200ms).
 	await pageA.waitForTimeout(300);
-
-	// Verify per-window localStorage keys are isolated and zero model requests occurred.
-	const storageKeys = await pageA.evaluate(() => Object.keys(localStorage).sort());
-	assert.ok(storageKeys.includes("freehand.workbench-ui.v2:main"), `Expected main UI key in ${JSON.stringify(storageKeys)}`);
-	assert.ok(storageKeys.includes("freehand.workbench-ui.v2:window-2"), `Expected window-2 UI key in ${JSON.stringify(storageKeys)}`);
-	assert.ok(storageKeys.includes("freehand.draft-quotes.v2:main"), `Expected main quote key in ${JSON.stringify(storageKeys)}`);
-	assert.ok(storageKeys.includes("freehand.draft-quotes.v2:window-2"), `Expected window-2 quote key in ${JSON.stringify(storageKeys)}`);
-	await expect(pageA.locator("#composer-quotes")).not.toContainText("REPLY_MARKER_24");
-	await expect(pageB.locator("#composer-quotes")).not.toContainText("REPLY_MARKER_1");
-	assert.equal(requests.length, 0);
-
-	// 3. Switch Window A away to otherId and back to longId, and switch Window B away and back too:
-	//    Window A MUST preserve intentional top (scrollTop === 0, NOT jump to bottom!), AND its quote pill & draft!
-	//    Window B MUST preserve mid (360px) AND its own quote pill & draft untouched!
+	const promptAVal = await pageA.locator("#prompt").inputValue();
+	assert.ok(promptAVal.endsWith("Reading note"));
 	await pageA.locator(`[data-session-id="${otherId}"]`).click();
 	await expect.poll(() => activeSessionId(pageA)).toBe(otherId);
+	await expect(pageA.locator("#prompt")).toHaveValue("");
 	await pageA.locator(`[data-session-id="${longId}"]`).click();
 	await expect.poll(() => activeSessionId(pageA)).toBe(longId);
-
-	await pageB.locator(`[data-session-id="${otherId}"]`).click();
-	await expect.poll(() => activeSessionId(pageB)).toBe(otherId);
-	await pageB.locator(`[data-session-id="${longId}"]`).click();
-	await expect.poll(() => activeSessionId(pageB)).toBe(longId);
-
-	const topAfterSwitchA = await pageA.locator("#scroll").evaluate((el) => el.scrollTop);
-	const topAfterSwitchB = await pageB.locator("#scroll").evaluate((el) => el.scrollTop);
-	assert.equal(topAfterSwitchA, 0, "Intentional scrollTop=0 must be preserved on tab return (must not jump to bottom)");
-	assert.ok(Math.abs(topAfterSwitchB - 360) <= 5, `Window B mid scrollTop must remain ~360 after tab switch, got ${topAfterSwitchB}`);
+	assert.equal(await pageA.locator("#scroll").evaluate((el) => el.scrollTop), 0);
+	await expect(pageA.locator("#prompt")).toHaveValue(promptAVal);
 	await expect(pageA.locator("#composer-quotes")).toContainText("REPLY_MARKER_1");
-	await expect(pageA.locator("#composer-quotes")).not.toContainText("REPLY_MARKER_24");
-	await expect(pageB.locator("#composer-quotes")).toContainText("REPLY_MARKER_24");
-	await expect(pageB.locator("#composer-quotes")).not.toContainText("REPLY_MARKER_1");
-
-	// Verify exact quote text fidelity (no trailing whitespace injected).
-	const promptAVal = await pageA.locator("#prompt").inputValue();
-	assert.ok(promptAVal.endsWith("Window A note"), `Expected exact ending without extra spaces, got: ${JSON.stringify(promptAVal)}`);
-	const promptBVal = await pageB.locator("#prompt").inputValue();
-	assert.ok(promptBVal.endsWith("Window B note"), `Expected exact ending without extra spaces, got: ${JSON.stringify(promptBVal)}`);
 	assert.equal(requests.length, 0);
 
-	// 4. Window B scrolls to bottom (true followBottom=true), switches away & back -> stays at bottom!
-	await pageB.locator("#scroll").evaluate((el) => {
-		el.scrollTop = el.scrollHeight;
-		el.dispatchEvent(new Event("scroll"));
-	});
-	await pageB.locator(`[data-session-id="${otherId}"]`).click();
-	await expect.poll(() => activeSessionId(pageB)).toBe(otherId);
-	await pageB.locator(`[data-session-id="${longId}"]`).click();
-	await expect.poll(() => activeSessionId(pageB)).toBe(longId);
-	const atBottomB = await pageB.locator("#scroll").evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 75);
-	assert.equal(atBottomB, true, "Window B following bottom must stay at bottom after switching back");
-
-	// 5. Verify close & reopen preserves Window A's intentional TOP (scrollTop === 0) + draft + quote origin!
-	const bClosed = pageB.waitForEvent("close");
-	await pageB.close();
-	await bClosed;
 	await app.close();
 	app = undefined;
 
@@ -256,7 +187,7 @@ try {
 	await app.close();
 	app = undefined;
 	assert.deepEqual(errors, []);
-	process.stdout.write("Multi-window reading position & quote metadata E2E passed.\n");
+	process.stdout.write("Single-window reading position & quote metadata E2E passed.\n");
 } finally {
 	if (app) {
 		try { app.process().kill("SIGKILL"); } catch {}

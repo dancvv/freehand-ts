@@ -75,6 +75,7 @@ Intentional differences from upstream:
 - **Isolated state directory:** Sessions, credentials, traces, and snapshots live in `~/.freehandts` (overridable via `FREEHANDTS_HOME`), keeping state separate from the upstream Python CLI.
 - **Turn-preserving rollback:** When an API rejects an edited `transcript.json`, rollback preserves the current turn's completed tool calls and outputs instead of discarding them.
 - **Between-turn config reload:** Between turns, the runtime reloads `config.json` (and `prompt.md` when configuration changes) so model or effort switches made from another client process take effect immediately.
+- **Queue-first GUI:** In the browser and desktop workspace, sending a message during a running turn queues a separate follow-up. Use the explicit steering action to change the running turn. The terminal keymap retains upstream FreeHand behavior.
 - **Rewind context recovery:** Rewinding past the initial message that carried the `<context>` block clears `context_sent`, even if a pre-turn `!command` entry precedes it.
 - **Optional sandboxes:** Host Bash is the default (`host`). Sessions can opt into OS-level isolation (`native`: macOS Seatbelt or Linux Bubblewrap) or container isolation (`docker`, reusing a session container across Bash calls).
 

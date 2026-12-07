@@ -1,5 +1,6 @@
 import { parseSlashInput, type CommandResult, type SlashSelectionMode } from "@freehandts/host/client-ux";
 import type { ComposerSlashCommand } from "./composer-files-protocol.js";
+import { button as buttonEl, el } from "./dom.js";
 
 export interface UiSlashCall {
 	readonly token: string;
@@ -29,6 +30,7 @@ export interface ComposerFilesPopupOptions {
 	readonly popup: HTMLElement;
 	readonly activeSessionId: () => string | null;
 	readonly getCommands: () => readonly ComposerSlashCommand[];
+	readonly allowSlash?: () => boolean;
 	readonly searchFiles: (sessionId: string, query: string) => Promise<readonly string[]>;
 	readonly uiCommands: readonly UiSlashCommand[];
 	readonly replaceText: (text: string, caret: number, sessionId: string) => boolean;
@@ -90,7 +92,7 @@ export class ComposerFilesPopup {
 		const caret = this.options.prompt.selectionStart ?? this.options.prompt.value.length;
 		const before = this.options.prompt.value.slice(0, caret);
 
-		if (/^\/[\w-]*$/.test(before)) {
+		if ((this.options.allowSlash?.() ?? true) && /^\/[\w-]*$/.test(before)) {
 			const word = before.toLowerCase();
 			const isBare = word === "/";
 			const matchedUi = this.options.uiCommands.filter((cmd) => {
@@ -265,20 +267,12 @@ export class ComposerFilesPopup {
 		popup.hidden = this.items.length === 0;
 		for (let i = 0; i < this.items.length; i += 1) {
 			const item = this.items[i]!;
-			const button = document.createElement("button");
-			button.type = "button";
-			button.className = i === this.activeIndex ? "composer-popup-item is-active" : "composer-popup-item";
+			const button = buttonEl("", i === this.activeIndex ? "composer-popup-item is-active" : "composer-popup-item");
 			button.setAttribute("role", "option");
 			button.setAttribute("aria-selected", String(i === this.activeIndex));
-			const keyEl = document.createElement("span");
-			keyEl.className = "composer-popup-key";
-			keyEl.textContent = item.key;
-			button.append(keyEl);
+			button.append(el("span", item.key, "composer-popup-key"));
 			if (item.detail) {
-				const detailEl = document.createElement("span");
-				detailEl.className = "composer-popup-detail";
-				detailEl.textContent = item.detail;
-				button.append(detailEl);
+				button.append(el("span", item.detail, "composer-popup-detail"));
 			}
 			button.addEventListener("mousedown", (event) => {
 				event.preventDefault();

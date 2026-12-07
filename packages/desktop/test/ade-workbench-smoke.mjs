@@ -117,7 +117,7 @@ async function shot(instance, page, name) {
 
 async function assertComposerActionsSameRow(page, label) {
 	const boxes = await page.evaluate(() => {
-		const ids = ["queue-next", "send", "stop"];
+		const ids = ["steer-now", "send", "stop"];
 		return ids.map((id) => {
 			const el = document.getElementById(id);
 			if (!el || el.hidden) return null;
@@ -126,8 +126,8 @@ async function assertComposerActionsSameRow(page, label) {
 		});
 	});
 	const [queueBox, sendBox, stopBox] = boxes;
-	assert.ok(queueBox && sendBox && stopBox, `${label}: expected queue-next, send, and stop to be visible`);
-	assert.ok(Math.abs(queueBox.top - sendBox.top) <= 4, `${label}: queue-next and send must align horizontally: ${JSON.stringify(boxes)}`);
+	assert.ok(queueBox && sendBox && stopBox, `${label}: expected steer-now, send, and stop to be visible`);
+	assert.ok(Math.abs(queueBox.top - sendBox.top) <= 4, `${label}: steer-now and send must align horizontally: ${JSON.stringify(boxes)}`);
 	assert.ok(Math.abs(sendBox.top - stopBox.top) <= 4, `${label}: send and stop must stay on the same row: ${JSON.stringify(boxes)}`);
 	assert.ok(queueBox.right <= sendBox.left && sendBox.right <= stopBox.left, `${label}: actions order left-to-right: ${JSON.stringify(boxes)}`);
 }
@@ -196,7 +196,7 @@ try {
 	await page.locator("#new-session").click();
 	await expect(page.locator("#tabs [role='tab']")).toHaveCount(1);
 	const idA = (await view()).session.meter.sessionId;
-	await page.locator("#new-tab").click();
+	await page.locator("#new-session").click();
 	await expect(page.locator("#tabs [role='tab']")).toHaveCount(2);
 	const idA2 = (await view()).session.meter.sessionId;
 	await page.locator(`#tabs .tab-unit[data-tab-session-id="${idA}"] [role="tab"]`).click();
@@ -206,7 +206,7 @@ try {
 
 	await pick(projectB);
 	await assertFolder(projectB, [], null);
-	await page.locator("#new-tab").click();
+	await page.locator("#new-session").click();
 	await expect(page.locator("#tabs [role='tab']")).toHaveCount(1);
 	const idB = (await view()).session.meter.sessionId;
 
@@ -267,6 +267,7 @@ try {
 	await expect(taskA).toHaveCount(0);
 	await expect(disclosureA).toBeFocused();
 	await expect(taskB).toHaveAttribute("aria-current", "true");
+	await page.locator("#toggle-sidebar-filter").click();
 	await filter.fill("检查令牌并发刷新");
 	await expect(taskA).toBeVisible();
 	await expect(folderB).toHaveCount(0);
@@ -326,14 +327,16 @@ try {
 	await expect(page.locator("#selection-quote-bar")).toBeVisible();
 	await page.locator("#selection-quote-btn").click();
 	const expectedReplyQuote = "> Quoted reply:\n> 两个请求各自启动了刷新。\n>\n> 让后到的调用复用同一个 Promise，避免 401 竞态！";
-	await expect(page.locator("#prompt")).toHaveValue(`${expectedReplyQuote}\n\n请补充超时场景。`);
+	await expect(page.locator("#prompt")).toHaveValue("请补充超时场景。");
+	await expect.poll(() => page.evaluate(async () => (await window.freehand.view()).data.session.draft.text)).toBe(`${expectedReplyQuote}\n\n请补充超时场景。`);
 	await expect(page.locator("#composer-quotes .quote-pill")).toHaveCount(1);
 	assert.equal(requests.length, requestsBeforeQuote, "quoting must trigger zero model requests");
 
 	// Quote user question second: verify BOTH pill order AND outgoing plain-text order match (Reply first, Question second, User draft last)!
 	await page.locator("article.user .message-quote").click();
 	const expectedQuestionQuote = "> Quoted question:\n> 检查令牌并发刷新";
-	await expect(page.locator("#prompt")).toHaveValue(`${expectedReplyQuote}\n\n${expectedQuestionQuote}\n\n请补充超时场景。`);
+	await expect(page.locator("#prompt")).toHaveValue("请补充超时场景。");
+	await expect.poll(() => page.evaluate(async () => (await window.freehand.view()).data.session.draft.text)).toBe(`${expectedReplyQuote}\n\n${expectedQuestionQuote}\n\n请补充超时场景。`);
 	const pillLabels = await page.locator("#composer-quotes .quote-pill-label").allTextContents();
 	assert.deepEqual(pillLabels, ["Quoted reply", "Quoted question"], "pill order must match outgoing plain-text order");
 
@@ -344,7 +347,8 @@ try {
 	await expect(page.locator("#composer-quotes")).toBeHidden();
 	await selectTreeSession(idA);
 	await assertFolder(projectA, [idA2, idA], idA);
-	await expect(page.locator("#prompt")).toHaveValue(`${expectedReplyQuote}\n\n${expectedQuestionQuote}\n\n请补充超时场景。`);
+	await expect(page.locator("#prompt")).toHaveValue("请补充超时场景。");
+	await expect.poll(() => page.evaluate(async () => (await window.freehand.view()).data.session.draft.text)).toBe(`${expectedReplyQuote}\n\n${expectedQuestionQuote}\n\n请补充超时场景。`);
 	await expect(page.locator("#composer-quotes .quote-pill")).toHaveCount(2);
 	assert.equal(requests.length, requestsBeforeQuote, "tab switches must trigger zero model requests");
 	await folderB.locator("button[aria-expanded]").first().click();
@@ -372,7 +376,8 @@ try {
 		dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [globalThis.adeFolder] });
 		dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false });
 	}, projectA);
-	await expect(page.locator("#prompt")).toHaveValue(`${expectedReplyQuote}\n\n${expectedQuestionQuote}\n\n请补充超时场景。`);
+	await expect(page.locator("#prompt")).toHaveValue("请补充超时场景。");
+	await expect.poll(() => page.evaluate(async () => (await window.freehand.view()).data.session.draft.text)).toBe(`${expectedReplyQuote}\n\n${expectedQuestionQuote}\n\n请补充超时场景。`);
 	await expect(page.locator("#composer-quotes .quote-pill")).toHaveCount(2);
 	await page.locator("#composer-quotes .quote-pill").first().locator(".quote-pill-jump").click();
 	await expect(page.locator("article.assistant")).toBeFocused();
@@ -402,7 +407,7 @@ try {
 	await expect(page.locator("#notice-text")).toContainText("Original message is no longer available");
 	const focusedWrongEntry = await page.locator("article.assistant").evaluate((el) => document.activeElement === el);
 	assert.equal(focusedWrongEntry, false, "rewound slot reuse at same entryIndex must never jump to wrong message");
-	await expect(page.locator("#prompt")).toHaveValue(/避免 401 竞态！/);
+	await expect(page.locator("#composer-quotes")).toContainText("避免 401 竞态！");
 
 	// Restore original session A history so remaining checks continue cleanly.
 	await writeFile(journalPath, originalJournal);
@@ -413,7 +418,8 @@ try {
 	// Remove the second (question) quote pill, verify reply quote + user text remain, then send.
 	await page.locator("#composer-quotes .quote-pill").nth(1).locator(".quote-pill-remove").click();
 	await expect(page.locator("#composer-quotes .quote-pill")).toHaveCount(1);
-	await expect(page.locator("#prompt")).toHaveValue(`${expectedReplyQuote}\n\n请补充超时场景。`);
+	await expect(page.locator("#prompt")).toHaveValue("请补充超时场景。");
+	await expect.poll(() => page.evaluate(async () => (await window.freehand.view()).data.session.draft.text)).toBe(`${expectedReplyQuote}\n\n请补充超时场景。`);
 
 	const quoteIdBeforeSend = await page.locator("#composer-quotes .quote-pill").first().getAttribute("data-quote-id");
 	await page.locator("#prompt").focus();
@@ -426,21 +432,21 @@ try {
 	assert.ok(quotedReqText.includes("请补充超时场景。"), "outbound request includes user question");
 	assert.equal(quotedReqText.includes(quoteIdBeforeSend), false, "local quote origin ID must never leak to model");
 
-	// 4. Running follow-ups & keyboard schemes (Official default + optional Orca alternate).
+	// 4. Running follow-ups use one send behavior for both keyboard shortcut schemes.
 	await page.locator("#prompt").fill("Hold keymap turn");
 	await page.locator("#prompt").press("Enter");
 	await expect(page.locator("#phase")).toHaveText("Writing reply");
-	await expect(page.locator("#send")).toHaveText("Add to turn");
-	await expect(page.locator("#queue-next")).toBeVisible();
-	await expect(page.locator("#compose-shortcuts")).toContainText("Enter add to turn");
+	await expect(page.locator("#send")).toHaveText("Queue next");
+	await expect(page.locator("#steer-now")).toBeVisible();
+	await expect(page.locator("#compose-shortcuts")).toContainText("Enter queue next");
 	await assertComposerActionsSameRow(page, "wide-running-followups");
 
-	await page.locator("#prompt").fill("Official queued next");
-	await page.locator("#prompt").press("Control+Enter");
-	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
-	await expect(page.locator(".turn-queue-header")).toContainText("Enter adds to this turn");
-	await page.locator("#prompt").fill("Official steered now");
+	await page.locator("#prompt").fill("Queued next via default Enter");
 	await page.locator("#prompt").press("Enter");
+	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
+	await expect(page.locator(".turn-queue-header")).toContainText("Enter queues next turn");
+	await page.locator("#prompt").fill("Explicit steer now");
+	await page.locator("#steer-now").click();
 	await expect(page.locator(".turn-queue-badge", { hasText: "This turn" })).toBeVisible();
 
 	// Check 135% zoomed narrow layout while running!
@@ -478,7 +484,7 @@ try {
 	await page.keyboard.press("Escape");
 	await expect(page.locator("#phase")).toHaveText("Ready");
 
-	// Switch to optional Alternate (Orca) keymap in Settings and verify Enter queues / Ctrl+Enter steers.
+	// Switch keyboard shortcut scheme and verify the send behavior remains unchanged.
 	await page.locator("#open-settings").click();
 	await page.locator("#keymap-scheme").selectOption("orca");
 	await page.locator("#settings-close").click();
@@ -550,10 +556,10 @@ try {
 	const staleTargetA = beforeNewTab.projectWorkbench.target;
 
 	// Verify ONE unified Session menu (no duplicate trigger) and clarified sidebar vs tab targets!
-	await expect(page.locator(".window-actions [aria-haspopup='menu']")).toHaveCount(1);
+	await expect(page.locator(".workbench-views-actions [aria-haspopup='menu']")).toHaveCount(1);
 	await expect(page.locator("#session-actions-trigger")).toHaveCount(0);
 	await expect(page.locator("#new-session-target")).toContainText("alpha/report");
-	await expect(page.locator("#new-tab-target")).toContainText("alpha/report");
+	await expect(page.locator("#new-tab")).toHaveCount(0);
 	await page.locator("#session-menu-button").focus();
 	await page.keyboard.press("Enter");
 	await expect(page.locator("#session-menu")).toBeVisible();
@@ -571,7 +577,7 @@ try {
 	await expect(page.locator("#session-menu")).toBeHidden();
 	await expect(page.locator("#session-menu-button")).toBeFocused();
 
-	await page.locator("#new-tab").click();
+	await page.locator("#new-session").click();
 	await expect.poll(() => page.evaluate(async () => (await window.freehand.view()).data.session?.meter.sessionId)).not.toBe(idA);
 	const afterNewTabC = await page.evaluate(async () => (await window.freehand.view()).data);
 	const idC = afterNewTabC.session.meter.sessionId;
@@ -623,7 +629,7 @@ try {
 	await page.locator("#clear-project").click();
 	await assertFolder(null, [scratchId1], scratchId1);
 	await expect.poll(() => page.evaluate(async () => (await window.freehand.view()).data.session?.meter.sessionId)).toBe(scratchId1);
-	await page.locator("#new-tab").click();
+	await page.locator("#new-session").click();
 	await expect.poll(() => page.evaluate(async () => (await window.freehand.view()).data.session?.meter.sessionId)).not.toBe(scratchId1);
 	const scratch2 = await page.evaluate(async () => (await window.freehand.view()).data);
 	const scratchDir2 = scratch2.session.meter.workdir;

@@ -1,4 +1,6 @@
 import type { ComposerDraft } from "./composer-types.js";
+import { el, errorMessage } from "./dom.js";
+import { t } from "./i18n.js";
 import type {
 	HistoryActionsBridge,
 	HistoryAskedTarget,
@@ -16,14 +18,6 @@ const STYLE_CSS = `
 	align-items: center;
 	gap: 6px;
 	margin-top: 6px;
-	opacity: 0.44;
-	transition: opacity 140ms ease;
-}
-.message:hover .history-actions-bar,
-.message:focus-within .history-actions-bar,
-.history-actions-bar:hover,
-.history-actions-bar:focus-within {
-	opacity: 1;
 }
 .history-action {
 	font-size: 11.5px;
@@ -233,17 +227,6 @@ export interface HistoryActionsBinding {
 	dispose(): void;
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(
-	tag: K,
-	text = "",
-	className = "",
-): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (text) node.textContent = text;
-	if (className) node.className = className;
-	return node;
-}
-
 async function unwrap<T>(call: () => Promise<Reply<T>>): Promise<T> {
 	const reply = await call();
 	if (!reply.ok) {
@@ -255,7 +238,7 @@ async function unwrap<T>(call: () => Promise<Reply<T>>): Promise<T> {
 }
 
 function errorDetails(error: unknown): { readonly message: string; readonly recovery?: SettingsChange["scope"] } {
-	const message = error instanceof Error ? error.message : String(error);
+	const message = errorMessage(error);
 	const recovery =
 		error instanceof Error && "recovery" in error &&
 		(error.recovery === "defaults" || error.recovery === "session")
@@ -276,6 +259,25 @@ function clearDecorations(timeline: HTMLElement): void {
 	delete timeline.dataset.historyDecorationKey;
 	for (const node of timeline.querySelectorAll(".history-actions-bar, .history-try-again-wrap")) {
 		node.remove();
+	}
+}
+
+export function refreshHistoryActionCopy(button: HTMLButtonElement): void {
+	switch (button.dataset.historyAction) {
+		case "rewind":
+			button.textContent = t("Rewind", "回退");
+			button.setAttribute("aria-label", t("Rewind to before this message", "回退到这条消息之前"));
+			button.title = t("Rewind conversation or files to before this message", "将对话或文件回退到这条消息之前");
+			break;
+		case "branch":
+			button.textContent = t("Branch in new chat", "从此处新建会话");
+			button.setAttribute("aria-label", button.textContent);
+			button.title = t("Branch in new chat from this reply", "保留截至这条回复的对话，新建一个会话");
+			break;
+		case "try-again":
+			button.textContent = t("Try again", "重试");
+			button.title = t("Rewind the conversation to before your last message and send it again", "回到上一条消息之前，再发一次");
+			break;
 	}
 }
 
@@ -849,12 +851,11 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 			const userNode = resolveUserNode(state, target, fallbackUsers, idx);
 			if (userNode) {
 				const bar = el("div", "", "history-actions-bar");
-				const rewindBtn = el("button", "Rewind", "history-action history-rewind");
+				const rewindBtn = el("button", "", "history-action history-rewind");
 				rewindBtn.type = "button";
 				rewindBtn.dataset.historyAction = "rewind";
 				rewindBtn.dataset.historyN = String(target.n);
-				rewindBtn.setAttribute("aria-label", "Rewind to before this message");
-				rewindBtn.title = "Rewind conversation or files to before this message";
+				refreshHistoryActionCopy(rewindBtn);
 				rewindBtn.disabled = disabled;
 				rewindBtn.addEventListener("click", () => void runRewind(inspection.sessionId, target, inspection));
 				bar.append(rewindBtn);
@@ -864,12 +865,11 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 			const replyNode = resolveReplyNode(state, target);
 			if (replyNode) {
 				const foot = el("div", "", "history-actions-bar history-reply-foot");
-				const branchBtn = el("button", "Branch in new chat", "history-action history-branch");
+				const branchBtn = el("button", "", "history-action history-branch");
 				branchBtn.type = "button";
 				branchBtn.dataset.historyAction = "branch";
 				branchBtn.dataset.historyN = String(target.n);
-				branchBtn.setAttribute("aria-label", "Branch in new chat");
-				branchBtn.title = "Branch in new chat from this reply";
+				refreshHistoryActionCopy(branchBtn);
 				branchBtn.disabled = disabled;
 				branchBtn.addEventListener("click", () => void runBranch(inspection.sessionId, target, inspection));
 				foot.append(branchBtn);
@@ -889,17 +889,17 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 				}
 				const wrap = el("div", "", "history-try-again-wrap");
 				const row = el("div", "", "history-failure-actions");
-				const againBtn = el("button", "Try again", "outline history-action history-try-again");
+				const againBtn = el("button", "", "outline history-action history-try-again");
 				againBtn.type = "button";
 				againBtn.dataset.historyAction = "try-again";
 				againBtn.dataset.historyN = String(inspection.tryAgain.n);
-				againBtn.title = "Rewind the conversation to before your last message and send it again";
+				refreshHistoryActionCopy(againBtn);
 				againBtn.disabled = disabled;
 				againBtn.addEventListener("click", () => void runTryAgain(inspection.sessionId, inspection));
 				row.append(againBtn);
 				const note = el(
 					"p",
-					"Rewind the conversation to before your last message and send it again. Existing workspace files stay as they are.",
+					t("Rewind the conversation to before your last message and send it again. Existing workspace files stay as they are.", "回到上一条消息之前，再发一次。保留当前工作区文件。"),
 					"note",
 				);
 				wrap.append(row, note);

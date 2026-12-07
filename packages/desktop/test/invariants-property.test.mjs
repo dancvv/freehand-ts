@@ -331,7 +331,7 @@ test("property: validateCloneUrl blocks option injection and file:// URLs, and f
 	}
 });
 
-test("property: resolvePromptEnter satisfies exhaustive 128-state decision table and scheme duality", () => {
+test("property: resolvePromptEnter satisfies exhaustive decision table independent of shortcut scheme", () => {
 	const bools = [false, true];
 	for (const shiftKey of bools) {
 		for (const ctrlKey of bools) {
@@ -366,8 +366,9 @@ test("property: resolvePromptEnter satisfies exhaustive 128-state decision table
 								assert.equal(fh, "send");
 								assert.equal(orca, "send");
 							} else {
-								assert.notEqual(fh, orca, "Running freehand and orca schemes must be exact duals");
-								assert.ok((fh === "steer" && orca === "queue") || (fh === "queue" && orca === "steer"));
+								const expected = ctrlKey || metaKey ? "steer" : "queue";
+								assert.equal(fh, expected);
+								assert.equal(orca, expected);
 							}
 						}
 					}

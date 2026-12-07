@@ -28,7 +28,6 @@ export function resolvePromptEnter(options: {
 	readonly altKey: boolean;
 	readonly composing: boolean;
 	readonly running: boolean;
-	readonly scheme: KeymapScheme;
 }): EnterAction {
 	if (options.key !== "Enter" || options.shiftKey || options.altKey || options.composing) {
 		return "none";
@@ -36,11 +35,7 @@ export function resolvePromptEnter(options: {
 	if (!options.running) {
 		return "send";
 	}
-	const modified = options.ctrlKey || options.metaKey;
-	if (options.scheme === "orca") {
-		return modified ? "steer" : "queue";
-	}
-	return modified ? "queue" : "steer";
+	return options.ctrlKey || options.metaKey ? "steer" : "queue";
 }
 
 export type GlobalShortcutAction =
@@ -50,7 +45,6 @@ export type GlobalShortcutAction =
 	| "files"
 	| "pick-project"
 	| "new-session"
-	| "new-window"
 	| "close-tab"
 	| "tab-prev"
 	| "tab-next"
@@ -76,7 +70,6 @@ export function resolveGlobalShortcut(options: {
 	if (options.shiftKey) {
 		if (options.code === "BracketLeft") return "tab-prev";
 		if (options.code === "BracketRight") return "tab-next";
-		if (key === "n") return "new-window";
 		if (key === "q") return "quote-selection";
 		return "none";
 	}
@@ -101,8 +94,10 @@ export function resolveGlobalShortcut(options: {
 export interface ComposerKeyHints {
 	readonly sendLabel: string;
 	readonly sendTitle: string;
-	readonly queueLabel: string;
-	readonly queueTitle: string;
+	readonly steerLabel: string;
+	readonly steerTitle: string;
+	readonly stopLabel: string;
+	readonly stopTitle: string;
 	readonly shortcutParts: readonly (readonly [string, string])[];
 	readonly placeholder: string;
 	readonly jumpShortcut: string;
@@ -112,19 +107,39 @@ export interface ComposerKeyHints {
 export function composerHints(options: {
 	readonly running: boolean;
 	readonly externalLocked: boolean;
+	readonly preSession?: boolean;
 	readonly scheme: KeymapScheme;
 	readonly mac: boolean;
 }): ComposerKeyHints {
 	const mod = options.mac ? "⌘" : "Ctrl+";
 	const jumpShortcut = options.scheme === "orca" ? `${mod}J` : `${mod}K`;
 	const terminalShortcut = options.scheme === "orca" ? "" : `${mod}J`;
+	if (options.preSession) {
+		return {
+			sendLabel: "Start conversation",
+			sendTitle: "Start conversation (Enter)",
+			steerLabel: "Steer now",
+			steerTitle: `Steer at safe boundary (${mod}Enter)`,
+			stopLabel: "Stop",
+			stopTitle: "Stop turn (Esc)",
+			shortcutParts: [
+				["Enter", "start"],
+				["Shift Enter", "new line"],
+			],
+			placeholder: "Ask anything to start…",
+			jumpShortcut,
+			terminalShortcut,
+		};
+	}
 	if (!options.running) {
 		const sendLabel = options.externalLocked ? "Save as draft" : "Send";
 		return {
 			sendLabel,
 			sendTitle: `${sendLabel} (Enter)`,
-			queueLabel: "Queue next",
-			queueTitle: `Queue next turn (${mod}Enter)`,
+			steerLabel: "Steer now",
+			steerTitle: `Steer at safe boundary (${mod}Enter)`,
+			stopLabel: "Stop",
+			stopTitle: "Stop turn (Esc)",
 			shortcutParts: [
 				["Enter", options.externalLocked ? "save draft" : "send"],
 				["Shift Enter", "new line"],
@@ -136,27 +151,20 @@ export function composerHints(options: {
 			terminalShortcut,
 		};
 	}
-	const steerKey = options.scheme === "orca" ? `${mod}Enter` : "Enter";
-	const queueKey = options.scheme === "orca" ? "Enter" : `${mod}Enter`;
 	return {
-		sendLabel: "Add to turn",
-		sendTitle: `Add to current turn (${steerKey})`,
-		queueLabel: "Queue next",
-		queueTitle: `Queue for next turn (${queueKey})`,
-		shortcutParts: options.scheme === "orca"
-			? [
-					["Enter", "queue next"],
-					[`${mod}Enter`, "add to turn"],
-					["Shift Enter", "new line"],
-					["Esc", "stop"],
-				]
-			: [
-					["Enter", "add to turn"],
-					[`${mod}Enter`, "queue next"],
-					["Shift Enter", "new line"],
-					["Esc", "stop"],
-				],
-		placeholder: "Add a follow-up to this turn or queue the next turn…",
+		sendLabel: "Queue next",
+		sendTitle: "Queue next turn (Enter)",
+		steerLabel: "Steer now",
+		steerTitle: `Steer at safe boundary (${mod}Enter)`,
+		stopLabel: "Stop",
+		stopTitle: "Stop turn (Esc)",
+		shortcutParts: [
+			["Enter", "queue next"],
+			[`${mod}Enter`, "steer now"],
+			["Shift Enter", "new line"],
+			["Esc", "stop"],
+		],
+		placeholder: "Queue a follow-up without interrupting the current task…",
 		jumpShortcut,
 		terminalShortcut,
 	};

@@ -7,10 +7,10 @@ import {
 	TOOL_LABELS,
 } from "@freehandts/host/client-ux";
 import { AttentionStore } from "./attention.js";
-import { applyUiLanguage, localizePhrase, parseUiLanguage, type UiLanguage } from "./i18n.js";
+import { activeUiLanguage, applyUiLanguage, localizePhrase, parseUiLanguage, t, type UiLanguage } from "./i18n.js";
 import { bindWorkbench } from "./workbench-renderer.js";
 import type { TerminalCapability } from "./workbench-protocol.js";
-import { bindHistoryActions } from "./history-actions-renderer.js";
+import { bindHistoryActions, refreshHistoryActionCopy } from "./history-actions-renderer.js";
 import { ContextDrawer } from "./context-drawer.js";
 import { ConversationFind } from "./conversation-find.js";
 import { ExternalPanel } from "./external-panel.js";
@@ -31,6 +31,7 @@ import {
 	fingerprintSourceText,
 	formatQuoteBlock,
 	insertQuoteIntoDraft,
+	leadingQuotePrefix,
 	LocalQuoteStore,
 	normalizeExcerpt,
 	orderQuotesByDraft,
@@ -39,7 +40,7 @@ import {
 	type DraftQuoteOrigin,
 	type QuotedEntryCandidate,
 } from "./quote-draft.js";
-import { ProjectRail } from "./project-rail.js";
+import { pathBasename, ProjectRail } from "./project-rail.js";
 import { ProjectWorkbench, type ProjectWorkbenchState } from "./project-workbench.js";
 import { GitWorkbenchPanel } from "./git-workbench-panel.js";
 import { SessionLibraryPanel } from "./session-library-panel.js";
@@ -59,7 +60,7 @@ import type {
 	ToolVisibilityMode,
 	Workspace,
 } from "./protocol.js";
-import { assistantContent, hasTextSelection, renderMessageTimeline, type MessageActions } from "./message-content.js";
+import { assistantContent, hasTextSelection, messageSource, renderMessageTimeline, renderSafeMarkdown, type MessageActions } from "./message-content.js";
 import { PreviewPanel } from "./preview-panel.js";
 import { parseUserShellInput } from "./user-shell-protocol.js";
 import { UserShellFeed } from "./user-shell-renderer.js";
@@ -75,17 +76,9 @@ import { bindAppearance, WorkbenchPanels } from "./workbench-panels.js";
 
 declare global {
 	interface Window {
+		saveBeforeExternalNavigation?: () => Promise<void>;
 		readonly freehand: DesktopBridge;
 	}
-}
-
-interface JumpOption {
-	readonly kind: "tab" | "session" | "project" | "action";
-	readonly title: string;
-	readonly detail: string;
-	readonly search: string;
-	readonly running: boolean;
-	readonly choose: () => void;
 }
 
 const api = window.freehand;
@@ -99,22 +92,24 @@ const layout = {
 	clear: element("clear-project", HTMLButtonElement),
 	newSession: element("new-session", HTMLButtonElement),
 	newSessionTarget: element("new-session-target", HTMLElement),
-	newWindow: element("new-window", HTMLButtonElement),
 	jumpPalette: element("jump-palette", HTMLButtonElement),
 	jumpKbd: element("jump-kbd", HTMLElement),
 	menuFindKbd: element("menu-find-kbd", HTMLElement),
 	sidebarScopeLabel: element("sidebar-scope-label", HTMLElement),
 	sidebarListHeading: element("sidebar-list-heading", HTMLElement),
 	projectTools: element("project-tools", HTMLElement),
+	sidebarFilterWrap: element("rail-filter-wrap", HTMLElement),
+	sidebarFilterToggle: element("toggle-sidebar-filter", HTMLButtonElement),
 	sidebarFilter: element("sidebar-filter", HTMLInputElement),
+	railMore: element("rail-more", HTMLDetailsElement),
+	railMoreSummary: element("rail-more-summary", HTMLElement),
+	railMoreActions: element("rail-more-actions", HTMLElement),
 	refresh: element("refresh", HTMLButtonElement),
 	project: element("project-name", HTMLElement),
 	projectPath: element("project-path", HTMLElement),
 	list: element("sessions", HTMLElement),
 	tabbar: element("tabbar", HTMLElement),
 	tabs: element("tabs", HTMLElement),
-	newTab: element("new-tab", HTMLButtonElement),
-	newTabTarget: element("new-tab-target", HTMLElement),
 	title: element("conversation-title", HTMLElement),
 	folder: element("conversation-folder", HTMLElement),
 	notice: element("notice", HTMLElement),
@@ -132,11 +127,6 @@ const layout = {
 	workbenchResizer: element("workbench-resizer", HTMLElement),
 	empty: element("empty", HTMLElement),
 	emptyTitle: element("empty-title", HTMLElement),
-	emptyCopy: element("empty-copy", HTMLElement),
-	emptyAction: element("empty-action", HTMLButtonElement),
-	emptyFiles: element("empty-files", HTMLButtonElement),
-	emptyInstructions: element("empty-instructions", HTMLButtonElement),
-	emptyGit: element("empty-git", HTMLButtonElement),
 	viewFiles: element("view-files", HTMLButtonElement),
 	viewInstructions: element("view-instructions", HTMLButtonElement),
 	viewGit: element("view-git", HTMLButtonElement),
@@ -178,11 +168,9 @@ const layout = {
 	copy: element("copy-resume", HTMLButtonElement),
 	model: element("compose-model", HTMLButtonElement),
 	modelPickerPopover: element("model-picker-popover", HTMLElement),
-	startComposer: element("start-composer", HTMLFormElement),
-	startPrompt: element("start-prompt", HTMLTextAreaElement),
-	startSend: element("start-send", HTMLButtonElement),
-	startModel: element("start-model", HTMLButtonElement),
-	startModelPopover: element("start-model-popover", HTMLElement),
+	composeEnv: element("compose-env", HTMLButtonElement),
+	composeMeter: element("compose-meter", HTMLElement),
+	composeMeterSummary: element("compose-meter-summary", HTMLElement),
 	quickContext: element("compose-context", HTMLElement),
 	quickCost: element("compose-cost", HTMLElement),
 	quickBash: element("compose-bash", HTMLElement),
@@ -228,7 +216,11 @@ let switchSeq = 0;
 let running = false;
 let stopping = false;
 let sending = false;
+let startingFromHero = false;
 let composing = false;
+function isNavLocked(): boolean {
+	return changing || startingFromHero;
+}
 let keymapScheme: KeymapScheme = loadKeymapScheme();
 let recovery: SettingsChange["scope"] | undefined;
 let activeDelta: { readonly role: "assistant"; readonly text: Text } | null = null;
@@ -261,6 +253,7 @@ const tools = new ToolTrace({
 const timelineCache = new TimelineCache();
 const sessionUi = new SessionUiStore(undefined, null);
 const quoteStore = new LocalQuoteStore(undefined, null);
+let editingQuoteSource = false;
 let expectedProgrammaticScrollTop: number | null = null;
 let scrollPersistTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -324,7 +317,7 @@ panels.setDrawerHandler(
 	},
 	() => conversationFind.handleEscape() || contextDrawer.handleEscape() || previewPanel.handleEscape(),
 );
-document.querySelector(".windowbar")?.classList.toggle("mac", isMac);
+document.querySelector(".windowbar")?.classList.toggle("mac", isMac && document.documentElement.dataset.freehandClient !== "web");
 const applyAppearance = bindAppearance(element("theme", HTMLSelectElement), (theme) => {
 	void api.saveSettings({ scope: "defaults", model: "", theme }).catch(() => {});
 });
@@ -344,21 +337,35 @@ layout.toolVisibilitySelect.addEventListener("change", () => {
 });
 let lastPhaseEnglish = "Loading workspace";
 function applyLanguage(lang: UiLanguage): void {
+	const changed = activeUiLanguage() !== lang;
 	applyUiLanguage(lang);
+	if (changed) {
+		timelineCache.clear();
+		for (const header of layout.timeline.querySelectorAll<HTMLElement>(".message-bar")) {
+			const role = header.closest(".message.user") ? "user" : "assistant";
+			if (role === "user") header.parentElement?.querySelector("h2.sr-only")?.replaceChildren(localizePhrase("You"));
+			header.replaceWith(createMessageHeader(role));
+		}
+		for (const button of layout.timeline.querySelectorAll<HTMLButtonElement>("[data-history-action]")) {
+			refreshHistoryActionCopy(button);
+		}
+	}
 	layout.languageSelect.value = lang;
 	try { localStorage.setItem("freehand:language", lang); } catch {}
 	phase(lastPhaseEnglish);
-	const hasSession = Boolean(view.session);
-	const hasWorkspace = Boolean(view.project);
-	const rawTitle = hasSession ? "What are you working on?" : hasWorkspace ? "Start a session" : "Choose a working folder";
-	const rawCopy = hasSession
-		? (hasWorkspace ? "Send a message to begin, or inspect project files and instructions." : "Send a message to begin.")
-		: hasWorkspace ? "Start a conversation in this folder, resume a saved session, or open project files and instructions."
-		: "Start a session in a local folder, or pick a saved session from the sidebar.";
-	layout.emptyTitle.textContent = localizePhrase(rawTitle);
-	layout.emptyCopy.textContent = localizePhrase(rawCopy);
-	const hints = composerHints({ running, externalLocked: external.locked, scheme: keymapScheme, mac: isMac });
-	layout.prompt.placeholder = localizePhrase(hints.placeholder);
+	renderEmptyState();
+	renderNewSessionMeta(view);
+	renderEnvChip(view);
+	modelPicker.refreshCopy();
+	projectRail.render(view, { busy: isNavLocked() });
+	sessionLibrary.refreshRailCopy();
+	renderTabs();
+	renderRunningIndicator();
+	renderAttentionUi();
+	renderQuotePills();
+	if (view.session) renderMeter(view.session.meter, view.session.elapsedSeconds);
+	syncViewMoreButton();
+	syncControls();
 }
 layout.languageSelect.addEventListener("change", () => {
 	const lang = parseUiLanguage(layout.languageSelect.value);
@@ -393,13 +400,14 @@ function renderAttentionUi(): void {
 		layout.activityInbox.replaceChildren();
 	} else {
 		const pills: HTMLElement[] = [];
-		if (summary.blocked > 0) pills.push(node("span", `${summary.blocked} needs you`, "activity-pill is-blocked"));
-		if (summary.working > 0) pills.push(node("span", `${summary.working} working`, "activity-pill is-working"));
-		if (summary.done > 0) pills.push(node("span", `${summary.done} done`, "activity-pill is-done"));
+		if (summary.blocked > 0) pills.push(node("span", t(`${summary.blocked} needs you`, `${summary.blocked} 项待处理`), "activity-pill is-blocked"));
+		if (summary.working > 0) pills.push(node("span", t(`${summary.working} working`, `${summary.working} 项运行中`), "activity-pill is-working"));
+		if (summary.done > 0) pills.push(node("span", t(`${summary.done} done`, `${summary.done} 项已完成`), "activity-pill is-done"));
 		layout.activitySummary.replaceChildren(...pills);
 		layout.activityInbox.replaceChildren(...summary.entries.map((entry) => {
 			const row = node("button", undefined, "activity-row");
 			row.type = "button";
+			row.disabled = isNavLocked();
 			row.dataset.attentionSession = entry.sessionId;
 			row.append(node("span", undefined, `activity-row-dot is-${entry.state}`));
 			const body = node("span", undefined, "activity-row-body");
@@ -547,8 +555,10 @@ interface EditingFollowUpState {
 	readonly stashedContent: ComposerContent;
 	readonly stashedSelection: readonly [number, number] | null;
 	readonly stashedDirty: boolean;
+	readonly quotes: LocalQuoteStore;
 }
 let editingFollowUp: EditingFollowUpState | null = null;
+function draftQuotes(): LocalQuoteStore { return editingFollowUp?.quotes ?? quoteStore; }
 const editBanner = element("composer-edit-banner", HTMLElement);
 const editQueueSave = element("edit-queue-save", HTMLButtonElement);
 const editQueueCancel = element("edit-queue-cancel", HTMLButtonElement);
@@ -556,12 +566,13 @@ const editQueueCancel = element("edit-queue-cancel", HTMLButtonElement);
 function cancelEditingFollowUp(restoreStash = true): void {
 	const current = editingFollowUp;
 	editingFollowUp = null;
+	editingQuoteSource = false;
 	editBanner.hidden = true;
 	editor.setPersistSuspended(false);
 	if (current && restoreStash && activeSessionId() === current.sessionId) {
 		editor.applyContent(current.stashedContent, current.sessionId, current.stashedDirty);
 		editor.restoreSelection(current.stashedSelection);
-		quoteStore.reconcile(current.sessionId, layout.prompt.value);
+		draftQuotes().reconcile(current.sessionId, editor.text);
 		renderQuotePills();
 	}
 	syncControls();
@@ -569,18 +580,19 @@ function cancelEditingFollowUp(restoreStash = true): void {
 
 function beginEditingFollowUp(item: FollowUp): void {
 	const sessionId = activeSessionId();
-	if (!sessionId || sending || changing) return;
+	if (!sessionId || sending || isNavLocked()) return;
 	if (item.state === "started" || item.state === "unconfirmed") return;
 	cancelHeldSend();
 	const stashedContent = editingFollowUp ? editingFollowUp.stashedContent : editor.value();
 	const stashedSelection = editingFollowUp ? editingFollowUp.stashedSelection : editor.selectionRange();
 	const stashedDirty = editingFollowUp ? editingFollowUp.stashedDirty : editor.unsettled;
-	editingFollowUp = { sessionId, followUpId: item.id, stashedContent, stashedSelection, stashedDirty };
+	editingFollowUp = { sessionId, followUpId: item.id, stashedContent, stashedSelection, stashedDirty, quotes: new LocalQuoteStore(null) };
+	editingQuoteSource = false;
 	editBanner.hidden = false;
 	editor.setPersistSuspended(true);
 	const body: ComposerContent = item.content ?? { text: item.text, images: [], comments: [] };
 	editor.applyContent(body, sessionId, false);
-	quoteStore.reconcile(sessionId, layout.prompt.value);
+	draftQuotes().reconcile(sessionId, editor.text);
 	renderQuotePills();
 	syncControls();
 	layout.prompt.focus();
@@ -588,7 +600,7 @@ function beginEditingFollowUp(item: FollowUp): void {
 
 async function saveEditingFollowUp(): Promise<void> {
 	const current = editingFollowUp;
-	if (!current || activeSessionId() !== current.sessionId || sending || changing) return;
+	if (!current || activeSessionId() !== current.sessionId || sending || isNavLocked()) return;
 	if (!editor.hasMessage) {
 		notice("Pending message cannot be empty. Cancel or remove it instead.");
 		return;
@@ -599,6 +611,7 @@ async function saveEditingFollowUp(): Promise<void> {
 		const updatedContent = editor.value();
 		await request(() => api.updateFollowUp({ sessionId: current.sessionId, id: current.followUpId, content: updatedContent }));
 		editingFollowUp = null;
+		editingQuoteSource = false;
 		editBanner.hidden = true;
 		editor.setPersistSuspended(false);
 		sending = false;
@@ -606,7 +619,7 @@ async function saveEditingFollowUp(): Promise<void> {
 		if (activeSessionId() === current.sessionId) {
 			editor.applyContent(current.stashedContent, current.sessionId, current.stashedDirty);
 			editor.restoreSelection(current.stashedSelection);
-			quoteStore.reconcile(current.sessionId, layout.prompt.value);
+			draftQuotes().reconcile(current.sessionId, editor.text);
 			renderQuotePills();
 			layout.prompt.focus();
 		}
@@ -627,10 +640,13 @@ editQueueSave.addEventListener("click", () => {
 
 const editor = new ComposerEditor(api, layout.prompt, layout.composerChips, () => {
 	const sessionId = activeSessionId();
-	if (sessionId) {
-		quoteStore.reconcile(sessionId, layout.prompt.value);
-		renderQuotePills();
+	if (!sessionId) {
+		persistStartDraft(layout.prompt.value, view.windowId);
+		syncControls();
+		return;
 	}
+	draftQuotes().reconcile(sessionId, editor.text);
+	renderQuotePills();
 	if (heldSendTicket) {
 		if (
 			heldSendTicket.sessionId !== sessionId ||
@@ -654,6 +670,8 @@ const editor = new ComposerEditor(api, layout.prompt, layout.composerChips, () =
 	onNotice: (text) => noticeInfo(text),
 	onPreview: openChipPreview,
 });
+// Keep ComposerEditor persistence suspended until an active session is selected.
+editor.setPersistSuspended(true);
 const suggestionGhost = new SuggestionGhost(
 	api,
 	layout.prompt,
@@ -707,6 +725,10 @@ const workbench = bindWorkbench({
 		syncTerminalMenuItem();
 	},
 });
+function focusChatComposer(): void {
+	selectView("scroll");
+	layout.prompt.focus();
+}
 const projectWorkbench = new ProjectWorkbench({
 	api,
 	filesPanel: layout.filesPanel,
@@ -716,11 +738,7 @@ const projectWorkbench = new ProjectWorkbench({
 		panels.leaveSidebar();
 		void change(() => api.newSession(), "prompt");
 	},
-	onBackToDraft: () => {
-		selectView("scroll");
-		if (view.session) layout.prompt.focus();
-		else if (!layout.emptyAction.hidden) layout.emptyAction.focus();
-	},
+	onBackToDraft: focusChatComposer,
 });
 const gitWorkbench = new GitWorkbenchPanel({
 	api,
@@ -730,11 +748,7 @@ const gitWorkbench = new GitWorkbenchPanel({
 		panels.leaveSidebar();
 		void change(() => api.newSession(), "prompt");
 	},
-	onBackToDraft: () => {
-		selectView("scroll");
-		if (view.session) layout.prompt.focus();
-		else if (!layout.emptyAction.hidden) layout.emptyAction.focus();
-	},
+	onBackToDraft: focusChatComposer,
 	onReviewChanges: () => {
 		if (view.session) selectView("turn-review");
 	},
@@ -789,11 +803,7 @@ function displaySessionTitle(sessionId: string, rawTitle: string): string {
 	return inferredTitles.get(sessionId) ?? rawTitle;
 }
 
-function getProjectGroups(workspace: Workspace): readonly ProjectGroup[] {
-	return workspace.projectGroups;
-}
-
-function collectVisiblePaths(workspace: Workspace, groups: readonly ProjectGroup[]): string[] {
+function collectVisiblePaths(workspace: Workspace, groups: readonly ProjectGroup[] = workspace.projectGroups): string[] {
 	const paths: string[] = [];
 	if (workspace.project) paths.push(workspace.project);
 	for (const group of groups) {
@@ -856,55 +866,102 @@ layout.workbenchResizer.addEventListener("keydown", (event) => {
 		applySplitWidth(window.innerWidth * 0.62);
 	}
 });
-layout.workbenchResizer.addEventListener("pointerdown", (startEvent) => {
-	if (startEvent.button !== 0) return;
-	startEvent.preventDefault();
-	layout.workbenchResizer.setPointerCapture(startEvent.pointerId);
-	layout.workbenchResizer.classList.add("dragging");
-	const wbRect = layout.workbench.getBoundingClientRect();
-	const onMove = (moveEvent: PointerEvent) => {
-		applySplitWidth(wbRect.right - moveEvent.clientX);
-	};
-	const onUp = () => {
-		layout.workbenchResizer.classList.remove("dragging");
-		layout.workbenchResizer.removeEventListener("pointermove", onMove);
-		layout.workbenchResizer.removeEventListener("pointerup", onUp);
-		layout.workbenchResizer.removeEventListener("pointercancel", onUp);
-	};
-	layout.workbenchResizer.addEventListener("pointermove", onMove);
-	layout.workbenchResizer.addEventListener("pointerup", onUp);
-	layout.workbenchResizer.addEventListener("pointercancel", onUp);
+function bindPointerResize(handle: HTMLElement, onDrag: (rect: DOMRect, event: PointerEvent) => void): void {
+	handle.addEventListener("pointerdown", (startEvent) => {
+		if (startEvent.button !== 0) return;
+		startEvent.preventDefault();
+		handle.setPointerCapture(startEvent.pointerId);
+		handle.classList.add("dragging");
+		const wbRect = layout.workbench.getBoundingClientRect();
+		const onMove = (moveEvent: PointerEvent) => onDrag(wbRect, moveEvent);
+		const onUp = () => {
+			handle.classList.remove("dragging");
+			handle.removeEventListener("pointermove", onMove);
+			handle.removeEventListener("pointerup", onUp);
+			handle.removeEventListener("pointercancel", onUp);
+		};
+		handle.addEventListener("pointermove", onMove);
+		handle.addEventListener("pointerup", onUp);
+		handle.addEventListener("pointercancel", onUp);
+	});
+}
+bindPointerResize(layout.workbenchResizer, (wbRect, moveEvent) => {
+	applySplitWidth(wbRect.right - moveEvent.clientX);
 });
 
+function visibleViewMoreItems(): HTMLButtonElement[] {
+	return Array.from(viewMoreMenu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([hidden]):not(:disabled)'));
+}
 function closeViewMoreMenu(returnFocus = false): void {
 	if (viewMoreMenu.hidden) return;
 	viewMoreMenu.hidden = true;
 	viewMoreButton.setAttribute("aria-expanded", "false");
 	if (returnFocus) viewMoreButton.focus({ preventScroll: true });
 }
-function toggleViewMoreMenu(): void {
-	const opening = viewMoreMenu.hidden;
-	viewMoreMenu.hidden = !opening;
-	viewMoreButton.setAttribute("aria-expanded", String(opening));
-	if (opening) {
-		const first = viewMoreMenu.querySelector<HTMLButtonElement>("button:not([hidden])");
-		first?.focus({ preventScroll: true });
-	}
+function openViewMoreMenu(which: "first" | "last" = "first"): void {
+	viewMoreMenu.hidden = false;
+	viewMoreButton.setAttribute("aria-expanded", "true");
+	const items = visibleViewMoreItems();
+	(which === "last" ? items.at(-1) : items[0])?.focus({ preventScroll: true });
 }
 viewMoreButton.addEventListener("click", (event) => {
 	event.stopPropagation();
-	toggleViewMoreMenu();
+	if (viewMoreMenu.hidden) openViewMoreMenu("first");
+	else closeViewMoreMenu(false);
+});
+viewMoreButton.addEventListener("keydown", (event) => {
+	if (event.key === "ArrowDown") {
+		event.preventDefault();
+		openViewMoreMenu("first");
+	} else if (event.key === "ArrowUp") {
+		event.preventDefault();
+		openViewMoreMenu("last");
+	}
 });
 document.addEventListener("pointerdown", (event) => {
-	if (!viewMoreMenu.hidden && event.target instanceof Node && !viewMoreWrap.contains(event.target)) {
+	const target = event.target instanceof Node ? event.target : null;
+	if (!viewMoreMenu.hidden && target && !viewMoreWrap.contains(target)) {
 		closeViewMoreMenu(false);
+	}
+	if (layout.railMore.open && target && !layout.railMore.contains(target)) {
+		layout.railMore.open = false;
+	}
+});
+layout.railMore.addEventListener("keydown", (event) => {
+	if (event.key === "Escape" && layout.railMore.open && !event.isComposing) {
+		event.preventDefault();
+		event.stopPropagation();
+		layout.railMore.open = false;
+		layout.railMoreSummary.focus({ preventScroll: true });
 	}
 });
 viewMoreMenu.addEventListener("keydown", (event) => {
-	if (event.key === "Escape" && !event.isComposing) {
+	if (event.isComposing) return;
+	if (event.key === "Escape") {
 		event.preventDefault();
 		event.stopPropagation();
 		closeViewMoreMenu(true);
+		return;
+	}
+	if (event.key === "Tab") {
+		closeViewMoreMenu(false);
+		return;
+	}
+	const items = visibleViewMoreItems();
+	if (!items.length) return;
+	const current = document.activeElement instanceof HTMLButtonElement ? items.indexOf(document.activeElement) : -1;
+	if (event.key === "ArrowDown") {
+		event.preventDefault();
+		items[(current + 1 + items.length) % items.length]?.focus({ preventScroll: true });
+	} else if (event.key === "ArrowUp") {
+		event.preventDefault();
+		items[(current - 1 + items.length) % items.length]?.focus({ preventScroll: true });
+	} else if (event.key === "Home") {
+		event.preventDefault();
+		items[0]?.focus({ preventScroll: true });
+	} else if (event.key === "End") {
+		event.preventDefault();
+		items.at(-1)?.focus({ preventScroll: true });
 	}
 });
 
@@ -934,25 +991,25 @@ terminalDrawerResizer.addEventListener("keydown", (event) => {
 		applyTerminalDrawerHeight(current - 28);
 	}
 });
-terminalDrawerResizer.addEventListener("pointerdown", (startEvent) => {
-	if (startEvent.button !== 0) return;
-	startEvent.preventDefault();
-	terminalDrawerResizer.setPointerCapture(startEvent.pointerId);
-	terminalDrawerResizer.classList.add("dragging");
-	const wbRect = layout.workbench.getBoundingClientRect();
-	const onMove = (moveEvent: PointerEvent) => {
-		applyTerminalDrawerHeight(wbRect.bottom - moveEvent.clientY);
-	};
-	const onUp = () => {
-		terminalDrawerResizer.classList.remove("dragging");
-		terminalDrawerResizer.removeEventListener("pointermove", onMove);
-		terminalDrawerResizer.removeEventListener("pointerup", onUp);
-		terminalDrawerResizer.removeEventListener("pointercancel", onUp);
-	};
-	terminalDrawerResizer.addEventListener("pointermove", onMove);
-	terminalDrawerResizer.addEventListener("pointerup", onUp);
-	terminalDrawerResizer.addEventListener("pointercancel", onUp);
+bindPointerResize(terminalDrawerResizer, (wbRect, moveEvent) => {
+	applyTerminalDrawerHeight(wbRect.bottom - moveEvent.clientY);
 });
+
+const compactTools = matchMedia("(max-width: 600px)");
+function syncTerminalPlacement(): void {
+	const inMenu = compactTools.matches;
+	if (inMenu) {
+		if (layout.viewTerminal.parentElement !== viewMoreMenu) viewMoreMenu.append(layout.viewTerminal);
+		layout.viewTerminal.className = "view-more-item";
+		layout.viewTerminal.setAttribute("role", "menuitem");
+	} else {
+		if (layout.viewTerminal.parentElement !== viewMoreWrap.parentElement) viewMoreWrap.before(layout.viewTerminal);
+		layout.viewTerminal.className = "quiet";
+		layout.viewTerminal.removeAttribute("role");
+	}
+	syncViewMoreButton();
+}
+compactTools.addEventListener("change", syncTerminalPlacement);
 
 function syncViewMoreButton(): void {
 	const secondaryName =
@@ -960,16 +1017,18 @@ function syncViewMoreButton(): void {
 			: activeViewId === "git-workbench-panel" ? "Git"
 			: activeViewId === "web-preview-panel" ? "Preview"
 			: null;
-	const termShown = terminalDrawerOpen && view.session !== null;
+	const terminalInMenu = layout.viewTerminal.parentElement === viewMoreMenu;
+	const termShown = terminalInMenu && terminalDrawerOpen && view.session !== null;
 	const parts: string[] = [];
 	if (secondaryName) parts.push(secondaryName);
 	if (termShown) parts.push("Terminal");
-	viewMoreLabel.textContent = parts.length > 0 ? `More · ${parts.join(" · ")}` : "More";
+	viewMoreLabel.textContent = parts.length > 0 ? parts.map((label) => localizePhrase(label)).join(" · ") : localizePhrase("Tools");
 	viewMoreButton.classList.toggle("has-active", parts.length > 0);
 	const upperVisible = !layout.viewInstructions.hidden || !layout.viewGit.hidden || !layout.viewWebPreview.hidden;
-	viewMoreSep.hidden = !upperVisible || layout.viewTerminal.hidden;
-	viewMoreWrap.hidden = !upperVisible && layout.viewTerminal.hidden;
+	viewMoreSep.hidden = !upperVisible || !terminalInMenu || layout.viewTerminal.hidden;
+	viewMoreWrap.hidden = !upperVisible && (!terminalInMenu || layout.viewTerminal.hidden);
 }
+syncTerminalPlacement();
 
 function syncTerminalMenuItem(): void {
 	if (terminalCapability && !terminalCapability.available) {
@@ -977,12 +1036,13 @@ function syncTerminalMenuItem(): void {
 		layout.viewTerminal.dataset.unavailable = "true";
 		layout.viewTerminal.setAttribute("aria-description", reason);
 		layout.viewTerminal.title = reason;
-		viewTerminalKbd.textContent = "Unavailable";
+		viewTerminalKbd.textContent = localizePhrase("Unavailable");
 		return;
 	}
 	delete layout.viewTerminal.dataset.unavailable;
 	layout.viewTerminal.removeAttribute("aria-description");
-	layout.viewTerminal.title = lastTerminalShortcut ? `Terminal (${lastTerminalShortcut})` : "Terminal";
+	const termName = localizePhrase("Terminal");
+	layout.viewTerminal.title = lastTerminalShortcut ? `${termName} (${lastTerminalShortcut})` : termName;
 	viewTerminalKbd.textContent = lastTerminalShortcut ?? "";
 }
 
@@ -996,7 +1056,7 @@ function syncTerminalDrawerUi(): void {
 }
 
 async function openTerminalDrawer(autoStart = true): Promise<void> {
-	if (changing) return;
+	if (isNavLocked()) return;
 	closeViewMoreMenu(false);
 	const activeEl = document.activeElement;
 	if (activeEl instanceof HTMLElement && !terminalDrawerEl.contains(activeEl)) {
@@ -1057,7 +1117,7 @@ function selectView(id: string, switchingSession = false) {
 	closeViewMoreMenu(false);
 	const wasReading = !layout.scroll.hidden;
 	const reviewing = id === "turn-review";
-	const canSplit = id !== "scroll" && wideReview.matches && view.session !== null && (splitPaneEnabled || reviewing);
+	const canSplit = id !== "scroll" && wideReview.matches && view.session !== null && splitPaneEnabled;
 	const reading = id === "scroll" || canSplit;
 	const currentId = activeSessionId();
 	if (!switchingSession && currentId && wasReading && !reading) {
@@ -1067,7 +1127,7 @@ function selectView(id: string, switchingSession = false) {
 	layout.workbench.classList.toggle("review-split", reviewing && canSplit);
 	layout.workbench.classList.toggle("side-split", canSplit);
 	layout.workbenchResizer.hidden = !canSplit;
-	layout.toggleSplitPane.hidden = view.session === null || !wideReview.matches;
+	layout.toggleSplitPane.hidden = id === "scroll" || view.session === null || !wideReview.matches;
 	layout.toggleSplitPane.setAttribute("aria-pressed", String(splitPaneEnabled));
 	if (canSplit) {
 		if (previewPanelOpen) previewPanel.closeAll();
@@ -1120,7 +1180,7 @@ layout.toggle.addEventListener("click", () => {
 });
 
 async function openWorkbenchView(kind: "files" | "instructions" | "git" | "terminal", autoStartTerminal = true) {
-	if (changing) return;
+	if (isNavLocked()) return;
 	if (kind === "terminal") {
 		await openTerminalDrawer(autoStartTerminal);
 		return;
@@ -1141,7 +1201,7 @@ function insertWorkbenchPath(path: string, target: ProjectWorkbenchTarget): bool
 	const current = view.projectWorkbench?.target;
 	const sessionId = activeSessionId();
 	if (
-		changing || sending || !sessionId || !current ||
+		isNavLocked() || sending || !sessionId || !current ||
 		target.kind !== "session" || current.kind !== "session" ||
 		current.sessionId !== sessionId || target.sessionId !== sessionId ||
 		current.selection !== target.selection ||
@@ -1169,8 +1229,9 @@ for (const button of views.querySelectorAll(".workbench-views-tabs button[aria-c
 		if (id === "git-workbench-panel" && view.projectWorkbench) gitWorkbench.focus();
 	});
 }
-window.addEventListener("pagehide", () => {
+window.addEventListener("pagehide", (event) => {
 	captureCurrentSessionState();
+	if (event.persisted) return;
 	workbench.dispose();
 	projectWorkbench.dispose();
 	projectRail.dispose();
@@ -1190,7 +1251,7 @@ const external = new ExternalPanel(
 	element("external-status", HTMLElement),
 	syncControls,
 );
-const queueNext = element("queue-next", HTMLButtonElement);
+const steerNow = element("steer-now", HTMLButtonElement);
 const activity = new TurnActivity(layout.form);
 const historyActions = bindHistoryActions({
 	bridge: api,
@@ -1205,54 +1266,42 @@ const historyActions = bindHistoryActions({
 	onNoticeClear: () => notice(),
 });
 const settings = new SettingsPanel(api, (next) => {
+	if (isNavLocked() || next.revision < revision) return;
 	notice();
 	render(next);
-	if (view.session) layout.prompt.focus();
-	else layout.startPrompt.focus();
+	layout.prompt.focus();
 });
+let startDraftHydratedFor: string | null = null;
 const modelPicker = new ModelPicker({
 	trigger: layout.model,
 	popover: layout.modelPickerPopover,
-	scope: "session",
-	api,
-	onApplied: (next, infoNotice) => {
-		if (infoNotice) noticeInfo(infoNotice);
-		else notice();
-		render(next);
-		if (view.session) layout.prompt.focus();
-	},
-	onError: showError,
-	onCloseFocus: () => {
-		if (view.session) layout.prompt.focus();
-	},
-	onOpenSettings: () => {
-		void settings.show("defaults", { section: "settings-controls" });
-	},
-	isBusy: () => running || sending || changing,
-});
-const startModelPicker = new ModelPicker({
-	trigger: layout.startModel,
-	popover: layout.startModelPopover,
 	scope: "defaults",
 	api,
-	onApplied: (next, infoNotice) => {
+	onApplied: (next, infoNotice, applied) => {
+		if (isNavLocked() || next.revision < revision) return false;
+		const currentId = activeSessionId();
+		if (applied?.scope === "session") {
+			if (!applied.sessionId || currentId !== applied.sessionId || next.session?.meter.sessionId !== applied.sessionId) {
+				return false;
+			}
+		} else if (applied?.scope === "defaults") {
+			if (currentId !== null || next.session !== null) return false;
+		}
 		if (infoNotice) noticeInfo(infoNotice);
 		else notice();
 		render(next);
-		if (!view.session) layout.startPrompt.focus();
+		if (applied?.shouldFocus !== false) layout.prompt.focus();
+		return true;
 	},
 	onError: showError,
 	onCloseFocus: () => {
-		if (!view.session) layout.startPrompt.focus();
+		layout.prompt.focus();
 	},
-	onOpenSettings: () => {
-		void settings.show("defaults", { section: "settings-controls" });
+	onOpenSettings: (scope, modelListConnection) => {
+		void settings.show(scope, { section: "settings-controls", modelListConnection });
 	},
-	isBusy: () => running || sending || changing || startingFromHero,
+	isBusy: () => running || sending || isNavLocked(),
 });
-
-let startingFromHero = false;
-let startDraftHydratedFor: string | null = null;
 
 function startDraftStorageKey(windowId: string | undefined): string {
 	return `freehand.startDraft.${windowId || "default"}`;
@@ -1266,10 +1315,9 @@ function persistStartDraft(value: string, windowId: string | undefined): void {
 	} catch {}
 }
 
-function clearStartDraft(windowId: string | undefined): void {
-	layout.startPrompt.value = "";
+function clearStartDraft(windowId: string | undefined, clearInput = true): void {
+	if (clearInput) layout.prompt.value = "";
 	persistStartDraft("", windowId);
-	layout.startSend.disabled = true;
 }
 
 function hydrateStartDraft(windowId: string | undefined): void {
@@ -1277,11 +1325,11 @@ function hydrateStartDraft(windowId: string | undefined): void {
 	if (startDraftHydratedFor === key) return;
 	startDraftHydratedFor = key;
 	try {
-		if (layout.startPrompt.value) {
-			window.sessionStorage.setItem(key, layout.startPrompt.value);
+		if (layout.prompt.value) {
+			window.sessionStorage.setItem(key, layout.prompt.value);
 		} else {
 			const saved = window.sessionStorage.getItem(key);
-			if (saved) layout.startPrompt.value = saved;
+			if (saved) layout.prompt.value = saved;
 		}
 	} catch {}
 }
@@ -1328,10 +1376,6 @@ function notice(text = "", action?: SettingsChange["scope"], tone: "error" | "in
 }
 function noticeInfo(text: string) {
 	notice(text, undefined, "info");
-}
-
-function basename(path: string): string {
-	return path.split(/[/\\]/).filter(Boolean).at(-1) ?? path;
 }
 
 function pathSegments(path: string): string[] {
@@ -1409,14 +1453,15 @@ function workbenchState(): ProjectWorkbenchState {
 	const targetMatchesSession = Boolean(
 		session && context?.target.kind === "session" && context.target.sessionId === session.meter.sessionId,
 	);
+	const navLocked = isNavLocked();
 	const canInsertDraft = Boolean(
-		targetMatchesSession && !changing && !sending && !session?.draftError && !layout.prompt.readOnly,
+		targetMatchesSession && !navLocked && !sending && !session?.draftError && !layout.prompt.readOnly,
 	);
 	const insertDisabledReason = !session
 		? "Start a session to add file paths to a draft."
 		: !targetMatchesSession
 			? "Open a session in this folder to add file paths to a draft."
-			: changing || sending
+			: navLocked || sending
 				? "Wait for the current workspace update to finish."
 				: session.draftError
 					? "Resolve the draft warning before adding paths."
@@ -1427,16 +1472,18 @@ function workbenchState(): ProjectWorkbenchState {
 		hasEntries: Boolean(session?.entries.length),
 		projectTrust: view.projectTrust,
 		sandboxMode: session?.meter.sandboxMode ?? null,
-		canStartSession: !changing && !sending,
+		canStartSession: !navLocked && !sending,
 		canInsertDraft,
 		insertDisabledReason,
-		busy: changing,
+		busy: navLocked,
 	};
 }
 
 const projectRail = new ProjectRail({
 	sidebar: layout.sidebar,
 	filterInput: layout.sidebarFilter,
+	filterWrap: layout.sidebarFilterWrap,
+	filterToggle: layout.sidebarFilterToggle,
 	list: layout.list,
 	scopeLabel: layout.sidebarScopeLabel,
 	listHeading: layout.sidebarListHeading,
@@ -1445,9 +1492,6 @@ const projectRail = new ProjectRail({
 	projectTools: layout.projectTools,
 	projectTrust: layout.trust,
 	clearProject: layout.clear,
-	newSession: layout.newSession,
-	newSessionTarget: layout.newSessionTarget,
-	isMac,
 	isProjectExpanded: (path) => sessionUi.isProjectExpanded(path),
 	setProjectExpanded: (path, expanded) => sessionUi.setProjectExpanded(path, expanded),
 	isRunning: (sessionId) => liveRunningIds.has(sessionId),
@@ -1455,7 +1499,7 @@ const projectRail = new ProjectRail({
 	displayTitle: displaySessionTitle,
 	formatHint: formatPathHint,
 	computePathDepths: pathDepths,
-	collectPaths: (workspace) => collectVisiblePaths(workspace, getProjectGroups(workspace)),
+	collectPaths: (workspace) => collectVisiblePaths(workspace),
 	onOpenSession: (sessionId) => {
 		panels.leaveSidebar();
 		void openSessionTab(sessionId, "prompt");
@@ -1494,20 +1538,84 @@ const projectRail = new ProjectRail({
 });
 
 function renderSidebar(): void {
-	projectRail.renderTree(view, { busy: changing });
+	projectRail.renderTree(view, { busy: isNavLocked() });
+}
+
+function renderNavChrome(): void {
+	renderSidebar();
+	renderTabs();
+	renderRunningIndicator();
+}
+
+function syncWorkbenches(trustChanged = false): void {
+	const wbState = workbenchState();
+	projectWorkbench.update(wbState, trustChanged);
+	gitWorkbench.update({
+		context: wbState.context,
+		hasSession: wbState.hasSession,
+		canStartSession: wbState.canStartSession,
+		canInsertDraft: wbState.canInsertDraft,
+		busy: wbState.busy,
+	});
+}
+
+function renderNewSessionMeta(workspace: Workspace, depths?: Map<string, number>): void {
+	const { project, projectWorkbench: wb } = workspace;
+	const newSessionDepths = depths ?? pathDepths(collectVisiblePaths(workspace), 1);
+	const sessionFolder = wb?.project === null ? null : wb?.cwd ?? project;
+	const noProject = localizePhrase("No project");
+	const sessionHint = sessionFolder ? formatPathHint(sessionFolder, newSessionDepths.get(sessionFolder) ?? 1, 22) : noProject;
+	const keyLabel = isMac ? "⌘N" : "Ctrl+N";
+	layout.newSessionTarget.textContent = sessionFolder ? t(`in ${sessionHint}`, sessionHint) : noProject;
+	layout.newSession.title = sessionFolder
+		? t(`New session in ${sessionFolder} (${keyLabel})`, `在 ${sessionFolder} 新建会话 (${keyLabel})`)
+		: t(`New session in a fresh private workspace (${keyLabel})`, `在独立无项目工作区新建会话 (${keyLabel})`);
+	layout.newSession.setAttribute(
+		"aria-label",
+		sessionFolder ? t(`New session in ${sessionHint}`, `在 ${sessionHint} 新建会话`) : t("New session (no project)", "新建无项目会话"),
+	);
+}
+
+function renderEnvChip(workspace: Workspace, depths?: Map<string, number>): void {
+	const { project, session, projectWorkbench: wb } = workspace;
+	const cwd = wb?.cwd ?? session?.meter.workdir ?? project;
+	const groupingProject = wb?.project ?? project;
+	const newSessionDepths = depths ?? pathDepths(collectVisiblePaths(workspace), 1);
+	const noProject = localizePhrase("No project");
+	const folderLabel = cwd
+		? (groupingProject && groupingProject !== cwd ? `${cwd} · ${t(`Project ${groupingProject}`, `项目 ${groupingProject}`)}` : cwd)
+		: noProject;
+	const folderName = cwd ? formatPathHint(cwd, newSessionDepths.get(cwd) ?? 1, 34) : noProject;
+	layout.folder.textContent = wb?.checkoutRef ? `${folderName} / ${wb.checkoutRef}` : folderName;
+	layout.folder.title = wb?.checkoutRef ? `${folderLabel} · ${wb.checkoutRef}` : folderLabel;
+	layout.composeEnv.textContent = wb?.checkoutRef
+		? `${folderName} · ${wb.checkoutRef}`
+		: cwd ? t(`Local · ${folderName}`, `本地 · ${folderName}`) : noProject;
+	layout.composeEnv.title = session && wb
+		? t(`${folderLabel} · click for Git & worktrees`, `${folderLabel} · 点击打开 Git 与工作树`)
+		: cwd
+			? t(`${folderLabel} · click to add or switch folder`, `${folderLabel} · 点击添加或切换目录`)
+			: t("Add or switch working folder", "添加或切换工作目录");
 }
 
 function renderTabs(): void {
 	const openTabs = view.tabs;
 	const currentId = activeSessionId();
-	layout.tabbar.hidden = false;
-	layout.tabs.setAttribute("aria-label", view.project ? `Open task tabs in ${view.project}` : "Open task tabs without a project");
+	layout.tabbar.hidden = openTabs.length === 0;
+	layout.tabs.setAttribute(
+		"aria-label",
+		view.project
+			? t(`Open task tabs in ${view.project}`, `${view.project} 中已打开的任务标签页`)
+			: t("Open task tabs without a project", "无项目任务标签页"),
+	);
 	const titleCounts = new Map<string, number>();
 	for (const tab of openTabs) {
 		const shown = displaySessionTitle(tab.id, tab.title);
 		titleCounts.set(shown, (titleCounts.get(shown) ?? 0) + 1);
 	}
 	const depths = pathDepths(openTabs.map((tab) => tab.cwd || tab.project || ""), 1);
+	const noProject = localizePhrase("No project");
+	const runningLabel = localizePhrase("Running");
 	const fragment = document.createDocumentFragment();
 	for (const tab of openTabs) {
 		const shownTitle = displaySessionTitle(tab.id, tab.title);
@@ -1530,18 +1638,19 @@ function renderTabs(): void {
 			? ` (${formatPathHint(rootHint, depths.get(rootHint) ?? 1, 18)})`
 			: "";
 		openBtn.append(dot, node("span", `${shownTitle}${suffix}`, "tab-title"));
-		const location = tab.cwd || tab.project || "No project";
-		openBtn.title = `${shownTitle}\n${location}${isRunning ? "\nRunning" : ""}`;
-		openBtn.disabled = changing;
+		const location = tab.cwd || tab.project || noProject;
+		openBtn.title = `${shownTitle}\n${location}${isRunning ? `\n${runningLabel}` : ""}`;
+		openBtn.disabled = isNavLocked();
 		openBtn.addEventListener("click", () => {
 			void openSessionTab(tab.id, "tab");
 		});
 
 		const closeBtn = node("button", "×", "quiet icon-button tab-close");
 		closeBtn.type = "button";
-		closeBtn.setAttribute("aria-label", `Close ${shownTitle}`);
-		closeBtn.title = `Close ${shownTitle}`;
-		closeBtn.disabled = changing;
+		const closeLabel = t(`Close ${shownTitle}`, `关闭 ${shownTitle}`);
+		closeBtn.setAttribute("aria-label", closeLabel);
+		closeBtn.title = closeLabel;
+		closeBtn.disabled = isNavLocked();
 		closeBtn.addEventListener("click", (event) => {
 			event.stopPropagation();
 			requestCloseTab(tab.id);
@@ -1556,15 +1665,17 @@ function renderTabs(): void {
 function renderRunningIndicator(): void {
 	const count = liveRunningIds.size;
 	layout.runningTasks.hidden = count === 0;
-	layout.runningTasksLabel.textContent = count === 1 ? "1 running" : `${count} running`;
-	layout.runningTasks.title = count === 1 ? "1 task running" : `${count} tasks running`;
+	layout.runningTasksLabel.textContent = t(`${count} running`, `${count} 运行中`);
+	layout.runningTasks.title = count === 1
+		? t("1 task running", "1 个任务运行中")
+		: t(`${count} tasks running`, `${count} 个任务运行中`);
 	if (layout.runsDialog.open) renderRunsDialogBody();
 }
 
 function findSessionSummary(id: string): RecentSession | null {
 	for (const tab of view.tabs) if (tab.id === id) return tab;
 	for (const item of view.recent) if (item.id === id) return item;
-	for (const group of getProjectGroups(view)) {
+	for (const group of view.projectGroups) {
 		for (const item of group.sessions) if (item.id === id) return item;
 	}
 	if (view.session?.meter.sessionId === id) {
@@ -1582,7 +1693,7 @@ function findSessionSummary(id: string): RecentSession | null {
 function renderRunsDialogBody(): void {
 	const ids = [...liveRunningIds];
 	if (!ids.length) {
-		layout.runsBody.replaceChildren(node("p", "No tasks are currently running.", "aside-copy"));
+		layout.runsBody.replaceChildren(node("p", localizePhrase("No tasks are currently running."), "aside-copy"));
 		return;
 	}
 	const fragment = document.createDocumentFragment();
@@ -1591,20 +1702,23 @@ function renderRunsDialogBody(): void {
 		const row = node("div", undefined, "run-row");
 		const info = node("div", undefined, "run-row-info");
 		const title = summary ? displaySessionTitle(id, summary.title) : id;
-		const location = summary?.cwd || summary?.project || "No project";
-		const livePhase = id === activeSessionId() ? (layout.phase.textContent ?? "Running") : (runningPhases.get(id) ?? "Running");
+		const location = summary?.cwd || summary?.project || localizePhrase("No project");
+		const livePhase = id === activeSessionId()
+			? (layout.phase.textContent ?? localizePhrase("Running"))
+			: localizePhrase(runningPhases.get(id) ?? "Running");
 		info.append(
 			node("span", title, "run-row-title"),
 			node("span", `${livePhase} · ${location}`, "run-row-meta"),
 		);
 		const actions = node("div", undefined, "run-row-actions");
-		const openBtn = node("button", "Open", "outline");
+		const openBtn = node("button", localizePhrase("Open"), "outline");
 		openBtn.type = "button";
+		openBtn.disabled = isNavLocked();
 		openBtn.addEventListener("click", () => {
 			closeModalDialog(layout.runsDialog);
 			void openSessionTab(id, "prompt");
 		});
-		const stopBtn = node("button", "Stop", "stop");
+		const stopBtn = node("button", localizePhrase("Stop"), "stop");
 		stopBtn.type = "button";
 		stopBtn.addEventListener("click", () => {
 			void stopSession(id);
@@ -1640,7 +1754,7 @@ async function openFullToolLog(outputFile: string, trigger: HTMLButtonElement): 
 	layout.toolLogOrigin.textContent = `Session ${sessionId} · log/outputs/${outputFile}`;
 	layout.toolLogStatus.textContent = "Loading saved log…";
 	layout.toolLogContent.textContent = "";
-	layout.toolLogCopy.textContent = "Copy log";
+	layout.toolLogCopy.textContent = localizePhrase("Copy log");
 	layout.toolLogCopy.disabled = true;
 	if (!layout.toolLogDialog.open) layout.toolLogDialog.showModal();
 	layout.toolLogContent.focus({ preventScroll: true });
@@ -1662,7 +1776,7 @@ async function openFullToolLog(outputFile: string, trigger: HTMLButtonElement): 
 }
 
 function requestCloseTab(id: string): void {
-	if (changing) return;
+	if (isNavLocked()) return;
 	if (!liveRunningIds.has(id)) {
 		void change(() => api.closeTab(id), "tab");
 		return;
@@ -1683,6 +1797,10 @@ function focusActiveTab(): void {
 	} else if (view.session) {
 		layout.prompt.focus();
 	}
+}
+
+function renderEmptyState(): void {
+	layout.emptyTitle.textContent = localizePhrase(view.session !== null ? "What are you working on?" : "Start a conversation");
 }
 
 function render(next: Workspace) {
@@ -1711,33 +1829,10 @@ function render(next: Workspace) {
 	sessionUi.syncMru(next.tabs.map((tab) => tab.id), nextId);
 
 	const { project, session, projectWorkbench: wb } = next;
-	const groups = getProjectGroups(next);
 	const cwd = wb?.cwd ?? session?.meter.workdir ?? project;
-	const groupingProject = wb?.project ?? project;
-	const visiblePaths = collectVisiblePaths(next, groups);
-	const newSessionDepths = pathDepths(visiblePaths, 1);
+	const newSessionDepths = pathDepths(collectVisiblePaths(next), 1);
 
-	if (wb?.target.kind === "session") {
-		if (wb.project === null) {
-			layout.newTabTarget.textContent = "No project";
-			layout.newTab.title = "New task tab in a fresh private no-project workspace";
-			layout.newTab.setAttribute("aria-label", "New task tab (no project)");
-		} else {
-			const tabHint = formatPathHint(wb.cwd, newSessionDepths.get(wb.cwd) ?? 1, 22);
-			layout.newTabTarget.textContent = tabHint;
-			layout.newTab.title = `New task tab in active checkout: ${wb.cwd}`;
-			layout.newTab.setAttribute("aria-label", `New task tab in ${tabHint}`);
-		}
-	} else if (wb?.target.kind === "folder") {
-		const tabHint = formatPathHint(wb.cwd, newSessionDepths.get(wb.cwd) ?? 1, 22);
-		layout.newTabTarget.textContent = tabHint;
-		layout.newTab.title = `New task tab in ${wb.cwd}`;
-		layout.newTab.setAttribute("aria-label", `New task tab in ${tabHint}`);
-	} else {
-		layout.newTabTarget.textContent = project ? basename(project) : "No project";
-		layout.newTab.title = project ? `New task tab in ${project}` : "New task tab in a fresh private no-project workspace";
-		layout.newTab.setAttribute("aria-label", layout.newTab.title);
-	}
+	renderNewSessionMeta(next, newSessionDepths);
 	if (session && nextId) {
 		if (session.title && session.title !== "New session") {
 			inferredTitles.delete(nextId);
@@ -1748,18 +1843,13 @@ function render(next: Workspace) {
 	}
 	const resolvedTitle = session && nextId
 		? displaySessionTitle(nextId, session.title)
-		: (cwd ? basename(cwd) : "Sessions");
+		: (cwd ? pathBasename(cwd) : localizePhrase("Sessions"));
 	layout.title.textContent = resolvedTitle;
 	layout.title.title = layout.title.textContent;
-	const folderLabel = cwd
-		? (groupingProject && groupingProject !== cwd ? `${cwd} · Project ${groupingProject}` : cwd)
-		: "No project";
-	const folderName = cwd ? formatPathHint(cwd, newSessionDepths.get(cwd) ?? 1, 34) : "No project";
-	layout.folder.textContent = wb?.checkoutRef ? `${folderName} / ${wb.checkoutRef}` : folderName;
-	layout.folder.title = wb?.checkoutRef ? `${folderLabel} · ${wb.checkoutRef}` : folderLabel;
-	layout.copy.textContent = "Copy resume command";
+	renderEnvChip(next, newSessionDepths);
+	layout.copy.textContent = localizePhrase("Copy resume command");
 
-	projectRail.render(next, { busy: changing });
+	projectRail.render(next, { busy: isNavLocked() });
 	renderTabs();
 	renderRunningIndicator();
 	attention.setTitles([
@@ -1842,27 +1932,7 @@ function render(next: Workspace) {
 	}
 
 	layout.empty.hidden = Boolean(session?.entries.length);
-	layout.emptyTitle.textContent = localizePhrase(session ? "What are you working on?" : (wb || project) ? "Start a session" : "Choose a working folder");
-	layout.emptyCopy.textContent = localizePhrase(session
-		? (wb ? "Send a message to begin, or inspect project files and instructions." : "Send a message to begin.")
-		: (wb || project) ? "Start a conversation in this folder, resume a saved session, or open project files and instructions."
-		: "Start a session in a local folder, or pick a saved session from the sidebar.");
-	const composeEnvBtn = element("compose-env", HTMLButtonElement);
-	const startEnvEl = element("start-env", HTMLElement);
-	const envText = wb?.checkoutRef
-		? `${folderName} · ${wb.checkoutRef}`
-		: cwd ? `Local · ${folderName}` : "No project";
-	composeEnvBtn.textContent = envText;
-	composeEnvBtn.title = wb ? `${folderLabel} · click for Git & worktrees` : "No project folder selected";
-	composeEnvBtn.hidden = !session;
-	startEnvEl.textContent = envText;
-	const showStartComposer = session === null;
-	layout.startComposer.hidden = !showStartComposer;
-	startModelPicker.updateDefaultConnection(next.defaultConnection ?? null);
-	if (showStartComposer) {
-		hydrateStartDraft(next.windowId);
-		layout.startSend.disabled = startingFromHero || !layout.startPrompt.value.trim();
-	}
+	renderEmptyState();
 	if (changedSession) {
 		lastIdleEscAt = 0;
 		cancelHeldSend();
@@ -1871,17 +1941,10 @@ function render(next: Workspace) {
 		}
 	}
 	if (running) lastIdleEscAt = 0;
-	layout.emptyAction.hidden = true;
-	layout.emptyAction.textContent = (wb || project) ? "New session" : "Open project folder";
-	layout.emptyFiles.hidden = !wb || showStartComposer;
-	layout.emptyInstructions.hidden = !wb;
-	layout.emptyGit.hidden = !wb;
-	const emptyActionsEl = layout.empty.querySelector<HTMLElement>(".empty-actions");
-	if (emptyActionsEl) {
-		emptyActionsEl.hidden = [layout.emptyAction, layout.emptyFiles, layout.emptyInstructions, layout.emptyGit]
-			.every((button) => button.hidden);
-	}
-	layout.form.hidden = session === null;
+	// Unified single composer: always visible, gated cleanly by active session mode.
+	layout.form.hidden = false;
+	layout.form.dataset.mode = session ? "session" : "pre-session";
+	layout.form.classList.toggle("is-pre-session", session === null);
 	element("draft-warning", HTMLElement).hidden = !session?.draftError;
 	element("draft-warning-text", HTMLElement).textContent = session?.draftError ?? "";
 	layout.meterEmpty.hidden = session !== null;
@@ -1895,10 +1958,11 @@ function render(next: Workspace) {
 	contextDrawer.setSession(nextId, session?.meter ?? null);
 	if (!changedSession) conversationFind.setSession(nextId);
 	if (session) renderMeter(session.meter, session.elapsedSeconds);
-	else modelPicker.updateMeter(null);
+	else modelPicker.updateDefaultConnection(next.defaultConnection ?? null);
 
 	const hasWorkbench = Boolean(wb);
 	views.hidden = !session && !hasWorkbench;
+	layout.toggle.hidden = !session;
 	layout.viewFiles.hidden = !hasWorkbench;
 	layout.viewInstructions.hidden = !hasWorkbench;
 	layout.viewGit.hidden = !hasWorkbench;
@@ -1923,38 +1987,32 @@ function render(next: Workspace) {
 	external.select(nextId);
 	historyActions.sync({ sessionId: nextId, running, externalLocked: external.locked, timeline: layout.timeline, entryNodes: entries });
 	if (changedSession) {
+		editingQuoteSource = false;
 		composerPopup.hide();
 		modelPicker.close(false);
-		startModelPicker.close(false);
-	} else if (session !== null) {
-		startModelPicker.close(false);
 	}
 	if (changedSession || trustChanged) void refreshSlashCommands(nextId);
 	editor.select(nextId, session?.draft);
-	if (changedSession && nextId && savedState?.promptSelection) {
-		editor.restoreSelection(savedState.promptSelection);
-	}
-	if (nextId) {
-		quoteStore.reconcile(nextId, layout.prompt.value);
+	if (nextId === null) {
+		editor.setPersistSuspended(true);
+		if (changedSession) startDraftHydratedFor = null;
+		hydrateStartDraft(next.windowId);
+	} else {
+		if (changedSession && savedState?.promptSelection) {
+			editor.restoreSelection(savedState.promptSelection);
+		}
+		draftQuotes().reconcile(nextId, editor.text);
 	}
 	renderQuotePills();
 
 	if (next.running) phase(next.running.phase);
 	else ready();
-	showFollowUps(next.followUps ?? []);
+	showFollowUps(nextId ? (next.followUps ?? []) : []);
 	syncControls();
 	if (changedSession && terminalDrawerOpen && session) {
 		workbench.activateTerminal(false);
 	}
-	const wbState = workbenchState();
-	projectWorkbench.update(wbState, trustChanged);
-	gitWorkbench.update({
-		context: wbState.context,
-		hasSession: wbState.hasSession,
-		canStartSession: wbState.canStartSession,
-		canInsertDraft: wbState.canInsertDraft,
-		busy: wbState.busy,
-	});
+	syncWorkbenches(trustChanged);
 
 	if (changedSession) {
 		if (!savedState || savedState.followBottom) scrollToEnd();
@@ -1986,12 +2044,19 @@ function renderMeter(meter: Meter, elapsed: number) {
 	layout.contextBar.value = meter.lastContextTokens;
 	const cost = meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd) && meter.costUsd >= 0
 		? currency.format(meter.costUsd)
-		: "Unknown";
+		: localizePhrase("Unknown");
 	modelPicker.updateMeter(meter);
-	layout.quickContext.textContent = hasWindow ? `Context ${layout.context.textContent}`
-		: `Context ${n(meter.lastContextTokens)} tokens`;
-	layout.quickCost.textContent = `Est. cost ${cost}`;
+	layout.quickContext.textContent = hasWindow
+		? t(`Context ${layout.context.textContent}`, `上下文 ${layout.context.textContent}`)
+		: t(`Context ${n(meter.lastContextTokens)} tokens`, `上下文 ${n(meter.lastContextTokens)} tokens`);
+	layout.quickCost.textContent = t(`Est. cost ${cost}`, `预估费用 ${cost}`);
 	layout.quickBash.textContent = `Bash ${meter.sandboxMode}`;
+	const contextRatio = hasWindow ? meter.lastContextTokens / (meter.contextWindow ?? 1) : 0;
+	const pressure = contextRatio >= 0.9 ? "high" : contextRatio >= 0.8 ? "warn" : "";
+	layout.composeMeter.dataset.pressure = pressure;
+	layout.composeMeterSummary.textContent = pressure
+		? t(`Usage · ${Math.min(100, Math.round(contextRatio * 100))}% context`, `用量 · 上下文 ${Math.min(100, Math.round(contextRatio * 100))}%`)
+		: t("Usage", "用量");
 	readings(layout.usage, [
 		["Input tokens", n(meter.inputTokens)],
 		["Cached input", n(meter.cachedTokens)],
@@ -2055,11 +2120,11 @@ function finishDelta(): void {
 
 function createMessageHeader(role: "user" | "assistant"): HTMLElement {
 	const bar = node("div", undefined, "message-bar");
-	bar.append(node("span", role === "assistant" ? "FreeHandTS" : "You", "message-role"));
-	const quoteBtn = node("button", "Quote", "message-quote");
+	bar.append(node("span", role === "assistant" ? "FreeHandTS" : localizePhrase("You"), "message-role"));
+	const quoteBtn = node("button", localizePhrase("Quote"), "message-quote");
 	quoteBtn.type = "button";
-	quoteBtn.title = "Quote selected text or message to draft";
-	quoteBtn.setAttribute("aria-label", role === "assistant" ? "Quote reply to draft" : "Quote question to draft");
+	quoteBtn.title = localizePhrase("Quote selected text or message to draft");
+	quoteBtn.setAttribute("aria-label", localizePhrase(role === "assistant" ? "Quote reply to draft" : "Quote question to draft"));
 	bar.append(quoteBtn);
 	return bar;
 }
@@ -2100,7 +2165,9 @@ function renderEntry(entry: Entry, streaming = false, actions = messageActions()
 			message.dataset.entryRole = "user";
 			message.dataset.entryFingerprint = fingerprintSourceText("user", entry.text);
 			message.tabIndex = -1;
-			message.append(node("h2", "You", "sr-only"), createMessageHeader("user"), node("p", entry.text, "message-text"));
+			const body = node("div", entry.text, "message-text");
+			if (/^ {0,3}>/m.test(entry.text)) renderSafeMarkdown(body, entry.text, actions);
+			message.append(node("h2", localizePhrase("You"), "sr-only"), createMessageHeader("user"), body);
 			return message;
 		}
 		case "reasoning": {
@@ -2121,28 +2188,49 @@ function renderEntry(entry: Entry, streaming = false, actions = messageActions()
 
 function renderQuotePills(): void {
 	const sessionId = activeSessionId();
-	const quotes = sessionId ? orderQuotesByDraft(quoteStore.list(sessionId), layout.prompt.value) : [];
+	const quotes = sessionId ? orderQuotesByDraft(draftQuotes().list(sessionId), editor.text) : [];
 	if (!quotes.length) {
+		editingQuoteSource = false;
+		editor.foldPrefix("");
 		layout.composerQuotes.replaceChildren();
 		layout.composerQuotes.hidden = true;
 		return;
 	}
+	const prefix = leadingQuotePrefix(editor.text, quotes);
+	if (!prefix) editingQuoteSource = false;
+	editor.foldPrefix(editingQuoteSource ? "" : prefix);
 	const fragment = document.createDocumentFragment();
 	for (const quote of quotes) {
 		const pill = node("div", undefined, "quote-pill");
 		pill.dataset.quoteId = quote.id;
-		const label = node("span", quote.role === "assistant" ? "Quoted reply" : "Quoted question", "quote-pill-label");
-		const preview = quote.excerpt.replace(/\s+/g, " ").trim();
-		const jumpBtn = node("button", preview, "quote-pill-jump");
+		const label = localizePhrase(quote.role === "assistant" ? "Quoted reply" : "Quoted question");
+		const jumpBtn = node("button", label, "quote-pill-label quote-pill-jump");
 		jumpBtn.type = "button";
-		jumpBtn.title = `Jump to original message: ${quote.excerpt}`;
+		jumpBtn.title = localizePhrase("Jump to original message");
 		jumpBtn.addEventListener("click", () => jumpToQuotedEntry(quote));
 		const removeBtn = node("button", "×", "quiet icon-button quote-pill-remove");
 		removeBtn.type = "button";
-		removeBtn.setAttribute("aria-label", "Remove quote");
-		removeBtn.title = "Remove quote from draft";
+		removeBtn.setAttribute("aria-label", localizePhrase("Remove quote"));
+		removeBtn.title = localizePhrase("Remove quote from draft");
 		removeBtn.addEventListener("click", () => removeQuotedDraft(quote));
-		pill.append(label, jumpBtn, removeBtn);
+		pill.append(jumpBtn);
+		if (prefix && quote === quotes[0]) {
+			const edit = node("button", localizePhrase(editingQuoteSource ? "Hide Markdown" : "Edit Markdown"), "quiet quote-source-toggle");
+			edit.type = "button";
+			edit.addEventListener("click", () => {
+				editingQuoteSource = !editingQuoteSource;
+				composerPopup.hide();
+				renderQuotePills();
+				layout.prompt.focus();
+			});
+			pill.append(edit);
+		}
+		pill.append(removeBtn);
+		if (!editingQuoteSource) {
+			const preview = node("div", undefined, "quote-pill-preview");
+			renderSafeMarkdown(preview, quote.excerpt);
+			pill.append(preview);
+		}
 		fragment.append(pill);
 	}
 	layout.composerQuotes.replaceChildren(fragment);
@@ -2160,9 +2248,9 @@ function insertQuotedExcerpt(
 	const excerpt = normalizeExcerpt(rawExcerpt);
 	const blockText = formatQuoteBlock(role, excerpt);
 	if (!blockText) return false;
-	const existingBlocks = quoteStore.list(sessionId).map((item) => item.blockText);
-	const { text, caret } = insertQuoteIntoDraft(layout.prompt.value, blockText, existingBlocks);
-	if (!editor.replaceDraftText(text, caret, sessionId)) return false;
+	const existingBlocks = draftQuotes().list(sessionId).map((item) => item.blockText);
+	const { text, caret } = insertQuoteIntoDraft(editor.text, blockText, existingBlocks);
+	if (!editor.replaceFullDraftText(text, caret, sessionId)) return false;
 	const origin: DraftQuoteOrigin = {
 		id: crypto.randomUUID(),
 		sessionId,
@@ -2172,7 +2260,7 @@ function insertQuotedExcerpt(
 		blockText,
 		...(sourceFingerprint ? { sourceFingerprint } : {}),
 	};
-	quoteStore.add(origin);
+	draftQuotes().add(origin);
 	renderQuotePills();
 	window.getSelection()?.removeAllRanges();
 	hideSelectionQuoteBar();
@@ -2183,16 +2271,18 @@ function insertQuotedExcerpt(
 function removeQuotedDraft(quote: DraftQuoteOrigin): void {
 	const sessionId = activeSessionId();
 	if (!sessionId || quote.sessionId !== sessionId) return;
-	const ordered = orderQuotesByDraft(quoteStore.list(sessionId), layout.prompt.value);
+	const ordered = orderQuotesByDraft(draftQuotes().list(sessionId), editor.text);
 	let occurrence = 0;
 	for (const item of ordered) {
 		if (item.id === quote.id) break;
 		if (item.blockText === quote.blockText) occurrence += 1;
 	}
-	quoteStore.remove(sessionId, quote.id);
-	const nextText = removeQuoteFromDraft(layout.prompt.value, quote.blockText, occurrence);
-	if (nextText !== layout.prompt.value) {
-		editor.replaceDraftText(nextText, nextText.length, sessionId);
+	draftQuotes().remove(sessionId, quote.id);
+	let nextText = removeQuoteFromDraft(editor.text, quote.blockText, occurrence);
+	const remainingBlocks = draftQuotes().list(sessionId).map((item) => item.blockText).join("\n\n");
+	if (remainingBlocks && nextText === remainingBlocks) nextText += "\n\n";
+	if (nextText !== editor.text) {
+		editor.replaceFullDraftText(nextText, nextText.length, sessionId);
 	}
 	renderQuotePills();
 	layout.prompt.focus();
@@ -2253,7 +2343,8 @@ function syncSelectionQuoteBar(): void {
 		hideSelectionQuoteBar();
 		return;
 	}
-	const result = extractMessageSelection(body, layout.timeline, selection);
+	const source = messageSource(body);
+	const result = extractMessageSelection(body, layout.timeline, selection, source);
 	if (result.kind !== "selected") {
 		hideSelectionQuoteBar();
 		return;
@@ -2268,7 +2359,7 @@ function syncSelectionQuoteBar(): void {
 		entryIndex,
 		role,
 		text: result.text,
-		sourceFingerprint: article.dataset.entryFingerprint || fingerprintSourceText(role, body.innerText || body.textContent || ""),
+		sourceFingerprint: article.dataset.entryFingerprint || fingerprintSourceText(role, source),
 	};
 	layout.selectionQuoteBar.hidden = false;
 }
@@ -2278,14 +2369,14 @@ function quoteFromArticle(article: HTMLElement): void {
 	const entryIndex = Number(article.dataset.entryIndex);
 	const role = article.dataset.entryRole === "assistant" ? "assistant" : "user";
 	if (!body || !Number.isInteger(entryIndex)) return;
-	const selected = extractMessageSelection(body, layout.timeline, window.getSelection());
+	const source = messageSource(body);
+	const selected = extractMessageSelection(body, layout.timeline, window.getSelection(), source);
 	if (selected.kind === "outside") {
 		notice("Select text within a single message to quote it.");
 		return;
 	}
-	const fullVisible = body.innerText || body.textContent || "";
-	const text = selected.kind === "selected" ? selected.text : fullVisible;
-	const sourceFingerprint = article.dataset.entryFingerprint || fingerprintSourceText(role, fullVisible);
+	const text = selected.kind === "selected" ? selected.text : source;
+	const sourceFingerprint = article.dataset.entryFingerprint || fingerprintSourceText(role, source);
 	insertQuotedExcerpt(entryIndex, role, text, sourceFingerprint);
 }
 
@@ -2309,9 +2400,7 @@ function applyBackgroundUpdate(sessionId: string, received: number, update: Desk
 			};
 			liveRunningIds = new Set(incoming.runningSessionIds);
 		}
-		renderSidebar();
-		renderTabs();
-		renderRunningIndicator();
+		renderNavChrome();
 		attention.syncRunning(liveRunningIds, runningPhases);
 		renderAttentionUi();
 		return;
@@ -2337,16 +2426,21 @@ function applyBackgroundUpdate(sessionId: string, received: number, update: Desk
 		if (layout.runsDialog.open) renderRunsDialogBody();
 	}
 	if (added || titleChanged) {
-		renderSidebar();
-		renderTabs();
-		renderRunningIndicator();
+		renderNavChrome();
 		attention.syncRunning(liveRunningIds, runningPhases);
 		renderAttentionUi();
 	}
 }
 
+function flushBufferedUpdates(): void {
+	const resync = pendingResync;
+	pendingResync = null;
+	if (resync) applySseResync(resync);
+	for (const update of buffered.splice(0)) onUpdate(update);
+}
+
 function applySseResync(payload: SseResyncEvent) {
-	if (changing) {
+	if (isNavLocked()) {
 		pendingResync = payload;
 		buffered.length = 0;
 		return;
@@ -2367,7 +2461,7 @@ function applySseResync(payload: SseResyncEvent) {
 }
 
 function onUpdate(payload: DesktopUpdate) {
-	if (changing) {
+	if (isNavLocked()) {
 		buffered.push(payload);
 		return;
 	}
@@ -2399,9 +2493,7 @@ function onUpdate(payload: DesktopUpdate) {
 		} else {
 			finishDelta();
 			ready();
-			renderSidebar();
-			renderTabs();
-			renderRunningIndicator();
+			renderNavChrome();
 			syncControls();
 		}
 		contextDrawer.refreshIfOpen();
@@ -2449,9 +2541,7 @@ function onUpdate(payload: DesktopUpdate) {
 				const shown = displaySessionTitle(activeId, view.session?.title ?? "New session");
 				layout.title.textContent = shown;
 				layout.title.title = shown;
-				renderSidebar();
-				renderTabs();
-				renderRunningIndicator();
+				renderNavChrome();
 			}
 			if (entry instanceof HTMLDetailsElement && update.entry.kind === "tool") {
 				activeTool = entry;
@@ -2544,80 +2634,94 @@ function renderShortcutGuide(parts: readonly (readonly [string, string])[]): voi
 			sep.setAttribute("aria-hidden", "true");
 			nodes.push(sep);
 		}
-		nodes.push(node("kbd", key), document.createTextNode(` ${description}`));
+		nodes.push(node("kbd", key), document.createTextNode(` ${localizePhrase(description)}`));
 	});
 	layout.shortcuts.replaceChildren(...nodes);
 }
 
 function syncControls() {
 	const currentId = activeSessionId();
-	workbench.setContext(currentId, running || external.locked);
-	const navLocked = changing;
-	for (const button of [layout.pick, layout.trust, layout.clear, layout.newSession, layout.newTab, layout.refresh, layout.emptyAction, layout.jumpPalette]) {
+	const hasSession = currentId !== null;
+	const isRunning = hasSession && running;
+	workbench.setContext(currentId, isRunning || external.locked);
+	const navLocked = isNavLocked();
+	for (const button of [layout.pick, layout.trust, layout.clear, layout.newSession, layout.refresh, layout.jumpPalette, layout.sidebarFilterToggle, layout.composeEnv]) {
 		button.disabled = navLocked;
 	}
-	layout.settings.disabled = changing || sending || running;
-	layout.errorSettings.disabled = changing || sending || running;
-	for (const button of [layout.emptyFiles, layout.emptyInstructions]) {
-		button.disabled = changing || !view.projectWorkbench;
-	}
-	projectRail.syncDisabled(changing);
-	for (const button of layout.tabs.querySelectorAll("button")) button.disabled = changing;
+	layout.settings.disabled = navLocked || sending || running;
+	layout.errorSettings.disabled = navLocked || sending || running;
+	projectRail.syncDisabled(navLocked);
+	for (const button of layout.tabs.querySelectorAll("button")) button.disabled = navLocked;
+	for (const button of layout.activityInbox.querySelectorAll("button")) button.disabled = navLocked;
 	sessionLibrary.syncControls(view);
 
-	layout.prompt.readOnly = changing || sending || Boolean(view.session?.draftError);
+	layout.prompt.readOnly = navLocked || sending || Boolean(view.session?.draftError);
 	layout.composerChips.inert = layout.prompt.readOnly;
 	layout.composerQuotes.inert = layout.prompt.readOnly;
 
-	const hints = composerHints({ running, externalLocked: external.locked, scheme: keymapScheme, mac: isMac });
+	const mod = isMac ? "⌘" : "Ctrl+";
+	const hints = composerHints({
+		running: isRunning,
+		externalLocked: hasSession && external.locked,
+		preSession: !hasSession,
+		scheme: keymapScheme,
+		mac: isMac,
+	});
 	layout.jumpKbd.textContent = hints.jumpShortcut;
-	layout.menuFindKbd.textContent = isMac ? "⌘F" : "Ctrl+F";
-	layout.jumpPalette.title = `Quick jump (${hints.jumpShortcut})`;
-	layout.pick.title = `Add project folder or clone repo · ${isMac ? "⌘O" : "Ctrl+O"} opens folder directly`;
+	layout.menuFindKbd.textContent = `${mod}F`;
+	layout.jumpPalette.title = t(`Search & jump (${hints.jumpShortcut})`, `搜索与跳转 (${hints.jumpShortcut})`);
+	layout.pick.title = t(`Add folder or clone repo · ${mod}O`, `添加目录或克隆仓库 · ${mod}O`);
+	layout.toggleSplitPane.title = t(`Split pane (${mod}\\)`, `分屏显示 (${mod}\\)`);
 	lastTerminalShortcut = hints.terminalShortcut;
 	syncTerminalMenuItem();
 	layout.prompt.placeholder = localizePhrase(hints.placeholder);
 	renderShortcutGuide(hints.shortcutParts);
 
-	layout.form.classList.toggle("is-running", running);
+	layout.form.classList.toggle("is-running", isRunning);
 	layout.send.hidden = false;
-	layout.send.setAttribute("aria-label", hints.sendLabel);
-	layout.send.title = hints.sendTitle;
-	if (running) {
+	const sendLabel = localizePhrase(hints.sendLabel);
+	layout.send.setAttribute("aria-label", sendLabel);
+	layout.send.title = `${sendLabel} (Enter)`;
+	if (isRunning) {
 		layout.send.className = "primary label-button";
-		layout.send.textContent = hints.sendLabel;
+		layout.send.textContent = sendLabel;
 	} else {
 		layout.send.className = "primary icon-button";
 		layout.send.replaceChildren(node("span", "↑"));
 		layout.send.firstElementChild?.setAttribute("aria-hidden", "true");
 	}
-	layout.send.disabled = layout.prompt.readOnly || stopping || !editor.hasMessage || editor.importing;
+	layout.send.disabled = hasSession
+		? (layout.prompt.readOnly || stopping || !editor.hasMessage || editor.importing)
+		: (layout.prompt.readOnly || !layout.prompt.value.trim());
 
-	queueNext.hidden = !running;
-	queueNext.textContent = hints.queueLabel;
-	queueNext.title = hints.queueTitle;
-	queueNext.disabled = layout.send.disabled;
-	layout.attachImage.disabled = layout.prompt.readOnly;
-	const shellRunning = userShellFeed.isRunning(currentId);
-	layout.stop.hidden = !running && !shellRunning;
+	steerNow.hidden = !isRunning;
+	steerNow.textContent = localizePhrase(hints.steerLabel);
+	steerNow.title = t(`Steer at safe boundary (${mod}Enter)`, `在安全边界调整当前回复 (${mod}Enter)`);
+	steerNow.disabled = layout.send.disabled;
+	layout.attachImage.hidden = !hasSession;
+	layout.attachImage.disabled = !hasSession || layout.prompt.readOnly;
+	layout.composeMeter.hidden = !hasSession;
+	const shellRunning = hasSession && userShellFeed.isRunning(currentId);
+	const showStop = isRunning || shellRunning;
+	layout.stop.hidden = !showStop;
 	layout.stop.disabled = stopping && !shellRunning;
-	layout.copy.disabled = changing;
-	contextDrawer.setBusy(changing);
+	const stopText = localizePhrase(stopping && !shellRunning ? "Stopping…" : hints.stopLabel);
+	const stopIcon = node("span", undefined, "stop-icon");
+	stopIcon.setAttribute("aria-hidden", "true");
+	layout.stop.replaceChildren(stopIcon, document.createTextNode(stopText));
+	layout.stop.setAttribute("aria-label", stopText);
+	layout.stop.title = shellRunning
+		? t("Stop command (Esc)", "停止命令 (Esc)")
+		: t("Stop turn (Esc)", "停止当前回复 (Esc)");
+	layout.copy.disabled = navLocked;
+	contextDrawer.setBusy(navLocked);
 	suggestionGhost.sync({
 		sessionId: currentId,
 		nextQuestion: view.session?.nextQuestion === true,
 		turn: view.session?.suggestionTurn ?? null,
-		busy: running || sending || external.locked || Boolean(view.session?.draftError),
+		busy: !hasSession || running || sending || external.locked || Boolean(view.session?.draftError),
 	});
-	const wbState = workbenchState();
-	projectWorkbench.update(wbState, false);
-	gitWorkbench.update({
-		context: wbState.context,
-		hasSession: wbState.hasSession,
-		canStartSession: wbState.canStartSession,
-		canInsertDraft: wbState.canInsertDraft,
-		busy: wbState.busy,
-	});
+	syncWorkbenches(false);
 }
 
 async function request<T>(call: () => Promise<Reply<T>>): Promise<T> {
@@ -2629,10 +2733,11 @@ async function request<T>(call: () => Promise<Reply<T>>): Promise<T> {
 type FocusTarget = "none" | "prompt" | "tab" | "folder";
 
 async function change(call: () => Promise<Reply<Workspace | null>>, focus: FocusTarget = "none") {
-	if (changing) return;
+	if (isNavLocked()) return;
 	const mySeq = ++switchSeq;
 	changing = true;
 	lastIdleEscAt = 0;
+	modelPicker.close(false);
 	if (editingFollowUp) cancelEditingFollowUp(true);
 	captureCurrentSessionState();
 	notice();
@@ -2650,15 +2755,11 @@ async function change(call: () => Promise<Reply<Workspace | null>>, focus: Focus
 	} finally {
 		if (mySeq === switchSeq) {
 			changing = false;
-			const resync = pendingResync;
-			pendingResync = null;
-			if (resync) applySseResync(resync);
-			for (const update of buffered.splice(0)) onUpdate(update);
+			flushBufferedUpdates();
 			syncControls();
 			if (focus === "folder") {
 				if (!layout.sidebar.hidden) layout.list.querySelector<HTMLButtonElement>(".project-group-select[aria-current=true]")?.focus({ preventScroll: true });
-				else if (view.session && !layout.scroll.hidden) layout.prompt.focus();
-				else if (!layout.emptyAction.hidden) layout.emptyAction.focus();
+				else if (!layout.scroll.hidden) layout.prompt.focus();
 			} else if (focus === "tab") focusActiveTab();
 			else if (focus === "prompt" && view.session && !layout.scroll.hidden) layout.prompt.focus();
 		}
@@ -2666,12 +2767,14 @@ async function change(call: () => Promise<Reply<Workspace | null>>, focus: Focus
 }
 
 async function enterFolder(path: string): Promise<void> {
+	if (isNavLocked()) return;
 	panels.leaveSidebar();
 	sessionUi.setProjectExpanded(path, true);
 	await change(() => api.selectProject(path), "folder");
 }
 
 async function openSessionTab(id: string, focus: FocusTarget = "prompt"): Promise<void> {
+	if (isNavLocked()) return;
 	if (id === activeSessionId()) {
 		if (focus === "tab") focusActiveTab();
 		else if (focus === "prompt" && !layout.scroll.hidden) layout.prompt.focus();
@@ -2680,13 +2783,143 @@ async function openSessionTab(id: string, focus: FocusTarget = "prompt"): Promis
 	await change(() => api.openSession(id), focus);
 }
 
-async function submit(nextTurn = false) {
+async function submitPreSession(): Promise<void> {
+	const raw = layout.prompt.value;
+	const text = raw.trim();
+	if (!text || isNavLocked() || sending) return;
+	// Dispatch non-session local slash commands without creating an orphan session.
+	if (raw.startsWith("/")) {
+		const parsed = parseSlashInput(raw);
+		if (parsed) {
+			const done = () => {
+				clearStartDraft(view.windowId, true);
+				syncControls();
+			};
+			if (parsed.token === "/settings") { done(); void settings.show("defaults"); return; }
+			if (parsed.token === "/model") { done(); void modelPicker.show(); return; }
+			if (parsed.token === "/resume" || parsed.token === "/sessions") { done(); openJumpDialog(); return; }
+			if (parsed.token === "/help") { done(); noticeInfo(`Core commands: ${CORE_SLASH_COMMANDS.map((c) => c.cmd).join(", ")}`); return; }
+			if (parsed.token === "/files" && view.projectWorkbench) { done(); void openWorkbenchView("files"); return; }
+			if (parsed.token === "/instructions" && view.projectWorkbench) { done(); void openWorkbenchView("instructions"); return; }
+			if (parsed.token === "/terminal") { done(); void openWorkbenchView("terminal", true); return; }
+			if (parsed.token === "/tools") { done(); runDesktopToolsCommand(parsed.rawArgs); return; }
+			if (parsed.token === "/new" || parsed.token === "/clear") { done(); void change(() => api.newSession(), "prompt"); return; }
+		}
+	}
+	const startWindowId = view.windowId;
+	startingFromHero = true;
+	lastIdleEscAt = 0;
+	modelPicker.close(false);
+	composerPopup.hide();
+	notice();
+	phase("Starting session");
+	syncControls();
+	let createdSessionId: string | null = null;
+	let restoreDraftToSession = false;
+	try {
+		if (view.defaultConnection && !view.defaultConnection.ready) {
+			const latestReply = await api.view();
+			if (latestReply.ok && latestReply.data.revision >= revision) render(latestReply.data);
+			const readyNow = latestReply.ok
+				? (latestReply.data.defaultConnection?.ready ?? true)
+				: view.defaultConnection.ready;
+			if (!readyNow) {
+				persistStartDraft(raw, view.windowId);
+				notice(localizePhrase("Configure a model connection before sending your message. Your draft has been kept."), "defaults");
+				void settings.show("defaults", { section: "settings-controls" });
+				return;
+			}
+			phase("Starting session");
+		}
+		const created = await request(() => api.newSession());
+		switchSeq += 1;
+		if (!created || created.revision < revision) return;
+		render(created);
+		const sid = created.session?.meter.sessionId ?? null;
+		if (!sid || activeSessionId() !== sid) return;
+		createdSessionId = sid;
+
+		if (raw.startsWith("/")) {
+			await refreshSlashCommands(sid);
+			if (activeSessionId() !== sid) return;
+			const slashOutcome = composerPopup.resolveSubmit(raw);
+			if (slashOutcome === "handled") {
+				clearStartDraft(startWindowId, false);
+				return;
+			}
+			if (slashOutcome === "retainDraft" || slashOutcome === "unknown") {
+				restoreDraftToSession = true;
+				clearStartDraft(startWindowId, false);
+				return;
+			}
+		}
+
+		const userShellCmd = parseUserShellInput(text);
+		if (userShellCmd) {
+			sending = true;
+			syncControls();
+			try {
+				await userShellFeed.run(sid, userShellCmd.command, userShellCmd.share);
+				clearStartDraft(startWindowId, false);
+			} catch (error) {
+				restoreDraftToSession = true;
+				clearStartDraft(startWindowId, false);
+				showError(error);
+			}
+			return;
+		}
+
+		const content: ComposerContent = { text, images: [], comments: [] };
+		beginTurn(sid);
+		sending = true;
+		notice();
+		syncControls();
+		try {
+			await request(() => api.submit({ sessionId: sid, content, draftOnly: false }));
+			clearStartDraft(startWindowId, false);
+			if (rememberSessionTitle(sid, content.text)) {
+				if (activeSessionId() === sid) {
+					const shown = displaySessionTitle(sid, view.session?.title ?? "New session");
+					layout.title.textContent = shown;
+					layout.title.title = shown;
+				}
+				renderNavChrome();
+			}
+		} catch (error) {
+			liveRunningIds.delete(sid);
+			runningPhases.delete(sid);
+			if (activeSessionId() === sid) resetTurn();
+			renderNavChrome();
+			restoreDraftToSession = true;
+			clearStartDraft(startWindowId, false);
+			showError(error);
+		}
+	} catch (error) {
+		showError(error);
+	} finally {
+		sending = false;
+		startingFromHero = false;
+		flushBufferedUpdates();
+		syncControls();
+		if (restoreDraftToSession && createdSessionId && activeSessionId() === createdSessionId) {
+			editor.replaceDraftText(raw, raw.length, createdSessionId);
+		} else if (createdSessionId && activeSessionId() === createdSessionId && !layout.scroll.hidden) {
+			layout.prompt.focus();
+		}
+	}
+}
+
+async function submit(nextTurn = true) {
 	if (editingFollowUp) {
 		void saveEditingFollowUp();
 		return;
 	}
 	const id = activeSessionId();
-	if (sending || stopping || changing || !id) return;
+	if (!id) {
+		await submitPreSession();
+		return;
+	}
+	if (sending || stopping || isNavLocked()) return;
 	if (editor.importing) {
 		heldSendTicket = {
 			sessionId: id,
@@ -2704,7 +2937,7 @@ async function submit(nextTurn = false) {
 		return;
 	}
 	if (!editor.hasMessage) return;
-	const slashOutcome = composerPopup.resolveSubmit(layout.prompt.value);
+	const slashOutcome = composerPopup.resolveSubmit(editor.text);
 	if (slashOutcome === "handled") {
 		editor.replaceDraftText("", 0, id);
 		return;
@@ -2713,7 +2946,7 @@ async function submit(nextTurn = false) {
 	composerPopup.hide();
 	const currentContent = editor.value();
 	const hasRefs = currentContent.images.length > 0 || currentContent.comments.length > 0 ||
-		(currentContent.files?.length ?? 0) > 0 || quoteStore.list(id).length > 0;
+		(currentContent.files?.length ?? 0) > 0 || draftQuotes().list(id).length > 0;
 	const userShellCmd = !hasRefs ? parseUserShellInput(currentContent.text) : null;
 	if (userShellCmd) {
 		const shellGen = editor.identity;
@@ -2753,12 +2986,10 @@ async function submit(nextTurn = false) {
 				layout.title.textContent = shown;
 				layout.title.title = shown;
 			}
-			renderSidebar();
-			renderTabs();
-			renderRunningIndicator();
+			renderNavChrome();
 		}
 		if (generation === editor.identity && activeSessionId() === id) {
-			quoteStore.clear(id);
+			draftQuotes().clear(id);
 			editor.clear(id);
 			renderQuotePills();
 		}
@@ -2767,9 +2998,7 @@ async function submit(nextTurn = false) {
 			liveRunningIds.delete(id);
 			runningPhases.delete(id);
 			if (activeSessionId() === id) resetTurn();
-			renderSidebar();
-			renderTabs();
-			renderRunningIndicator();
+			renderNavChrome();
 		}
 		showError(error);
 	} finally {
@@ -2783,9 +3012,7 @@ function beginTurn(sessionId: string) {
 	liveRunningIds.add(sessionId);
 	runningPhases.set(sessionId, "Starting turn");
 	phase("Starting turn");
-	renderSidebar();
-	renderTabs();
-	renderRunningIndicator();
+	renderNavChrome();
 	sessionLibrary.sync(view);
 }
 
@@ -2798,7 +3025,7 @@ function resetTurn() {
 
 async function retryReply(session: NonNullable<Workspace["session"]>) {
 	const { meter: { sessionId }, retryFailureId: failureId } = session;
-	if (!failureId || sending || running || changing || activeSessionId() !== sessionId) return;
+	if (!failureId || sending || running || isNavLocked() || activeSessionId() !== sessionId) return;
 	beginTurn(sessionId);
 	sending = true;
 	notice();
@@ -2809,9 +3036,7 @@ async function retryReply(session: NonNullable<Workspace["session"]>) {
 		liveRunningIds.delete(sessionId);
 		runningPhases.delete(sessionId);
 		if (activeSessionId() === sessionId) resetTurn();
-		renderSidebar();
-		renderTabs();
-		renderRunningIndicator();
+		renderNavChrome();
 		showError(error);
 	} finally {
 		sending = false;
@@ -2822,7 +3047,7 @@ async function retryReply(session: NonNullable<Workspace["session"]>) {
 function showFollowUps(items: NonNullable<Workspace["followUps"]>) {
 	const sessionId = activeSessionId();
 	activity.showFollowUps(running, items, (id) => {
-		if (!sessionId || sending || changing || activeSessionId() !== sessionId) return;
+		if (!sessionId || sending || isNavLocked() || activeSessionId() !== sessionId) return;
 		const generation = editor.identity;
 		sending = true;
 		syncControls();
@@ -2834,7 +3059,7 @@ function showFollowUps(items: NonNullable<Workspace["followUps"]>) {
 				await external.refresh();
 				if (generation !== editor.identity || activeSessionId() !== sessionId) return;
 				editor.select(sessionId, draft);
-				quoteStore.reconcile(sessionId, layout.prompt.value);
+				draftQuotes().reconcile(sessionId, editor.text);
 				renderQuotePills();
 				layout.prompt.focus();
 			} catch (error) {
@@ -2845,19 +3070,19 @@ function showFollowUps(items: NonNullable<Workspace["followUps"]>) {
 			}
 		})();
 	}, (id) => {
-		if (!sessionId || sending || changing || activeSessionId() !== sessionId) return;
+		if (!sessionId || sending || isNavLocked() || activeSessionId() !== sessionId) return;
 		if (editingFollowUp?.followUpId === id) cancelEditingFollowUp(true);
 		void request(() => api.dismissFollowUp({ sessionId, id })).catch(showError);
 	}, {
 		promote: (id) => {
-			if (!sessionId || sending || changing || activeSessionId() !== sessionId) return;
+			if (!sessionId || sending || isNavLocked() || activeSessionId() !== sessionId) return;
 			void request(() => api.promoteFollowUp({ sessionId, id })).catch(showError);
 		},
 		edit: (item) => {
 			beginEditingFollowUp(item);
 		},
 		resume: () => {
-			if (!sessionId || sending || changing || activeSessionId() !== sessionId) return;
+			if (!sessionId || sending || isNavLocked() || activeSessionId() !== sessionId) return;
 			void request(() => api.resumeFollowUps({ sessionId })).catch(showError);
 		},
 		checkHistory: () => {
@@ -2866,7 +3091,6 @@ function showFollowUps(items: NonNullable<Workspace["followUps"]>) {
 			layout.scroll.focus({ preventScroll: true });
 		},
 		phase: stopping ? "stopping" : external.locked ? "external" : running ? "accepting" : "idle",
-		scheme: keymapScheme,
 		isMac,
 	});
 }
@@ -2893,7 +3117,7 @@ async function stopSession(targetId?: string) {
 }
 
 function stepTab(delta: number, focus: FocusTarget): void {
-	if (changing || view.tabs.length < 2) return;
+	if (isNavLocked() || view.tabs.length < 2) return;
 	const ids = view.tabs.map((tab) => tab.id);
 	const index = ids.indexOf(activeSessionId() ?? "");
 	const nextIndex = index < 0 ? 0 : (index + delta + ids.length) % ids.length;
@@ -2902,7 +3126,7 @@ function stepTab(delta: number, focus: FocusTarget): void {
 }
 
 function moveTabByOffset(tabId: string, delta: number): void {
-	if (changing || view.tabs.length < 2) return;
+	if (isNavLocked() || view.tabs.length < 2) return;
 	const ids = view.tabs.map((tab) => tab.id);
 	const from = ids.indexOf(tabId);
 	if (from < 0) return;
@@ -2914,129 +3138,9 @@ function moveTabByOffset(tabId: string, delta: number): void {
 	if (nextOrder) void change(() => api.reorderTabs(nextOrder), "tab");
 }
 
-function buildJumpOptions(): JumpOption[] {
-	const options: JumpOption[] = [];
-	const seenSessions = new Set<string>();
-	const groups = getProjectGroups(view);
-	const depths = pathDepths(collectVisiblePaths(view, groups), 2);
-
-	const pushSession = (item: RecentSession, kind: "tab" | "session") => {
-		if (seenSessions.has(item.id)) return;
-		seenSessions.add(item.id);
-		const shownTitle = displaySessionTitle(item.id, item.title);
-		const loc = item.cwd || item.project || "No project";
-		const hint = item.cwd || item.project ? formatPathHint(loc, depths.get(loc) ?? 2, 34) : "No project";
-		const isRun = liveRunningIds.has(item.id);
-		options.push({
-			kind,
-			title: shownTitle,
-			detail: `${kind === "tab" ? "Tab" : "Session"}${isRun ? " · Running" : ""} · ${hint}`,
-			search: `${shownTitle} ${loc} ${kind} ${isRun ? "running" : ""}`.toLowerCase(),
-			running: isRun,
-			choose: () => { void openSessionTab(item.id, "prompt"); },
-		});
-	};
-
-	for (const tab of view.tabs) pushSession(tab, "tab");
-	for (const group of groups) {
-		for (const item of group.sessions) pushSession(item, "session");
-	}
-	for (const item of view.recent) pushSession(item, "session");
-	for (const { path } of groups) {
-		const name = basename(path);
-		const hint = formatPathHint(path, depths.get(path) ?? 2, 36);
-		options.push({
-			kind: "project",
-			title: name,
-			detail: `Project · ${hint}`,
-			search: `${name} ${path} project`.toLowerCase(),
-			running: false,
-			choose: () => { void enterFolder(path); },
-		});
-	}
-	if (view.session) {
-		options.push({
-			kind: "action",
-			title: "Find in conversation",
-			detail: `Current chat · Search visible and collapsed transcript (${isMac ? "⌘F" : "Ctrl+F"})`,
-			search: "find in conversation local search transcript bash output current chat",
-			running: false,
-			choose: () => { conversationFind.open(layout.prompt); },
-		});
-	}
-	options.push({
-		kind: "action",
-		title: "Open terminal",
-		detail: view.session
-			? "Workbench · Open integrated terminal"
-			: "Workbench · Create an empty session and open terminal",
-		search: "open terminal shell pty console workbench",
-		running: false,
-		choose: () => { void openWorkbenchView("terminal", true); },
-	});
-	return options;
-}
-
-let jumpResults: JumpOption[] = [];
-let jumpSelectedIndex = -1;
-
-function highlightJumpOption(nextIndex: number, scrollIntoView = false): void {
-	if (!jumpResults.length) return;
-	const prev = layout.jumpList.children[jumpSelectedIndex];
-	prev?.classList.remove("active");
-	prev?.setAttribute("aria-selected", "false");
-	jumpSelectedIndex = (nextIndex + jumpResults.length) % jumpResults.length;
-	const row = layout.jumpList.children[jumpSelectedIndex];
-	if (row instanceof HTMLElement) {
-		row.classList.add("active");
-		row.setAttribute("aria-selected", "true");
-		layout.jumpInput.setAttribute("aria-activedescendant", row.id);
-		if (scrollIntoView) row.scrollIntoView({ block: "nearest" });
-	}
-}
-
-function renderJumpResults(): void {
-	const query = layout.jumpInput.value.trim().toLowerCase();
-	const terms = query.split(/\s+/).filter(Boolean);
-	const all = buildJumpOptions();
-	jumpResults = all.filter((option) => terms.every((term) => option.search.includes(term)));
-	jumpSelectedIndex = -1;
-	layout.jumpInput.removeAttribute("aria-activedescendant");
-	if (!jumpResults.length) {
-		layout.jumpList.replaceChildren(node("p", "No matching tabs, sessions, or projects.", "aside-copy"));
-		return;
-	}
-	const fragment = document.createDocumentFragment();
-	jumpResults.forEach((option, index) => {
-		const row = node("button", undefined, "palette-item");
-		row.type = "button";
-		row.id = `jump-option-${index}`;
-		row.tabIndex = -1;
-		row.setAttribute("role", "option");
-		row.setAttribute("aria-selected", "false");
-		const main = node("span", undefined, "palette-item-main");
-		if (option.running) {
-			const dot = node("span", undefined, "run-dot");
-			dot.setAttribute("aria-hidden", "true");
-			main.append(dot);
-		}
-		main.append(node("span", option.title, "palette-item-title"));
-		row.append(main, node("span", option.detail, "palette-item-detail"));
-		row.addEventListener("mouseenter", () => highlightJumpOption(index));
-		row.addEventListener("click", () => {
-			closeModalDialog(layout.jumpDialog);
-			option.choose();
-		});
-		fragment.append(row);
-	});
-	layout.jumpList.replaceChildren(fragment);
-	layout.jumpList.scrollTop = 0;
-	highlightJumpOption(0);
-}
-
 const sessionLibrary = new SessionLibraryPanel({
 	api,
-	sidebarAnchor: layout.newSession,
+	sidebarActions: layout.railMoreActions,
 	sessionMenuItems: element("session-menu-library-items", HTMLElement),
 	sessionMenuStatus: element("session-menu-status", HTMLElement),
 	sessionMenuTrigger: element("session-menu-button", HTMLButtonElement),
@@ -3048,7 +3152,7 @@ const sessionLibrary = new SessionLibraryPanel({
 	getView: () => view,
 	isUnread: (id) => sessionUi.isUnread(id),
 	isRunning: (id) => liveRunningIds.has(id),
-	isBusy: () => changing,
+	isBusy: () => isNavLocked(),
 	onWorkspace: (next) => {
 		notice("");
 		render(next);
@@ -3061,8 +3165,7 @@ const sessionLibrary = new SessionLibraryPanel({
 	onSelectProject: enterFolder,
 	onFocusSidebarFilter: () => {
 		if (layout.sidebar.hidden) layout.toggleSidebar.click();
-		layout.sidebarFilter.focus();
-		layout.sidebarFilter.select();
+		projectRail.openFilter(true);
 	},
 	onOpenTerminal: () => { void openWorkbenchView("terminal", true); },
 	onNotice: (text) => noticeInfo(text),
@@ -3100,11 +3203,9 @@ function pickNativeProjectFolder(): void {
 layout.pick.addEventListener("click", () => openAddProjectDialog("local"));
 layout.trust.addEventListener("click", () => void change(() => api.projectTrust(), "none"));
 layout.clear.addEventListener("click", () => void change(() => api.clearProject(), "none"));
-layout.newSession.addEventListener("click", () => {
+function startScopedSession(): void {
+	if (isNavLocked()) return;
 	panels.leaveSidebar();
-	void change(() => api.newSession(), "prompt");
-});
-function startScopedTabSession(): void {
 	if (view.projectWorkbench) {
 		const target = view.projectWorkbench.target;
 		void change(() => api.newSessionForTarget(target), "prompt");
@@ -3117,8 +3218,7 @@ function startScopedTabSession(): void {
 	void change(() => api.newSession(), "prompt");
 }
 
-layout.newTab.addEventListener("click", () => startScopedTabSession());
-layout.newWindow.addEventListener("click", () => void request(() => api.newWindow()).catch(showError));
+layout.newSession.addEventListener("click", startScopedSession);
 layout.refresh.addEventListener("click", () => void change(() => api.view(), "none"));
 layout.jumpPalette.addEventListener("click", () => openJumpDialog());
 layout.runningTasks.addEventListener("click", () => {
@@ -3141,7 +3241,7 @@ layout.toolLogCopy.addEventListener("click", async () => {
 	if (!toolLogText) return;
 	try {
 		await request(() => api.copyCode(toolLogText));
-		layout.toolLogCopy.textContent = "Copied";
+		layout.toolLogCopy.textContent = localizePhrase("Copied");
 	} catch (error) {
 		notice(message(error));
 	}
@@ -3203,6 +3303,10 @@ function clearTabDropIndicators(): void {
 }
 
 layout.tabs.addEventListener("dragstart", (event) => {
+	if (isNavLocked()) {
+		event.preventDefault();
+		return;
+	}
 	const unit = event.target instanceof Element ? event.target.closest<HTMLElement>(".tab-unit") : null;
 	const id = unit?.dataset.tabSessionId;
 	if (!unit || !id || !event.dataTransfer) return;
@@ -3224,6 +3328,7 @@ layout.tabs.addEventListener("dragleave", (event) => {
 	if (!related || !layout.tabs.contains(related)) clearTabDropIndicators();
 });
 layout.tabs.addEventListener("drop", (event) => {
+	if (isNavLocked()) return;
 	const target = event.target instanceof Element ? event.target.closest<HTMLElement>(".tab-unit") : null;
 	const targetId = target?.dataset.tabSessionId;
 	if (!draggedTabId || !targetId) return;
@@ -3286,113 +3391,10 @@ layout.scroll.addEventListener("scroll", () => {
 
 layout.settings.addEventListener("click", () => void settings.show("defaults"));
 layout.errorSettings.addEventListener("click", () => void settings.show(recovery ?? "defaults", { section: "settings-controls" }));
-layout.emptyAction.addEventListener("click", () => {
-	if (view.project || view.projectWorkbench) layout.newSession.click();
-	else pickNativeProjectFolder();
-});
-layout.emptyFiles.addEventListener("click", () => openWorkbenchView("files"));
-layout.emptyInstructions.addEventListener("click", () => openWorkbenchView("instructions"));
-layout.emptyGit.addEventListener("click", () => openWorkbenchView("git"));
-element("compose-env", HTMLButtonElement).addEventListener("click", () => {
-	if (view.projectWorkbench) openWorkbenchView("git");
+layout.composeEnv.addEventListener("click", () => {
+	if (isNavLocked()) return;
+	if (view.session && view.projectWorkbench) void openWorkbenchView("git");
 	else openAddProjectDialog("local");
-});
-
-// Start-page inline composer: type and press Enter to lazily create a session and submit immediately.
-const startComposerForm = layout.startComposer;
-const startPromptInput = layout.startPrompt;
-const startSendBtn = layout.startSend;
-let startComposing = false;
-startPromptInput.addEventListener("compositionstart", () => { startComposing = true; });
-startPromptInput.addEventListener("compositionend", () => { startComposing = false; });
-startPromptInput.addEventListener("input", () => {
-	persistStartDraft(startPromptInput.value, view.windowId);
-	startSendBtn.disabled = startingFromHero || !startPromptInput.value.trim();
-});
-startPromptInput.addEventListener("keydown", (event) => {
-	if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.isComposing && !startComposing && event.keyCode !== 229) {
-		event.preventDefault();
-		startComposerForm.requestSubmit();
-	}
-});
-startComposerForm.addEventListener("submit", async (event) => {
-	event.preventDefault();
-	const raw = startPromptInput.value;
-	const text = raw.trim();
-	if (!text || startingFromHero || changing) return;
-	// Dispatch non-session local slash commands directly without creating an empty orphan session.
-	if (raw.startsWith("/")) {
-		const parsed = parseSlashInput(raw);
-		if (parsed) {
-			if (parsed.token === "/settings") {
-				clearStartDraft(view.windowId);
-				void settings.show("defaults");
-				return;
-			}
-			if (parsed.token === "/model") {
-				clearStartDraft(view.windowId);
-				void startModelPicker.show();
-				return;
-			}
-			if (parsed.token === "/resume" || parsed.token === "/sessions") {
-				clearStartDraft(view.windowId);
-				openJumpDialog();
-				return;
-			}
-			if (parsed.token === "/help") {
-				clearStartDraft(view.windowId);
-				noticeInfo(`Core commands: ${CORE_SLASH_COMMANDS.map((c) => c.cmd).join(", ")}`);
-				return;
-			}
-			if (parsed.token === "/files" && view.projectWorkbench) {
-				clearStartDraft(view.windowId);
-				void openWorkbenchView("files");
-				return;
-			}
-			if (parsed.token === "/instructions" && view.projectWorkbench) {
-				clearStartDraft(view.windowId);
-				void openWorkbenchView("instructions");
-				return;
-			}
-			if (parsed.token === "/new" || parsed.token === "/clear") {
-				clearStartDraft(view.windowId);
-				void change(() => api.newSession(), "prompt");
-				return;
-			}
-		}
-	}
-	startingFromHero = true;
-	startSendBtn.disabled = true;
-	try {
-		if (view.defaultConnection && !view.defaultConnection.ready) {
-			const latestReply = await api.view();
-			if (latestReply.ok && latestReply.data.revision >= revision) {
-				render(latestReply.data);
-			}
-			const readyNow = latestReply.ok
-				? (latestReply.data.defaultConnection?.ready ?? true)
-				: view.defaultConnection.ready;
-			if (!readyNow) {
-				persistStartDraft(raw, view.windowId);
-				notice("Configure a model connection before sending your message. Your draft has been kept.", "defaults");
-				void settings.show("defaults", { section: "settings-controls" });
-				return;
-			}
-		}
-		const created = await request(() => api.newSession());
-		if (created) render(created);
-		const sid = activeSessionId();
-		if (sid) {
-			editor.replaceDraftText(text, text.length, sid);
-			clearStartDraft(view.windowId);
-			await submit(false);
-		}
-	} catch (error) {
-		showError(error);
-	} finally {
-		startingFromHero = false;
-		startSendBtn.disabled = !startPromptInput.value.trim();
-	}
 });
 
 // Unified Add Project dialog (Local path with ~ + Browse + Clone Git URL).
@@ -3424,7 +3426,6 @@ function openAddProjectDialog(tab: "local" | "clone" = "local"): void {
 	openModalDialog(addProjectDialog);
 	setAddProjectTab(tab);
 }
-element("start-env", HTMLButtonElement).addEventListener("click", () => openAddProjectDialog("local"));
 element("add-project-close", HTMLButtonElement).addEventListener("click", () => addProjectDialog.close());
 element("add-project-local-cancel", HTMLButtonElement).addEventListener("click", () => addProjectDialog.close());
 element("add-project-clone-cancel", HTMLButtonElement).addEventListener("click", () => addProjectDialog.close());
@@ -3436,12 +3437,13 @@ element("add-project-browse", HTMLButtonElement).addEventListener("click", () =>
 });
 addProjectLocalForm.addEventListener("submit", async (event) => {
 	event.preventDefault();
+	if (isNavLocked()) return;
 	addProjectError.hidden = true;
 	try {
 		const next = await request(() => api.addProjectPath(addProjectPathInput.value));
 		addProjectPathInput.value = "";
 		addProjectDialog.close();
-		render(next);
+		if (!isNavLocked() && next.revision >= revision) render(next);
 	} catch (error) {
 		addProjectError.textContent = message(error);
 		addProjectError.hidden = false;
@@ -3449,9 +3451,10 @@ addProjectLocalForm.addEventListener("submit", async (event) => {
 });
 addProjectCloneForm.addEventListener("submit", async (event) => {
 	event.preventDefault();
+	if (isNavLocked()) return;
 	addProjectError.hidden = true;
 	addProjectCloneSubmit.disabled = true;
-	addProjectCloneSubmit.textContent = "Cloning…";
+	addProjectCloneSubmit.textContent = localizePhrase("Cloning…");
 	try {
 		const next = await request(() => api.cloneProject({
 			url: addProjectUrlInput.value,
@@ -3461,30 +3464,18 @@ addProjectCloneForm.addEventListener("submit", async (event) => {
 		addProjectUrlInput.value = "";
 		addProjectNameInput.value = "";
 		addProjectDialog.close();
-		render(next);
+		if (!isNavLocked() && next.revision >= revision) render(next);
 	} catch (error) {
 		addProjectError.textContent = message(error);
 		addProjectError.hidden = false;
 	} finally {
 		addProjectCloneSubmit.disabled = false;
-		addProjectCloneSubmit.textContent = "Clone & open";
+		addProjectCloneSubmit.textContent = localizePhrase("Clone & open");
 	}
 });
 
-// Sidebar-navigated Settings sticky section jump
-const settingsNav = element("settings-nav", HTMLElement);
-settingsNav.addEventListener("click", (event) => {
-	const btn = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("[data-settings-section]") : null;
-	if (!btn) return;
-	const targetId = btn.dataset.settingsSection;
-	if (!targetId) return;
-	for (const item of settingsNav.querySelectorAll<HTMLButtonElement>(".settings-nav-item")) {
-		item.classList.toggle("is-active", item === btn);
-	}
-	document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "start" });
-});
 element("dismiss", HTMLButtonElement).addEventListener("click", () => notice());
-layout.form.addEventListener("submit", (event) => { event.preventDefault(); void submit(false); });
+layout.form.addEventListener("submit", (event) => { event.preventDefault(); void submit(); });
 element("recover-draft", HTMLButtonElement).addEventListener("click", async () => {
 	const id = activeSessionId();
 	if (!id || !view.session?.draftError) return;
@@ -3581,6 +3572,7 @@ const composerPopup = new ComposerFilesPopup({
 	popup: layout.composerPopup,
 	activeSessionId,
 	getCommands: () => slashCommands,
+	allowSlash: () => editor.text === layout.prompt.value,
 	searchFiles: async (sessionId, query) => {
 		const reply = await api.composerFiles(sessionId, query);
 		return reply.ok ? reply.data : [];
@@ -3591,7 +3583,7 @@ const composerPopup = new ComposerFilesPopup({
 			aliases: CLIENT_COMMAND_CATALOG.new.aliases,
 			detail: CLIENT_COMMAND_CATALOG.new.description,
 			tier: "core",
-			run: () => { startScopedTabSession(); return "handled"; },
+			run: () => { startScopedSession(); return "handled"; },
 		},
 		{
 			key: "/resume",
@@ -3794,13 +3786,13 @@ imagePicker.onchange = () => { editor.attach(Array.from(imagePicker.files ?? [])
 let dragDepth = 0;
 const carriesFiles = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes("Files");
 document.addEventListener("dragenter", (event) => {
-	if (!carriesFiles(event) || layout.form.hidden) return;
+	if (!carriesFiles(event) || !activeSessionId()) return;
 	event.preventDefault();
 	dragDepth += 1;
 	layout.form.classList.add("drop");
 });
 document.addEventListener("dragover", (event) => {
-	if (carriesFiles(event) && !layout.form.hidden) event.preventDefault();
+	if (carriesFiles(event) && activeSessionId()) event.preventDefault();
 });
 document.addEventListener("dragleave", (event) => {
 	if (!carriesFiles(event)) return;
@@ -3812,42 +3804,51 @@ document.addEventListener("drop", (event) => {
 	event.preventDefault();
 	dragDepth = 0;
 	layout.form.classList.remove("drop");
-	if (layout.form.hidden) return;
+	if (!activeSessionId()) return;
 	const files = Array.from(event.dataTransfer?.files ?? []);
 	if (files.length > 0) {
 		editor.attach(files, { asPaths: event.shiftKey });
 		layout.prompt.focus();
 	}
 });
-queueNext.onclick = () => void submit(true);
+steerNow.onclick = () => void submit(false);
 
 document.addEventListener("compositionstart", () => { composing = true; });
 document.addEventListener("compositionend", () => { composing = false; });
 document.addEventListener("focusout", () => { composing = false; });
 
+const isWebClient = document.documentElement.dataset.freehandClient === "web";
+if (isWebClient) {
+	window.saveBeforeExternalNavigation = async () => {
+		if (editingFollowUp) cancelEditingFollowUp(true);
+		captureCurrentSessionState();
+		if (editor.unsettled) await editor.flush();
+	};
+}
 window.addEventListener("beforeunload", (event) => {
 	if (editingFollowUp) cancelEditingFollowUp(true);
 	captureCurrentSessionState();
-	if (!editor.unsettled) return;
+	if (!activeSessionId() || !editor.unsettled) return;
 	event.preventDefault();
 	event.returnValue = false;
-	void editor.flush().then(() => window.close()).catch(showError);
+	const flushed = editor.flush();
+	void (isWebClient ? flushed : flushed.then(() => window.close())).catch(showError);
 });
 layout.prompt.addEventListener("keydown", (event) => {
 	if (composerPopup.handleKeydown(event, composing)) return;
 	if (suggestionGhost.handleKeydown(event, composing)) return;
+	const sid = activeSessionId();
 	// Cmd/Ctrl+Shift+Enter promotes oldest queued next-turn message to immediate steer.
-	if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key === "Enter" && running) {
-		const sid = activeSessionId();
+	if (sid && (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key === "Enter" && running) {
 		const oldestNext = (view.followUps ?? []).find((item) => item.state === "next");
-		if (sid && oldestNext) {
+		if (oldestNext) {
 			event.preventDefault();
 			void request(() => api.promoteFollowUp({ sessionId: sid, id: oldestNext.id })).catch(showError);
 			return;
 		}
 	}
 	// Alt+Up opens non-destructive edit on the most recently queued/paused follow-up.
-	if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === "ArrowUp") {
+	if (sid && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === "ArrowUp") {
 		const items = (view.followUps ?? []).filter((item) => item.state === "next" || item.state === "queued" || item.state === "draft");
 		const latest = items.at(-1);
 		if (latest) {
@@ -3863,12 +3864,11 @@ layout.prompt.addEventListener("keydown", (event) => {
 		metaKey: event.metaKey,
 		altKey: event.altKey,
 		composing: composing || event.isComposing || event.keyCode === 229,
-		running,
-		scheme: keymapScheme,
+		running: Boolean(sid && running),
 	});
 	if (action === "none") return;
 	event.preventDefault();
-	void submit(action === "queue");
+	void submit(action !== "steer");
 });
 layout.stop.addEventListener("click", () => {
 	const currentId = activeSessionId();
@@ -3881,7 +3881,7 @@ layout.stop.addEventListener("click", () => {
 layout.copy.addEventListener("click", async () => {
 	try {
 		await request(() => api.copyResume());
-		layout.copy.textContent = "Command copied";
+		layout.copy.textContent = localizePhrase("Command copied");
 	} catch (error) {
 		notice(message(error));
 	}
@@ -3902,7 +3902,7 @@ window.addEventListener("keydown", (event) => {
 	if (conversationFind.handleGlobalKeydown(event, {
 		hasSession: view.session !== null,
 		inTerminal,
-		changing,
+		changing: isNavLocked(),
 		composing,
 	})) {
 		lastIdleEscAt = 0;
@@ -3933,16 +3933,17 @@ window.addEventListener("keydown", (event) => {
 			closeViewMoreMenu(true);
 			return;
 		}
+		if (layout.railMore.open) {
+			lastIdleEscAt = 0;
+			event.preventDefault();
+			layout.railMore.open = false;
+			layout.railMoreSummary.focus({ preventScroll: true });
+			return;
+		}
 		if (modelPicker.isOpen()) {
 			lastIdleEscAt = 0;
 			event.preventDefault();
 			modelPicker.close(true);
-			return;
-		}
-		if (startModelPicker.isOpen()) {
-			lastIdleEscAt = 0;
-			event.preventDefault();
-			startModelPicker.close(true);
 			return;
 		}
 		if (!layout.selectionQuoteBar.hidden) {
@@ -3958,7 +3959,7 @@ window.addEventListener("keydown", (event) => {
 			void userShellFeed.stop(currentId).catch(showError);
 			return;
 		}
-		if (running) {
+		if (running && !startingFromHero) {
 			lastIdleEscAt = 0;
 			void stopSession();
 			return;
@@ -3978,7 +3979,7 @@ window.addEventListener("keydown", (event) => {
 		const canArmRewind =
 			!stopping &&
 			!sending &&
-			!changing &&
+			!isNavLocked() &&
 			view.session !== null &&
 			!external.locked &&
 			!inTerminal &&
@@ -4013,7 +4014,6 @@ window.addEventListener("keydown", (event) => {
 		if (!layout.sidebar.hidden) candidates.push(layout.sidebar);
 		if (!layout.scroll.hidden) candidates.push(layout.scroll);
 		if (!layout.form.hidden) candidates.push(layout.prompt);
-		else if (!startComposerForm.hidden) candidates.push(startPromptInput);
 		const activePanel = activeViewId !== "scroll" ? document.getElementById(activeViewId) : null;
 		if (activePanel && !activePanel.hidden) candidates.push(activePanel);
 		if (!terminalDrawerEl.hidden) candidates.push(terminalDrawerEl);
@@ -4042,8 +4042,9 @@ window.addEventListener("keydown", (event) => {
 		!event.shiftKey &&
 		event.code === "Backslash" &&
 		!inTerminal &&
-		!changing &&
+		!isNavLocked() &&
 		view.session &&
+		activeViewId !== "scroll" &&
 		wideReview.matches
 	) {
 		event.preventDefault();
@@ -4057,7 +4058,7 @@ window.addEventListener("keydown", (event) => {
 		!event.metaKey &&
 		event.code === "KeyA" &&
 		!inTerminal &&
-		!changing
+		!isNavLocked()
 	) {
 		const target = attention.nextActionable(activeSessionId());
 		if (target) {
@@ -4075,7 +4076,7 @@ window.addEventListener("keydown", (event) => {
 		!event.getModifierState?.("AltGraph") &&
 		event.code === "KeyQ" &&
 		!inTerminal &&
-		!changing &&
+		!isNavLocked() &&
 		view.session
 	) {
 		event.preventDefault();
@@ -4089,17 +4090,12 @@ window.addEventListener("keydown", (event) => {
 		!event.shiftKey &&
 		(event.code === "KeyP" || event.key.toLowerCase() === "p") &&
 		!inTerminal &&
-		!changing &&
+		!isNavLocked() &&
 		!document.querySelector("dialog[open]")
 	) {
 		event.preventDefault();
-		if (view.session) {
-			if (modelPicker.isOpen()) modelPicker.close(true);
-			else void modelPicker.show();
-		} else {
-			if (startModelPicker.isOpen()) startModelPicker.close(true);
-			else void startModelPicker.show();
-		}
+		if (modelPicker.isOpen()) modelPicker.close(true);
+		else void modelPicker.show();
 		return;
 	}
 	if (
@@ -4108,7 +4104,7 @@ window.addEventListener("keydown", (event) => {
 		!event.ctrlKey &&
 		!event.altKey &&
 		!inTerminal &&
-		!changing &&
+		!isNavLocked() &&
 		view.session &&
 		!(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement)
 	) {
@@ -4136,17 +4132,13 @@ window.addEventListener("keydown", (event) => {
 			event.preventDefault();
 			layout.newSession.click();
 			break;
-		case "new-window":
-			event.preventDefault();
-			void request(() => api.newWindow()).catch(showError);
-			break;
 		case "files":
-			if (!view.projectWorkbench || changing || inTerminal) return;
+			if (!view.projectWorkbench || isNavLocked() || inTerminal) return;
 			event.preventDefault();
 			openWorkbenchView("files");
 			break;
 		case "terminal":
-			if (changing) return;
+			if (isNavLocked()) return;
 			event.preventDefault();
 			if (view.session && terminalDrawerOpen) {
 				hideTerminalDrawer(true);
@@ -4155,29 +4147,29 @@ window.addEventListener("keydown", (event) => {
 			}
 			break;
 		case "jump":
-			if (changing || inTerminal) return;
+			if (isNavLocked() || inTerminal) return;
 			event.preventDefault();
 			openJumpDialog();
 			break;
 		case "close-tab": {
 			const id = activeSessionId();
-			if (!id || changing || inTerminal) return;
+			if (!id || isNavLocked() || inTerminal) return;
 			event.preventDefault();
 			requestCloseTab(id);
 			break;
 		}
 		case "tab-prev":
-			if (changing || view.tabs.length < 2) return;
+			if (isNavLocked() || view.tabs.length < 2) return;
 			event.preventDefault();
 			stepTab(-1, focusTarget);
 			break;
 		case "tab-next":
-			if (changing || view.tabs.length < 2) return;
+			if (isNavLocked() || view.tabs.length < 2) return;
 			event.preventDefault();
 			stepTab(1, focusTarget);
 			break;
 		case "tab-mru": {
-			if (changing || view.tabs.length < 2) return;
+			if (isNavLocked() || view.tabs.length < 2) return;
 			const prevId = sessionUi.previousMruTab(activeSessionId(), view.tabs.map((tab) => tab.id));
 			if (!prevId) return;
 			event.preventDefault();

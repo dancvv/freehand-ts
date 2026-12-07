@@ -1,5 +1,5 @@
 import { formatQueueHeaderHint, projectPendingItem, type PendingInput, type PendingPhase } from "@freehandts/host/client-ux";
-import type { KeymapScheme } from "./composer-keymap.js";
+import { button, el as element } from "./dom.js";
 import type { Entry, FollowUp, HistoryPreview } from "./protocol.js";
 
 function toPendingInput(item: FollowUp): PendingInput {
@@ -42,7 +42,6 @@ export class TurnActivity {
 			readonly resume?: () => void;
 			readonly checkHistory?: () => void;
 			readonly phase?: PendingPhase;
-			readonly scheme?: KeymapScheme;
 			readonly isMac?: boolean;
 		},
 	): void {
@@ -56,7 +55,7 @@ export class TurnActivity {
 			active,
 			hasResumable: resumablePaused,
 			hasNeedsCheck,
-			scheme: extra?.scheme ?? "freehand",
+			enterAction: "queue",
 			mac: extra?.isMac ?? false,
 		});
 		if (active || resumablePaused || hasNeedsCheck) {
@@ -151,15 +150,7 @@ export class TurnActivity {
 }
 
 function control(text: string, activate: () => void, className = "outline") {
-	const button = element("button", text, className);
-	button.type = "button";
-	button.addEventListener("click", activate);
-	return button;
-}
-
-function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = ""): HTMLElementTagNameMap[K] {
-	const result = document.createElement(tag);
-	result.textContent = text;
-	result.className = className;
-	return result;
+	const node = button(text, className);
+	node.addEventListener("click", activate);
+	return node;
 }

@@ -691,8 +691,21 @@ test("OpenAI Responses WebSocket transport sends auth headers and chains live mi
 					if (!isJsonObject(parsed)) continue;
 					receivedWsFrames.push(parsed);
 					if (parsed["type"] === "response.create") {
-						socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.created", response: { id: "resp_1" } })));
-						socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.output_text.delta", delta: "Initial " })));
+						const input = Array.isArray(parsed["input"]) ? parsed["input"] : [];
+						const lastUser = input.findLast((item) => isJsonObject(item) && item["role"] === "user");
+						const userText = JSON.stringify(lastUser);
+						if (userText.includes("Start on A")) {
+							socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.created", response: { id: "resp_1" } })));
+							socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.output_text.delta", delta: "Initial " })));
+						} else {
+							const needTool = userText.includes("Earlier task") && !input.some((item) => isJsonObject(item) && item["type"] === "function_call_output");
+							const id = needTool ? "earlier_tool" : userText.includes("Earlier task") ? "earlier_reply" : "history_reply";
+							const output = needTool
+								? [{ type: "function_call", call_id: "previous_call", name: "bash", arguments: JSON.stringify({ command: "printf previous-tool-result" }) }]
+								: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: id === "earlier_reply" ? "Earlier reply completed." : "History checked." }] }];
+							socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.created", response: { id } })));
+							socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.completed", response: { id, status: "completed", output, usage: { input_tokens: 20, output_tokens: 5 } } })));
+						}
 					} else if (parsed["type"] === "response.steer") {
 						socket.write(encodeWsTextFrame(JSON.stringify({ type: "response.steer.accepted" })));
 						socket.write(
@@ -761,6 +774,10 @@ test("OpenAI Responses WebSocket transport sends auth headers and chains live mi
 			const agent = new Agent({ sessionDir, homeDir, logToStderr: false, steerable: true });
 			agent.start();
 
+			const earlier = await agent.submit("Earlier task");
+			assert.equal(earlier.summary, "Earlier reply completed.");
+			assert.equal(agent.meta.bash_calls, 1);
+
 			let steeredOnce = false;
 			agent.observer = (ev) => {
 				if (ev.kind === "stream" && ev.event.kind === "response.output_text.delta" && !steeredOnce) {
@@ -773,9 +790,21 @@ test("OpenAI Responses WebSocket transport sends auth headers and chains live mi
 			assert.equal(res.status, "replied");
 			assert.match(res.summary, /Steered final answer/);
 			assert.equal(upgradeAuthHeader, "Bearer sk-ws-live-check");
-			assert.ok(receivedWsFrames.some((f) => f["type"] === "response.steer" && f["input"] === "Switch focus to B"));
-			assert.equal(agent.meta.model_calls, 2);
-				assert.equal(agent.meta.bash_calls, 0);
+			assert.ok(receivedWsFrames.some((f) => f["type"] === "response.steer" && f["input"] === "Switch focus to B" && f["previous_response_id"] === "resp_1"));
+			const historyReply = await agent.submit("Check retained history");
+			assert.equal(historyReply.summary, "History checked.");
+			const historyRequest = receivedWsFrames.findLast((frame) => frame["type"] === "response.create");
+			assert.ok(Array.isArray(historyRequest?.["input"]));
+			const history = historyRequest["input"].map((item) => JSON.stringify(item));
+			const expected = ["Earlier task", "previous_call", "previous-tool-result", "Earlier reply completed.", "Start on A", "Initial part.", "Switch focus to B", "Steered final answer.", "Check retained history"];
+			let previous = -1;
+			for (const text of expected) {
+				const index = history.findIndex((item, i) => i > previous && item.includes(text));
+				assert.ok(index > previous, `Missing or out-of-order history item: ${text}`);
+				previous = index;
+			}
+			assert.equal(agent.meta.model_calls, 5);
+			assert.equal(agent.meta.bash_calls, 1);
 		} finally {
 			delete process.env["TEST_WS_KEY"];
 			for (const sock of upgradedSockets) {

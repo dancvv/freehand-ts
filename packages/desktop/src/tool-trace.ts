@@ -1,3 +1,4 @@
+import { el as part } from "./dom.js";
 import type { Entry, ToolState } from "./protocol.js";
 
 type Tool = Extract<Entry, { kind: "tool" }>;
@@ -198,11 +199,4 @@ function resolveToolStatus({ status, output, state }: Tool): {
 		return { state: "failed", text: "Failed", problem: "Failed", expandByDefault: true };
 	}
 	return { state: "ok", text: status || "Finished", expandByDefault: false };
-}
-
-function part<K extends keyof HTMLElementTagNameMap>(tag: K, text: string, className: string): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	node.className = className;
-	node.textContent = text;
-	return node;
 }

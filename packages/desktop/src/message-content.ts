@@ -1,4 +1,5 @@
 import { Marked, type MarkedToken, type Token } from "marked";
+import { button } from "./dom.js";
 import { markdownArtifactPath } from "./project-file-path.js";
 import type { ArtifactImage, DesktopBridge, Entry, Reply } from "./protocol.js";
 
@@ -30,7 +31,7 @@ export function hasTextSelection(element: HTMLElement): boolean {
 			.some((range) => range.intersectsNode(element));
 }
 
-export function renderSafeMarkdown(element: HTMLElement, source: string, actions: MessageActions): void {
+export function renderSafeMarkdown(element: HTMLElement, source: string, actions?: MessageActions): void {
 	const fragment = document.createDocumentFragment();
 	try {
 		appendTokens(fragment, markdown.lexer(source), actions);
@@ -40,6 +41,11 @@ export function renderSafeMarkdown(element: HTMLElement, source: string, actions
 		element.classList.remove("markdown");
 	}
 	element.replaceChildren(fragment);
+	rendered.set(element, source);
+}
+
+export function messageSource(element: HTMLElement): string {
+	return rendered.get(element) ?? element.textContent ?? "";
 }
 
 export function assistantContent(
@@ -71,7 +77,6 @@ export function assistantContent(
 		return;
 	}
 	renderSafeMarkdown(element, source, actions);
-	rendered.set(element, source);
 }
 
 export function renderMessageTimeline(options: {
@@ -112,14 +117,14 @@ export function renderMessageTimeline(options: {
 	return rows;
 }
 
-function appendTokens(parent: ParentNode, tokens: readonly Token[], actions: MessageActions): void {
+function appendTokens(parent: ParentNode, tokens: readonly Token[], actions: MessageActions | undefined): void {
 	for (const token of tokens) {
 		const child = renderToken(token, actions);
 		if (child !== null) parent.append(child);
 	}
 }
 
-function renderToken(token: Token, actions: MessageActions): Node | string | null {
+function renderToken(token: Token, actions: MessageActions | undefined): Node | string | null {
 	if (!isBuiltin(token)) return token.raw;
 	switch (token.type) {
 		case "space":
@@ -140,6 +145,7 @@ function renderToken(token: Token, actions: MessageActions): Node | string | nul
 		case "del":
 			return contentElement(token.type, token.tokens, actions);
 		case "escape":
+			return token.text;
 		case "html":
 			return token.raw;
 		case "codespan": {
@@ -179,7 +185,7 @@ function renderToken(token: Token, actions: MessageActions): Node | string | nul
 		}
 		case "link": {
 			const path = markdownArtifactPath(token.href);
-			if (!path || !actions.session) return token.text || token.href;
+			if (!path || !actions?.session) return token.text || token.href;
 			const label = token.text || path;
 			const control = button(label, "markdown-file");
 			control.dataset.artifactPath = path;
@@ -196,7 +202,7 @@ function renderToken(token: Token, actions: MessageActions): Node | string | nul
 		}
 		case "image": {
 			const path = markdownArtifactPath(token.href);
-			if (!path || !actions.session) return token.text || token.href;
+			if (!path || !actions?.session) return token.text || token.href;
 			const label = token.text || path;
 			return inlineImage(actions, actions.session, path, label);
 		}
@@ -205,26 +211,25 @@ function renderToken(token: Token, actions: MessageActions): Node | string | nul
 	}
 }
 
-function contentElement(tag: string, tokens: readonly Token[], actions: MessageActions): HTMLElement {
+function contentElement(tag: string, tokens: readonly Token[], actions: MessageActions | undefined): HTMLElement {
 	const element = document.createElement(tag);
 	appendTokens(element, tokens, actions);
 	return element;
 }
 
-function button(label: string, className: string): HTMLButtonElement {
-	const result = document.createElement("button");
-	result.className = className;
-	result.type = "button";
-	result.textContent = label;
-	return result;
-}
-
-function codeBlock(source: string, language: string | undefined, actions: MessageActions): HTMLElement {
+function codeBlock(source: string, language: string | undefined, actions: MessageActions | undefined): HTMLElement {
+	const lang = language?.trim().split(/\s+/, 1)[0] || "";
+	const pre = document.createElement("pre");
+	if (lang) pre.dataset.language = lang;
+	const code = document.createElement("code");
+	code.textContent = source;
+	pre.append(code);
+	if (!actions) return pre;
 	const block = document.createElement("figure");
 	block.className = "markdown-code";
 	const toolbar = document.createElement("figcaption");
 	const title = document.createElement("span");
-	title.textContent = language?.trim().split(/\s+/, 1)[0] || "Code";
+	title.textContent = lang || "Code";
 	const controls = document.createElement("div");
 	controls.className = "markdown-code-actions";
 	const wrap = button("Wrap", "markdown-wrap");
@@ -255,10 +260,6 @@ function codeBlock(source: string, language: string | undefined, actions: Messag
 	});
 	controls.append(wrap, copy);
 	toolbar.append(title, controls);
-	const pre = document.createElement("pre");
-	const code = document.createElement("code");
-	code.textContent = source;
-	pre.append(code);
 	block.append(toolbar, pre);
 	return block;
 }

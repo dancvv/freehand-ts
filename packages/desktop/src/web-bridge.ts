@@ -429,6 +429,21 @@ function isAllowedBrowserReleaseUrl(raw: unknown): raw is string {
 	return false;
 }
 
+async function navigateInTab<T>(url: string, approval: Reply<T>): Promise<Reply<T>> {
+	if (!approval.ok) return approval;
+	try {
+		await window.saveBeforeExternalNavigation?.();
+		const link = document.createElement("a");
+		link.href = url;
+		link.target = "_self";
+		link.rel = "noreferrer";
+		link.click();
+		return approval;
+	} catch (error) {
+		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+	}
+}
+
 function installWebBridge(): void {
 	if (typeof window === "undefined" || "freehand" in window) return;
 	document.documentElement.dataset.freehandClient = "web";
@@ -479,24 +494,14 @@ function installWebBridge(): void {
 			const activeWindowId = await httpIpc.getWindowId();
 			return downloadBrowserDraftsExport(activeWindowId);
 		},
-		newWindow: async () => {
-			const target = new URL("/?newWindow=1", window.location.origin).href;
-			// Notify the server so WindowRegistry focuses this caller before seeding, while
-			// calling window.open synchronously inside the user gesture (noopener always returns null).
-			void baseWindow.newWindow();
-			window.open(target, "_blank", "noopener");
-			return { ok: true, data: undefined };
-		},
 		composerPickFiles: (sessionId) => pickBrowserFiles(sessionId, addImage),
 		gitOpenExternalUrl: async (url) => {
 			const res = await baseGit.gitOpenExternalUrl(url);
-			if (res.ok) window.open(url, "_blank", "noopener,noreferrer");
-			return res;
+			return navigateInTab(url, res);
 		},
 		webPreviewOpenExternal: async (url) => {
 			const res = await baseWebPreview.webPreviewOpenExternal(url);
-			if (res.ok) window.open(url, "_blank", "noopener,noreferrer");
-			return res;
+			return navigateInTab(url, res);
 		},
 		externalOwner: (id) => ipc.invoke(channels.externalOwner, id),
 		watchExternal: (target) => ipc.invoke(channels.watchExternal, target),
@@ -583,8 +588,7 @@ function installWebBridge(): void {
 				return { ok: false, error: "Only official FreeHandTS release URLs can be opened." };
 			}
 			const res = (await ipc.invoke(channels.openReleaseUrl, url)) as Reply<void>;
-			if (res.ok) window.open(url, "_blank", "noopener,noreferrer");
-			return res;
+			return navigateInTab(url, res);
 		},
 		onUpdate: (listener) => subscribeChannel<DesktopUpdate>(ipc, channels.update, listener),
 		onSseResync: (listener) => subscribeChannel<SseResyncEvent>(ipc, channels.sseResync, listener),

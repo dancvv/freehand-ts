@@ -466,7 +466,7 @@ export function renderActivityLines(
 				count: state.queued.length,
 				hasResumable: false,
 				hasNeedsCheck: false,
-				scheme: "freehand",
+				enterAction: "steer",
 				mac: false,
 			});
 			const targetGuide = `session ${state.sessionId} · ${queueGuide}`;

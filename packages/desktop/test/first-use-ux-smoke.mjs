@@ -176,22 +176,30 @@ try {
 		await page.goto(webServer.launchUrl, { waitUntil: "domcontentloaded" });
 		await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 
-		// No blocking modal wizard; empty composer shows No project + #start-model setup state; redundant #empty-action hidden.
+		// No blocking modal wizard; unified composer starts in pre-session mode with No project + #compose-model setup state.
 		await expect(page.locator("#settings-dialog")).toBeHidden();
-		await expect(page.locator("#start-composer")).toBeVisible();
-		await expect(page.locator("#start-env")).toHaveText("No project");
-		await expect(page.locator("#start-model")).toHaveAttribute("data-ready", "false");
-		await expect(page.locator("#start-model")).toContainText("Set up model");
+		await expect(page.locator("#composer")).toBeVisible();
+		await expect(page.locator("#composer")).toHaveAttribute("data-mode", "pre-session");
+		await expect(page.locator("#compose-env")).toHaveText("No project");
+		await expect(page.locator("#compose-model")).toHaveAttribute("data-ready", "false");
+		await expect(page.locator("#compose-model")).toContainText("Set up model");
+		const keptNativePaste = await page.locator("#prompt").evaluate((input) => {
+			const clipboardData = new DataTransfer();
+			clipboardData.setData("text/plain", "Draft with a screenshot");
+			clipboardData.items.add(new File(["fixture"], "screen.png", { type: "image/png" }));
+			return input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+		});
+		assert.equal(keptNativePaste, true, "The first draft must accept text from a mixed clipboard");
 		await expect(page.locator("#empty-action")).toBeHidden();
 
 		// Type draft and verify Shift+Enter inserts newline and IME composition Enter does NOT submit or open settings.
-		await page.locator("#start-prompt").focus();
+		await page.locator("#prompt").focus();
 		await page.keyboard.type("Summarize");
 		await page.keyboard.press("Shift+Enter");
 		await page.keyboard.type("workspace");
-		await expect(page.locator("#start-prompt")).toHaveValue("Summarize\nworkspace");
-		await page.locator("#start-prompt").fill("Summarize workspace");
-		await page.locator("#start-prompt").evaluate((input) => {
+		await expect(page.locator("#prompt")).toHaveValue("Summarize\nworkspace");
+		await page.locator("#prompt").fill("Summarize workspace");
+		await page.locator("#prompt").evaluate((input) => {
 			input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
 			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, keyCode: 229, bubbles: true, cancelable: true }));
 			input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
@@ -205,15 +213,15 @@ try {
 		await expect(page.locator('#settings-nav [data-settings-section="settings-controls"]')).toHaveClass(/is-active/);
 		await page.locator("#settings-close").click();
 		await expect(page.locator("#settings-dialog")).toBeHidden();
-		await expect(page.locator("#start-prompt")).toHaveValue("Summarize workspace");
+		await expect(page.locator("#prompt")).toHaveValue("Summarize workspace");
 
 		// Reload preserves draft in window-scoped sessionStorage.
 		await page.reload({ waitUntil: "domcontentloaded" });
 		await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
-		await expect(page.locator("#start-prompt")).toHaveValue("Summarize workspace");
+		await expect(page.locator("#prompt")).toHaveValue("Summarize workspace");
 
 		// Press Enter while unconfigured -> NO orphan session, draft kept, Settings opens on Models in defaults scope with editable fields!
-		await page.locator("#start-prompt").press("Enter");
+		await page.locator("#prompt").press("Enter");
 		await expect(page.locator("#settings-dialog")).toBeVisible();
 		await expect(page.locator('#settings-nav [data-settings-section="settings-controls"]')).toHaveClass(/is-active/);
 		await expect(page.locator("#settings-scope")).toHaveValue("defaults");
@@ -221,7 +229,7 @@ try {
 		await expect(page.locator("#settings-endpoint")).toBeEnabled();
 		await expect(page.locator("#settings-auth")).toBeEnabled();
 		await expect(page.locator("#settings-key-name")).toBeEnabled();
-		await expect(page.locator("#start-prompt")).toHaveValue("Summarize workspace");
+		await expect(page.locator("#prompt")).toHaveValue("Summarize workspace");
 		const sessionsDir = join(blankHome, "sessions");
 		assert.equal(existsSync(sessionsDir) ? (await readdir(sessionsDir)).length : 0, 0, "Must not create an orphan session before setup");
 
@@ -252,13 +260,13 @@ try {
 		assert.equal(existsSync(join(blankHome, "auth.json")), false);
 		assert.equal(existsSync(join(blankHome, "models.json")), false);
 
-		// Save changes -> #start-model updates to ready, draft STILL holds "Summarize workspace".
+		// Save changes -> #compose-model updates to ready, draft STILL holds "Summarize workspace".
 		await page.locator("#settings-model").fill("local-chat-v1");
 		await page.locator("#settings-save").click();
 		await expect(page.locator("#settings-dialog")).toBeHidden();
-		await expect(page.locator("#start-model")).toHaveAttribute("data-ready", "true");
-		await expect(page.locator("#start-model")).toContainText("local-chat-v1");
-		await expect(page.locator("#start-prompt")).toHaveValue("Summarize workspace");
+		await expect(page.locator("#compose-model")).toHaveAttribute("data-ready", "true");
+		await expect(page.locator("#compose-model")).toContainText("local-chat-v1");
+		await expect(page.locator("#prompt")).toHaveValue("Summarize workspace");
 
 		// Reopen Settings via #open-settings: editing endpoint to attackerServer without entering a new key blocks reuse!
 		const configBeforeEvil = await readFile(join(blankHome, "config.json"), "utf8");
@@ -273,14 +281,35 @@ try {
 		await page.locator("#settings-cancel").click();
 		await expect(page.locator("#settings-dialog")).toBeHidden();
 		assert.equal(await readFile(join(blankHome, "config.json"), "utf8"), configBeforeEvil);
-		await expect(page.locator("#start-prompt")).toHaveValue("Summarize workspace");
+		await expect(page.locator("#prompt")).toHaveValue("Summarize workspace");
 
 		// Press Enter -> creates scratch session (no project) and receives first assistant reply!
-		await page.locator("#start-prompt").focus();
-		await page.locator("#start-prompt").press("Enter");
-		await expect(page.locator("#prompt")).toBeVisible({ timeout: 10_000 });
+		await page.locator("#prompt").focus();
+		await page.locator("#prompt").press("Enter");
+		await expect(page.locator("#composer")).toHaveAttribute("data-mode", "session", { timeout: 10_000 });
 		await expect(page.locator("#timeline .message.assistant")).toContainText("First-run scratch reply ready.", { timeout: 15_000 });
 		await expect(page.locator("#phase")).toHaveText("Ready");
+
+		const releaseFirstSave = Promise.withResolvers();
+		const savedModels = [];
+		await page.route(/\/api\/rpc\/freehand(?:%3a|:)save-settings$/i, async (route) => {
+			const { model } = route.request().postDataJSON().value;
+			if (model === "local-chat-v2") await releaseFirstSave.promise;
+			savedModels.push(model);
+			await route.continue();
+		});
+		await page.locator("#compose-model").click();
+		const chooseModel = (model) => page.locator(`[data-model="${model}"] .model-picker-choose`).first();
+		try {
+			await chooseModel("local-chat-v2").click();
+			await chooseModel("local-chat-v1").click();
+		} finally {
+			releaseFirstSave.resolve();
+		}
+		await expect(page.locator("#model-picker-popover")).toBeHidden();
+		assert.deepEqual(savedModels, ["local-chat-v2", "local-chat-v1"]);
+		await expect(page.locator("#compose-model")).toContainText("local-chat-v1");
+		assert.equal(await page.evaluate(async () => (await window.freehand.view()).data.session.meter.model), "local-chat-v1");
 
 		await context.close();
 	}
@@ -417,14 +446,14 @@ try {
 		await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 
 		// Configured auth:none starts ready; redundant #empty-action and #empty-files hidden while #view-files is visible.
-		await expect(page.locator("#start-model")).toHaveAttribute("data-ready", "true");
-		await expect(page.locator("#start-model")).toContainText("Profile A · local-coder");
+		await expect(page.locator("#compose-model")).toHaveAttribute("data-ready", "true");
+		await expect(page.locator("#compose-model")).toContainText("Profile A · local-coder");
 		await expect(page.locator("#empty-action")).toBeHidden();
 		await expect(page.locator("#empty-files")).toBeHidden();
 		await expect(page.locator("#view-files")).toBeVisible();
 
 		// Stale probe suppression across profile dropdown switch (Profile A slow -> switch to Profile B before reply).
-		await page.locator("#start-prompt").fill("Hello B");
+		await page.locator("#prompt").fill("Hello B");
 		holdProfileAProbe = true;
 		await page.locator("#open-settings").click();
 		await expect(page.locator("#settings-dialog")).toBeVisible();
@@ -440,20 +469,20 @@ try {
 		await expect(page.locator("#settings-probe-status")).toHaveText("");
 		await page.locator("#settings-close").click();
 		await expect(page.locator("#settings-dialog")).toBeHidden();
-		await expect(page.locator("#start-prompt")).toHaveValue("Hello B");
+		await expect(page.locator("#prompt")).toHaveValue("Hello B");
 
-		// Open start picker with Alt+P -> verify BOTH Profile A and Profile B appear with same model ID.
-		await page.locator("#start-prompt").focus();
+		// Open defaults picker with Alt+P -> verify BOTH Profile A and Profile B appear with same model ID.
+		await page.locator("#prompt").focus();
 		await page.keyboard.press("Alt+p");
-		const startPicker = page.locator("#start-model-popover");
+		const startPicker = page.locator("#model-picker-popover");
 		await expect(startPicker).toBeVisible();
-		const rowA = startPicker.locator('.model-picker-row[data-connection-id="prof-a"]');
-		const rowB = startPicker.locator('.model-picker-row[data-connection-id="prof-b"]');
+		const rowA = startPicker.locator('.model-picker-row[data-connection-id="prof-a"][data-model="local-coder"]');
+		const rowB = startPicker.locator('.model-picker-row[data-connection-id="prof-b"][data-model="local-coder"]');
 		await expect(rowA).toBeVisible();
 		await expect(rowB).toBeVisible();
 		await expect(rowA).toHaveAttribute("aria-selected", "true");
 		await expect(rowB).toHaveAttribute("aria-selected", "false");
-		await expect(startPicker.locator(".model-picker-settings-btn")).toHaveText("Configure connections…");
+		await expect(startPicker.getByRole("button", { name: "Manage models…" })).toBeVisible();
 
 		// #186: Star identical model slug "local-coder" on Profile A -> Profile B's row stays unstarred!
 		await rowA.locator(".model-picker-star").click();
@@ -463,8 +492,9 @@ try {
 		// Switch to Profile B -> draft preserved -> recent recorded under prof-b (NOT prof-a!) -> immediate one-step send with zero Settings modal!
 		await rowB.locator(".model-picker-choose").click();
 		await expect(startPicker).toBeHidden();
-		await expect(page.locator("#start-model")).toContainText("Profile B · local-coder");
-		await expect(page.locator("#start-prompt")).toHaveValue("Hello B");
+		await expect(page.locator("#compose-model")).toContainText("Profile B · local-coder");
+		await expect(page.locator("#compose-model .compose-model-scope")).toHaveText("New sessions · OpenAI Responses");
+		await expect(page.locator("#prompt")).toHaveValue("Hello B");
 		const pickerListsAfterSwitch = await page.evaluate(() => ({
 			favs: JSON.parse(localStorage.getItem("freehand.modelPicker.favoritesByConnection") || "{}"),
 			recents: JSON.parse(localStorage.getItem("freehand.modelPicker.recentByConnection") || "{}"),
@@ -473,7 +503,7 @@ try {
 		assert.equal(pickerListsAfterSwitch.favs["prof-b"], undefined);
 		assert.deepEqual(pickerListsAfterSwitch.recents["prof-b"], ["local-coder"]);
 		assert.equal(pickerListsAfterSwitch.recents["prof-a"], undefined);
-		await page.locator("#start-prompt").press("Enter");
+		await page.locator("#prompt").press("Enter");
 		await expect(page.locator("#settings-dialog")).toBeHidden();
 		await expect(page.locator("#timeline .message.assistant")).toContainText("Profile B ok tool done.", { timeout: 15_000 });
 		await expect(page.locator("#phase")).toHaveText("Ready");
@@ -532,6 +562,8 @@ try {
 		await page.locator("#compose-model").click();
 		const sessionPicker = page.locator("#model-picker-popover");
 		await expect(sessionPicker).toBeVisible();
+		await expect(sessionPicker.locator(".model-picker-scope")).toHaveText("Model for this session");
+		await expect(page.locator("#compose-model .compose-model-scope")).toHaveText("This session · OpenAI Responses");
 		await expect(sessionPicker.locator('.model-picker-row[data-connection-id]')).toHaveCount(0);
 		// #186: Session bound to Profile B does NOT inherit Profile A's star on "local-coder"
 		await expect(sessionPicker.locator('.model-picker-row[data-model="local-coder"] .model-picker-star').first()).toHaveAttribute("aria-pressed", "false");
@@ -600,6 +632,13 @@ try {
 		await page.locator("#settings-close").click();
 		await expect(page.locator("#settings-dialog")).toBeHidden();
 
+		await page.locator("#compose-model").click();
+		await sessionPicker.getByRole("button", { name: "Manage models…" }).click();
+		await expect(page.locator("#settings-profile")).toHaveValue("prof-b");
+		await expect(page.locator("#settings-model-list-wrap")).toBeVisible();
+		assert.equal(JSON.parse(await readFile(join(multiHome, "config.json"), "utf8")).active_connection, "prof-a");
+		await page.locator("#settings-close").click();
+
 		// Advanced views, terminal drawer & right-hand context/cost readings remain reachable and functional.
 		await expect(page.locator("#compose-context")).not.toBeEmpty();
 		await expect(page.locator("#compose-cost")).toBeAttached();
@@ -618,7 +657,6 @@ try {
 		await page.locator("#view-more-button").click();
 		await page.locator("#view-git").click();
 		await expect(page.locator("#git-workbench-panel")).toBeVisible();
-		await page.locator("#view-more-button").click();
 		await page.locator("#view-terminal").click();
 		await expect(page.locator("#human-terminal-panel")).toBeVisible();
 		await page.locator('#human-terminal-panel button[aria-label="Hide terminal"]').click();
@@ -626,24 +664,24 @@ try {
 		await page.locator("#view-chat").click();
 		await expect(page.locator("#timeline")).toBeVisible();
 
-		// Return to empty composer: draft survives selecting a fresh project folder via #start-env, and /model opens picker without orphan session.
+		// Return to pre-session composer: draft survives selecting a fresh project folder via #compose-env, and /model opens picker without orphan session.
 		const freshFolder = join(root, "fresh-folder");
 		await mkdir(freshFolder, { recursive: true });
 		const sessionsBeforeSlash = (await readdir(join(multiHome, "sessions"))).length;
 		await page.locator("#clear-project").click();
-		await expect(page.locator("#start-composer")).toBeVisible();
-		await page.locator("#start-prompt").fill("Draft survives folder pick");
-		await page.locator("#start-env").click();
+		await expect(page.locator("#composer")).toHaveAttribute("data-mode", "pre-session");
+		await page.locator("#prompt").fill("Draft survives folder pick");
+		await page.locator("#compose-env").click();
 		await expect(page.locator("#add-project-dialog")).toBeVisible();
 		await page.locator("#add-project-path-input").fill(freshFolder);
 		await page.locator('#add-project-local-form button[type="submit"]').click();
 		await expect(page.locator("#add-project-dialog")).toBeHidden();
-		await expect(page.locator("#start-composer")).toBeVisible();
-		await expect(page.locator("#start-env")).toContainText("fresh-folder");
-		await expect(page.locator("#start-prompt")).toHaveValue("Draft survives folder pick");
+		await expect(page.locator("#composer")).toHaveAttribute("data-mode", "pre-session");
+		await expect(page.locator("#compose-env")).toContainText("fresh-folder");
+		await expect(page.locator("#prompt")).toHaveValue("Draft survives folder pick");
 
-		await page.locator("#start-prompt").fill("/model");
-		await page.locator("#start-prompt").press("Enter");
+		await page.locator("#prompt").fill("/model");
+		await page.locator("#prompt").press("Enter");
 		await expect(startPicker).toBeVisible();
 		await page.keyboard.press("Escape");
 		await expect(startPicker).toBeHidden();

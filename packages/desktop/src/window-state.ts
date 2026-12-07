@@ -318,7 +318,7 @@ export interface LifecycleWindowHandle {
 }
 
 export interface WindowLifecycleCallbacks<W extends LifecycleWindowHandle> {
-	readonly createWindow: (seedFromWindowId?: string) => W;
+	readonly createWindow: () => W;
 	readonly focusWindow: (win: W) => void;
 	readonly focusedKey: () => number | null;
 	readonly unregisterWindow: (id: string) => Promise<void>;
@@ -472,20 +472,6 @@ export class WindowLifecycleCoordinator<W extends LifecycleWindowHandle> {
 		}
 		this.pendingReopen = false;
 		return this.callbacks.createWindow();
-	}
-
-	public openNewWindow(seedFromWindowId?: string): W | null {
-		this.callbacks.onOpened();
-		const active = this.activeWindows();
-		if (active.length === 0 && this.hasInFlightTeardown()) {
-			this.pendingReopen = true;
-			return null;
-		}
-		this.pendingReopen = false;
-		const seed = seedFromWindowId
-			? active.find((win) => win.id === seedFromWindowId)
-			: this.focusedWindow();
-		return this.callbacks.createWindow(seed?.id);
 	}
 
 	private flushPendingReopen(): void {

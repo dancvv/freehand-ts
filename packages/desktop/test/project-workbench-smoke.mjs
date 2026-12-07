@@ -308,7 +308,6 @@ try {
 	await expect(page.locator("#phase")).toHaveText("Ready");
 	assert.ok(!JSON.stringify(requests[1]).includes("RULE_SAVED_FROM_DESKTOP"));
 	assert.ok(!JSON.stringify(requests[1]).includes("UNSAVED_WORKTREE_RULE_DRAFT"));
-	await page.locator("#view-more-button").click();
 	const terminalTab = page.locator("#view-terminal");
 	await terminalTab.click();
 	const terminalInput = page.locator("#human-terminal-panel .xterm-helper-textarea");

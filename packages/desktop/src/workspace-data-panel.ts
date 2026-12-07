@@ -1,16 +1,10 @@
+import { el as node, errorMessage } from "./dom.js";
 import type { DesktopBridge } from "./protocol.js";
 import type {
 	ConfigHealthEntry,
 	WorkspaceDataSnapshot,
 	WorkspaceOwnershipEntry,
 } from "./workspace-data-protocol.js";
-
-function node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string): HTMLElementTagNameMap[K] {
-	const element = document.createElement(tag);
-	if (text !== undefined) element.textContent = text;
-	if (className) element.className = className;
-	return element;
-}
 
 function formatBytes(bytes: number | null): string {
 	if (bytes === null) return "Unknown";
@@ -69,7 +63,7 @@ export class WorkspaceDataPanel {
 			this.render();
 		} catch (error) {
 			if (seq !== this.requestSeq) return;
-			this.setStatus(error instanceof Error ? error.message : String(error), "error");
+			this.setStatus(errorMessage(error), "error");
 			this.render();
 		}
 	}
@@ -515,97 +509,77 @@ export class WorkspaceDataPanel {
 		return box;
 	}
 
-	private async runPromote(workspaceId: string, destination: string, mode: "copy" | "move", confirm: boolean): Promise<void> {
+	private async runBusy(work: () => Promise<void>, onError?: (message: string) => void): Promise<void> {
 		this.busy = true;
 		this.render();
 		try {
-			const reply = await this.api.workspaceDataPromote({ workspaceId, destination, mode, confirm });
-			if (!reply.ok) throw new Error(reply.error);
-			this.activePromote = null;
-			const skippedNote = reply.data.skippedSymlinks > 0 ? ` (${reply.data.skippedSymlinks} symlink(s) skipped)` : "";
-			this.setStatus(
-				`${mode === "move" ? "Moved" : "Copied"} ${reply.data.copiedFiles} file(s) to ${reply.data.destination}${skippedNote}. Original conversation unchanged.`,
-			);
-			await this.refresh();
+			await work();
 		} catch (error) {
-			const msg = error instanceof Error ? error.message : String(error);
-			if (mode === "move" && this.activePromote && this.activePromote.workspaceId === workspaceId) {
-				this.activePromote.lastMoveError = msg;
-			}
-			this.setStatus(msg, "error");
-			this.render();
+			const message = errorMessage(error);
+			onError?.(message);
+			this.setStatus(message, "error");
 		} finally {
 			this.busy = false;
 			this.render();
 		}
+	}
+
+	private async runPromote(workspaceId: string, destination: string, mode: "copy" | "move", confirm: boolean): Promise<void> {
+		await this.runBusy(
+			async () => {
+				const reply = await this.api.workspaceDataPromote({ workspaceId, destination, mode, confirm });
+				if (!reply.ok) throw new Error(reply.error);
+				this.activePromote = null;
+				const skippedNote = reply.data.skippedSymlinks > 0 ? ` (${reply.data.skippedSymlinks} symlink(s) skipped)` : "";
+				this.setStatus(
+					`${mode === "move" ? "Moved" : "Copied"} ${reply.data.copiedFiles} file(s) to ${reply.data.destination}${skippedNote}. Original conversation unchanged.`,
+				);
+				await this.refresh();
+			},
+			(message) => {
+				if (mode === "move" && this.activePromote && this.activePromote.workspaceId === workspaceId) {
+					this.activePromote.lastMoveError = message;
+				}
+			},
+		);
 	}
 
 	private async runOpenFolder(workspaceId: string): Promise<void> {
-		this.busy = true;
-		this.render();
-		try {
+		await this.runBusy(async () => {
 			const reply = await this.api.workspaceDataOpenFolder(workspaceId);
 			if (!reply.ok) throw new Error(reply.error);
 			this.setStatus(`Opened workspace folder ${reply.data} in system file manager.`);
-		} catch (error) {
-			this.setStatus(error instanceof Error ? error.message : String(error), "error");
-		} finally {
-			this.busy = false;
-			this.render();
-		}
+		});
 	}
 
 	private async runCleanup(workspaceId: string, confirm: string): Promise<void> {
-		this.busy = true;
-		this.render();
-		try {
+		await this.runBusy(async () => {
 			const reply = await this.api.workspaceDataCleanup({ workspaceId, confirm });
 			if (!reply.ok) throw new Error(reply.error);
 			this.activeCleanup = null;
 			this.setStatus(`Removed unowned workspace ${reply.data.workspaceId}.`);
 			await this.refresh();
-		} catch (error) {
-			this.setStatus(error instanceof Error ? error.message : String(error), "error");
-			this.render();
-		} finally {
-			this.busy = false;
-			this.render();
-		}
+		});
 	}
 
 	private async runExportDrafts(): Promise<void> {
-		this.busy = true;
-		this.render();
-		try {
+		await this.runBusy(async () => {
 			const reply = await this.api.workspaceDataExportDrafts();
 			if (!reply.ok) throw new Error(reply.error);
 			if (reply.data.kind === "saved") {
 				this.setStatus(`Exported ${reply.data.draftsCount} draft(s) to ${reply.data.path}.`);
 			}
-		} catch (error) {
-			this.setStatus(error instanceof Error ? error.message : String(error), "error");
-		} finally {
-			this.busy = false;
-			this.render();
-		}
+		});
 	}
 
 	private async runRepair(target: ConfigHealthEntry["target"]): Promise<void> {
-		this.busy = true;
-		this.render();
-		try {
+		await this.runBusy(async () => {
 			const reply = await this.api.workspaceDataRepairConfig({ target, confirm: true });
 			if (!reply.ok) throw new Error(reply.error);
 			this.pendingRepair = null;
 			this.setStatus(`Backed up corrupt config to ${reply.data.backupPath} and reset ${reply.data.repairedPath}.`);
 			await this.refresh();
 			this.callbacks.onConfigRepaired();
-		} catch (error) {
-			this.setStatus(error instanceof Error ? error.message : String(error), "error");
-			this.render();
-		} finally {
-			this.busy = false;
-			this.render();
-		}
+		});
 	}
 }

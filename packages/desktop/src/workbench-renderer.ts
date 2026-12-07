@@ -1,3 +1,4 @@
+import { ensureStylesheet } from "./dom.js";
 import { ReviewPanel } from "./review-panel.js";
 import { TerminalPanel } from "./terminal-panel.js";
 import type { ReviewComment, TerminalCapability, WorkbenchBridge } from "./workbench-protocol.js";
@@ -12,12 +13,7 @@ export function bindWorkbench(options: {
 	readonly onHideTerminal?: () => void;
 	readonly onTerminalCapabilityChange?: (capability: TerminalCapability) => void;
 }) {
-	for (const href of ["workbench-feature.css"]) {
-		const link = document.createElement("link");
-		link.rel = "stylesheet";
-		link.href = href;
-		document.head.append(link);
-	}
+	ensureStylesheet("workbench-feature.css");
 	const terminal = new TerminalPanel(
 		options.terminal,
 		options.bridge,

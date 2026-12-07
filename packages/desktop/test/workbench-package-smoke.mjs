@@ -112,7 +112,6 @@ try {
 	assert.equal(requests.length, 2);
 
 	const openTerminal = async () => {
-		await page.locator("#view-more-button").click();
 		await page.locator("#view-terminal").click();
 	};
 	await openTerminal();

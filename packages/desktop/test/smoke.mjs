@@ -180,7 +180,7 @@ try {
 	});
 	let page;
 	({ app, page } = await launch());
-	await expect(page.getByRole("heading", { name: "Choose a working folder" })).toBeVisible();
+	await expect(page.getByRole("heading", { name: "Start a conversation" })).toBeVisible();
 	await page.screenshot({ path: join(output, "01-empty.png") });
 
 	const security = await app.evaluate(({ BrowserWindow }) => {

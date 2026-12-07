@@ -1,3 +1,4 @@
+import { el } from "./dom.js";
 import type { WebPreviewBridge } from "./web-preview-protocol.js";
 import { parseLocalPreviewUrl } from "./web-preview-url.js";
 
@@ -8,17 +9,6 @@ export interface WebPreviewPanelOptions {
 	readonly host: HTMLElement;
 	readonly api: WebPreviewBridge;
 	readonly onOpenTerminal: () => void;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-	tag: K,
-	text?: string,
-	className?: string,
-): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (text !== undefined) node.textContent = text;
-	if (className) node.className = className;
-	return node;
 }
 
 function loadSavedUrls(): Record<string, string> {
