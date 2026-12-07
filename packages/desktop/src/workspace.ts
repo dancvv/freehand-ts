@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { freehandHome, isJsonObject, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
-import { configuredSandboxMode, createSession, folderTrust, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehandts/host";
+import { configuredSandboxMode, createSession, fitEffort, folderTrust, modelEfforts, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehandts/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
@@ -902,6 +902,7 @@ export class DesktopWorkspace {
 			...(typeof info.meta["status"] === "string" ? { persistedStatus: info.meta["status"] } : {}),
 		});
 		const connectionIdentity = resolveSessionConnectionScope(raw, this.home);
+		const offeredEfforts = modelEfforts(raw, config.model, this.home);
 		return {
 			title: info.title || "New session",
 			entries: replay.entries,
@@ -915,7 +916,8 @@ export class DesktopWorkspace {
 				workdir: root === null ? "" : typeof raw["workdir"] === "string" && raw["workdir"].length > 0 ? resolve(raw["workdir"]) : info.cwd,
 				provider: config.provider,
 				model: config.model,
-				reasoningEffort: config.reasoning_effort,
+				reasoningEffort: fitEffort(config.reasoning_effort, offeredEfforts),
+				efforts: offeredEfforts,
 				sandboxMode: sessionSandboxMode(directory, this.home),
 				turn: number("turn"),
 				status: typeof info.meta["status"] === "string" ? info.meta["status"] : "idle",
@@ -1824,8 +1826,11 @@ function meterFor(session: FreehandSession, home: string): Meter {
 		raw = { provider: meter.provider, model: meter.model };
 	}
 	const connectionIdentity = resolveSessionConnectionScope(raw, home);
+	const offeredEfforts = modelEfforts(raw, meter.model, home);
 	return {
 		...meter,
+		reasoningEffort: fitEffort(meter.reasoningEffort, offeredEfforts),
+		efforts: offeredEfforts,
 		costKnown: meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd),
 		connectionId: connectionIdentity.connectionId,
 		connectionScope: connectionIdentity.connectionScope,

@@ -509,6 +509,20 @@
 						<button type="button" class="outline" id="settings-test-connection">Test connection</button>
 						<span id="settings-probe-status" class="field-hint" role="status"></span>
 					</div>
+					<div id="settings-model-list-wrap" class="settings-model-list" hidden>
+						<div class="settings-model-list-head">
+							<span class="settings-sublabel" id="settings-model-list-label">Model list</span>
+							<span id="settings-model-list-status" class="field-hint" role="status"></span>
+						</div>
+						<div class="settings-model-list-tools">
+							<input id="settings-model-list-filter" type="search" spellcheck="false" placeholder="Filter models" aria-label="Filter models" hidden>
+							<input id="settings-model-list-add-input" type="text" maxlength="1000" spellcheck="false" placeholder="Add model ID" aria-label="Add model ID">
+							<button type="button" class="outline" id="settings-model-list-add-btn">Add</button>
+							<button type="button" class="outline" id="settings-model-list-save">Save list</button>
+							<button type="button" class="quiet" id="settings-model-list-reset">Use the service's list</button>
+						</div>
+						<div id="settings-model-list-checklist" class="settings-model-checklist"></div>
+					</div>
 					<div id="settings-tier-wrap" class="settings-tier">
 						<label for="settings-service-tier">Processing tier</label>
 						<select id="settings-service-tier" aria-label="Processing tier" aria-describedby="settings-service-tier-hint"></select>
