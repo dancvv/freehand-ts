@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
 	AuthStore,
 	DEFAULT_COMPACTION,
@@ -16,25 +17,38 @@ import {
 	type ReasoningEffort,
 } from "@freehandts/core";
 import {
+	cleanSavedModels,
 	configuredSandboxMode,
+	connectionIdentityBase,
 	CONTEXT_WINDOWS,
 	credentialsProblem,
+	DEFAULT_EFFORTS,
 	DEFAULT_SESSION_MODEL,
+	effectiveAuthMode,
+	effortsText,
+	fitEffort,
 	gatewayRoute,
 	gatewaySetting,
+	modelEfforts,
 	nativeSandbox,
 	newSessionConfig,
+	normalizeEffortInput,
 	normalizeEndpointUrl,
 	probeRemoteModels,
 	readModelsCache,
+	readSavedModelsArray,
 	readSessionConfig,
 	readSettings,
 	safeProbeError,
+	sameConnectionIdentity,
+	savedModelsForConfig,
 	SERVICES,
+	settingsPath,
 	syncConnection,
 	withSettingsLock,
 	writeSessionConfig,
 	writeSettings,
+	type CanonicalEffort,
 	type SandboxMode,
 } from "@freehandts/host";
 import type { FreehandSession, SessionEdit } from "@freehandts/sdk";
@@ -99,63 +113,6 @@ function extractConnectionConfig(settings: JsonObject): MutableJsonObject {
 		}
 	}
 	return out;
-}
-
-function connectionIdentityBase(config: JsonObject): readonly [ProviderName, string, string] {
-	const provName: ProviderName = isProviderName(config["provider"]) ? config["provider"] : "openai-responses";
-	const prov = getProvider(provName);
-	const base = normalizeEndpointUrl(
-		typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : prov.defaultApiBase,
-	);
-	const env = typeof config["api_key_env"] === "string" && config["api_key_env"] ? config["api_key_env"] : prov.defaultApiKeyEnv;
-	return [provName, base, env];
-}
-
-function effectiveAuthMode(config: JsonObject): AuthMode {
-	return isAuthentication(config["auth"]) ? config["auth"] : "auto";
-}
-
-function sameGatewayIdentity(left: JsonObject, right: JsonObject): boolean {
-	const leftBase = normalizeEndpointUrl(String(left["api_base"] ?? ""));
-	const rightBase = normalizeEndpointUrl(String(right["api_base"] ?? ""));
-	const leftAnthropic = normalizeEndpointUrl(typeof left["anthropic_api_base"] === "string" ? left["anthropic_api_base"] : "");
-	const rightAnthropic = normalizeEndpointUrl(typeof right["anthropic_api_base"] === "string" ? right["anthropic_api_base"] : "");
-	const leftEnv = typeof left["api_key_env"] === "string" ? left["api_key_env"] : "";
-	const rightEnv = typeof right["api_key_env"] === "string" ? right["api_key_env"] : "";
-	return leftBase === rightBase
-		&& leftAnthropic === rightAnthropic
-		&& leftEnv === rightEnv
-		&& JSON.stringify(left["accounts"] ?? null) === JSON.stringify(right["accounts"] ?? null);
-}
-
-function sameConnectionIdentity(sessionCfg: JsonObject, profileConfig: JsonObject): boolean {
-	const sessionGw = gatewaySetting(sessionCfg);
-	const profileGw = gatewaySetting(profileConfig);
-	if ((sessionGw !== null) !== (profileGw !== null)) return false;
-	if (sessionGw !== null && profileGw !== null) {
-		if (!sameGatewayIdentity(sessionGw, profileGw)) return false;
-		const sessionModel = typeof sessionCfg["model"] === "string" && sessionCfg["model"]
-			? sessionCfg["model"]
-			: DEFAULT_SESSION_MODEL;
-		const expected = {
-			...profileConfig,
-			model: sessionModel,
-			...gatewayRoute(sessionModel, sessionGw),
-			gateway: sessionGw,
-		};
-		const [sProv, sBase, sEnv] = connectionIdentityBase(sessionCfg);
-		const [eProv, eBase, eEnv] = connectionIdentityBase(expected);
-		return sProv === eProv
-			&& sBase === eBase
-			&& sEnv === eEnv
-			&& effectiveAuthMode(sessionCfg) === effectiveAuthMode(expected);
-	}
-	const [sProv, sBase, sEnv] = connectionIdentityBase(sessionCfg);
-	const [pProv, pBase, pEnv] = connectionIdentityBase(profileConfig);
-	return sProv === pProv
-		&& sBase === pBase
-		&& sEnv === pEnv
-		&& effectiveAuthMode(sessionCfg) === effectiveAuthMode(profileConfig);
 }
 
 function matchSessionProfile(
@@ -265,11 +222,7 @@ interface StoredProfile {
 }
 
 function readSavedProfileModels(raw: unknown): readonly string[] | undefined {
-	if (!Array.isArray(raw)) return undefined;
-	const clean = raw
-		.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-		.map((item) => item.trim());
-	return clean.length > 0 ? clean : undefined;
+	return readSavedModelsArray(raw) ?? undefined;
 }
 
 function materializeProfiles(settings: JsonObject): {
@@ -366,24 +319,63 @@ function resolveProfilePreviewConfig(profileConfig: JsonObject): JsonObject {
 	};
 }
 
+function buildModelEffortsMap(
+	cfg: JsonObject,
+	models: readonly (string | undefined | null)[],
+	home: string,
+): Record<string, readonly CanonicalEffort[]> {
+	const out: Record<string, readonly CanonicalEffort[]> = {};
+	for (const raw of models) {
+		const name = raw?.trim();
+		if (!name || Object.hasOwn(out, name)) continue;
+		out[name] = modelEfforts(cfg, name, home);
+	}
+	return out;
+}
+
 export function readDesktopSettings(home: string, session: JsonObject | null): Settings {
 	const store = new AuthStore(home);
 	const rawSettings = readSettings(home);
+	const persisted = existsSync(settingsPath(home)) && Object.keys(rawSettings).length > 0;
 	const defaultsConfig = newSessionConfig(home, { interactive: true, homeDir: home });
 	const { active, profiles } = materializeProfiles(rawSettings);
-	const connections: ConnectionProfile[] = Object.entries(profiles).map(([id, profile]) => ({
-		id,
-		name: profile.name,
-		active: id === active,
-		connection: {
-			...connectionView(resolveProfilePreviewConfig(profile.config), store, profile.config),
-			connectionId: id,
-			connectionName: profile.name,
-			connectionScope: id,
-		},
-	}));
+	const knownModels = collectKnownModels(home);
+	const connections: ConnectionProfile[] = Object.entries(profiles).map(([id, profile]) => {
+		const previewCfg = resolveProfilePreviewConfig(profile.config);
+		const previewModel = typeof previewCfg["model"] === "string" ? previewCfg["model"] : "";
+		const previewEfforts = modelEfforts(previewCfg, previewModel, home);
+		return {
+			id,
+			name: profile.name,
+			active: id === active,
+			models: profile.models ? [...profile.models] : null,
+			modelEfforts: buildModelEffortsMap(previewCfg, [previewModel, ...(profile.models ?? [])], home),
+			connection: {
+				...connectionView(previewCfg, store, profile.config),
+				connectionId: id,
+				connectionName: profile.name,
+				connectionScope: id,
+				reasoningEffort: fitEffort(previewCfg["reasoning_effort"], previewEfforts),
+				efforts: previewEfforts,
+			},
+		};
+	});
 	const activeProfile = profiles[active];
 	const matchedSession = session ? matchSessionProfile(session, profiles) : null;
+	const defaultModels = savedModelsForConfig(defaultsConfig, home, rawSettings);
+	const defaultModelName = typeof defaultsConfig["model"] === "string" ? defaultsConfig["model"] : "";
+	const defaultEffortsNow = modelEfforts(defaultsConfig, defaultModelName, home);
+	const defaultModelEfforts = buildModelEffortsMap(
+		defaultsConfig,
+		defaultModels ?? [defaultModelName, ...knownModels],
+		home,
+	);
+	const sessionModels = session ? savedModelsForConfig(session, home, rawSettings) : null;
+	const sessionModelName = session && typeof session["model"] === "string" ? session["model"] : "";
+	const sessionEffortsNow = session ? modelEfforts(session, sessionModelName, home) : undefined;
+	const sessionModelEfforts = session
+		? buildModelEffortsMap(session, sessionModels ?? [sessionModelName, ...knownModels], home)
+		: undefined;
 	const rawTheme = rawSettings["theme"];
 	const theme = rawTheme === "light" ? "light" : rawTheme === "auto" ? "system" : rawTheme === "dark" ? "dark" : undefined;
 	const rawToolVis = rawSettings["tool_visibility"];
@@ -399,12 +391,16 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 			connectionId: active,
 			connectionName: activeProfile?.name ?? profileLabel(rawSettings),
 			connectionScope: active,
+			reasoningEffort: fitEffort(defaultsConfig["reasoning_effort"], defaultEffortsNow),
+			efforts: defaultEffortsNow,
 		},
 		session: session && {
 			...connectionView(session, store, session),
 			connectionId: matchedSession?.id ?? null,
 			connectionName: matchedSession?.name ?? null,
 			connectionScope: matchedSession?.id ?? adhocConnectionScope(session),
+			reasoningEffort: fitEffort(session["reasoning_effort"], sessionEffortsNow ?? [...DEFAULT_EFFORTS]),
+			efforts: sessionEffortsNow ?? [...DEFAULT_EFFORTS],
 		},
 		activeConnection: active,
 		connections,
@@ -418,7 +414,12 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 		nativeSandbox: nativeSandbox(),
 		windows: process.platform === "win32",
 		signedIn: store.hasLogin(),
-		knownModels: collectKnownModels(home),
+		knownModels,
+		persisted,
+		defaultModels,
+		defaultModelEfforts,
+		...(session ? { sessionModels, sessionModelEfforts } : {}),
+		defaultEfforts: [...DEFAULT_EFFORTS],
 		toolVisibility,
 		language,
 		...(theme !== undefined ? { theme } : {}),
@@ -508,6 +509,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		connectionName,
 		makeDefault,
 		confirm,
+		models,
 		model,
 		reasoningEffort,
 		theme,
@@ -527,7 +529,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		mcp,
 		sandbox,
 	} = value;
-	if (operation !== undefined && operation !== "save" && operation !== "activate" && operation !== "delete") {
+	if (operation !== undefined && operation !== "save" && operation !== "activate" && operation !== "delete" && operation !== "models") {
 		throw new Error("Unknown connection operation.");
 	}
 	if (connectionId !== undefined && (typeof connectionId !== "string" || (connectionId !== "" && !connectionIdPattern.test(connectionId)))) {
@@ -578,6 +580,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		connectionName,
 		makeDefault,
 		confirm,
+		models,
 		provider,
 		endpoint,
 		keyName,
@@ -596,6 +599,17 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 			model: "",
 			...(parsedSkill !== undefined ? { skill: parsedSkill } : {}),
 			...(parsedMcp !== undefined ? { mcp: parsedMcp } : {}),
+		};
+	}
+	if (operation === "models") {
+		if (!connectionId) throw new Error("Choose a connection.");
+		const cleanedModels = cleanSavedModels(models);
+		return {
+			scope: "defaults",
+			operation: "models",
+			connectionId,
+			models: cleanedModels,
+			model: "",
 		};
 	}
 	const validEfforts: readonly ReasoningEffort[] = ["none", "off", "low", "medium", "high", "xhigh", "max"];
@@ -780,6 +794,23 @@ function applyExtraDefaults(target: MutableJsonObject, change: SettingsChange): 
 	}
 }
 
+function validateEffortForConfig(
+	effort: ReasoningEffort,
+	cfg: JsonObject,
+	model: string,
+	home: string,
+): CanonicalEffort {
+	const offered = modelEfforts(cfg, model, home);
+	if (offered.length === 0) {
+		throw new Error(`The reasoning effort of ${model} cannot be set.`);
+	}
+	const normalized = normalizeEffortInput(effort, offered);
+	if (!normalized || !offered.includes(normalized)) {
+		throw new Error(`${model} takes the effort ${effortsText(offered)}.`);
+	}
+	return normalized;
+}
+
 export async function applySessionSettings(
 	home: string,
 	session: FreehandSession,
@@ -789,8 +820,13 @@ export async function applySessionSettings(
 	if (change.model && change.model !== session.agent.cfg.model) {
 		edit.switchModel(change.model);
 	}
-	if (change.reasoningEffort && change.reasoningEffort !== session.agent.cfg.reasoning_effort) {
-		edit.setReasoningEffort(change.reasoningEffort);
+	let appliedEffort: CanonicalEffort | undefined;
+	if (change.reasoningEffort !== undefined) {
+		const currentCfg = readSessionConfig(session.sessionDir);
+		appliedEffort = validateEffortForConfig(change.reasoningEffort, currentCfg, session.agent.cfg.model, home);
+		if (appliedEffort !== session.agent.cfg.reasoning_effort) {
+			edit.setReasoningEffort(appliedEffort);
+		}
 	}
 	if (change.compaction !== undefined || change.nextQuestion !== undefined) {
 		const saved: MutableJsonObject = { ...readSessionConfig(session.sessionDir) };
@@ -803,13 +839,13 @@ export async function applySessionSettings(
 		}
 		writeSessionConfig(session.sessionDir, saved);
 	}
-	if (change.syncDefaults && (change.model || change.reasoningEffort !== undefined)) {
+	if (change.syncDefaults && (change.model || appliedEffort !== undefined)) {
 		const sessionCfg = readSessionConfig(session.sessionDir);
 		await withSettingsLock(() => {
 			const nextSettings: MutableJsonObject = { ...readSettings(home) };
 			if (!sessionMatchesActiveProfile(sessionCfg, nextSettings)) return;
 			if (change.model) nextSettings["model"] = change.model;
-			if (change.reasoningEffort !== undefined) nextSettings["reasoning_effort"] = change.reasoningEffort;
+			if (appliedEffort !== undefined) nextSettings["reasoning_effort"] = appliedEffort;
 			syncConnection(nextSettings);
 			writeSettings(nextSettings, home);
 		}, home);
@@ -830,12 +866,39 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		const settings = readSettings(home);
 		if (!change.model && change.operation === undefined && (change.compaction !== undefined || change.nextQuestion !== undefined || change.reasoningEffort !== undefined || change.theme !== undefined || change.toolVisibility !== undefined || change.language !== undefined)) {
 			const nextSettings: MutableJsonObject = { ...settings };
-			applyExtraDefaults(nextSettings, change);
+			let normalizedChange = change;
+			if (change.reasoningEffort !== undefined) {
+				const defaultsCfg = newSessionConfig(home, { interactive: true, homeDir: home });
+				const defaultsModel = typeof defaultsCfg["model"] === "string" ? defaultsCfg["model"] : "";
+				const validated = validateEffortForConfig(change.reasoningEffort, defaultsCfg, defaultsModel, home);
+				normalizedChange = { ...change, reasoningEffort: validated };
+			}
+			applyExtraDefaults(nextSettings, normalizedChange);
 			syncConnection(nextSettings);
 			writeSettings(nextSettings, home);
 			return;
 		}
 		const operation = change.operation ?? "save";
+		if (operation === "models") {
+			const { active, profiles } = materializeProfiles(settings);
+			const cid = change.connectionId ?? "";
+			const target = profiles[cid];
+			if (!target) throw new Error("Connection not found.");
+			const cleaned = cleanSavedModels(change.models ?? []);
+			profiles[cid] = {
+				name: target.name,
+				config: target.config,
+				...(cleaned.length > 0 ? { models: cleaned } : {}),
+			};
+			const nextSettings: MutableJsonObject = {
+				...settings,
+				active_connection: active,
+				connections: serializeProfiles(profiles),
+			};
+			delete nextSettings["models"];
+			writeSettings(nextSettings, home);
+			return;
+		}
 		if (operation === "activate") {
 			const { active, profiles } = materializeProfiles(settings);
 			const cid = change.connectionId ?? "";
@@ -852,9 +915,6 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 			if (change.model) {
 				targetConfig["model"] = change.model;
 			}
-			if (change.reasoningEffort !== undefined) {
-				targetConfig["reasoning_effort"] = change.reasoningEffort;
-			}
 			const hasGateway = gatewaySetting(targetConfig) !== null;
 			const provName: ProviderName = isProviderName(targetConfig["provider"]) ? targetConfig["provider"] : "openai-responses";
 			const hasModel = (typeof targetConfig["model"] === "string" && targetConfig["model"].trim().length > 0)
@@ -862,6 +922,11 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 				|| DEFAULT_MODELS_BY_PROVIDER[provName] !== null;
 			if (!hasModel) {
 				throw new Error("Choose a default model before using this connection for new conversations.");
+			}
+			if (change.reasoningEffort !== undefined) {
+				const preview = resolveProfilePreviewConfig(targetConfig);
+				const targetModel = typeof preview["model"] === "string" ? preview["model"] : "";
+				targetConfig["reasoning_effort"] = validateEffortForConfig(change.reasoningEffort, preview, targetModel, home);
 			}
 			profiles[cid] = {
 				name: target.name,
@@ -913,15 +978,20 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 				...(auth !== undefined ? { auth } : {}),
 				...(sandbox !== undefined ? { sandbox } : {}),
 			};
-			const nextSettings: MutableJsonObject = { ...settings, ...patch };
-			const allowTiers = gateway !== null || nextProvider === "openai-responses";
-			applyTierFields(nextSettings, change, allowTiers);
-			applyExtraDefaults(nextSettings, change);
 			const next = {
 				...current,
 				...patch,
 				...(gateway ? gatewayRoute(change.model, gateway) : {}),
 			};
+			let normalizedChange = change;
+			if (change.reasoningEffort !== undefined) {
+				const validated = validateEffortForConfig(change.reasoningEffort, next, change.model, home);
+				normalizedChange = { ...change, reasoningEffort: validated };
+			}
+			const nextSettings: MutableJsonObject = { ...settings, ...patch };
+			const allowTiers = gateway !== null || nextProvider === "openai-responses";
+			applyTierFields(nextSettings, normalizedChange, allowTiers);
+			applyExtraDefaults(nextSettings, normalizedChange);
 			checkConnection(next);
 			checkSandboxChoice(sandbox);
 			await saveKey(home, next, change.apiKey);
@@ -976,6 +1046,9 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		applyTierFields(baseConfig, change, allowTiers);
 
 		const resolvedNext = resolveProfilePreviewConfig(baseConfig);
+		if (change.reasoningEffort !== undefined) {
+			baseConfig["reasoning_effort"] = validateEffortForConfig(change.reasoningEffort, resolvedNext, change.model, home);
+		}
 		checkConnection(resolvedNext);
 		checkSandboxChoice(sandbox);
 		await saveKey(home, resolvedNext, change.apiKey);
@@ -998,7 +1071,9 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		if (sandbox !== undefined) {
 			nextSettings["sandbox"] = sandbox;
 		}
-		applyExtraDefaults(nextSettings, change);
+		const nonEffortExtras: SettingsChange = { ...change };
+		delete (nonEffortExtras as { reasoningEffort?: ReasoningEffort }).reasoningEffort;
+		applyExtraDefaults(nextSettings, nonEffortExtras);
 		syncConnection(nextSettings);
 		writeSettings(nextSettings, home);
 	}, home);
@@ -1064,12 +1139,14 @@ export function readDefaultConnectionSummary(home: string): DefaultConnectionSum
 	const parsed = parseAgentConfig(defaultsConfig);
 	const activeProfile = profiles[active];
 	const model = typeof defaultsConfig["model"] === "string" ? defaultsConfig["model"].trim() : "";
+	const offered = modelEfforts(defaultsConfig, model, home);
 	return {
 		connectionId: active,
 		connectionName: activeProfile?.name ?? profileLabel(rawSettings),
 		provider: parsed.provider,
 		model,
 		reasoningEffort: parsed.reasoning_effort,
+		efforts: offered,
 		auth: parsed.auth,
 		ready: isConnectionReady(defaultsConfig, home),
 		profileCount: Object.keys(profiles).length,
@@ -1367,7 +1444,9 @@ export async function probeDesktopConnection(
 			provider: targetProvider,
 			timeoutMs,
 		});
-		return { ok: true, count: listed.length };
+		const models = listed.map((item) => item.slug);
+		const efforts = buildModelEffortsMap({ provider: targetProvider, api_base: targetApiBase }, models, home);
+		return { ok: true, count: listed.length, models, efforts };
 	} catch (err) {
 		return { ok: false, count: 0, error: safeProbeError(err, secrets) };
 	}

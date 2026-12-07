@@ -1,5 +1,6 @@
 import type { AuthMode, CompactionSettings } from "@freehandts/core";
 import type { SandboxMode } from "@freehandts/host";
+import { activeUiLanguage } from "./i18n.js";
 import { WorkspaceDataPanel } from "./workspace-data-panel.js";
 import type {
 	Connection,
@@ -40,6 +41,11 @@ interface ModelTierRow {
 	readonly tierSelect: HTMLSelectElement;
 }
 
+interface ModelListDraft {
+	readonly checked: Set<string>;
+	readonly added: string[];
+}
+
 export class SettingsPanel {
 	private readonly dialog = field("settings-dialog", HTMLDialogElement);
 	private readonly form = field("settings-form", HTMLFormElement);
@@ -69,6 +75,14 @@ export class SettingsPanel {
 	private readonly keyHint = field("settings-key-hint", HTMLElement);
 	private readonly testConnection = field("settings-test-connection", HTMLButtonElement);
 	private readonly probeStatus = field("settings-probe-status", HTMLElement);
+	private readonly modelListWrap = field("settings-model-list-wrap", HTMLElement);
+	private readonly modelListStatus = field("settings-model-list-status", HTMLElement);
+	private readonly modelListFilter = field("settings-model-list-filter", HTMLInputElement);
+	private readonly modelListAddInput = field("settings-model-list-add-input", HTMLInputElement);
+	private readonly modelListAddBtn = field("settings-model-list-add-btn", HTMLButtonElement);
+	private readonly modelListSave = field("settings-model-list-save", HTMLButtonElement);
+	private readonly modelListReset = field("settings-model-list-reset", HTMLButtonElement);
+	private readonly modelListChecklist = field("settings-model-list-checklist", HTMLElement);
 	private readonly tierWrap = field("settings-tier-wrap", HTMLElement);
 	private readonly serviceTier = field("settings-service-tier", HTMLSelectElement);
 	private readonly modelTiersWrap = field("settings-model-tiers-wrap", HTMLElement);
@@ -114,6 +128,8 @@ export class SettingsPanel {
 	private creatingProfile = false;
 	private editingSkillName: string | null = null;
 	private modelTierRows: ModelTierRow[] = [];
+	private readonly modelListDrafts = new Map<string, ModelListDraft>();
+	private readonly discoveredModelsByConnection = new Map<string, readonly string[]>();
 	private saving = false;
 	private probeSeq = 0;
 
@@ -137,10 +153,54 @@ export class SettingsPanel {
 		this.dialog.addEventListener("close", () => {
 			this.resetProbeState();
 			this.key.value = "";
+			this.modelListFilter.value = "";
+			this.modelListAddInput.value = "";
 			this.nextQuestionConsent.hidden = true;
 			this.skillEditor.hidden = true;
 			this.mcpEditor.hidden = true;
 			this.workspaceData.resetForms();
+		});
+		this.modelListFilter.addEventListener("input", () => this.renderModelList());
+		this.modelListAddBtn.addEventListener("click", () => this.addCustomModelId());
+		this.modelListAddInput.addEventListener("keydown", (event) => {
+			if (event.key === "Enter") {
+				event.preventDefault();
+				this.addCustomModelId();
+			}
+		});
+		this.modelListSave.addEventListener("click", () => {
+			const profile = this.selectedProfile();
+			if (!profile || this.existing || this.creatingProfile) return;
+			const names = this.selectedModelListNames(profile);
+			if (names.length === 0) return;
+			void this.mutateInline(
+				{
+					scope: "defaults",
+					operation: "models",
+					connectionId: profile.id,
+					models: names,
+					model: "",
+				},
+				() => {
+					this.modelListDrafts.delete(profile.id);
+				},
+			);
+		});
+		this.modelListReset.addEventListener("click", () => {
+			const profile = this.selectedProfile();
+			if (!profile || this.existing || this.creatingProfile || !profile.models?.length) return;
+			void this.mutateInline(
+				{
+					scope: "defaults",
+					operation: "models",
+					connectionId: profile.id,
+					models: [],
+					model: "",
+				},
+				() => {
+					this.modelListDrafts.delete(profile.id);
+				},
+			);
 		});
 		this.form.addEventListener("submit", (event) => { event.preventDefault(); void this.apply(); });
 		this.scope.addEventListener("change", () => {
@@ -153,6 +213,8 @@ export class SettingsPanel {
 		this.profileSelect.addEventListener("change", () => {
 			this.creatingProfile = false;
 			this.selectedProfileId = this.profileSelect.value;
+			this.modelListFilter.value = "";
+			this.modelListAddInput.value = "";
 			this.resetProbeState();
 			this.fill();
 		});
@@ -438,6 +500,7 @@ export class SettingsPanel {
 		fillTierSelect(this.serviceTier, "", false);
 		this.renderModelTierRows({});
 		this.updateTierVisibility();
+		this.renderModelList();
 		this.describeKey();
 		this.profileName.focus();
 	}
@@ -475,6 +538,7 @@ export class SettingsPanel {
 		fillTierSelect(this.serviceTier, connection.serviceTier ?? "", false);
 		this.renderModelTierRows(connection.modelOptions);
 		this.updateTierVisibility();
+		this.renderModelList();
 		this.bash.hidden = this.existing;
 		this.sandbox.value = this.data.sandbox;
 		this.native.disabled = this.data.nativeSandbox === null;
@@ -879,6 +943,13 @@ export class SettingsPanel {
 			this.probeStatus.textContent = res.data.ok
 				? `Connected · ${res.data.count} model(s) discovered`
 				: `Connection check failed: ${res.data.error ?? "unreachable"}`;
+			if (res.data.ok && Array.isArray(res.data.models) && !this.existing && !this.creatingProfile) {
+				const profile = this.selectedProfile();
+				if (profile && this.matchesSavedProfileIdentity(profile)) {
+					this.discoveredModelsByConnection.set(profile.id, [...res.data.models]);
+					this.renderModelList();
+				}
+			}
 		} catch (error) {
 			if (seq !== this.probeSeq || !this.dialog.open) return;
 			this.probeStatus.textContent = `Check failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -892,6 +963,163 @@ export class SettingsPanel {
 	private showError(error: unknown): void {
 		this.error.textContent = error instanceof Error ? error.message : String(error);
 		this.error.hidden = false;
+	}
+
+	private matchesSavedProfileIdentity(profile: ConnectionProfile): boolean {
+		const conn = profile.connection;
+		if (conn.gateway) return true;
+		const endpointTrimmed = this.endpoint.value.trim();
+		const endpointMatches = conn.endpointHidden
+			? endpointTrimmed === ""
+			: endpointTrimmed === conn.endpoint;
+		return (
+			this.provider.value === conn.provider
+			&& endpointMatches
+			&& this.auth.value === conn.auth
+			&& this.keyName.value.trim() === conn.keyName
+		);
+	}
+
+	private getOrCreateModelListDraft(profile: ConnectionProfile): ModelListDraft {
+		let draft = this.modelListDrafts.get(profile.id);
+		if (!draft) {
+			draft = { checked: new Set(profile.models ?? []), added: [] };
+			this.modelListDrafts.set(profile.id, draft);
+		}
+		return draft;
+	}
+
+	private candidateModelNames(profile: ConnectionProfile): string[] {
+		const currentModel = profile.connection.model.trim();
+		const discovered = this.discoveredModelsByConnection.get(profile.id) ?? [];
+		const draft = this.modelListDrafts.get(profile.id);
+		return [...new Set([
+			...(currentModel ? [currentModel] : []),
+			...(profile.models ?? []),
+			...discovered,
+			...(draft?.added ?? []),
+		])];
+	}
+
+	private selectedModelListNames(profile: ConnectionProfile): string[] {
+		const currentModel = profile.connection.model.trim();
+		const draft = this.modelListDrafts.get(profile.id);
+		const checked = draft ? draft.checked : new Set(profile.models ?? []);
+		return this.candidateModelNames(profile).filter((name) => name === currentModel || checked.has(name));
+	}
+
+	private addCustomModelId(): void {
+		const profile = this.selectedProfile();
+		if (!profile || this.existing || this.creatingProfile) return;
+		const name = this.modelListAddInput.value.trim();
+		if (!name) return;
+		const draft = this.getOrCreateModelListDraft(profile);
+		if (!draft.added.includes(name)) {
+			draft.added.push(name);
+		}
+		draft.checked.add(name);
+		this.modelListAddInput.value = "";
+		this.renderModelList();
+	}
+
+	private updateModelListButtons(profile: ConnectionProfile): void {
+		const zh = activeUiLanguage() === "zh-CN";
+		const names = this.selectedModelListNames(profile);
+		let reason = "";
+		if (names.length === 0) {
+			reason = zh ? "勾选要提供的模型 —— 最多 1000 个。" : "Tick the models to offer — up to 1000.";
+		} else if (names.length > 1000) {
+			reason = zh ? `最多 1000 个模型；已勾选 ${names.length} 个。` : `At most 1000 models; ${names.length} are ticked.`;
+		} else if (names.some((name) => name.length > 1000)) {
+			reason = zh ? "每个模型 ID 最多 1000 个字符。" : "Each model ID is at most 1000 characters.";
+		} else if (JSON.stringify(names).length > 100_000) {
+			reason = zh ? "列表过大，无法保存。" : "The list is too large to save.";
+		}
+		this.modelListSave.disabled = Boolean(reason);
+		this.modelListSave.title = reason;
+		const hasSaved = Boolean(profile.models && profile.models.length > 0);
+		this.modelListReset.disabled = !hasSaved;
+		this.modelListReset.title = hasSaved ? "" : (zh ? "没有可移除的已保存列表" : "No saved list to remove");
+	}
+
+	private renderModelList(): void {
+		const profile = this.selectedProfile();
+		const show = Boolean(profile && !this.existing && !this.creatingProfile && this.data?.persisted);
+		this.modelListWrap.hidden = !show;
+		if (!show || !profile) {
+			this.modelListChecklist.replaceChildren();
+			return;
+		}
+		const zh = activeUiLanguage() === "zh-CN";
+		const currentModel = profile.connection.model.trim();
+		const savedSet = new Set(profile.models ?? []);
+		const discovered = this.discoveredModelsByConnection.get(profile.id);
+		const discoveredSet = discovered ? new Set(discovered) : null;
+		const draft = this.modelListDrafts.get(profile.id);
+		const addedSet = new Set(draft?.added ?? []);
+		const all = this.candidateModelNames(profile);
+		const query = this.modelListFilter.value.trim().toLowerCase();
+
+		const activeEl = document.activeElement;
+		const focusedName = activeEl instanceof HTMLInputElement && this.modelListChecklist.contains(activeEl)
+			? activeEl.dataset.modelName ?? null
+			: null;
+		const prevScrollTop = this.modelListChecklist.scrollTop;
+
+		const frag = document.createDocumentFragment();
+		for (const name of all) {
+			if (query && !name.toLowerCase().includes(query)) continue;
+			const row = document.createElement("label");
+			row.className = "settings-model-checklist-row";
+			const box = document.createElement("input");
+			box.type = "checkbox";
+			box.dataset.modelName = name;
+			const isDefault = name === currentModel;
+			box.checked = isDefault || (draft ? draft.checked.has(name) : savedSet.has(name));
+			box.disabled = isDefault;
+			box.addEventListener("change", () => {
+				const d = this.getOrCreateModelListDraft(profile);
+				if (box.checked) d.checked.add(name);
+				else d.checked.delete(name);
+				this.updateModelListButtons(profile);
+			});
+			const nameSpan = document.createElement("span");
+			nameSpan.className = "settings-model-checklist-name";
+			nameSpan.textContent = name;
+			row.append(box, nameSpan);
+			if (savedSet.has(name)) {
+				const mark = document.createElement("span");
+				mark.className = "settings-model-checklist-mark";
+				mark.textContent = zh ? "已保存" : "saved";
+				row.append(mark);
+			}
+			if (discoveredSet && !discoveredSet.has(name) && !addedSet.has(name)) {
+				const mark = document.createElement("span");
+				mark.className = "settings-model-checklist-mark";
+				mark.textContent = zh ? "服务未列出" : "not listed by the service";
+				row.append(mark);
+			}
+			frag.append(row);
+		}
+		this.modelListChecklist.replaceChildren(frag);
+		if (focusedName) {
+			for (const input of this.modelListChecklist.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+				if (input.dataset.modelName === focusedName) {
+					input.focus({ preventScroll: true });
+					break;
+				}
+			}
+			this.modelListChecklist.scrollTop = prevScrollTop;
+		}
+		this.modelListFilter.hidden = all.length <= 10;
+		this.modelListStatus.textContent = savedSet.size > 0
+			? (zh
+				? `已保存列表：${savedSet.size} 个模型 —— 选择器无需询问服务即可使用`
+				: `Saved list: ${savedSet.size} model${savedSet.size === 1 ? "" : "s"} — pickers use it without asking the service`)
+			: (zh
+				? "没有已保存列表 —— 选择器会询问服务"
+				: "No saved list — pickers ask the service");
+		this.updateModelListButtons(profile);
 	}
 }
 

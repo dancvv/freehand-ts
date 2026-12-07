@@ -1152,8 +1152,9 @@ const modelPicker = new ModelPicker({
 	popover: layout.modelPickerPopover,
 	scope: "session",
 	api,
-	onApplied: (next) => {
-		notice();
+	onApplied: (next, infoNotice) => {
+		if (infoNotice) noticeInfo(infoNotice);
+		else notice();
 		render(next);
 		if (view.session) layout.prompt.focus();
 	},
@@ -1171,8 +1172,9 @@ const startModelPicker = new ModelPicker({
 	popover: layout.startModelPopover,
 	scope: "defaults",
 	api,
-	onApplied: (next) => {
-		notice();
+	onApplied: (next, infoNotice) => {
+		if (infoNotice) noticeInfo(infoNotice);
+		else notice();
 		render(next);
 		if (!view.session) layout.startPrompt.focus();
 	},

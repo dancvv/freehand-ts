@@ -564,7 +564,9 @@ test("Item 2: draft probe is read-only and isolates stored keys, env keys, OAuth
 		keyName: "SECRET_KEY_A",
 		apiKey: "DRAFT_KEY_B",
 	});
-	assert.deepEqual(draftOk, { ok: true, count: 2 });
+	assert.equal(draftOk.ok, true);
+	assert.equal(draftOk.count, 2);
+	assert.deepEqual(draftOk.models, ["m1", "m2"]);
 	assert.equal(targetB.requests.length, 1);
 	assert.equal(targetB.requests[0].headers.authorization, "Bearer DRAFT_KEY_B");
 	assert.equal(readFileSync(join(home, "config.json"), "utf8"), configBefore);
@@ -580,7 +582,9 @@ test("Item 2: draft probe is read-only and isolates stored keys, env keys, OAuth
 		auth: "none",
 		keyName: "",
 	});
-	assert.deepEqual(noneOk, { ok: true, count: 2 });
+	assert.equal(noneOk.ok, true);
+	assert.equal(noneOk.count, 2);
+	assert.deepEqual(noneOk.models, ["m1", "m2"]);
 	assert.equal(targetB.requests.length, 2);
 	assert.equal(targetB.requests[1].headers.authorization, undefined);
 	assert.equal(existsSync(modelsPath), false);
@@ -594,7 +598,9 @@ test("Item 2: draft probe is read-only and isolates stored keys, env keys, OAuth
 		auth: "api_key",
 		keyName: "SECRET_KEY_A",
 	});
-	assert.deepEqual(hiddenOk, { ok: true, count: 1 });
+	assert.equal(hiddenOk.ok, true);
+	assert.equal(hiddenOk.count, 1);
+	assert.deepEqual(hiddenOk.models, ["a-model-1"]);
 	assert.equal(serverA.requests.length, 1);
 	assert.equal(serverA.requests[0].url, "/v1/models?token=HIDDEN_QUERY_SECRET");
 	assert.equal(serverA.requests[0].headers.authorization, "Bearer STORED_SECRET_VALUE_A");
@@ -674,7 +680,9 @@ test("Item 2: draft probe is read-only and isolates stored keys, env keys, OAuth
 		auth: "api_key",
 		keyName: "SECRET_KEY_A",
 	});
-	assert.deepEqual(sameOriginOk, { ok: true, count: 1 });
+	assert.equal(sameOriginOk.ok, true);
+	assert.equal(sameOriginOk.count, 1);
+	assert.deepEqual(sameOriginOk.models, ["a-model-1"]);
 	redirectMode = "none";
 
 	// 10. Session-scope probe uses session bound endpoint, supports draft apiKey, rejects rebinding fields.
@@ -693,7 +701,9 @@ test("Item 2: draft probe is read-only and isolates stored keys, env keys, OAuth
 		scope: "session",
 		apiKey: "SESSION_DRAFT_KEY",
 	});
-	assert.deepEqual(sessOk, { ok: true, count: 2 });
+	assert.equal(sessOk.ok, true);
+	assert.equal(sessOk.count, 2);
+	assert.deepEqual(sessOk.models, ["m1", "m2"]);
 	assert.equal(targetB.requests.at(-1).headers.authorization, "Bearer SESSION_DRAFT_KEY");
 	assert.equal(readFileSync(join(home, "auth.json"), "utf8"), authBefore);
 
@@ -944,7 +954,9 @@ test("Integration: draft probeDesktopConnection routes through loopback HTTP_PRO
 		keyName: "DRAFT_PROXY_KEY",
 		apiKey: "draft-secret-oai",
 	});
-	assert.deepEqual(oaiRes, { ok: true, count: 1 });
+	assert.equal(oaiRes.ok, true);
+	assert.equal(oaiRes.count, 1);
+	assert.deepEqual(oaiRes.models, ["proxied-draft-model"]);
 	assert.equal(proxyHits.length, 2);
 	assert.equal(proxyHits.every((h) => h.proxyAuth === expectedProxyAuth), true);
 	assert.equal(originHits.length, 2);
@@ -961,7 +973,9 @@ test("Integration: draft probeDesktopConnection routes through loopback HTTP_PRO
 		keyName: "DRAFT_ANT_KEY",
 		apiKey: "draft-secret-ant",
 	});
-	assert.deepEqual(antRes, { ok: true, count: 2 });
+	assert.equal(antRes.ok, true);
+	assert.equal(antRes.count, 2);
+	assert.deepEqual(antRes.models, ["claude-draft-1", "claude-draft-2"]);
 	assert.equal(originHits.at(-1).headers["x-api-key"], "draft-secret-ant");
 	assert.equal(originHits.at(-1).headers["proxy-authorization"], undefined);
 
@@ -990,7 +1004,9 @@ test("Integration: draft probeDesktopConnection routes through loopback HTTP_PRO
 		endpoint: `http://127.0.0.1:${originPort}/cross`,
 		auth: "none",
 	});
-	assert.deepEqual(unauthCross, { ok: true, count: 1 });
+	assert.equal(unauthCross.ok, true);
+	assert.equal(unauthCross.count, 1);
+	assert.deepEqual(unauthCross.models, ["foreign-model"]);
 	assert.equal(proxyHits.length, proxyCountBeforeUnauth + 1, "only initial origin hop should use proxy; NO_PROXY foreign hop goes direct");
 	assert.equal(foreignHits.length, 1);
 	assert.equal(foreignHits[0].headers.authorization, undefined);
