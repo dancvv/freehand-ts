@@ -5,13 +5,29 @@ import { posix as posixPath } from "node:path";
 import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { CORE_VERSION, isJsonObject, proxyFetch, type JsonObject } from "@freehandts/core";
+import {
+	compareSemver,
+	DEFAULT_NPM_REGISTRY_URL,
+	defaultUpdateChannel,
+	DESKTOP_RELEASES_API_URL,
+	DESKTOP_RELEASES_URL,
+	FREEHANDTS_PACKAGE_NAME,
+	installerUrl,
+	latestRelease,
+	parseSemver,
+	publishedReleases,
+	unsignedInstallReason,
+	type PublishedRelease,
+	type Semver,
+	type UpdateChannel,
+} from "@freehandts/host";
 
-export const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org";
-export const PACKAGE_NAME = "freehandts";
-export const DESKTOP_RELEASES_URL = "https://github.com/dancvv/freehand-ts/releases";
+export const DEFAULT_REGISTRY_URL = DEFAULT_NPM_REGISTRY_URL;
+export const PACKAGE_NAME = FREEHANDTS_PACKAGE_NAME;
+export { compareSemver, DESKTOP_RELEASES_URL, parseSemver, type Semver };
 
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
-const MAX_SEMVER_LENGTH = 256;
+const PREVIEW_TAGS = new Set(["preview", "next", "beta", "alpha", "canary"]);
 const OPTIONAL_PTY_PACKAGE = "@lydell/node-pty";
 const PTY_SUPPORTED_TARGETS = new Set([
 	"darwin-arm64",
@@ -22,8 +38,6 @@ const PTY_SUPPORTED_TARGETS = new Set([
 	"win32-x64",
 ]);
 
-const NUMERIC_IDENT_RE = /^(?:0|[1-9]\d*)$/;
-const ALPHA_IDENT_RE = /^[0-9A-Za-z-]+$/;
 const DIST_TAG_RE = /^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const TARGET_FORBIDDEN_RE = /[/\\:@?#]/;
@@ -71,14 +85,6 @@ export type UpdateTarget =
 
 export type VersionStatus = "up-to-date" | "update-available" | "ahead" | "downgrade" | "unknown";
 
-export interface Semver {
-	readonly major: number;
-	readonly minor: number;
-	readonly patch: number;
-	readonly prerelease: readonly (number | string)[];
-	readonly raw: string;
-}
-
 export interface ParsedUpdateArgs {
 	readonly help: boolean;
 	readonly check: boolean;
@@ -110,6 +116,8 @@ export interface UpdateReport {
 	readonly checkOnly: boolean;
 	readonly message: string;
 	readonly releaseUrl?: string;
+	readonly downloadUrl?: string;
+	readonly channel?: UpdateChannel;
 }
 
 export interface UpdateFs {
@@ -167,6 +175,8 @@ export interface UpdateCommandIo {
 	readonly timeoutMs?: number;
 	readonly runCommand?: CommandRunner;
 	readonly cwdForInstall?: string;
+	readonly releasesApiUrl?: string;
+	readonly releasesBaseUrl?: string;
 }
 
 export class UpdateArgError extends Error {
@@ -259,85 +269,6 @@ function isSameOrChildPath(candidate: string, parent: string, platform: NodeJS.P
 
 function formatUpdateTarget(target: UpdateTarget): string {
 	return target.kind === "version" ? target.version : target.tag;
-}
-
-function parseSafeNumericIdent(raw: string): number | null {
-	if (!NUMERIC_IDENT_RE.test(raw)) return null;
-	const value = Number(raw);
-	return Number.isSafeInteger(value) ? value : null;
-}
-
-export function parseSemver(raw: string): Semver | null {
-	if (raw.length === 0 || raw.length > MAX_SEMVER_LENGTH) return null;
-	if (CONTROL_CHAR_RE.test(raw) || /\s/.test(raw)) return null;
-
-	const plusIdx = raw.indexOf("+");
-	let main = raw;
-	if (plusIdx >= 0) {
-		const build = raw.slice(plusIdx + 1);
-		if (build.length === 0 || build.includes("+")) return null;
-		for (const part of build.split(".")) {
-			if (!ALPHA_IDENT_RE.test(part)) return null;
-		}
-		main = raw.slice(0, plusIdx);
-	}
-
-	const dashIdx = main.indexOf("-");
-	const coreText = dashIdx >= 0 ? main.slice(0, dashIdx) : main;
-	const coreParts = coreText.split(".");
-	if (coreParts.length !== 3) return null;
-
-	const major = parseSafeNumericIdent(coreParts[0]!);
-	const minor = parseSafeNumericIdent(coreParts[1]!);
-	const patch = parseSafeNumericIdent(coreParts[2]!);
-	if (major === null || minor === null || patch === null) return null;
-
-	const prerelease: (number | string)[] = [];
-	if (dashIdx >= 0) {
-		const preText = main.slice(dashIdx + 1);
-		if (preText.length === 0) return null;
-		for (const part of preText.split(".")) {
-			if (part.length === 0) return null;
-			if (/^\d+$/.test(part)) {
-				const num = parseSafeNumericIdent(part);
-				if (num === null) return null;
-				prerelease.push(num);
-			} else if (ALPHA_IDENT_RE.test(part)) {
-				prerelease.push(part);
-			} else {
-				return null;
-			}
-		}
-	}
-
-	return { major, minor, patch, prerelease, raw };
-}
-
-export function compareSemver(a: Semver, b: Semver): -1 | 0 | 1 {
-	if (a.major !== b.major) return a.major < b.major ? -1 : 1;
-	if (a.minor !== b.minor) return a.minor < b.minor ? -1 : 1;
-	if (a.patch !== b.patch) return a.patch < b.patch ? -1 : 1;
-
-	const aLen = a.prerelease.length;
-	const bLen = b.prerelease.length;
-	if (aLen === 0 && bLen === 0) return 0;
-	if (aLen === 0) return 1;
-	if (bLen === 0) return -1;
-
-	const minLen = Math.min(aLen, bLen);
-	for (let i = 0; i < minLen; i += 1) {
-		const ai = a.prerelease[i]!;
-		const bi = b.prerelease[i]!;
-		if (ai === bi) continue;
-		if (typeof ai === "number" && typeof bi === "number") {
-			return ai < bi ? -1 : 1;
-		}
-		if (typeof ai === "number") return -1;
-		if (typeof bi === "number") return 1;
-		return ai < bi ? -1 : 1;
-	}
-	if (aLen === bLen) return 0;
-	return aLen < bLen ? -1 : 1;
 }
 
 export function parseUpdateTarget(raw: string): UpdateTarget {
@@ -1114,7 +1045,7 @@ function printUpdateHelp(out: Writable): void {
 			"  target                   Dist-tag (default: latest) or exact semver version (for example 0.2.0)",
 			"",
 			"Options:",
-			"  --check                  Check registry version without installing",
+			"  --check                  Check latest version (npm registry, or GitHub Releases for desktop installs) without installing",
 			"  --dry-run                Show planned upgrade command without installing",
 			"  --json                   Write a single JSON report object to stdout",
 			"  --force                  Reinstall even when up to date, ahead, or registry lookup fails",
@@ -1123,26 +1054,206 @@ function printUpdateHelp(out: Writable): void {
 			"",
 			"Exit codes:",
 			"  0  Updated, already up to date, check/dry-run completed, or manual upgrade guidance printed",
-			"  1  Registry lookup failed or package manager command failed",
+			"  1  Version lookup failed or package manager command failed",
 			"  2  Invalid arguments or registry URL",
 			"",
 		].join("\n"),
 	);
 }
 
-function desktopAssetName(version: string, target: DesktopPlatform): string | null {
-	switch (target) {
-		case "darwin-arm64":
-			return `freehandts-${version}-darwin-arm64.dmg`;
-		case "darwin-x64":
-			return `freehandts-${version}-darwin-x64.dmg`;
-		case "linux-x64":
-			return `freehandts-${version}-linux-x64.deb`;
-		case "win32-x64":
-			return `freehandts-${version}-win32-x64.zip`;
-		case "other":
-			return null;
+function resolveDesktopChannel(target: UpdateTarget, currentVersion: string): UpdateChannel {
+	if (defaultUpdateChannel(currentVersion) === "preview") return "preview";
+	if (target.kind === "version") {
+		const parsed = parseSemver(target.version);
+		return parsed !== null && parsed.prerelease.length > 0 ? "preview" : "stable";
 	}
+	return PREVIEW_TAGS.has(target.tag.toLowerCase()) ? "preview" : "stable";
+}
+
+async function runDesktopReleaseUpdate(params: {
+	readonly io: UpdateCommandIo;
+	readonly args: ParsedUpdateArgs;
+	readonly installation: Extract<Installation, { kind: "desktop" }>;
+	readonly currentVersion: string;
+	readonly targetStr: string;
+	readonly registry: string;
+	readonly platform: NodeJS.Platform;
+	readonly arch: string;
+	readonly effectiveFetch: typeof proxyFetch;
+}): Promise<number> {
+	const { io, args, installation, currentVersion, targetStr, registry, platform, arch, effectiveFetch } = params;
+	const releasesBase = (io.releasesBaseUrl ?? DESKTOP_RELEASES_URL).replace(/\/+$/, "");
+	const releasesApi = (io.releasesApiUrl ?? DESKTOP_RELEASES_API_URL).replace(/\/+$/, "");
+	const channel = resolveDesktopChannel(args.target, currentVersion);
+	const reason = unsignedInstallReason(platform);
+
+	let releases: readonly PublishedRelease[] = [];
+	let lookupError: string | null = null;
+	try {
+		const discoveryChannel: UpdateChannel = args.target.kind === "version" ? "preview" : channel;
+		releases = await publishedReleases(discoveryChannel, {
+			fetchImpl: effectiveFetch,
+			...(io.timeoutMs !== undefined ? { timeoutMs: io.timeoutMs } : {}),
+			apiBase: releasesApi,
+		});
+	} catch (err) {
+		lookupError = formatErrorMessage(err).replace(/\.+$/, "");
+	}
+
+	let selected: PublishedRelease | null = null;
+	let selectedStatus: VersionStatus = "up-to-date";
+	let selectedVersion: string | null = null;
+	if (lookupError === null) {
+		if (args.target.kind === "version") {
+			const expectedTag = `v${args.target.version}`;
+			const match = releases.find((item) => !item.draft && item.tag_name === expectedTag) ?? null;
+			if (match === null) {
+				lookupError = `Release ${expectedTag} was not found at ${releasesBase}`;
+			} else {
+				selected = match;
+				selectedVersion = args.target.version;
+				selectedStatus = classifyVersionStatus(currentVersion, selectedVersion, args.target);
+			}
+		} else {
+			try {
+				selected = latestRelease(releases, currentVersion, channel);
+			} catch (err) {
+				lookupError = formatErrorMessage(err).replace(/\.+$/, "");
+			}
+			if (lookupError === null && selected !== null) {
+				selectedVersion = selected.tag_name.slice(1);
+				selectedStatus = "update-available";
+			}
+		}
+	}
+
+	if (lookupError !== null) {
+		if (args.check) {
+			const report: UpdateReport = {
+				currentVersion,
+				target: targetStr,
+				latestVersion: null,
+				status: "unknown",
+				registry,
+				installation,
+				command: null,
+				commandDisplay: null,
+				updated: false,
+				dryRun: args.dryRun,
+				checkOnly: true,
+				message: `Failed to check GitHub Releases (${releasesBase}) on the ${channel} channel: ${lookupError}`,
+				releaseUrl: releasesBase,
+				channel,
+			};
+			emitReport(io, report, args.json, true);
+			return 1;
+		}
+		if (args.dryRun && !args.json) {
+			io.stderr.write(`Warning: release lookup failed (${lookupError}).\n`);
+		}
+		const report: UpdateReport = {
+			currentVersion,
+			target: targetStr,
+			latestVersion: null,
+			status: "unknown",
+			registry,
+			installation,
+			command: null,
+			commandDisplay: null,
+			updated: false,
+			dryRun: args.dryRun,
+			checkOnly: false,
+			message: [
+				`Current version: ${currentVersion} (release lookup failed: ${lookupError}).`,
+				`Desktop app installation detected at ${installation.appPath}.`,
+				reason,
+				`Download the latest release from: ${releasesBase}`,
+			].join("\n"),
+			releaseUrl: releasesBase,
+			channel,
+		};
+		emitReport(io, report, args.json);
+		return 0;
+	}
+
+	if (selected === null || selectedVersion === null) {
+		const report: UpdateReport = {
+			currentVersion,
+			target: targetStr,
+			latestVersion: currentVersion,
+			status: "up-to-date",
+			registry,
+			installation,
+			command: null,
+			commandDisplay: null,
+			updated: false,
+			dryRun: args.dryRun,
+			checkOnly: args.check,
+			message: `FreeHandTS ${currentVersion} is up to date on the ${channel} channel (${releasesBase}).`,
+			releaseUrl: releasesBase,
+			channel,
+		};
+		emitReport(io, report, args.json);
+		return 0;
+	}
+
+	const tagUrl = `${releasesBase}/tag/${selected.tag_name}`;
+	if (selectedStatus === "up-to-date" && !args.force) {
+		const report: UpdateReport = {
+			currentVersion,
+			target: targetStr,
+			latestVersion: selectedVersion,
+			status: "up-to-date",
+			registry,
+			installation,
+			command: null,
+			commandDisplay: null,
+			updated: false,
+			dryRun: args.dryRun,
+			checkOnly: args.check,
+			message: `FreeHandTS ${currentVersion} is up to date on the ${channel} channel (${tagUrl}).`,
+			releaseUrl: tagUrl,
+			channel,
+		};
+		emitReport(io, report, args.json);
+		return 0;
+	}
+
+	const verifiedDownload = installerUrl(selected, platform, arch, releasesBase);
+	const lead =
+		selectedStatus === "downgrade"
+			? `Target ${selectedVersion} is older than installed version ${currentVersion}.`
+			: selectedStatus === "up-to-date"
+				? `FreeHandTS ${currentVersion} matches release ${selected.tag_name}.`
+				: `Update available: ${currentVersion} -> ${selectedVersion} (${channel} channel).`;
+	const lines = [
+		lead,
+		`Desktop app installation detected at ${installation.appPath}.`,
+		reason,
+		verifiedDownload !== null
+			? `Download verified installer: ${verifiedDownload}`
+			: `No matching installer was found for ${platform}-${arch}. Open the release page: ${tagUrl}`,
+		...(verifiedDownload !== null ? [`Release page: ${tagUrl}`] : []),
+	];
+	const report: UpdateReport = {
+		currentVersion,
+		target: targetStr,
+		latestVersion: selectedVersion,
+		status: selectedStatus,
+		registry,
+		installation,
+		command: null,
+		commandDisplay: null,
+		updated: false,
+		dryRun: args.dryRun,
+		checkOnly: args.check,
+		message: lines.join("\n"),
+		releaseUrl: tagUrl,
+		...(verifiedDownload !== null ? { downloadUrl: verifiedDownload } : {}),
+		channel,
+	};
+	emitReport(io, report, args.json);
+	return 0;
 }
 
 function summarizeVersionLine(
@@ -1190,6 +1301,7 @@ function buildNonGlobalReport(params: {
 	readonly dryRun: boolean;
 	readonly checkOnly: boolean;
 	readonly lookupError: string | null;
+	readonly releasesBaseUrl?: string;
 }): UpdateReport {
 	const {
 		installation,
@@ -1210,13 +1322,12 @@ function buildNonGlobalReport(params: {
 
 	switch (installation.kind) {
 		case "desktop": {
-			const asset = latestVersion !== null ? desktopAssetName(latestVersion, installation.target) : null;
+			const releaseUrl = (params.releasesBaseUrl ?? DESKTOP_RELEASES_URL).replace(/\/+$/, "");
 			const lines = [
 				versionLine,
 				`Desktop app installation detected at ${installation.appPath}.`,
-				"Desktop bundles are unsigned and are not updated in place.",
-				`Download the latest release from: ${DESKTOP_RELEASES_URL}`,
-				...(asset !== null ? [`Expected asset: ${asset}`] : []),
+				unsignedInstallReason(platform),
+				`Download the latest release from: ${releaseUrl}`,
 			];
 			return {
 				currentVersion,
@@ -1231,7 +1342,7 @@ function buildNonGlobalReport(params: {
 				dryRun,
 				checkOnly,
 				message: lines.join("\n"),
-				releaseUrl: DESKTOP_RELEASES_URL,
+				releaseUrl,
 			};
 		}
 		case "source": {
@@ -1388,6 +1499,20 @@ export async function runUpdateCommand(subArgs: readonly string[], io: UpdateCom
 	const effectiveFetch: typeof proxyFetch =
 		io.fetchImpl ?? (io.env ? (input, init) => proxyFetch(input, init, { env: io.env }) : proxyFetch);
 
+	if (installation.kind === "desktop" && args.registry === null) {
+		return await runDesktopReleaseUpdate({
+			io,
+			args,
+			installation,
+			currentVersion,
+			targetStr,
+			registry,
+			platform,
+			arch,
+			effectiveFetch,
+		});
+	}
+
 	let latestVersion: string | null = null;
 	let lookupError: string | null = null;
 	try {
@@ -1434,6 +1559,7 @@ export async function runUpdateCommand(subArgs: readonly string[], io: UpdateCom
 			dryRun: args.dryRun,
 			checkOnly: args.check,
 			lookupError,
+			...(io.releasesBaseUrl !== undefined ? { releasesBaseUrl: io.releasesBaseUrl } : {}),
 		});
 		emitReport(io, report, args.json);
 		return 0;

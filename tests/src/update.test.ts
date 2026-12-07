@@ -1345,17 +1345,15 @@ test("runUpdateCommand prints safe manual guidance for non-global installs witho
 		throw new Error("network unreachable");
 	};
 
-	// Desktop per-platform asset names and releaseUrl.
-	for (const [platform, arch, entryPath, expectedAsset] of [
-		["darwin", "arm64", "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js", "freehandts-0.3.0-darwin-arm64.dmg"],
-		["darwin", "x64", "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js", "freehandts-0.3.0-darwin-x64.dmg"],
-		["linux", "x64", "/opt/freehandts/resources/app/node_modules/@freehandts/cli/dist/bin.js", "freehandts-0.3.0-linux-x64.deb"],
-		["win32", "x64", "C:\\FreeHandTS\\resources\\app\\node_modules\\@freehandts\\cli\\dist\\bin.js", "freehandts-0.3.0-win32-x64.zip"],
-		["linux", "arm64", "/opt/freehandts/resources/app/node_modules/@freehandts/cli/dist/bin.js", null],
+	// Desktop with explicit --registry uses npm lookup without fabricating unverified installer filenames.
+	for (const [platform, arch, entryPath] of [
+		["darwin", "arm64", "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js"],
+		["linux", "x64", "/opt/freehandts/resources/app/node_modules/@freehandts/cli/dist/bin.js"],
+		["win32", "x64", "C:\\FreeHandTS\\resources\\app\\node_modules\\@freehandts\\cli\\dist\\bin.js"],
 	] as const) {
 		const out = captureStream();
 		const err = captureStream();
-		const code = await runUpdateCommand(["--json"], {
+		const code = await runUpdateCommand(["--json", "--registry", "https://registry.example"], {
 			stdout: out.stream,
 			stderr: err.stream,
 			cliEntryPath: entryPath,
@@ -1371,13 +1369,13 @@ test("runUpdateCommand prints safe manual guidance for non-global installs witho
 		assert.equal(code, 0);
 		const report = JSON.parse(out.text()) as UpdateReport;
 		assert.equal(report.installation.kind, "desktop");
+		assert.equal(report.status, "update-available");
+		assert.equal(report.latestVersion, "0.3.0");
 		assert.equal(report.releaseUrl, DESKTOP_RELEASES_URL);
+		assert.equal(report.downloadUrl, undefined);
 		assert.equal(report.updated, false);
-		if (expectedAsset !== null) {
-			assert.ok(report.message.includes(expectedAsset), `missing ${expectedAsset} in ${report.message}`);
-		} else {
-			assert.equal(report.message.includes("Expected asset:"), false);
-		}
+		assert.equal(report.message.includes("Expected asset:"), false);
+		assert.equal(report.message.includes("freehandts-0.3.0-"), false);
 	}
 
 	// Source offline returns 0 with note + git pull && npm run build; --check offline returns 1.
@@ -1578,4 +1576,326 @@ test("runCli wires update before readSettings and advertises it in --help", asyn
 		assert.equal(report.installation.omitOptional, true);
 	}
 	assert.ok(report.commandDisplay?.includes(`--registry ${registry.url}`));
+});
+
+test("runUpdateCommand discovers and verifies desktop GitHub Releases without fabricating missing assets", async (t) => {
+	const neverRun: CommandRunner = async () => {
+		throw new Error("installer must not be executed for desktop installs");
+	};
+	type ReleasePayload = {
+		readonly tag_name: string;
+		readonly draft: boolean;
+		readonly prerelease: boolean;
+		readonly assets: ReadonlyArray<{ readonly name: string; readonly browser_download_url: string }>;
+	};
+	let latestStatus = 200;
+	let latestBody: unknown = null;
+	const listStatus = 200;
+	let listBody: unknown = [];
+	const seenRequests: Array<{ readonly url: string; readonly auth: string | undefined }> = [];
+
+	const gh = await startServer(t, (req, res) => {
+		seenRequests.push({
+			url: req.url ?? "",
+			auth: typeof req.headers["authorization"] === "string" ? req.headers["authorization"] : undefined,
+		});
+		if (req.url === "/api/releases/latest") {
+			res.writeHead(latestStatus, { "content-type": "application/json" });
+			res.end(JSON.stringify(latestBody));
+			return;
+		}
+		if (req.url === "/api/releases?per_page=100") {
+			res.writeHead(listStatus, { "content-type": "application/json" });
+			res.end(JSON.stringify(listBody));
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+
+	const releasesBase = `${gh.url}/releases`;
+	const releasesApi = `${gh.url}/api/releases`;
+	const makeRelease = (
+		version: string,
+		opts: { readonly prerelease?: boolean; readonly draft?: boolean; readonly assetNames?: readonly string[]; readonly baseOverride?: string } = {},
+	): ReleasePayload => {
+		const names = opts.assetNames ?? [
+			`freehandts-${version}-darwin-arm64.dmg`,
+			`freehandts-${version}-darwin-x64.dmg`,
+			`freehandts-${version}-linux-x64.deb`,
+			`freehandts-${version}-win32-x64.zip`,
+		];
+		const base = opts.baseOverride ?? releasesBase;
+		return {
+			tag_name: `v${version}`,
+			draft: opts.draft ?? false,
+			prerelease: opts.prerelease ?? false,
+			assets: names.map((name) => ({ name, browser_download_url: `${base}/download/v${version}/${name}` })),
+		};
+	};
+
+	// Verified per-platform installer download URLs on stable channel.
+	latestBody = makeRelease("0.3.0");
+	for (const [platform, arch, entryPath, expectedFile, reasonPattern] of [
+		["darwin", "arm64", "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js", "freehandts-0.3.0-darwin-arm64.dmg", /Developer ID/],
+		["darwin", "x64", "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js", "freehandts-0.3.0-darwin-x64.dmg", /Developer ID/],
+		["linux", "x64", "/opt/freehandts/resources/app/node_modules/@freehandts/cli/dist/bin.js", "freehandts-0.3.0-linux-x64.deb", /cannot install updates in place/],
+		["win32", "x64", "C:\\FreeHandTS\\resources\\app\\node_modules\\@freehandts\\cli\\dist\\bin.js", "freehandts-0.3.0-win32-x64.zip", /cannot install updates in place/],
+		["linux", "arm64", "/opt/freehandts/resources/app/node_modules/@freehandts/cli/dist/bin.js", null, /cannot install updates in place/],
+	] as const) {
+		const out = captureStream();
+		const err = captureStream();
+		const code = await runUpdateCommand(["--json"], {
+			stdout: out.stream,
+			stderr: err.stream,
+			cliEntryPath: entryPath,
+			platform,
+			arch,
+			env: {},
+			currentVersion: "0.1.4",
+			isElectron: true,
+			fs: makeMemoryFs({}),
+			releasesApiUrl: releasesApi,
+			releasesBaseUrl: releasesBase,
+			runCommand: neverRun,
+		});
+		assert.equal(code, 0, err.text());
+		const report = JSON.parse(out.text()) as UpdateReport;
+		assert.equal(report.status, "update-available");
+		assert.equal(report.latestVersion, "0.3.0");
+		assert.equal(report.channel, "stable");
+		assert.equal(report.releaseUrl, `${releasesBase}/tag/v0.3.0`);
+		assert.match(report.message, reasonPattern);
+		if (expectedFile !== null) {
+			assert.equal(report.downloadUrl, `${releasesBase}/download/v0.3.0/${expectedFile}`);
+			assert.ok(report.message.includes(report.downloadUrl));
+		} else {
+			assert.equal(report.downloadUrl, undefined);
+			assert.ok(report.message.includes(`${releasesBase}/tag/v0.3.0`));
+		}
+	}
+	assert.ok(seenRequests.every((r) => r.auth === undefined && r.url === "/api/releases/latest"));
+
+	// Missing matching platform asset falls back to tag page without setting downloadUrl.
+	latestBody = makeRelease("0.3.0", { assetNames: ["freehandts-0.3.0-linux-x64.deb"] });
+	{
+		const out = captureStream();
+		const err = captureStream();
+		const code = await runUpdateCommand(["--json"], {
+			stdout: out.stream,
+			stderr: err.stream,
+			cliEntryPath: "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js",
+			platform: "darwin",
+			arch: "arm64",
+			env: {},
+			currentVersion: "0.1.4",
+			isElectron: true,
+			fs: makeMemoryFs({}),
+			releasesApiUrl: releasesApi,
+			releasesBaseUrl: releasesBase,
+			runCommand: neverRun,
+		});
+		assert.equal(code, 0);
+		const report = JSON.parse(out.text()) as UpdateReport;
+		assert.equal(report.status, "update-available");
+		assert.equal(report.releaseUrl, `${releasesBase}/tag/v0.3.0`);
+		assert.equal(report.downloadUrl, undefined);
+		assert.equal(report.message.includes("darwin-arm64.dmg"), false);
+	}
+
+	// Malicious browser_download_url is rejected and falls back to tag page.
+	latestBody = makeRelease("0.3.0", { baseOverride: "https://evil.example/releases" });
+	{
+		const out = captureStream();
+		const err = captureStream();
+		const code = await runUpdateCommand(["--json"], {
+			stdout: out.stream,
+			stderr: err.stream,
+			cliEntryPath: "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js",
+			platform: "darwin",
+			arch: "arm64",
+			env: {},
+			currentVersion: "0.1.4",
+			isElectron: true,
+			fs: makeMemoryFs({}),
+			releasesApiUrl: releasesApi,
+			releasesBaseUrl: releasesBase,
+			runCommand: neverRun,
+		});
+		assert.equal(code, 0);
+		const report = JSON.parse(out.text()) as UpdateReport;
+		assert.equal(report.downloadUrl, undefined);
+		assert.equal(report.releaseUrl, `${releasesBase}/tag/v0.3.0`);
+		assert.equal(report.message.includes("evil.example"), false);
+	}
+
+	// Up-to-date when no newer release exists, and HTTP 404 on /latest returns up-to-date.
+	for (const [status, body] of [
+		[200, makeRelease("0.1.4")],
+		[404, { message: "Not Found" }],
+	] as const) {
+		latestStatus = status;
+		latestBody = body;
+		const out = captureStream();
+		const err = captureStream();
+		const code = await runUpdateCommand(["--check", "--json"], {
+			stdout: out.stream,
+			stderr: err.stream,
+			cliEntryPath: "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js",
+			platform: "darwin",
+			arch: "arm64",
+			env: {},
+			currentVersion: "0.1.4",
+			isElectron: true,
+			fs: makeMemoryFs({}),
+			releasesApiUrl: releasesApi,
+			releasesBaseUrl: releasesBase,
+			runCommand: neverRun,
+		});
+		assert.equal(code, 0);
+		const report = JSON.parse(out.text()) as UpdateReport;
+		assert.equal(report.status, "up-to-date");
+		assert.equal(report.latestVersion, "0.1.4");
+		assert.equal(report.channel, "stable");
+		assert.equal(report.releaseUrl, releasesBase);
+		assert.equal(report.downloadUrl, undefined);
+		assert.equal(report.message, `FreeHandTS 0.1.4 is up to date on the stable channel (${releasesBase}).`);
+	}
+	latestStatus = 200;
+
+	// Preview tags and prerelease currentVersion query ?per_page=100 and discover prereleases.
+	listBody = [
+		makeRelease("0.4.0-beta.2", { prerelease: true }),
+		makeRelease("0.5.0", { draft: true }),
+		makeRelease("0.1.0", { prerelease: false }),
+	];
+	for (const [cliArgs, currentVersion] of [
+		[["preview", "--json"], "0.1.4"],
+		[["next", "--json"], "0.1.4"],
+		[["--json"], "0.4.0-beta.1"],
+	] as const) {
+		const out = captureStream();
+		const err = captureStream();
+		const code = await runUpdateCommand(cliArgs, {
+			stdout: out.stream,
+			stderr: err.stream,
+			cliEntryPath: "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js",
+			platform: "darwin",
+			arch: "arm64",
+			env: {},
+			currentVersion,
+			isElectron: true,
+			fs: makeMemoryFs({}),
+			releasesApiUrl: releasesApi,
+			releasesBaseUrl: releasesBase,
+			runCommand: neverRun,
+		});
+		assert.equal(code, 0);
+		const report = JSON.parse(out.text()) as UpdateReport;
+		assert.equal(report.channel, "preview");
+		assert.equal(report.status, "update-available");
+		assert.equal(report.latestVersion, "0.4.0-beta.2");
+		assert.equal(report.downloadUrl, `${releasesBase}/download/v0.4.0-beta.2/freehandts-0.4.0-beta.2-darwin-arm64.dmg`);
+	}
+
+	// Explicit semver target looks up tag v<version> from published releases.
+	{
+		const out = captureStream();
+		const err = captureStream();
+		const code = await runUpdateCommand(["0.1.0", "--json"], {
+			stdout: out.stream,
+			stderr: err.stream,
+			cliEntryPath: "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js",
+			platform: "darwin",
+			arch: "arm64",
+			env: {},
+			currentVersion: "0.1.4",
+			isElectron: true,
+			fs: makeMemoryFs({}),
+			releasesApiUrl: releasesApi,
+			releasesBaseUrl: releasesBase,
+			runCommand: neverRun,
+		});
+		assert.equal(code, 0);
+		const report = JSON.parse(out.text()) as UpdateReport;
+		assert.equal(report.status, "downgrade");
+		assert.equal(report.latestVersion, "0.1.0");
+		assert.equal(report.releaseUrl, `${releasesBase}/tag/v0.1.0`);
+		assert.equal(report.downloadUrl, `${releasesBase}/download/v0.1.0/freehandts-0.1.0-darwin-arm64.dmg`);
+	}
+	{
+		const out = captureStream();
+		const err = captureStream();
+		const code = await runUpdateCommand(["9.9.9", "--check", "--json"], {
+			stdout: out.stream,
+			stderr: err.stream,
+			cliEntryPath: "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js",
+			platform: "darwin",
+			arch: "arm64",
+			env: {},
+			currentVersion: "0.1.4",
+			isElectron: true,
+			fs: makeMemoryFs({}),
+			releasesApiUrl: releasesApi,
+			releasesBaseUrl: releasesBase,
+			runCommand: neverRun,
+		});
+		assert.equal(code, 1);
+		const report = JSON.parse(out.text()) as UpdateReport;
+		assert.equal(report.status, "unknown");
+		assert.match(report.message, /v9\.9\.9/);
+	}
+
+	// HTTP 403 / 500: --check exits 1, plain and --dry-run exit 0 with manual guidance.
+	for (const errStatus of [403, 500]) {
+		latestStatus = errStatus;
+		latestBody = { message: "error" };
+		const checkOut = captureStream();
+		const checkErr = captureStream();
+		const checkCode = await runUpdateCommand(["--check", "--json"], {
+			stdout: checkOut.stream,
+			stderr: checkErr.stream,
+			cliEntryPath: "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js",
+			platform: "darwin",
+			arch: "arm64",
+			env: {},
+			currentVersion: "0.1.4",
+			isElectron: true,
+			fs: makeMemoryFs({}),
+			releasesApiUrl: releasesApi,
+			releasesBaseUrl: releasesBase,
+			runCommand: neverRun,
+		});
+		assert.equal(checkCode, 1);
+		const checkReport = JSON.parse(checkOut.text()) as UpdateReport;
+		assert.equal(checkReport.status, "unknown");
+		assert.equal(checkReport.latestVersion, null);
+		assert.equal(checkReport.releaseUrl, releasesBase);
+		assert.match(checkReport.message, new RegExp(`HTTP ${errStatus}`));
+
+		for (const modeArgs of [[] as readonly string[], ["--dry-run"] as readonly string[]]) {
+			const out = captureStream();
+			const err = captureStream();
+			const code = await runUpdateCommand(modeArgs, {
+				stdout: out.stream,
+				stderr: err.stream,
+				cliEntryPath: "/Applications/FreeHandTS.app/Contents/Resources/app/node_modules/@freehandts/cli/dist/bin.js",
+				platform: "darwin",
+				arch: "arm64",
+				env: {},
+				currentVersion: "0.1.4",
+				isElectron: true,
+				fs: makeMemoryFs({}),
+				releasesApiUrl: releasesApi,
+				releasesBaseUrl: releasesBase,
+				runCommand: neverRun,
+			});
+			assert.equal(code, 0);
+			assert.ok(out.text().includes(releasesBase));
+			assert.match(out.text(), new RegExp(`HTTP ${errStatus}`));
+			if (modeArgs.includes("--dry-run")) {
+				assert.match(err.text(), /Warning: release lookup failed/);
+			}
+		}
+	}
 });
