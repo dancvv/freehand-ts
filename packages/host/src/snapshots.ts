@@ -59,12 +59,13 @@ export class SnapshotError extends Error {
 export class SnapshotConflict extends SnapshotError {
 	public readonly paths: readonly string[];
 
-	public constructor(paths: readonly string[]) {
+	public constructor(paths: readonly string[], message?: string) {
 		const shown =
 			paths.slice(0, 10).join(", ") +
 			(paths.length > 10 ? ` and ${paths.length - 10} more` : "");
 		super(
-			`${shown} changed after the agent edited ${paths.length > 1 ? "them" : "it"}, in the same places. Nothing was restored, so those changes are kept.`,
+			message ??
+				`${shown} changed after the agent edited ${paths.length > 1 ? "them" : "it"}, in the same places. Nothing was restored, so those changes are kept.`,
 		);
 		this.name = "SnapshotConflict";
 		this.paths = [...paths];
@@ -119,6 +120,7 @@ export interface SnapshotRestorePreview {
 
 export interface OverwrittenBackup {
 	readonly commit: string;
+	readonly baseCommit?: string;
 	readonly paths: readonly string[];
 }
 
@@ -471,14 +473,21 @@ export class Snapshots {
 			const raw: unknown = JSON.parse(readFileSync(this.overwrittenPath, "utf8"));
 			if (!isJsonObject(raw)) return null;
 			const commit = raw["commit"];
+			const baseCommitRaw = raw["baseCommit"];
 			const paths = raw["paths"];
 			const workdir = raw["workdir"];
-			if (typeof commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return null;
+			const hashRe = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+			if (typeof commit !== "string" || !hashRe.test(commit)) return null;
 			if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p): p is string => typeof p === "string" && p.length > 0)) {
 				return null;
 			}
 			if (typeof workdir === "string" && workdir !== this.workdir) return null;
-			return { commit, paths: [...paths] };
+			const baseCommit = typeof baseCommitRaw === "string" && hashRe.test(baseCommitRaw) ? baseCommitRaw : undefined;
+			return {
+				commit,
+				...(baseCommit ? { baseCommit } : {}),
+				paths: [...paths],
+			};
 		} catch {
 			return null;
 		}
@@ -501,7 +510,12 @@ export class Snapshots {
 		try {
 			writeFileSync(
 				temp,
-				`${JSON.stringify({ commit: backup.commit, paths: [...backup.paths], workdir: this.workdir }, null, 1)}\n`,
+				`${JSON.stringify({
+					commit: backup.commit,
+					...(backup.baseCommit ? { baseCommit: backup.baseCommit } : {}),
+					paths: [...backup.paths],
+					workdir: this.workdir,
+				}, null, 1)}\n`,
 				{ mode: 0o600, flag: "wx" },
 			);
 			renameSync(temp, this.overwrittenPath);
@@ -510,15 +524,23 @@ export class Snapshots {
 		}
 	}
 
-	private createBackupCommit(treeSha: string, message: string): string {
+	private createCommitFromTree(treeSha: string, message: string, parentCommit?: string): string {
 		const args = ["commit-tree", treeSha, "-m", message];
-		try {
-			const head = this.runGit(["rev-parse", "--verify", "HEAD"]).trim();
-			if (head) args.push("-p", head);
-		} catch {
-			/* Root backup commit is valid if HEAD is absent. */
+		if (parentCommit) {
+			args.push("-p", parentCommit);
+		} else {
+			try {
+				const head = this.runGit(["rev-parse", "--verify", "HEAD"]).trim();
+				if (head) args.push("-p", head);
+			} catch {
+				/* Root commit is valid if HEAD is absent. */
+			}
 		}
-		const commit = this.runGit(args).trim();
+		return this.runGit(args).trim();
+	}
+
+	private createBackupCommit(treeSha: string, message: string, parentCommit?: string): string {
+		const commit = this.createCommitFromTree(treeSha, message, parentCommit);
 		try {
 			this.runGit(["update-ref", this.overwrittenRefName(), commit]);
 		} catch {
@@ -1269,6 +1291,46 @@ export class Snapshots {
 		}
 	}
 
+	private executeSteps(
+		steps: readonly PlanStep[],
+		touched: string[],
+	): void {
+		// Pass 1: remove files whose target is absent so file<->dir swaps are order-independent.
+		for (const step of steps) {
+			if (step.result === null) {
+				touched.push(step.path);
+				this.removePath(step.path);
+			}
+		}
+		// Pass 2: write merged text files atomically and batch git checkouts by source commit.
+		const bySource = new Map<string, string[]>();
+		for (const step of steps) {
+			if (step.result === null) continue;
+			if (step.result instanceof Uint8Array) {
+				this.writeMergedFile(step.path, step.result, () => {
+					touched.push(step.path);
+				});
+			} else {
+				touched.push(step.path);
+				this.clearDirectoryTarget(step.path);
+				const list = bySource.get(step.source) ?? [];
+				list.push(step.path);
+				bySource.set(step.source, list);
+			}
+		}
+		for (const [source, paths] of bySource) {
+			for (let i = 0; i < paths.length; i += 200) {
+				this.runGit([
+					"checkout",
+					"-f",
+					source,
+					"--",
+					...paths.slice(i, i + 200).map((path) => `:(literal)${path}`),
+				]);
+			}
+		}
+	}
+
 	private applyPlan(
 		plan: RestorePlan,
 		options?: { readonly force?: boolean; readonly expectedPreviewToken?: string },
@@ -1287,50 +1349,13 @@ export class Snapshots {
 		]);
 		checkRestorePaths(this.workdir, changes);
 
-		const backupCommit = conflicts.length > 0
-			? this.createBackupCommit(plan.nowTree, "before forced restore")
-			: null;
-
 		const touched: string[] = [];
 		try {
-			// Pass 1: remove files whose target is absent so file<->dir swaps are order-independent.
-			for (const step of plan.steps) {
-				if (step.result === null) {
-					touched.push(step.path);
-					this.removePath(step.path);
-				}
-			}
-			// Pass 2: write merged text files atomically and batch git checkouts by source commit.
-			const bySource = new Map<string, string[]>();
-			for (const step of plan.steps) {
-				if (step.result === null) continue;
-				if (step.result instanceof Uint8Array) {
-					this.writeMergedFile(step.path, step.result, () => {
-						touched.push(step.path);
-					});
-				} else {
-					touched.push(step.path);
-					this.clearDirectoryTarget(step.path);
-					const list = bySource.get(step.source) ?? [];
-					list.push(step.path);
-					bySource.set(step.source, list);
-				}
-			}
-			for (const [source, paths] of bySource) {
-				for (let i = 0; i < paths.length; i += 200) {
-					this.runGit([
-						"checkout",
-						"-f",
-						source,
-						"--",
-						...paths.slice(i, i + 200).map((path) => `:(literal)${path}`),
-					]);
-				}
-			}
+			this.executeSteps(plan.steps, touched);
 		} catch (err) {
 			const rollbackErr = this.rollbackTouchedPaths(plan.nowTree, plan.current, touched);
 			if (rollbackErr) {
-				const recoveryCommit = backupCommit ?? this.createBackupCommit(plan.nowTree, "before failed restore");
+				const recoveryCommit = this.createBackupCommit(plan.nowTree, "before failed restore");
 				this.setOverwritten({ commit: recoveryCommit, paths: [...new Set(touched)].sort() });
 				throw new SnapshotError(
 					`Restore failed partway (${err instanceof Error ? err.message : String(err)}) and automatic rollback could not finish. Your previous files were saved and can be put back.`,
@@ -1342,7 +1367,17 @@ export class Snapshots {
 			);
 		}
 
-		this.setOverwritten(backupCommit && conflicts.length > 0 ? { commit: backupCommit, paths: conflicts } : null);
+		if (conflicts.length > 0) {
+			// Record both the actually-applied post-revert baseline and the pre-revert backup
+			// under one GC-reachable chain (backupCommit -> parent baseCommit) so putBack() can
+			// safely merge disjoint post-revert edits and refuse overlapping ones.
+			const afterTree = this.snapshotReadOnlyTreeSha();
+			const baseCommit = this.createCommitFromTree(afterTree, "after forced restore");
+			const backupCommit = this.createBackupCommit(plan.nowTree, "before forced restore", baseCommit);
+			this.setOverwritten({ commit: backupCommit, baseCommit, paths: conflicts });
+		} else {
+			this.setOverwritten(null);
+		}
 		return changes;
 	}
 
@@ -1435,14 +1470,94 @@ export class Snapshots {
 			if (!backup) {
 				throw new SnapshotError("There are no overwritten changes to put back.");
 			}
-			const wanted = new Set(backup.paths);
+			const paths = [...new Set(backup.paths)].sort();
 			const nowTree = this.snapshotReadOnlyTreeSha();
-			const changes = Snapshots.parseNullPairs(
-				this.runGit(["diff", "--name-status", "--no-renames", "-z", backup.commit, nowTree]),
-			).filter(([, path]) => wanted.has(path));
-			const done = this.applyRestore(backup.commit, changes);
+			const current = this.readTreeEntries(nowTree, paths);
+			const target = this.readTreeEntries(backup.commit, paths);
+
+			// Legacy or recovery backups without a valid post-revert baseline cannot distinguish
+			// later user edits from the reverted state; never silently overwrite or consume them.
+			if (!backup.baseCommit || !hasCheckpoint(this.gitDir, backup.baseCommit)) {
+				const differing = paths.filter((path) => !sameTreeEntry(current.get(path) ?? null, target.get(path) ?? null));
+				if (differing.length === 0) {
+					this.setOverwritten(null);
+					return [];
+				}
+				const shown =
+					differing.slice(0, 10).join(", ") +
+					(differing.length > 10 ? ` and ${differing.length - 10} more` : "");
+				throw new SnapshotError(
+					`Cannot safely put back ${shown}: this backup has no recorded post-revert baseline, so later edits cannot be verified. Nothing was changed and your backup was kept (commit ${backup.commit.slice(0, 12)}).`,
+				);
+			}
+
+			const baseline = this.readTreeEntries(backup.baseCommit, paths);
+			const steps: PlanStep[] = [];
+			const conflicts: string[] = [];
+
+			// All-or-nothing preflight limited strictly to backup.paths.
+			for (const path of paths) {
+				const nowEntry = current.get(path) ?? null;
+				const baseEntry = baseline.get(path) ?? null;
+				const targetEntry = target.get(path) ?? null;
+				if (sameTreeEntry(nowEntry, targetEntry)) {
+					continue;
+				}
+				if (sameTreeEntry(nowEntry, baseEntry)) {
+					steps.push({ path, how: "restore", result: targetEntry, source: backup.commit });
+					continue;
+				}
+				const merged = this.mergeVersions(nowEntry, baseEntry, targetEntry);
+				if (merged === null) {
+					conflicts.push(path);
+					continue;
+				}
+				const nowText = this.asTextBytes(nowEntry);
+				if (nowText !== null && Buffer.compare(merged, nowText) === 0) {
+					continue;
+				}
+				steps.push({ path, how: "kept", result: merged, source: backup.commit });
+			}
+
+			if (conflicts.length > 0) {
+				const shown =
+					conflicts.slice(0, 10).join(", ") +
+					(conflicts.length > 10 ? ` and ${conflicts.length - 10} more` : "");
+				throw new SnapshotConflict(
+					conflicts,
+					`${shown} changed after the forced revert, in overlapping lines. Nothing was written, so your newer edits and the backup were kept.`,
+				);
+			}
+
+			if (steps.length === 0) {
+				this.setOverwritten(null);
+				return [];
+			}
+
+			const changes: FileChange[] = steps.map((step) => [
+				statusForPlan(current.get(step.path) ?? null, step.result),
+				step.path,
+			]);
+			checkRestorePaths(this.workdir, changes);
+
+			const touched: string[] = [];
+			try {
+				this.executeSteps(steps, touched);
+			} catch (err) {
+				const rollbackErr = this.rollbackTouchedPaths(nowTree, current, touched);
+				if (rollbackErr) {
+					throw new SnapshotError(
+						`Put back failed partway (${err instanceof Error ? err.message : String(err)}) and automatic rollback could not finish. Your backup was kept (commit ${backup.commit.slice(0, 12)}).`,
+					);
+				}
+				if (err instanceof SnapshotError) throw err;
+				throw new SnapshotError(
+					`Cannot put back files: ${err instanceof Error ? err.message : String(err)}. Previous file contents were restored and your backup was kept.`,
+				);
+			}
+
 			this.setOverwritten(null);
-			return done;
+			return changes;
 		});
 	}
 
