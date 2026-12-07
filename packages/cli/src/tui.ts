@@ -40,7 +40,9 @@ import {
 	sessionMatchesActiveConnection,
 	sessionsForCwd,
 	setFolderTrust,
+	SnapshotConflict,
 	SnapshotError,
+	SnapshotStalePreviewError,
 	syncConnection,
 	withSettingsLock,
 	writeSessionConfig,
@@ -53,7 +55,7 @@ import {
 	projectPendingItem,
 	TOOL_LABELS,
 } from "@freehandts/host/client-ux";
-import type { FreehandSession, SessionEvent } from "@freehandts/sdk";
+import { HistoryActionError, type FreehandSession, type SessionEvent } from "@freehandts/sdk";
 import {
 	barWidth,
 	cellsToAnsi,
@@ -1260,25 +1262,135 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		refresh();
 	};
 
+	const confirmOverwriteConflict = async (message: string): Promise<boolean> => {
+		if (terminal) {
+			printRaw(`  ${styleText("!", { fg: palette.warn, bold: true })} ${message}`);
+		} else {
+			print(message);
+			return false;
+		}
+		// "No" first: Enter by habit must never overwrite the user's own work.
+		const picked = await terminal.pickOverlay({
+			title: "Overwrite those changes too?",
+			items: [
+				{ id: "keep", label: "No, keep my changes", detail: "nothing is restored" },
+				{ id: "overwrite", label: "Yes, overwrite them", detail: "/undo right after puts them back" },
+			],
+			hint: "↑↓ choose · Enter confirm · Esc cancel",
+		});
+		return picked.kind === "selected" && picked.item.id === "overwrite";
+	};
+
+	const offerPutBack = async (): Promise<boolean> => {
+		const backup = session.overwrittenBackup();
+		if (!backup || backup.paths.length === 0) return false;
+		const listing =
+			backup.paths.slice(0, 20).join(", ") +
+			(backup.paths.length > 20 ? ` and ${backup.paths.length - 20} more` : "");
+		if (!terminal) {
+			print(`Overwritten changes are available for ${listing}. Run /undo put-back to restore them.`);
+			return false;
+		}
+		const picked = await terminal.pickOverlay({
+			title: `Put back your changes to ${safeInlineText(listing).slice(0, 60)} that the rewind replaced?`,
+			items: [
+				{ id: "undo", label: "No, undo the last turn instead", detail: "proceed to normal /undo" },
+				{ id: "putback", label: "Yes, put them back", detail: "restore your overwritten file changes" },
+			],
+			hint: "↑↓ choose · Enter confirm · Esc cancel",
+		});
+		if (picked.kind !== "selected") {
+			printRaw(`  ${styleText("Kept.", { fg: palette.dim })}`);
+			return true;
+		}
+		if (picked.item.id !== "putback") return false;
+		try {
+			const done = await session.putBack();
+			printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Put back ${done.files.length} file${done.files.length === 1 ? "" : "s"}.`);
+		} catch (err) {
+			printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} The files could not be restored: ${err instanceof Error ? err.message : String(err)}`);
+		}
+		return true;
+	};
+
+	const runInteractiveUndo = async (arg?: string): Promise<void> => {
+		if (arg === "put-back") {
+			try {
+				const done = await session.putBack();
+				const msg = `Put back ${done.files.length} file${done.files.length === 1 ? "" : "s"}.`;
+				if (terminal) printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${msg}`);
+				else print(msg);
+			} catch (err) {
+				const msg = `The files could not be restored: ${err instanceof Error ? err.message : String(err)}`;
+				if (terminal) printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} ${msg}`);
+				else print(msg);
+			}
+			return;
+		}
+		if (session.overwrittenBackup() && (await offerPutBack())) {
+			return;
+		}
+		try {
+			const preview = await session.undoPreview({ requireEnd: false });
+			if (!preview) {
+				if (terminal) printRaw(`  ${styleText("No checkpoints to undo.", { fg: palette.dim })}`);
+				else print("No checkpoints to undo.");
+				return;
+			}
+			const keptAny = preview.files.some((file) => file.kept);
+			try {
+				const undone = await session.undo({ requireEnd: false });
+				if (!undone) {
+					if (terminal) printRaw(`  ${styleText("No checkpoints to undo.", { fg: palette.dim })}`);
+					else print("No checkpoints to undo.");
+				} else {
+					const keptNote = keptAny ? " (kept your edits in other lines)" : "";
+					const msg = `Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}"${keptNote}.`;
+					if (terminal) printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} ${msg}`);
+					else print(msg);
+				}
+			} catch (err) {
+				if (!(err instanceof SnapshotConflict)) throw err;
+				const freshPreview = await session.undoPreview({ requireEnd: false });
+				if (!(await confirmOverwriteConflict(err.message))) {
+					if (terminal) printRaw(`  ${styleText("Kept.", { fg: palette.dim })}`);
+					return;
+				}
+				const undone = await session.undo({
+					requireEnd: false,
+					force: true,
+					...(freshPreview?.token ? { expectedPreviewToken: freshPreview.token } : {}),
+				});
+				if (undone) {
+					const putBackHint = undone.overwritten.length > 0 ? " (/undo right after puts your overwritten changes back.)" : "";
+					printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}".${putBackHint}`);
+				}
+			}
+		} catch (err) {
+			const detail = err instanceof SnapshotStalePreviewError || err instanceof SnapshotError ? err.message : String(err);
+			if (terminal) printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} Undo refused: ${detail}`);
+			else print(`Undo refused: ${detail}`);
+		}
+	};
+
 	const openInteractiveRewind = async (): Promise<void> => {
 		if (!terminal) return;
 		const asked = session.askedMessages();
 		if (asked.length === 0) {
+			const backup = session.overwrittenBackup();
+			const items: OverlayPickerItem[] = [
+				...(backup
+					? [{ id: "put-back", label: "Put back overwritten changes", detail: backup.paths.slice(0, 5).join(", ") }]
+					: []),
+				{ id: "undo", label: "Undo file changes from last turn", detail: "Restores workspace files to last checkpoint" },
+			];
 			const picked = await terminal.pickOverlay({
 				title: "Undo / rewind files",
-				items: [
-					{ id: "undo", label: "Undo file changes from last turn", detail: "Restores workspace files to last checkpoint" },
-				],
+				items,
 				hint: "Enter undo · Esc cancel",
 			});
 			if (picked.kind !== "selected") return;
-			try {
-				const undone = await session.undo();
-				if (!undone) printRaw(`  ${styleText("No checkpoints to undo.", { fg: palette.dim })}`);
-				else printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}".`);
-			} catch (err) {
-				printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} Undo refused: ${err instanceof SnapshotError ? err.message : String(err)}`);
-			}
+			await runInteractiveUndo(picked.item.id === "put-back" ? "put-back" : undefined);
 			refresh();
 			return;
 		}
@@ -1302,10 +1414,15 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		let codeHint = "restores workspace files to before this turn";
 		try {
 			const preview = await session.rewindPreview(idx);
-			if (preview.canRevertFiles) {
+			if (preview.conflicts.length > 0) {
+				codeHint = `${preview.conflicts.length} file(s) conflict with your edits (asks before overwriting)`;
+			} else if (preview.canRevertFiles) {
+				const keptAny = preview.files.some((f) => f.kept);
 				codeHint = preview.files.length === 0
 					? "no workspace file changes after this turn"
-					: `restores ${preview.files.length} file(s)`;
+					: keptAny
+						? `restores ${preview.files.length} file(s), keeping your edits`
+						: `restores ${preview.files.length} file(s)`;
 			} else if (preview.off) {
 				codeHint = preview.off;
 			}
@@ -1332,11 +1449,28 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Forked turn #${idx + 1} into session ${styleText(branched.sessionId, { fg: palette.accent, bold: true })}.`);
 			} else {
 				const mode = actionPick.item.id as "conversation" | "code" | "both";
-				const result = await session.rewind(idx, mode);
+				let result;
+				try {
+					result = await session.rewind(idx, mode, { requireEnd: false });
+				} catch (err) {
+					if (!(err instanceof HistoryActionError) || err.code !== "snapshot_conflict") throw err;
+					const freshPreview = await session.rewindPreview(idx);
+					if (!(await confirmOverwriteConflict(err.message))) {
+						printRaw(`  ${styleText("Kept.", { fg: palette.dim })}`);
+						refresh();
+						return;
+					}
+					result = await session.rewind(idx, mode, {
+						requireEnd: false,
+						force: true,
+						...(freshPreview.previewToken ? { expectedPreviewToken: freshPreview.previewToken } : {}),
+					});
+				}
 				if (mode !== "code" && result.text.trim()) {
 					terminal.insert(result.text);
 				}
-				const fileNote = mode !== "conversation" ? ` (${result.fileCount} file(s) restored)` : "";
+				const putBackHint = result.overwritten.length > 0 ? "; /undo right after puts your overwritten changes back" : "";
+				const fileNote = mode !== "conversation" ? ` (${result.fileCount} file(s) restored${putBackHint})` : "";
 				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Rewound ${mode} to turn #${idx + 1}${fileNote}.`);
 			}
 		} catch (err) {
@@ -1778,16 +1912,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				return "continue";
 			}
 			case "/undo": {
-				try {
-					const undone = await session.undo();
-					if (!undone) {
-						write("No checkpoints to undo.");
-					} else {
-						printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}".`);
-					}
-				} catch (err) {
-					write(`Undo refused: ${err instanceof SnapshotError ? err.message : String(err)}`);
-				}
+				await runInteractiveUndo(arg || undefined);
 				return "continue";
 			}
 			case "/diff": {

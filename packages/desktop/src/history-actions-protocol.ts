@@ -1,4 +1,4 @@
-import type { SnapshotFileStat } from "@freehandts/host";
+import type { SnapshotRestoreFileStat } from "@freehandts/host";
 import type { RewindMode } from "@freehandts/sdk";
 import type { ComposerDraft } from "./composer-types.js";
 import type { Reply, SettingsChange, Workspace } from "./protocol.js";
@@ -9,6 +9,7 @@ export const historyActionChannels = {
 	inspect: "freehand:history-inspect",
 	rewindPreview: "freehand:history-rewind-preview",
 	rewind: "freehand:history-rewind",
+	putBack: "freehand:history-put-back",
 	branch: "freehand:history-branch",
 	tryAgain: "freehand:history-try-again",
 } as const;
@@ -36,6 +37,7 @@ export interface HistoryInspection {
 	readonly transcriptSha: string;
 	readonly asked: readonly HistoryAskedTarget[];
 	readonly tryAgain: HistoryTryAgainTarget | null;
+	readonly overwrittenPaths: readonly string[];
 }
 
 export interface HistoryRewindPreviewRequest {
@@ -52,7 +54,9 @@ export interface HistoryRewindPreview {
 	readonly pictures: readonly string[];
 	readonly canRevertConversation: boolean;
 	readonly canRevertFiles: boolean;
-	readonly files: readonly SnapshotFileStat[];
+	readonly files: readonly SnapshotRestoreFileStat[];
+	readonly conflicts: readonly string[];
+	readonly previewToken: string | null;
 	readonly off: string | null;
 }
 
@@ -60,6 +64,8 @@ export interface HistoryRewindRequest {
 	readonly sessionId: string;
 	readonly n: number;
 	readonly what: RewindMode;
+	readonly force?: boolean;
+	readonly expectedPreviewToken?: string;
 	readonly draftVersion?: number;
 	readonly expectedText?: string;
 	readonly expectedCount?: number;
@@ -73,8 +79,19 @@ export interface HistoryRewindResult {
 	readonly conversation: boolean;
 	readonly text: string;
 	readonly fileCount: number;
-	readonly files: readonly SnapshotFileStat[];
+	readonly files: readonly SnapshotRestoreFileStat[];
+	readonly overwritten: readonly string[];
 	readonly draft: ComposerDraft | null;
+	readonly view: Workspace;
+}
+
+export interface HistoryPutBackRequest {
+	readonly sessionId: string;
+}
+
+export interface HistoryPutBackResult {
+	readonly sessionId: string;
+	readonly files: ReadonlyArray<{ readonly status: string; readonly path: string }>;
 	readonly view: Workspace;
 }
 
@@ -123,6 +140,7 @@ export interface HistoryActionsBridge {
 	historyInspect(sessionId: string): Promise<Reply<HistoryInspection>>;
 	historyRewindPreview(request: HistoryRewindPreviewRequest): Promise<Reply<HistoryRewindPreview>>;
 	historyRewind(request: HistoryRewindRequest): Promise<Reply<HistoryRewindResult>>;
+	historyPutBack(request: HistoryPutBackRequest): Promise<Reply<HistoryPutBackResult>>;
 	historyBranch(request: HistoryBranchRequest): Promise<Reply<HistoryBranchResult>>;
 	historyTryAgain(request: HistoryTryAgainRequest): Promise<Reply<HistoryTryAgainResult>>;
 }

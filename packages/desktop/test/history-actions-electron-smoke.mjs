@@ -55,7 +55,9 @@ git(cwd, "commit", "-qm", "initial");
 // 4: Branch-only-question -> Branch-only-answer
 // 5: Turn with bash creating beta-file -> tool
 // 6: after beta bash -> Beta-done
-const actions = ["text", "tool", "error", "last", "branch", "beta-tool", "beta-done"];
+// 7: Turn with bash editing notes.txt (line 1) & conflict.txt -> tool
+// 8: after line-aware bash -> Merge-done
+const actions = ["text", "tool", "error", "last", "branch", "beta-tool", "beta-done", "merge-tool", "merge-done"];
 const requests = [];
 const server = createServer(async (req, res) => {
 	const chunks = [];
@@ -83,11 +85,33 @@ const server = createServer(async (req, res) => {
 					name: "bash",
 					arguments: JSON.stringify({ command: "printf 'beta effect\\n' > beta-file", description: "Write beta", timeout_s: 5 }),
 			  }
-			: {
-					type: "message",
-					role: "assistant",
-					content: [{ type: "output_text", text: action === "text" ? FIRST : action === "last" ? LAST : action === "beta-done" ? "Beta-done" : "Branch-only-answer" }],
-			  };
+			: action === "merge-tool"
+				? {
+						type: "function_call",
+						call_id: `call_${step}`,
+						name: "bash",
+						arguments: JSON.stringify({
+							command: "python3 -c 's=open(\"notes.txt\").read().replace(\"line 1\\n\",\"agent 1\\n\"); open(\"notes.txt\",\"w\").write(s); open(\"conflict.txt\",\"w\").write(\"agent-conflict\\n\")'",
+							description: "Edit notes and conflict",
+							timeout_s: 10,
+						}),
+				  }
+				: {
+						type: "message",
+						role: "assistant",
+						content: [{
+							type: "output_text",
+							text: action === "text"
+								? FIRST
+								: action === "last"
+									? LAST
+									: action === "beta-done"
+										? "Beta-done"
+										: action === "merge-done"
+											? "Merge-done"
+											: "Branch-only-answer",
+						}],
+				  };
 	res.writeHead(200, { "content-type": "text/event-stream" });
 	res.write(
 		`event: response.completed\ndata: ${JSON.stringify({
@@ -145,7 +169,7 @@ writeFileSync(
 	`import { bindHistoryActions } from ${JSON.stringify(distPath("history-actions-renderer.js"))};
 import { TurnActivity } from ${JSON.stringify(distPath("turn-activity.js"))};
 
-const api = (window as unknown as { freehand: Record<string, (...args: unknown[]) => unknown> }).freehandts;
+const api = (window as unknown as { freehand: Record<string, (...args: unknown[]) => unknown> }).freehand;
 const timeline = document.getElementById("timeline") as HTMLElement;
 const form = document.getElementById("composer") as HTMLFormElement;
 const prompt = document.getElementById("prompt") as HTMLTextAreaElement;
@@ -541,6 +565,72 @@ try {
 	await expect(dialog).not.toBeVisible({ timeout: 10_000 });
 	assert.equal(existsSync(join(cwd, "beta-file")), false);
 	await expect(page.locator(".message.user")).toHaveCount(2);
+
+	// #218 Line-aware UI: disjoint "Keeps your changes", conflict "Overwrites your changes",
+	// "Revert anyway" toggle, cancel path, post-preview edit refresh, explicit force + "Put them back"!
+	const baseNotes = Array.from({ length: 8 }, (_, i) => `line ${i + 1}\n`).join("");
+	writeFileSync(join(cwd, "notes.txt"), baseNotes, "utf8");
+	writeFileSync(join(cwd, "conflict.txt"), "base\n", "utf8");
+	await page.evaluate(async ({ sid }) => {
+		await window.freehand.submit({ sessionId: sid, content: { text: "Edit notes and conflict", images: [], comments: [] } });
+	}, { sid });
+	await expect(page.locator(".message.assistant").last()).toContainText("Merge-done", { timeout: 10_000 });
+
+	// Disjoint user edit to notes.txt (line 8) + conflicting edit to conflict.txt.
+	writeFileSync(
+		join(cwd, "notes.txt"),
+		readFileSync(join(cwd, "notes.txt"), "utf8").replace("line 8\n", "user 8\n"),
+	);
+	writeFileSync(join(cwd, "conflict.txt"), "human-conflict\n");
+
+	await page.locator('[data-history-action="rewind"]').nth(2).click();
+	await expect(dialog).toBeVisible();
+	await expect(dialog.locator(".rewind-conflict")).toHaveText("Overwrites your changes", { timeout: 10_000 });
+	await expect(dialog.locator(".rewind-kept")).toHaveText("Keeps your changes");
+	await expect(dialog.locator(".rewind-status")).toContainText("1 file also changed after the agent edited it");
+	await expect(dialog.locator(".rewind-confirm")).toHaveText("Revert anyway");
+	await expect(dialog.locator(".rewind-confirm")).toHaveClass(/danger/);
+
+	// Switching to Conversation only resets button label & danger style!
+	await dialog.locator('input[name="rewind-mode"][value="conversation"]').check();
+	await expect(dialog.locator(".rewind-confirm")).toHaveText("Confirm rewind");
+	await expect(dialog.locator(".rewind-confirm")).not.toHaveClass(/danger/);
+
+	// Switching to Files only restores "Revert anyway" + danger!
+	await dialog.locator('input[name="rewind-mode"][value="code"]').check();
+	await expect(dialog.locator(".rewind-confirm")).toHaveText("Revert anyway");
+	await expect(dialog.locator(".rewind-confirm")).toHaveClass(/danger/);
+
+	// Cancel path never modifies files.
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+	await expect(dialog).not.toBeVisible();
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "human-conflict\n");
+
+	// Re-open, edit conflict.txt AFTER preview, click "Revert anyway" -> dialog stays open, refreshes preview, does NOT overwrite!
+	await page.locator('[data-history-action="rewind"]').nth(2).click();
+	await expect(dialog).toBeVisible();
+	await expect(dialog.locator(".rewind-confirm")).toHaveText("Revert anyway", { timeout: 10_000 });
+	await dialog.locator('input[name="rewind-mode"][value="code"]').check();
+	writeFileSync(join(cwd, "conflict.txt"), "human-after-preview\n");
+	await dialog.locator(".rewind-confirm").click();
+	await expect(dialog).toBeVisible();
+	await expect(dialog.locator(".rewind-status")).toContainText("Files changed since the preview was loaded", { timeout: 10_000 });
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "human-after-preview\n");
+
+	// Explicitly click "Revert anyway" on the refreshed preview -> preserves notes.txt user edit, overwrites conflict.txt, shows Put them back!
+	await expect(dialog.locator(".rewind-confirm")).toBeEnabled({ timeout: 10_000 });
+	await dialog.locator(".rewind-confirm").click();
+	await expect(dialog).not.toBeVisible({ timeout: 10_000 });
+	assert.equal(readFileSync(join(cwd, "notes.txt"), "utf8"), baseNotes.replace("line 8\n", "user 8\n"));
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "base\n");
+
+	const putBackBtn = page.locator('[data-history-action="put-back"]');
+	await expect(putBackBtn).toBeVisible({ timeout: 10_000 });
+	await expect(putBackBtn).toHaveText("Put them back");
+	await putBackBtn.click();
+	await expect(putBackBtn).toBeHidden({ timeout: 10_000 });
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "human-after-preview\n");
+	assert.equal(readFileSync(join(cwd, "notes.txt"), "utf8"), baseNotes.replace("line 8\n", "user 8\n"));
 
 	process.stdout.write("history-actions-electron-smoke ok\n");
 } finally {
