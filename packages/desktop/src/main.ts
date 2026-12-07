@@ -2,7 +2,9 @@ import { app, type BrowserWindow, clipboard, dialog, nativeImage, session, shell
 import { mkdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { defaultUpdateChannel } from "@freehandts/host";
 import { registerHostChannels } from "./host-runtime.js";
+import { createDesktopUpdates } from "./updates.js";
 import { registerWebPreview } from "./web-preview-main.js";
 import { DesktopWindowManager } from "./window-manager.js";
 import { DesktopWorkspace, errorMessage } from "./workspace.js";
@@ -58,6 +60,27 @@ if (!app.requestSingleInstanceLock()) {
 		);
 		let disposeWorkbench: (() => void) | undefined;
 		let attachWebPreview: ((webContents: WebContents) => void) | undefined;
+		let updateDialogParent: BrowserWindow | null = null;
+		let menuUpdateCheckActive = false;
+		const showMessage = (parent: BrowserWindow | null, opts: Electron.MessageBoxOptions) =>
+			parent && !parent.isDestroyed() ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts);
+		const currentVersion = app.getVersion();
+		const desktopUpdates = createDesktopUpdates({
+			currentVersion,
+			channel: defaultUpdateChannel(currentVersion),
+			platform: process.platform,
+			arch: app.runningUnderARM64Translation ? "arm64" : process.arch,
+			showDialog: (opts) =>
+				showMessage(updateDialogParent ?? windows.currentBrowserWindow(), {
+					type: opts.type,
+					message: opts.message,
+					detail: opts.detail,
+					buttons: [...opts.buttons],
+					cancelId: opts.cancelId,
+					noLink: true,
+				}),
+			openExternal: (url) => shell.openExternal(url),
+		});
 		windows = new DesktopWindowManager({
 			workspace,
 			pageUrl: page.href,
@@ -65,6 +88,21 @@ if (!app.requestSingleInstanceLock()) {
 			iconPath: appIcon,
 			onDispose: () => disposeWorkbench?.(),
 			onWebContentsCreated: (webContents) => attachWebPreview?.(webContents),
+			onCheckUpdates: async (win) => {
+				if (menuUpdateCheckActive) return;
+				menuUpdateCheckActive = true;
+				updateDialogParent = win;
+				try {
+					const result = await desktopUpdates.checkInteractive();
+					await showMessage(win ?? windows.currentBrowserWindow(), {
+						type: "info",
+						message: result.message,
+					});
+				} finally {
+					updateDialogParent = null;
+					menuUpdateCheckActive = false;
+				}
+			},
 		});
 		windows.registerCoreChannels();
 		windows.installApplicationMenu();
@@ -115,6 +153,7 @@ if (!app.requestSingleInstanceLock()) {
 				revealPath: (path) => shell.showItemInFolder(path),
 				openPath: (path) => shell.openPath(path),
 				openExternal: (url) => shell.openExternal(url),
+				checkUpdates: () => desktopUpdates.checkStatus(),
 				isWindowDestroyed: (win) => win.browser.isDestroyed(),
 			},
 		});

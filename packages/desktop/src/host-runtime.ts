@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { isJsonObject } from "@freehandts/core";
+import { isAllowedReleaseUrl, NPM_PACKAGE_URL } from "@freehandts/host";
 import { atomicWrite } from "./composer-store.js";
 import { invalidateComposerFileIndex, registerComposerFiles, type NativeThumbnailProvider } from "./composer-files-main.js";
 import { registerGitWorkbench } from "./git-workbench-main.js";
@@ -13,7 +14,7 @@ import { requireNonEmptyString, validateCloneUrl } from "./ipc-schema.js";
 import { desktopSessionId, projectPath } from "./paths.js";
 import { readArtifactExportBytes, readArtifactImage, readArtifactPreview, resolveArtifactFile } from "./project-artifact.js";
 import { readProjectPreview } from "./project-file-preview.js";
-import { channels, type ArtifactAction, type ArtifactActionResult, type Workspace } from "./protocol.js";
+import { channels, type AppUpdateCheckResult, type ArtifactAction, type ArtifactActionResult, type Workspace } from "./protocol.js";
 import { renderSessionExport, type RenderedSessionExport } from "./session-library-core.js";
 import { registerSessionLibrary } from "./session-library-main.js";
 import type { SessionExportFormat } from "./session-library-protocol.js";
@@ -63,6 +64,7 @@ export interface HostPlatform<W extends HostWindowContext = HostWindowContext> {
 	readonly revealPath: (path: string) => void;
 	readonly openPath: (path: string) => Promise<string>;
 	readonly openExternal: (url: string) => Promise<void>;
+	readonly checkUpdates?: () => Promise<AppUpdateCheckResult>;
 	readonly isWindowDestroyed?: (win: W) => boolean;
 }
 
@@ -376,6 +378,19 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 	handle(channels.saveSettings, (change) => workspace.saveSettings(change));
 	handle(channels.probeConnection, (request) => workspace.probeConnection(request));
 	handle(channels.suggest, (request) => workspace.suggest(request));
+	handle(channels.checkUpdates, async (): Promise<AppUpdateCheckResult> => {
+		if (!platform.checkUpdates) {
+			throw new Error("Update checks are not available in this host.");
+		}
+		return await platform.checkUpdates();
+	});
+	handle(channels.openReleaseUrl, async (value): Promise<void> => {
+		const url = requireNonEmptyString(value, "release URL", 2048);
+		if (!isAllowedReleaseUrl(url) && url !== NPM_PACKAGE_URL) {
+			throw new Error("Only official FreeHandTS release URLs can be opened.");
+		}
+		await platform.openExternal(url);
+	});
 
 	return {
 		htmlPreviews,

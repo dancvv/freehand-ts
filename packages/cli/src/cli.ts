@@ -120,6 +120,7 @@ const SUBCOMMANDS = new Set([
 	"stats",
 	"doctor",
 	"gc",
+	"update",
 ]);
 
 function readAllStream(stream: Readable): Promise<string> {
@@ -269,6 +270,7 @@ function printHelp(out: Writable): void {
 			"  stats [--days N]         Compare token usage across FreeHandTS, Codex, and Claude Code",
 			"  doctor                   Offline environment and sandbox security self-check",
 			"  gc [--days N] [--dry-run] Reclaim disk space under ~/.freehandts",
+			"  update [target] [--check] Check for or install a FreeHandTS update",
 			"",
 		].join("\n"),
 	);
@@ -1858,6 +1860,10 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 
 	if (parsed.subcommand === "mcp") {
 		return await handleMcpCommand(parsed.subArgs, io);
+	}
+	if (parsed.subcommand === "update") {
+		const { runUpdateCommand } = await import("./update.js");
+		return await runUpdateCommand(parsed.subArgs, io);
 	}
 
 	try {
