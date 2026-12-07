@@ -4,6 +4,7 @@ export * from "./linked-worktree.js";
 export * from "./mcp.js";
 export * from "./model-metadata.js";
 export * from "./project-files.js";
+export * from "./releases.js";
 export * from "./sandbox.js";
 export * from "./session.js";
 export * from "./snapshots.js";
