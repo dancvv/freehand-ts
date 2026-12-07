@@ -1,3 +1,4 @@
+export * from "./acp-mcp.js";
 export * from "./hooks.js";
 export * from "./linked-worktree.js";
 export * from "./mcp.js";

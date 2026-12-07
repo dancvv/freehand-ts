@@ -66,7 +66,7 @@ test("initialize negotiates v1 and extracts only advertised capabilities", () =>
 	assert.deepEqual(JSON.parse(JSON.stringify(buildInitializeResponse({ version: "1.2.3", authMethods: [{ id: "login", name: "Login" }] }))), {
 		protocolVersion: 1,
 		agentCapabilities: { loadSession: true, promptCapabilities: { image: true, audio: false, embeddedContext: true },
-			mcpCapabilities: { http: false, sse: false }, sessionCapabilities: { list: {}, resume: {}, close: {} } },
+			mcpCapabilities: { http: true, sse: false }, sessionCapabilities: { list: {}, resume: {}, close: {} } },
 		authMethods: [{ id: "login", name: "Login" }], agentInfo: { name: "freehandts", title: "FreeHandTS", version: "1.2.3" },
 	});
 	assert.deepEqual(buildInitializeResponse({ version: "1" }).authMethods, []);

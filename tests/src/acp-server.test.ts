@@ -162,7 +162,7 @@ test("ACP initialization, silent notifications, sessions and config", { timeout:
 	c.write({ id: 999, result: {} });
 	await delay(100);
 	assert.equal(c.frames.length, count);
-	const first = await c.request("session/new", { cwd: f.cwd, mcpServers: [{ name: "fixture", command: "unused", env: [{ name: "SECRET", value: "SECRET_UNIQUE_VALUE" }] }] });
+	const first = await c.request("session/new", { cwd: f.cwd, mcpServers: [{ name: "fixture", command: "unused", args: [], env: [{ name: "SECRET", value: "SECRET_UNIQUE_VALUE" }] }] });
 	const id = sessionId(first);
 	const second = await c.newSession();
 	assert.notEqual(id, second);

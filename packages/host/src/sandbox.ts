@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, realpathSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, machine } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { hasAcpMcpMarker } from "./acp-mcp.js";
 import { linkedWorktree, writableGitMetadata, worktreeRefFiles, type LinkedWorktree } from "./linked-worktree.js";
 import { configuredMcpServers, mcpSocketDirForHome } from "./mcp.js";
 import { folderTrust, loadSettings } from "./session.js";
@@ -124,17 +125,21 @@ export function buildSeatbeltProfile(options: {
 export function nativeSandboxAccessPaths(
 	homeDir: string | undefined,
 	explicitDeniedReadPaths: readonly string[] = [],
+	sessionDir?: string,
 ): { readonly deniedReadPaths: string[]; readonly mcpWritableDir: string | null } {
 	const effectiveHome = homeDir ?? freehandHome();
 	const mcpConfigured = Object.keys(configuredMcpServers(loadSettings(effectiveHome))).length > 0;
+	const acpMcpBound = Boolean(sessionDir && hasAcpMcpMarker(sessionDir));
 	const configPath = join(effectiveHome, "config.json");
-	// When MCP servers are configured, `<cli> mcp` reads FREEHANDTS_HOME/config.json and stores
+	// When global MCP servers are configured, `<cli> mcp` reads FREEHANDTS_HOME/config.json and stores
 	// persistent daemon sockets in the home's private 0700 MCP socket directory; auth files stay denied.
+	// Session-scoped ACP MCP sockets also live in that private 0700 directory while config.json stays denied
+	// whenever no global MCP servers are configured.
 	const defaultDenied = defaultDeniedReadPaths(effectiveHome).filter(
 		(path) => !(mcpConfigured && path === configPath),
 	);
 	let mcpWritableDir: string | null = null;
-	if (mcpConfigured) {
+	if (mcpConfigured || acpMcpBound) {
 		mcpWritableDir = mcpSocketDirForHome(effectiveHome);
 	}
 	return {
@@ -173,7 +178,7 @@ export class SeatbeltBashExecutor implements BashExecutor {
 		const sandboxTmp = join(sessionEnv ?? req.cwd, ".tmp");
 		mkdirSync(sandboxTmp, { recursive: true });
 		const worktree = trustedLinkedWorktree(req.cwd, this.homeDir);
-		const { deniedReadPaths, mcpWritableDir } = nativeSandboxAccessPaths(this.homeDir, this.explicitDeniedReadPaths);
+		const { deniedReadPaths, mcpWritableDir } = nativeSandboxAccessPaths(this.homeDir, this.explicitDeniedReadPaths, sessionEnv);
 		const writableRoots = [
 			...(worktree ? writableGitMetadata(worktree, false) : []),
 			req.cwd,
@@ -267,7 +272,7 @@ export class BubblewrapBashExecutor implements BashExecutor {
 		const sandboxTmp = join(sessionEnv ?? req.cwd, ".tmp");
 		mkdirSync(sandboxTmp, { recursive: true });
 		const worktree = trustedLinkedWorktree(req.cwd, this.homeDir);
-		const { deniedReadPaths, mcpWritableDir } = nativeSandboxAccessPaths(this.homeDir, this.explicitDeniedReadPaths);
+		const { deniedReadPaths, mcpWritableDir } = nativeSandboxAccessPaths(this.homeDir, this.explicitDeniedReadPaths, sessionEnv);
 		const writable = new Set<string>([
 			...(worktree ? writableGitMetadata(worktree) : []),
 			safeRealpath(req.cwd),
