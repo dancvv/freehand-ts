@@ -18,7 +18,7 @@ export function formatMeterCost(meter: {
 	readonly costKnown?: boolean | null;
 	readonly costUsd?: number | null;
 }): string {
-	const known = meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd);
+	const known = meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd) && meter.costUsd >= 0;
 	return known ? currency.format(meter.costUsd) : "Cost unknown";
 }
 

@@ -35,6 +35,7 @@ import {
 	getProvider,
 	isJsonObject,
 	isProviderName,
+	normalizePersistedCost,
 	parseAgentConfig,
 	parseCompactionSettings,
 	parseSessionId,
@@ -1912,10 +1913,10 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 		const cachedTok = typeof meta["cached_tokens"] === "number" ? meta["cached_tokens"] : 0;
 		const outTok = typeof meta["output_tokens"] === "number" ? meta["output_tokens"] : 0;
 		const cachedPct = inTok > 0 ? Math.round((100 * cachedTok) / inTok) : 0;
-		const costStr =
-			meta["cost_known"] !== false
-				? `$${(typeof meta["cost_usd"] === "number" ? meta["cost_usd"] : 0).toFixed(2)} at API prices`
-				: "cost unknown";
+		const { costUsd, costKnown } = normalizePersistedCost(meta);
+		const costStr = costKnown
+			? `$${costUsd.toFixed(2)} at API prices`
+			: "cost unknown";
 		out.push(
 			"---",
 			"",
@@ -1956,7 +1957,12 @@ export interface UsageBucket {
 	output: number;
 	cost: number;
 	unpriced: number;
+	unknownCost?: boolean;
 }
+
+type UsageCostInput =
+	| { readonly kind: "persisted"; readonly costUsd: number; readonly costKnown: boolean }
+	| { readonly kind: "estimate" };
 
 function estimateBucketCost(
 	model: string | null,
@@ -1983,7 +1989,7 @@ function addUsage(
 	cached: number,
 	written: number,
 	out: number,
-	cost: number | null,
+	costInput: UsageCostInput,
 	homeDir: string,
 ): void {
 	let b = buckets.get(key);
@@ -1997,9 +2003,20 @@ function addUsage(
 	b.cached += cached;
 	b.written += written;
 	b.output += out;
-	const resolvedCost = cost ?? estimateBucketCost(model, inp, cached, written, out, homeDir);
+	if (costInput.kind === "persisted") {
+		b.cost += costInput.costUsd;
+		if (!costInput.costKnown) {
+			b.unpriced += inp;
+			b.unknownCost = true;
+		}
+		return;
+	}
+	const resolvedCost = estimateBucketCost(model, inp, cached, written, out, homeDir);
 	if (resolvedCost === null) {
 		b.unpriced += inp;
+		if (calls > 0 || inp > 0 || cached > 0 || written > 0 || out > 0) {
+			b.unknownCost = true;
+		}
 	} else {
 		b.cost += resolvedCost;
 	}
@@ -2052,8 +2069,7 @@ export function collectUsageStats(options?: {
 		} catch {
 			model = null;
 		}
-		const cost =
-			m["cost_known"] !== false && typeof m["cost_usd"] === "number" ? m["cost_usd"] : null;
+		const { costUsd, costKnown } = normalizePersistedCost(m);
 		addUsage(
 			buckets,
 			`FreeHandTS|${model ?? "unknown"}`,
@@ -2064,7 +2080,7 @@ export function collectUsageStats(options?: {
 			typeof m["cached_tokens"] === "number" ? m["cached_tokens"] : 0,
 			typeof m["cache_write_tokens"] === "number" ? m["cache_write_tokens"] : 0,
 			typeof m["output_tokens"] === "number" ? m["output_tokens"] : 0,
-			cost,
+			{ kind: "persisted", costUsd, costKnown },
 			homeDir,
 		);
 	}
@@ -2104,7 +2120,7 @@ export function collectUsageStats(options?: {
 				typeof total["cached_input_tokens"] === "number" ? total["cached_input_tokens"] : 0,
 				typeof total["cache_write_input_tokens"] === "number" ? total["cache_write_input_tokens"] : 0,
 				typeof total["output_tokens"] === "number" ? total["output_tokens"] : 0,
-				null,
+				{ kind: "estimate" },
 				homeDir,
 			);
 		}
@@ -2141,7 +2157,7 @@ export function collectUsageStats(options?: {
 					readTok,
 					writeTok,
 					outTok,
-					null,
+					{ kind: "estimate" },
 					homeDir,
 				);
 			} catch {
@@ -2171,13 +2187,21 @@ export function formatUsageStatsReport(buckets: ReadonlyMap<string, UsageBucket>
 		g.output += b.output;
 		g.cost += b.cost;
 		g.unpriced += b.unpriced;
+		if (b.unknownCost || b.unpriced > 0) {
+			g.unknownCost = true;
+		}
 	}
 	const width = Math.max(8, ...[...groups.keys()].map((n) => n.length));
 	const rows = [`${"".padEnd(width)}  sessions   calls     input  cached    output  est. cost at API prices`];
 	const sorted = [...groups.entries()].sort((a, b) => b[1].input - a[1].input);
 	for (const [name, g] of sorted) {
 		const cachedStr = g.input > 0 ? `${Math.round((100 * g.cached) / g.input)}%` : "-";
-		const costStr = `$${g.cost.toFixed(2)}${g.unpriced > 0 ? " + unpriced" : ""}`;
+		const hasUnknown = Boolean(g.unknownCost) || g.unpriced > 0;
+		const costStr = hasUnknown
+			? g.cost > 0
+				? `$${g.cost.toFixed(2)} + unpriced`
+				: "unknown"
+			: `$${g.cost.toFixed(2)}`;
 		rows.push(
 			`${name.padEnd(width)}  ${String(g.sessions.size).padStart(8)}  ${String(g.calls).padStart(6)}  ` +
 				`${(g.input / 1e6).toFixed(2).padStart(7)}M  ${cachedStr.padStart(6)}  ` +

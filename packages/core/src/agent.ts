@@ -31,7 +31,7 @@ import {
 } from "./compaction.js";
 import { HostBashExecutor, readOutputWithMiddleCap } from "./executor.js";
 import { estimateTokensAfterEdit, truncateMiddle, viewedImages } from "./media.js";
-import { computeUsageCost } from "./pricing.js";
+import { computeUsageCost, normalizePersistedCost } from "./pricing.js";
 import { PROGRESS_PROMPT, ProgressReminder } from "./progress.js";
 import { renderPrompt, toolSpecs, VERBATIM_PROMPT, type ToolSpec } from "./prompt.js";
 import {
@@ -145,43 +145,6 @@ function readJsonOrNull(filePath: string): unknown {
 	} catch {
 		return null;
 	}
-}
-
-function hasPositiveNumber(obj: JsonObject, key: string): boolean {
-	const value = obj[key];
-	return typeof value === "number" && Number.isFinite(value) && value > 0;
-}
-
-function hasUsageEvidence(obj: JsonObject): boolean {
-	return (
-		hasPositiveNumber(obj, "model_calls") ||
-		hasPositiveNumber(obj, "input_tokens") ||
-		hasPositiveNumber(obj, "cached_tokens") ||
-		hasPositiveNumber(obj, "cache_write_tokens") ||
-		hasPositiveNumber(obj, "output_tokens") ||
-		hasPositiveNumber(obj, "reasoning_tokens") ||
-		hasPositiveNumber(obj, "last_context_tokens")
-	);
-}
-
-function normalizePersistedCost(raw: JsonObject): { readonly costUsd: number; readonly costKnown: boolean } {
-	const hasCostField = "cost_usd" in raw && raw["cost_usd"] !== undefined;
-	const rawCost = raw["cost_usd"];
-	const hasFiniteCost = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0;
-	const costUsd = hasFiniteCost ? rawCost : 0;
-
-	const hasKnownField = "cost_known" in raw && raw["cost_known"] !== undefined;
-	const rawKnown = raw["cost_known"];
-	if (rawKnown === false || (hasKnownField && typeof rawKnown !== "boolean")) {
-		return { costUsd, costKnown: false };
-	}
-	if (hasCostField && !hasFiniteCost) {
-		return { costUsd: 0, costKnown: false };
-	}
-	if (!hasFiniteCost && hasUsageEvidence(raw)) {
-		return { costUsd: 0, costKnown: false };
-	}
-	return { costUsd, costKnown: true };
 }
 
 function transcriptItems(value: unknown): JsonObject[] | null {

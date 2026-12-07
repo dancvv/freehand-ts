@@ -172,3 +172,62 @@ export function computeUsageCost(options: {
 	}
 	return { costUsd: 0, known: false };
 }
+
+export interface PersistedCostMeta {
+	readonly cost_usd?: unknown;
+	readonly cost_known?: unknown;
+	readonly model_calls?: unknown;
+	readonly input_tokens?: unknown;
+	readonly cached_tokens?: unknown;
+	readonly cache_write_tokens?: unknown;
+	readonly output_tokens?: unknown;
+	readonly reasoning_tokens?: unknown;
+	readonly last_context_tokens?: unknown;
+}
+
+function hasPositiveNumber(value: unknown): boolean {
+	return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function hasUsageEvidence(raw: PersistedCostMeta): boolean {
+	return (
+		hasPositiveNumber(raw.model_calls) ||
+		hasPositiveNumber(raw.input_tokens) ||
+		hasPositiveNumber(raw.cached_tokens) ||
+		hasPositiveNumber(raw.cache_write_tokens) ||
+		hasPositiveNumber(raw.output_tokens) ||
+		hasPositiveNumber(raw.reasoning_tokens) ||
+		hasPositiveNumber(raw.last_context_tokens)
+	);
+}
+
+export function normalizePersistedCost(raw: PersistedCostMeta): {
+	readonly costUsd: number;
+	readonly costKnown: boolean;
+} {
+	const hasCostField = raw.cost_usd !== undefined;
+	const rawCost = raw.cost_usd;
+	const hasFiniteCost = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0;
+	const costUsd = hasFiniteCost ? rawCost : 0;
+
+	const hasKnownField = raw.cost_known !== undefined;
+	const rawKnown = raw.cost_known;
+	const hasUsage = hasUsageEvidence(raw);
+
+	if (rawKnown === false) {
+		return { costUsd, costKnown: false };
+	}
+	if (hasCostField && !hasFiniteCost) {
+		return { costUsd: 0, costKnown: false };
+	}
+	if (rawKnown === null) {
+		return { costUsd, costKnown: !hasUsage && costUsd === 0 };
+	}
+	if (hasKnownField && typeof rawKnown !== "boolean") {
+		return { costUsd, costKnown: false };
+	}
+	if (!hasFiniteCost && hasUsage) {
+		return { costUsd: 0, costKnown: false };
+	}
+	return { costUsd, costKnown: true };
+}
