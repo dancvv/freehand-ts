@@ -1,5 +1,5 @@
 import { isJsonObject, parseAgentConfig, type JsonObject, type SessionId } from "@freehandts/core";
-import { readSessionConfig, readTranscriptItems, workspacesOverlap } from "@freehandts/host";
+import { readSessionConfig, readTranscriptItems, Snapshots, workspacesOverlap } from "@freehandts/host";
 import {
 	askedMessages,
 	isRewindMode,
@@ -17,6 +17,7 @@ import {
 	type HistoryAskedTarget,
 	type HistoryBranchResult,
 	type HistoryInspection,
+	type HistoryPutBackResult,
 	type HistoryRewindPreview,
 	type HistoryRewindResult,
 	type HistoryTryAgainResult,
@@ -85,6 +86,22 @@ function parseOptionalDraftVersion(value: unknown): number | undefined {
 	if (value === undefined) return undefined;
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
 		throw new Error("Invalid draft version.");
+	}
+	return value;
+}
+
+function parseOptionalBoolean(value: unknown, label: string): boolean | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "boolean") {
+		throw new Error(`Invalid ${label}.`);
+	}
+	return value;
+}
+
+function parseOptionalPreviewToken(value: unknown): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string" || !/^[0-9a-f]{1,128}$/.test(value)) {
+		throw new Error("Invalid preview token.");
 	}
 	return value;
 }
@@ -200,6 +217,18 @@ export class HistoryActionsService {
 				  }
 				: null;
 
+		let overwrittenPaths: readonly string[] = [];
+		try {
+			overwrittenPaths =
+				new Snapshots({
+					sessionDir: target.sessionDir,
+					workdir: target.workdir,
+					homeDir: this.host.homeDir,
+				}).overwritten?.paths ?? [];
+		} catch {
+			overwrittenPaths = [];
+		}
+
 		return {
 			sessionId: id,
 			busy: target.busy,
@@ -207,6 +236,7 @@ export class HistoryActionsService {
 			transcriptSha: readTranscriptSha(target.sessionDir),
 			asked,
 			tryAgain,
+			overwrittenPaths,
 		};
 	}
 
@@ -231,6 +261,8 @@ export class HistoryActionsService {
 				canRevertConversation: preview.canRevertConversation,
 				canRevertFiles: false,
 				files: [],
+				conflicts: [],
+				previewToken: null,
 				off: FOLDER_BUSY_MESSAGE,
 			};
 		}
@@ -245,6 +277,8 @@ export class HistoryActionsService {
 		const id = desktopSessionId(input["sessionId"]);
 		const n = parseNonNegativeIndex(input["n"], "message index");
 		const what = parseRewindMode(input["what"]);
+		const force = parseOptionalBoolean(input["force"], "force flag");
+		const expectedPreviewToken = parseOptionalPreviewToken(input["expectedPreviewToken"]);
 		const draftVersion = parseOptionalDraftVersion(input["draftVersion"]);
 		const selection = parseOptionalSelection(input);
 
@@ -258,7 +292,11 @@ export class HistoryActionsService {
 				throw new Error(FOLDER_BUSY_MESSAGE);
 			}
 			const session = target.open();
-			const result = await session.rewind(n, what, selection);
+			const result = await session.rewind(n, what, {
+				...selection,
+				...(force !== undefined ? { force } : {}),
+				...(expectedPreviewToken !== undefined ? { expectedPreviewToken } : {}),
+			});
 			let draft: ComposerDraft | null = null;
 			if (result.conversation) {
 				this.host.clearSessionError(id);
@@ -289,7 +327,28 @@ export class HistoryActionsService {
 				text: result.text,
 				fileCount: result.fileCount,
 				files: result.files,
+				overwritten: result.overwritten,
 				draft,
+				view: this.host.view(),
+			};
+		});
+	}
+
+	public async putBack(value: unknown): Promise<HistoryPutBackResult> {
+		const input = parseRequestObject(value);
+		const id = desktopSessionId(input["sessionId"]);
+
+		return await this.host.withEditLock(async () => {
+			const target = this.host.resolveSession(id);
+			if (target.busy) throw new Error("This waits until the model is done.");
+			if (this.host.runningWorkdirs(id).some((otherDir) => workspacesOverlap(otherDir, target.workdir))) {
+				throw new Error(FOLDER_BUSY_MESSAGE);
+			}
+			const session = target.open();
+			const result = await session.putBack();
+			return {
+				sessionId: id,
+				files: result.files,
 				view: this.host.view(),
 			};
 		});
@@ -383,6 +442,7 @@ export function registerHistoryActions(options: {
 	options.handle(channels.inspect, (value) => service.inspect(value));
 	options.handle(channels.rewindPreview, (value) => service.rewindPreview(value));
 	options.handle(channels.rewind, (value) => service.rewind(value));
+	options.handle(channels.putBack, (value) => service.putBack(value));
 	options.handle(channels.branch, (value) => service.branch(value));
 	options.handle(channels.tryAgain, (value) => service.tryAgain(value));
 	return service;

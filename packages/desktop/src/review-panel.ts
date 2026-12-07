@@ -353,26 +353,100 @@ export class ReviewPanel {
 		const cancel = button("Cancel");
 		confirm.hidden = cancel.hidden = true;
 		controls.append(undo, confirm, cancel);
-		undo.addEventListener("click", () => {
+		let previewToken: string | undefined;
+		let hasConflicts = false;
+
+		const loadUndoPreview = async (prefix?: string) => {
 			undo.hidden = true;
 			confirm.hidden = cancel.hidden = false;
-			this.status.textContent = "Undo restores the listed files. It checks for overlapping sessions and newer edits first.";
+			confirm.disabled = true;
+			cancel.disabled = false;
+			this.status.textContent = prefix ? `${prefix} Checking current files…` : "Checking current files…";
+			const previewRes = await this.bridge.reviewUndoPreview(sessionId, commit);
+			if (this.requestId !== requestId) return;
+			if (!previewRes.ok) {
+				undo.hidden = false;
+				confirm.hidden = cancel.hidden = true;
+				this.status.textContent = previewRes.error;
+				return;
+			}
+			const preview = previewRes.data;
+			if (!preview || preview.files.length === 0) {
+				undo.hidden = false;
+				confirm.hidden = cancel.hidden = true;
+				this.status.textContent = "No file changes to undo for this turn.";
+				return;
+			}
+			previewToken = preview.token;
+			hasConflicts = preview.conflicts.length > 0;
+			confirm.textContent = hasConflicts ? "Revert anyway" : "Confirm undo";
+			confirm.classList.toggle("danger", hasConflicts);
+			confirm.disabled = false;
+			if (hasConflicts) {
+				const listed = preview.conflicts.slice(0, 5).join(", ") +
+					(preview.conflicts.length > 5 ? ` and ${preview.conflicts.length - 5} more` : "");
+				const conflictText =
+					`${listed} changed after this turn in the same places. Reverting replaces those changes; you can put them back afterwards.`;
+				this.status.textContent = prefix ? `${prefix} ${conflictText}` : conflictText;
+			} else if (preview.files.some((file) => file.kept)) {
+				const keptText = "Undo reverts only this turn’s lines and keeps your later edits in other lines.";
+				this.status.textContent = prefix ? `${prefix} ${keptText}` : keptText;
+			} else {
+				const cleanText = "Undo restores the listed files. It checks for overlapping sessions and newer edits first.";
+				this.status.textContent = prefix ? `${prefix} ${cleanText}` : cleanText;
+			}
 			cancel.focus();
+		};
+
+		undo.addEventListener("click", () => {
+			void loadUndoPreview();
 		});
 		cancel.addEventListener("click", () => {
 			undo.hidden = false;
 			confirm.hidden = cancel.hidden = true;
+			confirm.classList.remove("danger");
+			confirm.textContent = "Confirm undo";
+			previewToken = undefined;
+			hasConflicts = false;
 			undo.focus();
 			this.status.textContent = "Undo canceled.";
 		});
 		confirm.addEventListener("click", async () => {
 			confirm.disabled = cancel.disabled = true;
-			const response = await this.bridge.reviewUndo(sessionId, commit);
+			const response = await this.bridge.reviewUndo(sessionId, commit, {
+				...(hasConflicts ? { force: true } : {}),
+				...(previewToken ? { expectedPreviewToken: previewToken } : {}),
+			});
 			if (this.requestId !== requestId) return;
 			if (response.ok) {
+				const overwritten = response.data.overwritten;
 				this.selectTurn(null);
-				this.status.textContent = "This turn’s file changes were undone.";
+				if (overwritten.length > 0) {
+					const putBack = button("Put them back");
+					this.status.replaceChildren(
+						element(
+							"span",
+							`This turn’s file changes were undone; your changes to ${overwritten.length} file${overwritten.length === 1 ? "" : "s"} were replaced. `,
+						),
+						putBack,
+					);
+					putBack.addEventListener("click", async () => {
+						putBack.disabled = true;
+						const restored = await this.bridge.reviewPutBack(sessionId);
+						if (restored.ok) {
+							this.status.textContent = `Put back ${restored.data.files.length} file${restored.data.files.length === 1 ? "" : "s"}.`;
+							void this.loadTurns();
+						} else {
+							putBack.disabled = false;
+							this.status.textContent = restored.error;
+						}
+					});
+				} else {
+					this.status.textContent = "This turn’s file changes were undone.";
+				}
 				void this.loadTurns();
+			} else if (/Files changed since the preview|changed after the agent edited/i.test(response.error)) {
+				void loadUndoPreview(response.error);
 			} else {
 				confirm.disabled = cancel.disabled = false;
 				this.status.textContent = response.error;

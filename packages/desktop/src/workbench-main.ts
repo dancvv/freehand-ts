@@ -3,14 +3,24 @@ import type { SnapshotCheckpoint } from "@freehandts/host";
 import type { FreehandSession } from "@freehandts/sdk";
 import { HumanTerminals, type PtyImporter } from "./human-pty.js";
 import { desktopSessionId, projectPath } from "./paths.js";
-import { workbenchChannels as channels, type ReviewTurn, type TerminalEvent, type TerminalSize, type TurnReview } from "./workbench-protocol.js";
+import {
+	workbenchChannels as channels,
+	type ReviewPutBackResult,
+	type ReviewTurn,
+	type ReviewUndoOptions,
+	type ReviewUndoResult,
+	type TerminalEvent,
+	type TerminalSize,
+	type TurnReview,
+} from "./workbench-protocol.js";
 
 type SelectedSession = {
 	readonly workdir: string;
 	readonly open: () => FreehandSession;
 	readonly busy: boolean;
 	readonly snapshotFailure: string | null;
-	readonly undoTurn: (commit: string) => Promise<void>;
+	readonly undoTurn: (commit: string, options?: ReviewUndoOptions) => Promise<ReviewUndoResult>;
+	readonly putBack: () => Promise<ReviewPutBackResult>;
 };
 
 export function registerWorkbench({ handle, resolveSession, send, importPty }: {
@@ -80,11 +90,32 @@ export function registerWorkbench({ handle, resolveSession, send, importPty }: {
 		const overlapReason = session.snapshots.overlapReason([entry]);
 		return { kind: "ready", turn, diff, overlapReason };
 	});
-	handle(channels.undo, async (value) => {
+	handle(channels.undoPreview, async (value) => {
 		const { sessionId, commit } = turnRequest(value);
 		const target = resolveSession(sessionId);
 		if (target.busy) throw new Error("Wait for the current operation to finish before undoing a turn.");
-		await target.undoTurn(commit);
+		return await target.open().undoPreview({ requireEnd: true, expectedTurn: commit });
+	});
+	handle(channels.undo, async (value): Promise<ReviewUndoResult> => {
+		const input = request(value);
+		const { sessionId, commit } = turnRequest(input);
+		const force = optionalBoolean(input, "force");
+		const tokenRaw = input["expectedPreviewToken"];
+		if (tokenRaw !== undefined && (typeof tokenRaw !== "string" || !/^[0-9a-f]{1,128}$/.test(tokenRaw))) {
+			throw new Error("Invalid preview token.");
+		}
+		const target = resolveSession(sessionId);
+		if (target.busy) throw new Error("Wait for the current operation to finish before undoing a turn.");
+		return await target.undoTurn(commit, {
+			...(force !== undefined ? { force } : {}),
+			...(tokenRaw !== undefined ? { expectedPreviewToken: tokenRaw } : {}),
+		});
+	});
+	handle(channels.putBack, async (value): Promise<ReviewPutBackResult> => {
+		const sessionId = desktopSessionId(request(value)["sessionId"]);
+		const target = resolveSession(sessionId);
+		if (target.busy) throw new Error("Wait for the current operation to finish before restoring files.");
+		return await target.putBack();
 	});
 	return {
 		dispose: () => terminals.dispose(),

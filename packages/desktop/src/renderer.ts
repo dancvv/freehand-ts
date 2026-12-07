@@ -1139,6 +1139,7 @@ const historyActions = bindHistoryActions({
 	applyDraft: (id, draft) => { if (activeSessionId() === id) editor.select(id, draft); },
 	focusComposer: () => layout.prompt.focus(),
 	onError: notice,
+	onInfo: noticeInfo,
 	onNoticeClear: () => notice(),
 });
 const settings = new SettingsPanel(api, (next) => {

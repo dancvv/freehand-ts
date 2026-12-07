@@ -1,10 +1,12 @@
-import type { SnapshotDiffResult } from "@freehandts/host";
+import type { SnapshotDiffResult, SnapshotRestorePreview } from "@freehandts/host";
 import type { Reply } from "./protocol.js";
 
 export const workbenchChannels = {
 	turns: "freehand:review-turns",
 	diff: "freehand:review-diff",
+	undoPreview: "freehand:review-undo-preview",
 	undo: "freehand:review-undo",
+	putBack: "freehand:review-put-back",
 	terminalCapability: "freehand:terminal-capability",
 	terminals: "freehand:terminal-list",
 	attach: "freehand:terminal-attach",
@@ -69,10 +71,25 @@ export type TerminalEvent =
 	| { readonly kind: "data"; readonly sessionId: string; readonly id: string; readonly sequence: number; readonly data: string }
 	| { readonly kind: "exit"; readonly sessionId: string; readonly id: string; readonly sequence: number; readonly exitCode: number };
 
+export interface ReviewUndoOptions {
+	readonly force?: boolean;
+	readonly expectedPreviewToken?: string;
+}
+
+export interface ReviewUndoResult {
+	readonly overwritten: readonly string[];
+}
+
+export interface ReviewPutBackResult {
+	readonly files: ReadonlyArray<{ readonly status: string; readonly path: string }>;
+}
+
 export interface WorkbenchBridge {
 	reviewTurns(sessionId: string): Promise<Reply<ReviewTurnList>>;
 	reviewDiff(sessionId: string, commit: string): Promise<Reply<TurnReview>>;
-	reviewUndo(sessionId: string, commit: string): Promise<Reply<void>>;
+	reviewUndoPreview(sessionId: string, commit: string): Promise<Reply<SnapshotRestorePreview | null>>;
+	reviewUndo(sessionId: string, commit: string, options?: ReviewUndoOptions): Promise<Reply<ReviewUndoResult>>;
+	reviewPutBack(sessionId: string): Promise<Reply<ReviewPutBackResult>>;
 	terminalCapability(): Promise<Reply<TerminalCapability>>;
 	terminalList(sessionId: string): Promise<Reply<readonly TerminalSummary[]>>;
 	terminalAttach(
