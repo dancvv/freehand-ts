@@ -5,15 +5,17 @@ import type { PickedComposerFile } from "./composer-files-protocol.js";
 import { createGitWorkbenchBridge } from "./git-workbench-preload.js";
 import { createHistoryActionsBridge } from "./history-actions-preload.js";
 import { subscribeChannel } from "./ipc-schema.js";
-import { channels, type DesktopBridge, type DesktopUpdate, type ExternalUpdate, type Reply } from "./protocol.js";
+import { channels, type DesktopBridge, type DesktopUpdate, type ExternalUpdate, type Reply, type SseResyncEvent } from "./protocol.js";
 import { decodeRpcValue, encodeRpcValue } from "./rpc-wire.js";
 import { createSessionLibraryBridge } from "./session-library-preload.js";
+import type { SessionExportFormat, SessionExportResult } from "./session-library-protocol.js";
 import { createUserShellBridge } from "./user-shell-preload.js";
 import { createWebPreviewBridge } from "./web-preview-preload.js";
 import { claimBrowserWebWindowId, type WebWindowIdClaim } from "./web-window-id.js";
 import { createWindowBridge } from "./window-preload.js";
 import { createWorkbenchBridge } from "./workbench-preload.js";
 import { createWorkspaceDataBridge } from "./workspace-data-preload.js";
+import type { DraftExportResult } from "./workspace-data-protocol.js";
 
 type Listener = (event: IpcRendererEvent, payload: unknown) => void;
 
@@ -23,13 +25,17 @@ class HttpIpcRenderer {
 	private readonly windowIdPromise: Promise<string>;
 	private resolvedWindowId: string | null = null;
 	private disposed = false;
+	private lastEventId: string | null = null;
+	private hadError = false;
+	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	private reconnectDelayMs = 500;
 
 	public constructor(windowIdPromise: Promise<string>) {
 		this.windowIdPromise = windowIdPromise.then((id) => {
 			this.resolvedWindowId = id;
 			return id;
 		});
-		void this.connectEvents();
+		void this.connectEvents(false);
 	}
 
 	public getWindowId(): Promise<string> {
@@ -38,6 +44,10 @@ class HttpIpcRenderer {
 
 	public disconnectEvents(): void {
 		this.disposed = true;
+		if (this.reconnectTimer !== null) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
 		if (this.eventSource) {
 			this.eventSource.close();
 			this.eventSource = null;
@@ -46,27 +56,79 @@ class HttpIpcRenderer {
 
 	public reconnectEvents(): void {
 		this.disposed = false;
-		void this.connectEvents();
+		if (this.reconnectTimer !== null) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		void this.connectEvents(true);
 	}
 
-	private async connectEvents(): Promise<void> {
+	private dispatch(channel: string, decoded: unknown): void {
+		const set = this.listeners.get(channel);
+		if (!set || set.size === 0) return;
+		const fakeEvent = {} as IpcRendererEvent;
+		for (const listener of [...set]) {
+			listener(fakeEvent, decoded);
+		}
+	}
+
+	private scheduleReconnect(): void {
+		if (this.disposed || this.reconnectTimer !== null) return;
+		const delay = this.reconnectDelayMs;
+		this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 5_000);
+		this.reconnectTimer = setTimeout(() => {
+			this.reconnectTimer = null;
+			void this.connectEvents(true);
+		}, delay);
+	}
+
+	private async resyncFromView(resetRevision: boolean): Promise<void> {
+		if (this.disposed) return;
+		const reply = await this.invoke(channels.view);
+		if (this.disposed || !reply.ok) return;
+		this.dispatch(channels.sseResync, { view: reply.data, resetRevision });
+	}
+
+	private async connectEvents(isReconnect: boolean): Promise<void> {
 		if (this.eventSource || this.disposed) return;
 		const windowId = await this.windowIdPromise;
 		if (this.eventSource || this.disposed) return;
-		const es = new EventSource(`/api/events?windowId=${encodeURIComponent(windowId)}`);
+		const params = new URLSearchParams({ windowId });
+		if (isReconnect) {
+			if (this.lastEventId) params.set("lastEventId", this.lastEventId);
+			else params.set("resync", "1");
+		}
+		const es = new EventSource(`/api/events?${params.toString()}`);
+		es.addEventListener("connected", (event) => {
+			const id = (event as MessageEvent).lastEventId;
+			if (id) this.lastEventId = id;
+		});
+		es.onopen = () => {
+			if (this.eventSource !== es) return;
+			this.reconnectDelayMs = 500;
+			const recovering = this.hadError;
+			this.hadError = false;
+			if (recovering && this.lastEventId === null) {
+				void this.resyncFromView(true);
+			}
+		};
 		es.onmessage = (event) => {
+			if (event.lastEventId) this.lastEventId = event.lastEventId;
 			try {
 				const parsed = JSON.parse(event.data) as { channel?: string; payload?: unknown };
 				if (!parsed || typeof parsed.channel !== "string") return;
-				const set = this.listeners.get(parsed.channel);
-				if (!set || set.size === 0) return;
-				const decoded = decodeRpcValue(parsed.payload);
-				const fakeEvent = {} as IpcRendererEvent;
-				for (const listener of [...set]) {
-					listener(fakeEvent, decoded);
-				}
+				this.dispatch(parsed.channel, decodeRpcValue(parsed.payload));
 			} catch {
 				/* ignore malformed event frames */
+			}
+		};
+		es.onerror = () => {
+			if (this.disposed || this.eventSource !== es) return;
+			this.hadError = true;
+			if (es.readyState === EventSource.CLOSED) {
+				es.close();
+				this.eventSource = null;
+				this.scheduleReconnect();
 			}
 		};
 		this.eventSource = es;
@@ -189,6 +251,128 @@ async function pickBrowserFiles(
 	return { ok: true, data: items };
 }
 
+function sanitizeDownloadFilename(name: string, fallback: string): string {
+	const cleaned = name.replace(/[/\\\r\n\0]/g, "_").trim();
+	return cleaned || fallback;
+}
+
+function readDownloadFilename(response: Response, fallback: string): string {
+	const headerName = response.headers.get("X-Freehand-Export-Filename");
+	if (headerName) {
+		try {
+			return sanitizeDownloadFilename(decodeURIComponent(headerName), fallback);
+		} catch {
+			/* fall through */
+		}
+	}
+	const disposition = response.headers.get("Content-Disposition") ?? "";
+	const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+	if (utf8Match?.[1]) {
+		try {
+			return sanitizeDownloadFilename(decodeURIComponent(utf8Match[1].trim()), fallback);
+		} catch {
+			/* fall through */
+		}
+	}
+	const asciiMatch = /filename="([^"]+)"/i.exec(disposition);
+	if (asciiMatch?.[1]) {
+		return sanitizeDownloadFilename(asciiMatch[1], fallback);
+	}
+	return fallback;
+}
+
+function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
+	const blobUrl = URL.createObjectURL(blob);
+	const link = document.createElement("a");
+	link.href = blobUrl;
+	link.download = filename;
+	document.body.append(link);
+	link.click();
+	link.remove();
+	setTimeout(() => {
+		try {
+			URL.revokeObjectURL(blobUrl);
+		} catch {}
+	}, 10_000);
+}
+
+async function downloadBrowserSessionExport(
+	windowId: string,
+	sessionId: string,
+	format: SessionExportFormat,
+): Promise<Reply<SessionExportResult>> {
+	try {
+		const params = new URLSearchParams({ sessionId, format, windowId });
+		const response = await fetch(`/api/session-export?${params.toString()}`, {
+			method: "GET",
+			credentials: "same-origin",
+			headers: { "X-Freehand-Window-Id": windowId },
+		});
+		if (!response.ok) {
+			const errText = (await response.text()).trim();
+			return { ok: false, error: errText || `Export failed (${response.status}).` };
+		}
+		const fallbackName = `session.${format}`;
+		const filename = readDownloadFilename(response, fallbackName);
+		const blob = await response.blob();
+		const headerBytes = Number(response.headers.get("X-Freehand-Export-Bytes"));
+		const bytes = Number.isFinite(headerBytes) && headerBytes >= 0 ? headerBytes : blob.size;
+		const resolvedSessionId = response.headers.get("X-Freehand-Export-Session-Id") || sessionId;
+		triggerBrowserBlobDownload(blob, filename);
+		return {
+			ok: true,
+			data: {
+				kind: "saved",
+				path: filename,
+				format,
+				sessionId: resolvedSessionId,
+				bytes,
+			},
+		};
+	} catch (error) {
+		return {
+			ok: false,
+			error: error instanceof Error ? error.message : "Could not export session.",
+		};
+	}
+}
+
+async function downloadBrowserDraftsExport(windowId: string): Promise<Reply<DraftExportResult>> {
+	try {
+		const params = new URLSearchParams({ windowId });
+		const response = await fetch(`/api/drafts-export?${params.toString()}`, {
+			method: "GET",
+			credentials: "same-origin",
+			headers: { "X-Freehand-Window-Id": windowId },
+		});
+		if (!response.ok) {
+			const errText = (await response.text()).trim();
+			return { ok: false, error: errText || `Draft export failed (${response.status}).` };
+		}
+		const filename = readDownloadFilename(response, "freehandts-drafts.json");
+		const blob = await response.blob();
+		const rawDraftsCount = Number(response.headers.get("X-Freehand-Drafts-Count"));
+		const rawUnreadableCount = Number(response.headers.get("X-Freehand-Unreadable-Count"));
+		const draftsCount = Number.isFinite(rawDraftsCount) && rawDraftsCount >= 0 ? rawDraftsCount : 0;
+		const unreadableCount = Number.isFinite(rawUnreadableCount) && rawUnreadableCount >= 0 ? rawUnreadableCount : 0;
+		triggerBrowserBlobDownload(blob, filename);
+		return {
+			ok: true,
+			data: {
+				kind: "saved",
+				path: filename,
+				draftsCount,
+				unreadableCount,
+			},
+		};
+	} catch (error) {
+		return {
+			ok: false,
+			error: error instanceof Error ? error.message : "Could not export saved drafts.",
+		};
+	}
+}
+
 function installWebBridge(): void {
 	if (typeof window === "undefined" || "freehand" in window) return;
 	document.documentElement.dataset.freehandClient = "web";
@@ -231,6 +415,14 @@ function installWebBridge(): void {
 		...createUserShellBridge(ipc),
 		...baseWebPreview,
 		...createWorkspaceDataBridge(ipc),
+		sessionLibraryExport: async (sessionId, format) => {
+			const activeWindowId = await httpIpc.getWindowId();
+			return downloadBrowserSessionExport(activeWindowId, sessionId, format);
+		},
+		workspaceDataExportDrafts: async () => {
+			const activeWindowId = await httpIpc.getWindowId();
+			return downloadBrowserDraftsExport(activeWindowId);
+		},
 		newWindow: async () => {
 			const target = new URL("/?newWindow=1", window.location.origin).href;
 			// Notify the server so WindowRegistry focuses this caller before seeding, while
@@ -330,6 +522,7 @@ function installWebBridge(): void {
 		probeConnection: (request) => ipc.invoke(channels.probeConnection, request),
 		suggest: (request) => ipc.invoke(channels.suggest, request),
 		onUpdate: (listener) => subscribeChannel<DesktopUpdate>(ipc, channels.update, listener),
+		onSseResync: (listener) => subscribeChannel<SseResyncEvent>(ipc, channels.sseResync, listener),
 	};
 
 	Object.defineProperty(window, "freehand", {

@@ -54,6 +54,7 @@ import type {
 	RecentSession,
 	Reply,
 	SettingsChange,
+	SseResyncEvent,
 	ToolVisibilityMode,
 	Workspace,
 } from "./protocol.js";
@@ -220,6 +221,7 @@ let view: Workspace = {
 };
 let revision = 0;
 const buffered: DesktopUpdate[] = [];
+let pendingResync: SseResyncEvent | null = null;
 let changing = false;
 let switchSeq = 0;
 let running = false;
@@ -1916,7 +1918,9 @@ function renderMeter(meter: Meter, elapsed: number) {
 	layout.contextBar.hidden = !hasWindow;
 	layout.contextBar.max = Math.max(1, meter.contextWindow ?? 1);
 	layout.contextBar.value = meter.lastContextTokens;
-	const cost = meter.costKnown ? currency.format(meter.costUsd) : "Unknown";
+	const cost = meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd)
+		? currency.format(meter.costUsd)
+		: "Unknown";
 	modelPicker.updateMeter(meter);
 	layout.quickContext.textContent = hasWindow ? `Context ${layout.context.textContent}`
 		: `Context ${n(meter.lastContextTokens)} tokens`;
@@ -2275,6 +2279,27 @@ function applyBackgroundUpdate(sessionId: string, received: number, update: Desk
 	}
 }
 
+function applySseResync(payload: SseResyncEvent) {
+	if (changing) {
+		pendingResync = payload;
+		buffered.length = 0;
+		return;
+	}
+	const next = payload.view;
+	if (!next) {
+		void change(() => api.view());
+		return;
+	}
+	if (payload.resetRevision) {
+		revision = next.revision;
+	} else if (next.revision < revision) {
+		return;
+	}
+	timelineCache.invalidate(activeSessionId());
+	render(next);
+	contextDrawer.refreshIfOpen();
+}
+
 function onUpdate(payload: DesktopUpdate) {
 	if (changing) {
 		buffered.push(payload);
@@ -2559,6 +2584,9 @@ async function change(call: () => Promise<Reply<Workspace | null>>, focus: Focus
 	} finally {
 		if (mySeq === switchSeq) {
 			changing = false;
+			const resync = pendingResync;
+			pendingResync = null;
+			if (resync) applySseResync(resync);
 			for (const update of buffered.splice(0)) onUpdate(update);
 			syncControls();
 			if (focus === "folder") {
@@ -2999,6 +3027,7 @@ function ready() {
 }
 
 api.onUpdate(onUpdate);
+api.onSseResync?.(applySseResync);
 function pickNativeProjectFolder(): void {
 	void change(() => api.pickProject(), "none");
 }
