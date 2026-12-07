@@ -44,15 +44,26 @@ import {
 	withDefaultUserAgent,
 	withFileLock,
 	type AgentConfig,
+	type AuthMode,
 	type JsonObject,
 	type JsonValue,
 	type MutableJsonObject,
 	type ProviderName,
+	type ReasoningEffort,
 	type SessionId,
 } from "@freehandts/core";
 import { linkedWorktree } from "./linked-worktree.js";
 import { configuredMcpServers, mcpFirstMessageNote } from "./mcp.js";
-import { lookupModelMetadata } from "./model-metadata.js";
+import {
+	buildModelEffortsCatalog,
+	bundledModelEfforts,
+	cleanEffortsTable,
+	DEFAULT_EFFORTS,
+	EFFORT_LEVELS,
+	lookupEffortsFromTables,
+	lookupModelMetadata,
+	type CanonicalEffort,
+} from "./model-metadata.js";
 import {
 	defaultDeniedReadPaths,
 	dockerBindMounts,
@@ -481,6 +492,265 @@ export function gatewayRoute(model: string, gw: JsonObject): MutableJsonObject {
 	return { provider: "openai-responses", api_base: base, ...route };
 }
 
+function isAuthMode(value: unknown): value is AuthMode {
+	return value === "auto" || value === "api_key" || value === "none" || value === "chatgpt";
+}
+
+export function effectiveAuthMode(config: JsonObject): AuthMode {
+	return isAuthMode(config["auth"]) ? config["auth"] : "auto";
+}
+
+export function connectionIdentityBase(config: JsonObject): readonly [ProviderName, string, string] {
+	const provName: ProviderName = isProviderName(config["provider"]) ? config["provider"] : "openai-responses";
+	const prov = getProvider(provName);
+	const base = normalizeEndpointUrl(
+		typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : prov.defaultApiBase,
+	);
+	const env =
+		typeof config["api_key_env"] === "string" && config["api_key_env"] ? config["api_key_env"] : prov.defaultApiKeyEnv;
+	return [provName, base, env];
+}
+
+export function sameGatewayIdentity(left: JsonObject, right: JsonObject): boolean {
+	const leftBase = normalizeEndpointUrl(String(left["api_base"] ?? ""));
+	const rightBase = normalizeEndpointUrl(String(right["api_base"] ?? ""));
+	const leftAnthropic = normalizeEndpointUrl(typeof left["anthropic_api_base"] === "string" ? left["anthropic_api_base"] : "");
+	const rightAnthropic = normalizeEndpointUrl(typeof right["anthropic_api_base"] === "string" ? right["anthropic_api_base"] : "");
+	const leftEnv = typeof left["api_key_env"] === "string" ? left["api_key_env"] : "";
+	const rightEnv = typeof right["api_key_env"] === "string" ? right["api_key_env"] : "";
+	return (
+		leftBase === rightBase &&
+		leftAnthropic === rightAnthropic &&
+		leftEnv === rightEnv &&
+		JSON.stringify(left["accounts"] ?? null) === JSON.stringify(right["accounts"] ?? null)
+	);
+}
+
+export function sameConnectionIdentity(sessionCfg: JsonObject, profileConfig: JsonObject): boolean {
+	const sessionGw = gatewaySetting(sessionCfg);
+	const profileGw = gatewaySetting(profileConfig);
+	if ((sessionGw !== null) !== (profileGw !== null)) return false;
+	if (sessionGw !== null && profileGw !== null) {
+		if (!sameGatewayIdentity(sessionGw, profileGw)) return false;
+		const sessionModel =
+			typeof sessionCfg["model"] === "string" && sessionCfg["model"] ? sessionCfg["model"] : DEFAULT_SESSION_MODEL;
+		const expected: JsonObject = {
+			...profileConfig,
+			model: sessionModel,
+			...gatewayRoute(sessionModel, sessionGw),
+			gateway: sessionGw,
+		};
+		const [sProv, sBase, sEnv] = connectionIdentityBase(sessionCfg);
+		const [eProv, eBase, eEnv] = connectionIdentityBase(expected);
+		return (
+			sProv === eProv &&
+			sBase === eBase &&
+			sEnv === eEnv &&
+			effectiveAuthMode(sessionCfg) === effectiveAuthMode(expected)
+		);
+	}
+	const [sProv, sBase, sEnv] = connectionIdentityBase(sessionCfg);
+	const [pProv, pBase, pEnv] = connectionIdentityBase(profileConfig);
+	return (
+		sProv === pProv &&
+		sBase === pBase &&
+		sEnv === pEnv &&
+		effectiveAuthMode(sessionCfg) === effectiveAuthMode(profileConfig)
+	);
+}
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export function cleanSavedModels(models: unknown): string[] {
+	if (!Array.isArray(models)) {
+		throw new Error("models is a list of model IDs.");
+	}
+	const clean: string[] = [];
+	const seen = new Set<string>();
+	for (const item of models) {
+		if (typeof item !== "string") {
+			throw new Error("models is a list of model IDs.");
+		}
+		const name = item.trim();
+		if (!name) continue;
+		if (name.length > 1000) {
+			throw new Error(`Each model ID is 1-1000 characters (got ${name.length}).`);
+		}
+		if (CONTROL_CHAR_RE.test(name)) {
+			throw new Error("Each model ID must be a single line without control characters.");
+		}
+		if (!seen.has(name)) {
+			seen.add(name);
+			clean.push(name);
+		}
+	}
+	if (clean.length > 1000) {
+		throw new Error(`models is a list of up to 1000 model IDs (got ${clean.length}).`);
+	}
+	const serializedLen = JSON.stringify(clean).length;
+	if (serializedLen > 100_000) {
+		throw new Error(`models is a list whose JSON is up to 100000 characters (got ${serializedLen}).`);
+	}
+	return clean;
+}
+
+export function readSavedModelsArray(raw: unknown): string[] | null {
+	if (!Array.isArray(raw) || raw.length === 0) return null;
+	if (!raw.every((item): item is string => typeof item === "string" && item.trim().length > 0)) {
+		return null;
+	}
+	try {
+		const cleaned = cleanSavedModels(raw);
+		return cleaned.length > 0 ? cleaned : null;
+	} catch {
+		return null;
+	}
+}
+
+export function savedModelsForConfig(
+	cfg: JsonObject,
+	homeDir: string = freehandHome(),
+	rawSettings?: JsonObject,
+): string[] | null {
+	const settings = rawSettings ?? loadSettings(homeDir);
+	const cid = typeof cfg["connection_id"] === "string" ? cfg["connection_id"] : "";
+	const profiles = settings["connections"];
+	if (!cid || !isJsonObject(profiles)) return null;
+	const profile = profiles[cid];
+	if (!isJsonObject(profile)) return null;
+	const models = readSavedModelsArray(profile["models"]);
+	if (!models) return null;
+	const profileConfig = profile["config"];
+	if (!isJsonObject(profileConfig)) return null;
+	if (!sameConnectionIdentity(cfg, profileConfig)) return null;
+	return [...models];
+}
+
+export function sessionMatchesActiveConnection(
+	sessionCfg: JsonObject,
+	rawSettings?: JsonObject,
+	homeDir: string = freehandHome(),
+): boolean {
+	const settings = rawSettings ?? loadSettings(homeDir);
+	const sessionCid = typeof sessionCfg["connection_id"] === "string" ? sessionCfg["connection_id"] : "";
+	if (!sessionCid) return false;
+	const profiles = settings["connections"];
+	const activeCid = typeof settings["active_connection"] === "string" && settings["active_connection"]
+		? settings["active_connection"]
+		: "current";
+	if (sessionCid !== activeCid) return false;
+	if (isJsonObject(profiles) && isJsonObject(profiles[activeCid]) && isJsonObject(profiles[activeCid]["config"])) {
+		return sameConnectionIdentity(sessionCfg, profiles[activeCid]["config"]);
+	}
+	return sameConnectionIdentity(sessionCfg, settings);
+}
+
+export function effectiveApiBase(config: JsonObject, model?: string | null): string {
+	if (typeof config["api_base"] === "string" && config["api_base"].trim()) {
+		return config["api_base"];
+	}
+	const gw = gatewaySetting(config);
+	if (gw) {
+		const route = gatewayRoute(String(model ?? config["model"] ?? DEFAULT_SESSION_MODEL), gw);
+		return typeof route["api_base"] === "string" ? route["api_base"] : "";
+	}
+	const provName: ProviderName = isProviderName(config["provider"]) ? config["provider"] : "openai-responses";
+	return getProvider(provName).defaultApiBase;
+}
+
+export function modelEfforts(
+	config: JsonObject,
+	model?: string | null,
+	homeDir: string = freehandHome(),
+): CanonicalEffort[] {
+	const name = String(model !== undefined && model !== null ? model : (config["model"] ?? "")).trim();
+	const apiBase = effectiveApiBase(config, name);
+	const cached = cleanEffortsTable(readModelsCache(homeDir)["efforts"]);
+	const found = lookupEffortsFromTables([cached, bundledModelEfforts()], apiBase, name);
+	return found === null ? [...DEFAULT_EFFORTS] : found;
+}
+
+function isReasoningEffortValue(value: unknown): value is ReasoningEffort {
+	return (
+		value === "none" ||
+		value === "off" ||
+		value === "low" ||
+		value === "medium" ||
+		value === "high" ||
+		value === "xhigh" ||
+		value === "max"
+	);
+}
+
+export function fitEffort(effort: unknown, offered: readonly CanonicalEffort[]): ReasoningEffort {
+	if (offered.length === 0) {
+		return isReasoningEffortValue(effort) ? effort : DEFAULT_CONFIG.reasoning_effort;
+	}
+	const canonical = effort === "off" ? "none" : effort;
+	if (typeof canonical === "string" && (offered as readonly string[]).includes(canonical)) {
+		return canonical as CanonicalEffort;
+	}
+	const at =
+		typeof canonical === "string" && (EFFORT_LEVELS as readonly string[]).includes(canonical)
+			? EFFORT_LEVELS.indexOf(canonical as CanonicalEffort)
+			: EFFORT_LEVELS.indexOf(DEFAULT_CONFIG.reasoning_effort as CanonicalEffort);
+	const on = offered.filter((e) => e !== "none");
+	const choices = on.length > 0 ? on : offered;
+	let best = choices[0]!;
+	let bestDist = Math.abs(EFFORT_LEVELS.indexOf(best) - at);
+	let bestIdx = EFFORT_LEVELS.indexOf(best);
+	for (let i = 1; i < choices.length; i += 1) {
+		const candidate = choices[i]!;
+		const idx = EFFORT_LEVELS.indexOf(candidate);
+		const dist = Math.abs(idx - at);
+		if (dist < bestDist || (dist === bestDist && idx > bestIdx)) {
+			best = candidate;
+			bestDist = dist;
+			bestIdx = idx;
+		}
+	}
+	return best;
+}
+
+export function normalizeEffortInput(raw: string, offered?: readonly CanonicalEffort[]): CanonicalEffort | null {
+	const trimmed = raw.trim().toLowerCase();
+	if (!trimmed) return null;
+	if (trimmed === "off") return "none";
+	if (trimmed === "on" && offered && offered.length === 2 && offered[0] === "none" && offered[1] === "high") {
+		return "high";
+	}
+	if ((EFFORT_LEVELS as readonly string[]).includes(trimmed)) {
+		return trimmed as CanonicalEffort;
+	}
+	return null;
+}
+
+export function effortLabel(
+	effort: unknown,
+	offered: readonly CanonicalEffort[],
+	style: "cli" | "ui" = "cli",
+): string {
+	const val = effort === "off" ? "none" : String(effort ?? "");
+	const isToggle = offered.length === 2 && offered[0] === "none" && offered[1] === "high";
+	if (style === "ui") {
+		if (val === "none") return "Off";
+		if (val === "high" && isToggle) return "On";
+		if (val === "xhigh") return "Extra high";
+		return val ? `${val[0]!.toUpperCase()}${val.slice(1)}` : "";
+	}
+	if (val === "none") return "off";
+	if (val === "high" && isToggle) return "on";
+	return val;
+}
+
+export function effortsText(offered: readonly CanonicalEffort[], style: "cli" | "ui" = "cli"): string {
+	const names = offered.map((e) => effortLabel(e, offered, style));
+	if (names.length === 0) return "";
+	if (style === "ui") return names.join(", ");
+	if (names.length === 1) return names[0]!;
+	return `${names.slice(0, -1).join(", ")} or ${names.at(-1)}`;
+}
+
 export function readModelsCache(homeDir: string = freehandHome()): JsonObject {
 	try {
 		const parsed: unknown = JSON.parse(readFileSync(join(homeDir, "models.json"), "utf8"));
@@ -763,10 +1033,17 @@ export async function refreshModelsCache(options: {
 				...(reasoning !== undefined ? { reasoning } : {}),
 			};
 		}
-		atomicWriteJson(join(homeDir, "models.json"), {
+		const nextCache: MutableJsonObject = {
 			fetched: Date.now() / 1000,
 			models: known,
-		});
+		};
+		if (typeof existing["catalog_synced"] === "number") {
+			nextCache["catalog_synced"] = existing["catalog_synced"];
+		}
+		if (isJsonObject(existing["efforts"]) && Object.keys(existing["efforts"]).length > 0) {
+			nextCache["efforts"] = existing["efforts"];
+		}
+		atomicWriteJson(join(homeDir, "models.json"), nextCache);
 	}, homeDir);
 
 	return fetchedList;
@@ -874,6 +1151,7 @@ export async function syncModelCatalog(options?: {
 
 	const raw = await fetchJsonObject(target, null, options?.timeoutMs ?? 15_000);
 	const updates: Record<string, JsonObject> = {};
+	const efforts = buildModelEffortsCatalog(raw);
 
 	for (const prov of Object.values(raw)) {
 		if (!isJsonObject(prov) || !isJsonObject(prov["models"])) continue;
@@ -906,7 +1184,8 @@ export async function syncModelCatalog(options?: {
 	}
 
 	const count = Object.keys(updates).length;
-	if (count === 0) return 0;
+	const hasEfforts = Object.keys(efforts).length > 0;
+	if (count === 0 && !hasEfforts) return 0;
 
 	await withSettingsLock(() => {
 		const cache = readModelsCache(homeDir);
@@ -916,10 +1195,12 @@ export async function syncModelCatalog(options?: {
 			const prev: JsonObject = isJsonObject(prevVal) ? prevVal : {};
 			known[slug] = { ...prev, ...entry };
 		}
+		const prevEfforts = isJsonObject(cache["efforts"]) ? cache["efforts"] : {};
 		atomicWriteJson(join(homeDir, "models.json"), {
 			fetched: Date.now() / 1000,
 			catalog_synced: Date.now() / 1000,
 			models: known,
+			efforts: hasEfforts ? efforts : prevEfforts,
 		});
 	}, homeDir);
 
@@ -1227,21 +1508,31 @@ export function buildContextBlock(
 export function modelChanges(config: JsonObject, model: string, homeDir: string): MutableJsonObject {
 	const defaults = isJsonObject(config["model_defaults"]) ? config["model_defaults"] : {};
 	const options = config["model_options"];
+	let changed: MutableJsonObject;
 	if (!isJsonObject(options) || Object.keys(options).length === 0) {
-		return { context_window: defaults["context_window"] || contextWindowForModel(model, homeDir) };
+		changed = { context_window: defaults["context_window"] || contextWindowForModel(model, homeDir) };
+	} else {
+		changed = {
+			context_window: defaults["context_window"] ?? null,
+			max_output_tokens: defaults["max_output_tokens"] ?? null,
+			request_extra: defaults["request_extra"] ?? null,
+			service_tier: defaults["service_tier"] ?? null,
+			reasoning_effort: defaults["reasoning_effort"] ?? DEFAULT_CONFIG.reasoning_effort,
+		};
+		const overrides = options[model];
+		if (isJsonObject(overrides)) {
+			for (const [key, value] of Object.entries(overrides)) if (value != null) changed[key] = value;
+		}
+		if (!changed["context_window"]) changed["context_window"] = contextWindowForModel(model, homeDir);
 	}
-	const changed: MutableJsonObject = {
-		context_window: defaults["context_window"] ?? null,
-		max_output_tokens: defaults["max_output_tokens"] ?? null,
-		request_extra: defaults["request_extra"] ?? null,
-		service_tier: defaults["service_tier"] ?? null,
-		reasoning_effort: defaults["reasoning_effort"] ?? DEFAULT_CONFIG.reasoning_effort,
-	};
-	const overrides = options[model];
-	if (isJsonObject(overrides)) {
-		for (const [key, value] of Object.entries(overrides)) if (value != null) changed[key] = value;
+	const effort = changed["reasoning_effort"] !== undefined ? changed["reasoning_effort"] : config["reasoning_effort"];
+	if (effort !== undefined) {
+		const offered = modelEfforts({ ...config, ...changed }, model, homeDir);
+		const fitted = fitEffort(effort, offered);
+		if (fitted !== effort) {
+			changed["reasoning_effort"] = fitted;
+		}
 	}
-	if (!changed["context_window"]) changed["context_window"] = contextWindowForModel(model, homeDir);
 	return changed;
 }
 
@@ -1315,7 +1606,13 @@ export function newSessionConfig(
 		defaults[key] = overrides[key] !== undefined ? overrides[key] : (config[key] ?? null);
 	}
 	config["model_defaults"] = defaults;
-	Object.assign(config, modelChanges(config, String(overrides["model"] ?? config["model"] ?? ""), homeDir));
+	const modelChangesBase: JsonObject = {
+		...config,
+		...(overrides["provider"] !== undefined ? { provider: overrides["provider"] } : {}),
+		...(overrides["api_base"] !== undefined ? { api_base: overrides["api_base"] } : {}),
+		...(overrides["gateway"] !== undefined ? { gateway: overrides["gateway"] } : {}),
+	};
+	Object.assign(config, modelChanges(modelChangesBase, String(overrides["model"] ?? config["model"] ?? ""), homeDir));
 	const preOverrideApiBase = normalizeEndpointUrl(
 		typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : prov.defaultApiBase,
 	);
@@ -1357,6 +1654,7 @@ export function newSessionConfig(
 		const m = typeof config["model"] === "string" ? config["model"] : "";
 		config["context_window"] = m ? contextWindowForModel(m, homeDir) : null;
 	}
+	config["reasoning_effort"] = fitEffort(config["reasoning_effort"], modelEfforts(config, undefined, homeDir));
 	return config;
 }
 
@@ -1372,12 +1670,32 @@ export function writeSessionConfig(sessionDir: string, config: JsonObject): void
 	atomicWriteJson(join(sessionDir, "config.json"), config);
 }
 
-export function resumeConfig(config: AgentConfig, overrides: JsonObject): AgentConfig {
+export function resumeConfig(
+	config: AgentConfig,
+	overrides: JsonObject,
+	homeDir: string = freehandHome(),
+): AgentConfig {
 	const keys = ["model", "reasoning_effort", "max_turns", "max_cost_usd", "max_session_turns", "max_session_cost_usd"];
-	const allowed = Object.fromEntries(
-		keys.filter((key) => overrides[key] !== undefined).map((key) => [key, overrides[key]]),
+	const allowed: MutableJsonObject = {};
+	for (const key of keys) {
+		if (overrides[key] !== undefined) {
+			allowed[key] = overrides[key];
+		}
+	}
+	if (typeof allowed["model"] === "string" && allowed["model"] && allowed["model"] !== config.model) {
+		const nextCw = contextWindowForModel(allowed["model"], homeDir);
+		if (nextCw !== null) {
+			allowed["context_window"] = nextCw;
+		}
+	}
+	const merged = parseAgentConfig({ ...config, ...allowed });
+	const offered = modelEfforts(
+		{ provider: merged.provider, api_base: merged.api_base, model: merged.model },
+		merged.model,
+		homeDir,
 	);
-	return parseAgentConfig({ ...config, ...allowed });
+	merged.reasoning_effort = fitEffort(merged.reasoning_effort, offered);
+	return merged;
 }
 
 function formatSessionTimestamp(now: Date): string {

@@ -57,8 +57,11 @@ import {
 	McpError,
 	mcpEndpointAddress,
 	mcpEndpointLockPath,
+	modelEfforts,
 	nativeSandbox,
 	newSessionConfig,
+	normalizeEffortInput,
+	readSessionConfig,
 	readSettings,
 	refreshModelsCache,
 	resumeConfig,
@@ -368,11 +371,11 @@ function parseRootArgs(argv: readonly string[]): ParsedRootFlags {
 		}
 		if (arg === "--effort") {
 			const next = argv[i + 1];
-			const allowed: readonly ReasoningEffort[] = ["none", "off", "low", "medium", "high", "xhigh", "max"];
-			if (!next || !allowed.includes(next as ReasoningEffort)) {
+			const allowed: readonly string[] = ["none", "off", "on", "low", "medium", "high", "xhigh", "max"];
+			if (!next || !allowed.includes(next.toLowerCase())) {
 				throw new Error(`--effort must be one of: ${allowed.join(", ")}`);
 			}
-			out.overrides["reasoning_effort"] = next;
+			out.overrides["reasoning_effort"] = next.toLowerCase();
 			i += 2;
 			continue;
 		}
@@ -431,24 +434,71 @@ function parseRootArgs(argv: readonly string[]): ParsedRootFlags {
 	return out;
 }
 
-function resumeSessionDir(
-	flags: Pick<ParsedRootFlags, "resume" | "cont" | "fork">,
+function findResumeTargetDir(
+	flags: Pick<ParsedRootFlags, "resume" | "cont">,
 	io: Required<Pick<CliIo, "stderr" | "cwd" | "homeDir">>,
 	interactiveOnly: boolean,
 ): string | undefined | null {
-	let sessionDir: string | undefined;
 	if (flags.resume) {
 		const found = findSession(flags.resume, io.homeDir);
 		if (!found) {
 			io.stderr.write(`No single session matches ${JSON.stringify(flags.resume)} (see \`freehandts sessions --all\`).\n`);
 			return null;
 		}
-		sessionDir = found;
-	} else if (flags.cont || flags.resume === "") {
-		sessionDir = sessionsForCwd(io.cwd, { interactiveOnly, homeDir: io.homeDir })[0]?.path;
-		if (!sessionDir) io.stderr.write("No earlier session in this directory; starting a new one.\n");
+		return found;
 	}
-	return sessionDir && flags.fork ? forkSession(sessionDir, { homeDir: io.homeDir }) : sessionDir;
+	if (flags.cont || flags.resume === "") {
+		const found = sessionsForCwd(io.cwd, { interactiveOnly, homeDir: io.homeDir })[0]?.path;
+		if (!found) io.stderr.write("No earlier session in this directory; starting a new one.\n");
+		return found;
+	}
+	return undefined;
+}
+
+function validateCliEffortOverride(
+	overrides: MutableJsonObject,
+	options: {
+		readonly targetSessionDir: string | undefined;
+		readonly interactive: boolean;
+		readonly cwd: string;
+		readonly homeDir: string;
+		readonly stderr: Writable;
+	},
+): boolean {
+	const rawEffort = overrides["reasoning_effort"];
+	if (typeof rawEffort !== "string" || !rawEffort) return true;
+	let probeCfg: JsonObject;
+	let modelName: string;
+	if (options.targetSessionDir) {
+		const sessionCfg = readSessionConfig(options.targetSessionDir);
+		modelName = typeof overrides["model"] === "string" && overrides["model"]
+			? overrides["model"]
+			: String(sessionCfg["model"] ?? "");
+		probeCfg = { ...sessionCfg, model: modelName };
+	} else {
+		const withoutEffort: MutableJsonObject = {};
+		for (const [k, v] of Object.entries(overrides)) {
+			if (k !== "reasoning_effort") withoutEffort[k] = v;
+		}
+		probeCfg = newSessionConfig(options.cwd, {
+			interactive: options.interactive,
+			overrides: withoutEffort,
+			homeDir: options.homeDir,
+		});
+		modelName = String(probeCfg["model"] ?? "");
+	}
+	const offered = modelEfforts(probeCfg, modelName, options.homeDir);
+	const normalized = normalizeEffortInput(rawEffort, offered);
+	if (offered.length === 0) {
+		options.stderr.write(`The reasoning effort of ${modelName} cannot be set.\n`);
+		return false;
+	}
+	if (!normalized || !offered.includes(normalized)) {
+		options.stderr.write(`${modelName} takes the reasoning effort ${offered.join(", ")}.\n`);
+		return false;
+	}
+	overrides["reasoning_effort"] = normalized;
+	return true;
 }
 
 function warnBoundOverrides(overrides: JsonObject, stderr: Writable): void {
@@ -496,8 +546,19 @@ async function runHeadlessCli(options: {
 		return expandSlashCommand({ cwd, text: trimmedTask, project: trusted(), homeDir: io.homeDir, taken }) ?? trimmedTask;
 	};
 
-	const sessionDir = resumeSessionDir(options, io, false);
-	if (sessionDir === null) return 2;
+	const targetDir = findResumeTargetDir(options, io, false);
+	if (targetDir === null) return 2;
+	const overrides: MutableJsonObject = { ...options.overrides };
+	if (!validateCliEffortOverride(overrides, {
+		targetSessionDir: targetDir,
+		interactive: false,
+		cwd: io.cwd,
+		homeDir: io.homeDir,
+		stderr: io.stderr,
+	})) {
+		return 2;
+	}
+	const sessionDir = targetDir && options.fork ? forkSession(targetDir, { homeDir: io.homeDir }) : targetDir;
 
 	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehandts mcp";
 
@@ -521,7 +582,7 @@ async function runHeadlessCli(options: {
 			cwd: io.cwd,
 			surface: "headless",
 			sandbox: options.sandbox,
-			overrides: options.overrides,
+			overrides,
 			homeDir: io.homeDir,
 		});
 		activeDir = created.dir;
@@ -612,7 +673,7 @@ async function runHeadlessCli(options: {
 				headless: true,
 				onAccepted: hooks.notifySessionStart,
 				prepare: (text) => {
-					const cfg = resumeConfig(agent.cfg, options.overrides);
+					const cfg = resumeConfig(agent.cfg, overrides, io.homeDir);
 					if (!io.providerFactory) {
 						const { provider, auth, api_base, api_key_env } = cfg;
 						const problem = credentialsProblem({ provider, auth, api_base, api_key_env }, io.homeDir);
@@ -1798,8 +1859,18 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 		});
 	}
 
-	const resumeDir = resumeSessionDir(parsed, io, !parsed.rpc);
-	if (resumeDir === null) return 2;
+	const targetDir = findResumeTargetDir(parsed, io, !parsed.rpc);
+	if (targetDir === null) return 2;
+	if (!validateCliEffortOverride(parsed.overrides, {
+		targetSessionDir: targetDir,
+		interactive: true,
+		cwd: io.cwd,
+		homeDir: io.homeDir,
+		stderr: io.stderr,
+	})) {
+		return 2;
+	}
+	const resumeDir = targetDir && parsed.fork ? forkSession(targetDir, { homeDir: io.homeDir }) : targetDir;
 	if (resumeDir) warnBoundOverrides(parsed.overrides, io.stderr);
 
 	const mcpCmd = io.cliEntryPath ? `"${process.execPath}" "${io.cliEntryPath}" mcp` : "freehandts mcp";
