@@ -167,7 +167,7 @@ export function computeUsageCost(options: {
 			out * rate.output;
 		return { costUsd: cost, known: true };
 	}
-	if (typeof usage.cost_usd === "number") {
+	if (typeof usage.cost_usd === "number" && Number.isFinite(usage.cost_usd)) {
 		return { costUsd: usage.cost_usd, known: true };
 	}
 	return { costUsd: 0, known: false };

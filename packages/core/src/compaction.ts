@@ -320,7 +320,7 @@ export function isContextOverflowError(status: number, code: string | null, body
 	return (
 		status === 413 ||
 		code === "context_length_exceeded" ||
-		/context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|maximum context|prompt (?:is )?too long|input token count.*exceeds|maximum prompt length|exceeded model token limit|context window exceeds|reduce the length of the messages|exceeds the available context size/i.test(
+		/context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|maximum context|prompt (?:is )?too long|input token count.*exceeds|maximum prompt length|exceeded model token limit|context window exceeds|reduce the length of the messages|exceeds the available context size|exceeded the model's context size/i.test(
 			body,
 		)
 	);

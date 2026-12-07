@@ -562,7 +562,7 @@ const wsScenarios = [
 	{ name: "HTTPS returns a fresh billable response ID", fallback: true, id: "resp_retry", usage: finalUsage,
 		calls: 3, input: 290, output: 21, cost: 1.2 },
 	{ name: "HTTPS terminal event does not claim usage", fallback: true, id: "resp_retry", usage: null,
-		calls: 2, input: 240, output: 12, cost: 0.7 },
+		calls: 3, input: 240, output: 12, cost: 0.7 },
 	{ name: "transient stream error retries WebSocket with a fresh billable response", fallback: false, id: "resp_retry", usage: finalUsage,
 		calls: 3, input: 290, output: 21, cost: 1.2 },
 	{ name: "transient stream error retries WebSocket with a replayed response ID", fallback: false, id: "resp_a", usage: wsUsageA,
@@ -650,6 +650,8 @@ for (const scenario of wsScenarios) {
 		assert.equal(agent.meta.input_tokens, scenario.input);
 		assert.equal(agent.meta.output_tokens, scenario.output);
 		assert.equal(agent.meta.cost_usd, scenario.cost);
+		assert.equal(agent.meta.cost_known, scenario.usage !== null);
+		if (!scenario.usage) assert.equal(agent.meta.last_context_tokens, 140);
 		const trace = new TraceReader(agent.trace.dir);
 		assert.deepEqual([...trace.requests.keys()], [1, 2]);
 		assert.ok(trace.verify(1) && trace.verify(2));
