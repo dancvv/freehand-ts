@@ -142,6 +142,7 @@ export interface ModelOptionView {
 export interface Connection {
 	readonly connectionId?: string | null;
 	readonly connectionName?: string | null;
+	readonly connectionScope?: string;
 	readonly provider: ProviderName;
 	readonly model: string;
 	readonly endpoint: string;
@@ -380,7 +381,10 @@ export interface TurnTarget {
 	readonly id: string;
 }
 
-export type Meter = Omit<SessionStatusSnapshot, "sessionDir">;
+export interface Meter extends Omit<SessionStatusSnapshot, "sessionDir"> {
+	readonly connectionId: string | null;
+	readonly connectionScope: string;
+}
 
 export type Update =
 	| { readonly kind: "phase"; readonly text: string }
