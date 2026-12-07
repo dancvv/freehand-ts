@@ -1,16 +1,39 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+	type Stats,
+} from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { CORE_VERSION, freehandHome, isJsonObject, iterSse, proxyFetch, type JsonObject, type JsonValue } from "@freehandts/core";
+import {
+	CORE_VERSION,
+	freehandHome,
+	isJsonObject,
+	iterSse,
+	proxyFetch,
+	withFileLock,
+	type JsonObject,
+	type JsonValue,
+} from "@freehandts/core";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 const DEFAULT_MCP_TIMEOUT_MS = 120_000;
 const DAEMON_IDLE_MS = 300_000;
 const SAFE_EXT_RE = /^[a-z0-9]{1,10}$/;
+const MAX_UNIX_SOCKET_BYTES = 96;
+// `<shortName(<=20)>-<sig(12)>.sock` = 38 bytes; reserve 1 byte for path separator.
+const MAX_PRIMARY_SOCKET_DIR_BYTES = MAX_UNIX_SOCKET_BYTES - 39;
 
 export class McpError extends Error {
 	public constructor(message: string) {
@@ -422,7 +445,93 @@ export class McpClient {
 	}
 }
 
-export function mcpEndpointAddress(name: string, spec: McpServerSpec, homeDir: string = freehandHome()): string {
+function canonicalizePath(targetPath: string): string {
+	const abs = resolve(targetPath);
+	try {
+		return realpathSync(abs);
+	} catch {
+		const missing: string[] = [];
+		let cur = abs;
+		while (true) {
+			const parent = dirname(cur);
+			if (parent === cur) return abs;
+			missing.unshift(basename(cur));
+			cur = parent;
+			try {
+				return join(realpathSync(cur), ...missing);
+			} catch {
+				// Keep walking up until an existing ancestor can be canonicalized.
+			}
+		}
+	}
+}
+
+function posixPrivateTmpBase(): string {
+	try {
+		return realpathSync("/tmp");
+	} catch {
+		return "/tmp";
+	}
+}
+
+function ensurePrivateDir(dirPath: string): void {
+	if (process.platform === "win32") {
+		mkdirSync(dirPath, { recursive: true });
+		return;
+	}
+	let st: Stats | null = null;
+	try {
+		st = lstatSync(dirPath);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code !== "ENOENT") throw err;
+	}
+	if (st === null) {
+		let created = false;
+		try {
+			mkdirSync(dirPath, { mode: 0o700 });
+			created = true;
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code !== "EEXIST") throw err;
+		}
+		if (created) {
+			chmodSync(dirPath, 0o700);
+		}
+		st = lstatSync(dirPath);
+	}
+	if (st.isSymbolicLink() || !st.isDirectory()) {
+		throw new McpError(`MCP socket directory is not a private directory: ${dirPath}`);
+	}
+	const expectedUid = process.getuid?.();
+	if (expectedUid !== undefined && st.uid !== expectedUid) {
+		throw new McpError(`MCP socket directory is not owned by the current user: ${dirPath}`);
+	}
+	if ((st.mode & 0o077) !== 0) {
+		throw new McpError(`MCP socket directory permissions are too open: ${dirPath}`);
+	}
+}
+
+function cleanupStaleEndpoint(endpoint: string): void {
+	let st: Stats;
+	try {
+		st = lstatSync(endpoint);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "ENOENT") return;
+		throw err;
+	}
+	if (st.isSymbolicLink()) {
+		throw new McpError(`Refusing to remove symlink at MCP socket path: ${endpoint}`);
+	}
+	const expectedUid = process.getuid?.();
+	if (expectedUid !== undefined && st.uid !== expectedUid) {
+		throw new McpError(`Refusing to remove MCP socket owned by another user: ${endpoint}`);
+	}
+	rmSync(endpoint, { force: true });
+}
+
+function endpointFingerprint(name: string, spec: McpServerSpec): { readonly shortName: string; readonly sig: string } {
 	const expandedEnv = Object.fromEntries(
 		Object.entries(spec.env ?? {})
 			.sort(([a], [b]) => a.localeCompare(b))
@@ -431,6 +540,7 @@ export function mcpEndpointAddress(name: string, spec: McpServerSpec, homeDir: s
 	const sig = createHash("sha256")
 		.update(
 			JSON.stringify({
+				name,
 				command: spec.command ?? null,
 				args: spec.args ?? [],
 				cwd: spec.cwd ?? null,
@@ -439,18 +549,78 @@ export function mcpEndpointAddress(name: string, spec: McpServerSpec, homeDir: s
 		)
 		.digest("hex")
 		.slice(0, 12);
+	const shortName = name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 20) || "srv";
+	return { shortName, sig };
+}
 
-	const shortName = name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 20);
+export function mcpSocketDirForHome(
+	homeDir: string = freehandHome(),
+	options?: { readonly create?: boolean },
+): string {
+	const create = options?.create !== false;
+	if (process.platform === "win32") {
+		const dir = join(resolve(homeDir), "mcp");
+		if (create) mkdirSync(dir, { recursive: true });
+		return dir;
+	}
+	const canonicalHome = canonicalizePath(homeDir);
+	const primaryDir = join(canonicalHome, "mcp");
+	if (Buffer.byteLength(primaryDir, "utf8") <= MAX_PRIMARY_SOCKET_DIR_BYTES) {
+		if (create) {
+			try {
+				lstatSync(canonicalHome);
+			} catch (err) {
+				const code = err instanceof Error && "code" in err ? err.code : undefined;
+				if (code === "ENOENT") {
+					mkdirSync(canonicalHome, { recursive: true });
+				} else {
+					throw err;
+				}
+			}
+			ensurePrivateDir(primaryDir);
+		}
+		return primaryDir;
+	}
+	const uid = process.getuid?.() ?? 0;
+	const userRoot = join(posixPrivateTmpBase(), `fht-${uid}`);
+	const homeHash = createHash("sha256").update(canonicalHome).digest("hex").slice(0, 8);
+	const fallbackDir = join(userRoot, homeHash);
+	if (create) {
+		ensurePrivateDir(userRoot);
+		ensurePrivateDir(fallbackDir);
+	}
+	return fallbackDir;
+}
+
+export function mcpEndpointAddress(name: string, spec: McpServerSpec, homeDir: string = freehandHome()): string {
+	const { shortName, sig } = endpointFingerprint(name, spec);
 	if (process.platform === "win32") {
 		return `\\\\.\\pipe\\freehandts-mcp-${shortName}-${sig}`;
 	}
-	const root = join(homeDir, "mcp");
-	mkdirSync(root, { recursive: true, mode: 0o700 });
-	const sockPath = join(root, `${shortName}-${sig}.sock`);
-	if (Buffer.byteLength(sockPath, "utf8") > 96) {
-		return join(tmpdir(), `fht-mcp-${process.getuid?.() ?? 0}-${sig}.sock`);
+	const socketDir = mcpSocketDirForHome(homeDir);
+	const primaryDir = join(canonicalizePath(homeDir), "mcp");
+	if (socketDir === primaryDir) {
+		return join(socketDir, `${shortName}-${sig}.sock`);
 	}
-	return sockPath;
+	const shortTag = shortName.replace(/^_+|_+$/g, "").slice(0, 8) || "srv";
+	return join(socketDir, `fht-mcp-${shortTag}-${sig}.sock`);
+}
+
+export function mcpEndpointLockPath(name: string, spec: McpServerSpec, homeDir: string = freehandHome()): string {
+	if (process.platform === "win32") {
+		const { shortName, sig } = endpointFingerprint(name, spec);
+		return join(mcpSocketDirForHome(homeDir), `${shortName}-${sig}.lock`);
+	}
+	return mcpEndpointAddress(name, spec, homeDir).replace(/\.sock$/, ".lock");
+}
+
+export async function isMcpProxyAlive(endpoint: string, timeoutMs: number = 1_000): Promise<boolean> {
+	try {
+		const pong = await callMcpProxyEndpoint(endpoint, { op: "ping" }, timeoutMs);
+		return pong["ok"] === true;
+	} catch {
+		return false;
+	}
 }
 
 export async function callMcpProxyEndpoint(
@@ -506,83 +676,166 @@ export async function servePersistentMcpDaemon(
 	options?: { readonly homeDir?: string; readonly idleMs?: number },
 ): Promise<void> {
 	const endpoint = mcpEndpointAddress(name, spec, options?.homeDir);
-	if (process.platform !== "win32") {
-		rmSync(endpoint, { force: true });
+	if (await isMcpProxyAlive(endpoint, 500)) {
+		return;
 	}
+	const bindLockPath = mcpEndpointLockPath(name, spec, options?.homeDir).replace(/\.lock$/, ".bind.lock");
 	let client = new McpClient({ ...spec, persistent: false });
 	await client.connect();
 
 	let lastActive = Date.now();
 	const idleMs = options?.idleMs ?? DAEMON_IDLE_MS;
 	let serialChain = Promise.resolve();
+	let boundStat: Stats | null = null;
 
 	try {
-		await new Promise<void>((resolveDone) => {
-			const srv = createServer({ allowHalfOpen: true }, (conn) => {
-				lastActive = Date.now();
-				let buf = "";
-				conn.on("data", (chunk: Buffer) => {
-					buf += chunk.toString("utf8");
-					if (buf.includes("\n")) {
-						const line = buf.split("\n", 1)[0] ?? "{}";
-						buf = "";
-						serialChain = serialChain.then(async () => {
-							lastActive = Date.now();
-							let reply: JsonObject;
-							try {
-								const req: unknown = JSON.parse(line);
-								const op = isJsonObject(req) ? req["op"] : null;
-								if ((op === "tools" || op === "call") && !client.isAlive()) {
-									await client.close();
-									client = new McpClient({ ...spec, persistent: false });
-									await client.connect();
-								}
-								if (op === "ping") {
-									reply = { ok: true };
-								} else if (op === "tools") {
-									reply = { tools: await client.listTools() };
-								} else if (op === "call" && isJsonObject(req)) {
-									const toolName = String(req["tool"] ?? "");
-									const toolArgs = isJsonObject(req["arguments"]) ? req["arguments"] : {};
-									reply = { result: await client.callTool(toolName, toolArgs) };
-								} else if (op === "stop") {
-									conn.end('{"ok":true}\n');
-									clearInterval(idleTimer);
-									srv.close(() => resolveDone());
-									return;
-								} else {
-									reply = { error: `unknown op ${String(op)}` };
-								}
-							} catch (err) {
-								reply = { error: err instanceof Error ? err.message : String(err) };
+		let resolveDone!: () => void;
+		const done = new Promise<void>((resolve) => {
+			resolveDone = resolve;
+		});
+		let idleTimer: ReturnType<typeof setInterval> | null = null;
+		const finish = () => {
+			if (idleTimer !== null) {
+				clearInterval(idleTimer);
+				idleTimer = null;
+			}
+			resolveDone();
+		};
+
+		const srv = createServer({ allowHalfOpen: true }, (conn) => {
+			lastActive = Date.now();
+			let buf = "";
+			conn.on("data", (chunk: Buffer) => {
+				buf += chunk.toString("utf8");
+				if (buf.includes("\n")) {
+					const line = buf.split("\n", 1)[0] ?? "{}";
+					buf = "";
+					serialChain = serialChain.then(async () => {
+						lastActive = Date.now();
+						let reply: JsonObject;
+						try {
+							const req: unknown = JSON.parse(line);
+							const op = isJsonObject(req) ? req["op"] : null;
+							if ((op === "tools" || op === "call") && !client.isAlive()) {
+								await client.close();
+								client = new McpClient({ ...spec, persistent: false });
+								await client.connect();
 							}
-							conn.end(`${JSON.stringify(reply)}\n`, "utf8");
-						});
-					}
-				});
-			});
-
-			const idleTimer = setInterval(() => {
-				if (Date.now() - lastActive >= idleMs) {
-					clearInterval(idleTimer);
-					srv.close(() => resolveDone());
-				}
-			}, Math.min(5_000, Math.max(200, Math.floor(idleMs / 4))));
-
-			srv.listen(endpoint, () => {
-				if (process.platform !== "win32") {
-					try {
-						chmodSync(endpoint, 0o600);
-					} catch {
-						// Ignore chmod failures.
-					}
+							if (op === "ping") {
+								reply = { ok: true };
+							} else if (op === "tools") {
+								reply = { tools: await client.listTools() };
+							} else if (op === "call" && isJsonObject(req)) {
+								const toolName = String(req["tool"] ?? "");
+								const toolArgs = isJsonObject(req["arguments"]) ? req["arguments"] : {};
+								reply = { result: await client.callTool(toolName, toolArgs) };
+							} else if (op === "stop") {
+								conn.end('{"ok":true}\n');
+								if (idleTimer !== null) {
+									clearInterval(idleTimer);
+									idleTimer = null;
+								}
+								srv.close(() => finish());
+								return;
+							} else {
+								reply = { error: `unknown op ${String(op)}` };
+							}
+						} catch (err) {
+							reply = { error: err instanceof Error ? err.message : String(err) };
+						}
+						conn.end(`${JSON.stringify(reply)}\n`, "utf8");
+					});
 				}
 			});
 		});
+
+		const bindResult = await withFileLock(
+			bindLockPath,
+			async () => {
+				if (await isMcpProxyAlive(endpoint, 500)) {
+					return "already_running" as const;
+				}
+				if (process.platform !== "win32") {
+					cleanupStaleEndpoint(endpoint);
+				}
+				const listenTarget =
+					process.platform !== "win32"
+						? join(dirname(endpoint), `.b-${process.pid.toString(36)}-${randomBytes(3).toString("hex")}.s`)
+						: endpoint;
+				return await new Promise<Stats | null>((resolveBind, rejectBind) => {
+					const onError = (err: Error) => {
+						srv.off("listening", onListening);
+						if (listenTarget !== endpoint) {
+							rmSync(listenTarget, { force: true });
+						}
+						rejectBind(err);
+					};
+					const onListening = () => {
+						srv.off("error", onError);
+						if (process.platform !== "win32") {
+							try {
+								chmodSync(listenTarget, 0o600);
+							} catch {
+								// Ignore chmod failures.
+							}
+							try {
+								if (listenTarget !== endpoint) {
+									renameSync(listenTarget, endpoint);
+								}
+								resolveBind(lstatSync(endpoint));
+							} catch (err) {
+								if (listenTarget !== endpoint) {
+									rmSync(listenTarget, { force: true });
+								}
+								rejectBind(err instanceof Error ? err : new Error(String(err)));
+							}
+						} else {
+							resolveBind(null);
+						}
+					};
+					srv.once("error", onError);
+					srv.once("listening", onListening);
+					const prevUmask = process.platform !== "win32" ? process.umask(0o177) : null;
+					try {
+						srv.listen(listenTarget);
+					} finally {
+						if (prevUmask !== null) process.umask(prevUmask);
+					}
+				});
+			},
+			{ timeoutMs: 15_000 },
+		);
+
+		if (bindResult === "already_running") {
+			return;
+		}
+		boundStat = bindResult;
+		srv.on("error", () => {
+			srv.close(() => finish());
+		});
+
+		idleTimer = setInterval(() => {
+			if (Date.now() - lastActive >= idleMs) {
+				if (idleTimer !== null) {
+					clearInterval(idleTimer);
+					idleTimer = null;
+				}
+				srv.close(() => finish());
+			}
+		}, Math.min(5_000, Math.max(200, Math.floor(idleMs / 4))));
+
+		await done;
 	} finally {
 		await client.close();
-		if (process.platform !== "win32") {
-			rmSync(endpoint, { force: true });
+		if (process.platform !== "win32" && boundStat !== null) {
+			try {
+				const cur = lstatSync(endpoint);
+				if (cur.dev === boundStat.dev && cur.ino === boundStat.ino) {
+					rmSync(endpoint, { force: true });
+				}
+			} catch {
+				// Socket already removed.
+			}
 		}
 	}
 }

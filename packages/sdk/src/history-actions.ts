@@ -23,7 +23,7 @@ import {
 	type ResponseImagePart,
 	type SessionId,
 } from "@freehandts/core";
-import { atomicWriteJson, forkSession, SnapshotError, Snapshots, type SnapshotFileStat } from "@freehandts/host";
+import { atomicWriteJson, forkSession, readTranscriptItems, readTranscriptItemsOrNull, SnapshotError, Snapshots, type SnapshotFileStat } from "@freehandts/host";
 
 export type RewindMode = "conversation" | "code" | "both";
 
@@ -526,18 +526,6 @@ export function computeCutPoint(
 	return found[Math.min(Math.max(0, nth), found.length - 1)]!;
 }
 
-function readTranscriptItemsFromDisk(sessionDir: string): JsonObject[] {
-	const file = join(sessionDir, "transcript.json");
-	if (!existsSync(file)) return [];
-	try {
-		const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-		const items = isJsonObject(parsed) ? parsed["items"] : parsed;
-		return Array.isArray(items) ? items.filter(isJsonObject) : [];
-	} catch {
-		return [];
-	}
-}
-
 export function askedMessages(sessionDir: string): AskedMessage[] {
 	const journalPath = join(sessionDir, "log", "journal.jsonl");
 	const stored = listStoredImages(sessionDir);
@@ -592,7 +580,7 @@ export function askedMessages(sessionDir: string): AskedMessage[] {
 	}
 
 	if (!sawJournalUser && !sawRewind) {
-		for (const item of readTranscriptItemsFromDisk(sessionDir)) {
+		for (const item of readTranscriptItems(sessionDir)) {
 			if (item["role"] !== "user" || isHarnessNoteItem(item)) continue;
 			const text = stripLeadingContext(userItemText(item));
 			const hasImg = userItemHasImage(item);
@@ -726,19 +714,7 @@ function resolvePicturesForMessage(
 }
 
 function readEffectiveTranscriptItems(sessionDir: string, agent: Agent): JsonObject[] {
-	const file = join(sessionDir, "transcript.json");
-	if (existsSync(file)) {
-		try {
-			const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-			const items = isJsonObject(parsed) ? parsed["items"] : parsed;
-			if (Array.isArray(items) && items.every(isJsonObject)) {
-				return items;
-			}
-		} catch {
-			// Fall back to agent's in-memory transcript when transcript.json is unreadable.
-		}
-	}
-	return [...agent.items];
+	return readTranscriptItemsOrNull(sessionDir, { strict: true }) ?? [...agent.items];
 }
 
 export async function previewRewindSession(params: {

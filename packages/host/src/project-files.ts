@@ -6,6 +6,7 @@ import { withFileLock } from "@freehandts/core";
 import {
 	discoverSkills,
 	folderTrust,
+	isModelInvocationEnabled,
 	parseSkillFrontMatter,
 	projectInstructionFiles,
 	skillDirs,
@@ -893,6 +894,7 @@ async function inspectProjectSkills(
 					name: childName,
 					description: "",
 					path: skillPath,
+					modelInvocation: true,
 				});
 				continue;
 			}
@@ -912,10 +914,12 @@ async function inspectProjectSkills(
 			const meta = parseSkillFrontMatter(decoded.slice(0, MAX_SKILL_FRONTMATTER_CHARS));
 			const name = meta["name"] || childName;
 			const description = (meta["description"] ?? "").replace(/\s+/g, " ").trim().slice(0, 500);
+			const modelInvocation = isModelInvocationEnabled(meta["disable-model-invocation"]);
 			discovered.push({
 				name,
 				description,
 				path: skillPath,
+				modelInvocation,
 			});
 		}
 	}
@@ -928,6 +932,7 @@ function formatSkillDetail(
 	origin: "user" | "project",
 	eligible: boolean,
 	options: {
+		readonly manualOnly?: boolean;
 		readonly overriddenBy?: string;
 		readonly overridesUser?: boolean;
 		readonly projectDisabled?: boolean;
@@ -938,6 +943,8 @@ function formatSkillDetail(
 		parts.push("User skill (read-only).");
 		if (eligible) {
 			parts.push("Eligible on the first user turn of an empty session.");
+		} else if (options.manualOnly) {
+			parts.push(`Manual invocation only (excluded from model context; invoke with /${skill.name}).`);
 		} else if (options.overriddenBy) {
 			parts.push(`Overridden by same-name project skill (${options.overriddenBy}).`);
 		} else {
@@ -950,6 +957,12 @@ function formatSkillDetail(
 				parts.push("Overrides same-name user skill. Eligible on the first user turn of an empty session.");
 			} else {
 				parts.push("Eligible on the first user turn of an empty session.");
+			}
+		} else if (options.manualOnly) {
+			if (options.overridesUser) {
+				parts.push(`Overrides same-name user skill. Manual invocation only (excluded from model context; invoke with /${skill.name}).`);
+			} else {
+				parts.push(`Manual invocation only (excluded from model context; invoke with /${skill.name}).`);
 			}
 		} else if (options.projectDisabled) {
 			parts.push("Ineligible while project instructions and skills are disabled.");
@@ -1033,14 +1046,16 @@ export async function inspectWorkspaceInstructions(scope: InstructionScope): Pro
 	for (const skill of globalSkills) {
 		seenSkillPaths.add(skill.path);
 		const winner = effectiveByName.get(skill.name);
-		const eligible = winner?.path === skill.path;
+		const active = winner?.path === skill.path;
+		const eligible = active && skill.modelInvocation;
 		entries.push({
 			kind: "skill",
 			path: skill.path,
 			name: skill.name,
 			eligible,
 			detail: formatSkillDetail(skill, "user", eligible, {
-				overriddenBy: !eligible ? winner?.path : undefined,
+				manualOnly: active && !skill.modelInvocation,
+				overriddenBy: !active ? winner?.path : undefined,
 			}),
 		});
 	}
@@ -1049,13 +1064,15 @@ export async function inspectWorkspaceInstructions(scope: InstructionScope): Pro
 		if (seenSkillPaths.has(skill.path)) continue;
 		seenSkillPaths.add(skill.path);
 		const winner = effectiveByName.get(skill.name);
-		const eligible = scope.projectEnabled && winner?.path === skill.path;
+		const active = scope.projectEnabled && winner?.path === skill.path;
+		const eligible = active && skill.modelInvocation;
 		entries.push({
 			kind: "skill",
 			path: skill.path,
 			name: skill.name,
 			eligible,
 			detail: formatSkillDetail(skill, "project", eligible, {
+				manualOnly: active && !skill.modelInvocation,
 				overridesUser: globalByName.has(skill.name),
 				projectDisabled: !scope.projectEnabled,
 			}),
