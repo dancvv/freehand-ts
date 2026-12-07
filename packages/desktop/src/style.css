@@ -1091,9 +1091,31 @@ progress::-webkit-progress-value { background: var(--accent); }
 .about-dialog[open] { display: flex; flex-direction: column; }
 .about-body { display: grid; gap: 14px; overflow: auto; padding: 20px; line-height: 1.5; }
 .about-product { display: flex; align-items: center; gap: 12px; }
-.about-product .product-mark { width: 52px; height: 52px; }
+.about-product .product-mark { width: 52px; height: 52px; flex: 0 0 auto; }
+.about-product-meta { min-width: 0; flex: 1; }
 .about-product strong { font-size: 20px; }
 .about-product p { color: var(--muted); }
+.about-update-btn { flex: 0 0 auto; white-space: nowrap; }
+.about-update-status {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px 12px;
+	padding: 10px 12px;
+	border: 1px solid var(--line);
+	border-radius: 7px;
+	background: var(--surface);
+	font-size: 13px;
+	line-height: 1.45;
+}
+.about-update-status[data-state="error"] {
+	border-color: color-mix(in srgb, var(--danger) 35%, var(--line));
+	background: var(--danger-bg);
+	color: var(--danger);
+}
+.about-update-status-text { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+.about-update-status-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .about-body details { border-top: 1px solid var(--line); padding-top: 10px; }
 .about-body details p { margin-top: 10px; }
 .about-body pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.55 var(--mono); }

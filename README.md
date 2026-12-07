@@ -36,6 +36,19 @@ npm run build
 
 On macOS, the packaged app bundles `"/Applications/FreeHandTS.app/Contents/MacOS/fht"`. On Debian/Ubuntu, the `.deb` package installs `/usr/bin/fht`. On Windows, run `.\fht.cmd` from the extracted application folder. See the [desktop guide](packages/desktop/README.md) and [packaging guide](packages/desktop/PACKAGING.md).
 
+### Updating
+
+```sh
+fht update --check
+fht update
+```
+
+`fht update` checks the `latest` dist-tag by default, detects how FreeHandTS is installed, and runs the matching global upgrade command for `npm`, `pnpm`, `bun`, or `yarn`. The short alias `fht` and full command `freehandts` behave identically. On supported platforms, `fht update` preserves `--omit=optional` when `@lydell/node-pty` is absent. Pass a dist-tag or exact semver version as `[target]`, for example `fht update next` or `fht update 0.2.0`.
+
+For local project installs, ephemeral runs (`npx`, `pnpm dlx`, and `bunx`), source checkouts, and unsigned desktop app bundles, `fht update` leaves files unchanged and prints the manual upgrade command or the GitHub Releases URL. Desktop installs verify published assets against GitHub Releases and do not fabricate missing installer links unless `--registry` is passed. In the desktop app, select `Help > Check for Updates...` (or the app menu on macOS) or click `Check for updates` in `About FreeHandTS`, which also works in `fht web`.
+
+Supported flags: `--check`, `--dry-run`, `--json`, `--force`, and `--registry <URL>`. When `--registry` is omitted, `fht update` reads `FREEHANDTS_NPM_REGISTRY`, then `npm_config_registry`, and falls back to `https://registry.npmjs.org`. Registry lookups honor `HTTP_PROXY` and `HTTPS_PROXY`.
+
 ## Architecture
 
 | Path | Package | Responsibility |

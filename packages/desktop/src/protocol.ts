@@ -15,6 +15,7 @@ import type {
 	InstructionEntry,
 	NativeSandbox,
 	SandboxMode,
+	UpdateChannel,
 	WorkspaceFileResults,
 	readWorkspaceRule,
 } from "@freehandts/host";
@@ -66,9 +67,57 @@ export const channels = {
 	saveSettings: "freehand:save-settings",
 	probeConnection: "freehand:probe-connection",
 	suggest: "freehand:suggest",
+	checkUpdates: "freehand:check-updates",
+	openReleaseUrl: "freehand:open-release-url",
 	update: "freehand:update",
 	sseResync: "freehand:sse-resync",
 };
+
+export type AppUpdateCheckResult =
+	| {
+			readonly status: "up-to-date";
+			readonly source: "github" | "npm";
+			readonly channel: UpdateChannel;
+			readonly currentVersion: string;
+			readonly message: string;
+	  }
+	| {
+			readonly status: "update-available";
+			readonly source: "github" | "npm";
+			readonly channel: UpdateChannel;
+			readonly currentVersion: string;
+			readonly latestVersion: string;
+			readonly reason: string;
+			readonly actionLabel: string;
+			readonly url: string | null;
+			readonly commandDisplay: string | null;
+			readonly message: string;
+	  }
+	| {
+			readonly status: "opened";
+			readonly source: "github";
+			readonly channel: UpdateChannel;
+			readonly currentVersion: string;
+			readonly latestVersion: string;
+			readonly url: string;
+			readonly message: string;
+	  }
+	| {
+			readonly status: "postponed";
+			readonly source: "github";
+			readonly channel: UpdateChannel;
+			readonly currentVersion: string;
+			readonly latestVersion: string;
+			readonly url: string;
+			readonly message: string;
+	  }
+	| {
+			readonly status: "error";
+			readonly source: "github" | "npm";
+			readonly channel: UpdateChannel;
+			readonly currentVersion: string;
+			readonly message: string;
+	  };
 
 export type Reply<T> = { readonly ok: true; readonly data: T } |
 	{ readonly ok: false; readonly error: string; readonly recovery?: SettingsChange["scope"] };
@@ -510,6 +559,8 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 	saveSettings(change: SettingsChange): Promise<Reply<Workspace>>;
 	probeConnection(request?: ProbeConnectionRequest): Promise<Reply<ConnectionProbeResult>>;
 	suggest(request: SuggestionRequest): Promise<Reply<SuggestionResult>>;
+	checkUpdates(): Promise<Reply<AppUpdateCheckResult>>;
+	openReleaseUrl(url: string): Promise<Reply<void>>;
 	onUpdate(listener: (update: DesktopUpdate) => void): () => void;
 	onSseResync?(listener: (event: SseResyncEvent) => void): () => void;
 }

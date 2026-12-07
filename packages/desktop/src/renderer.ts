@@ -44,6 +44,7 @@ import { ProjectWorkbench, type ProjectWorkbenchState } from "./project-workbenc
 import { GitWorkbenchPanel } from "./git-workbench-panel.js";
 import { SessionLibraryPanel } from "./session-library-panel.js";
 import type {
+	AppUpdateCheckResult,
 	DesktopBridge,
 	DesktopUpdate,
 	Entry,
@@ -430,6 +431,67 @@ layout.keymapSelect.addEventListener("change", () => {
 	saveKeymapScheme(keymapScheme);
 	showFollowUps(view.followUps ?? []);
 	syncControls();
+});
+
+const aboutCheckUpdates = element("about-check-updates", HTMLButtonElement);
+const aboutUpdateStatus = element("about-update-status", HTMLElement);
+let aboutUpdateChecking = false;
+
+function renderAboutUpdateError(message: string): void {
+	aboutUpdateStatus.dataset.state = "error";
+	aboutUpdateStatus.replaceChildren(node("span", message, "about-update-status-text"));
+	aboutUpdateStatus.hidden = false;
+}
+
+function renderAboutUpdateResult(result: AppUpdateCheckResult): void {
+	aboutUpdateStatus.dataset.state = result.status;
+	const text = node("span", result.message, "about-update-status-text");
+	if (result.status === "update-available" && result.url) {
+		const targetUrl = result.url;
+		const actions = node("div", undefined, "about-update-status-actions");
+		const openBtn = node("button", localizePhrase(result.actionLabel), "outline");
+		openBtn.type = "button";
+		openBtn.addEventListener("click", () => {
+			openBtn.disabled = true;
+			void api.openReleaseUrl(targetUrl).then((reply) => {
+				if (!reply.ok) {
+					renderAboutUpdateError(reply.error);
+					return;
+				}
+				openBtn.disabled = false;
+			}).catch((error: unknown) => {
+				renderAboutUpdateError(error instanceof Error ? error.message : localizePhrase("Could not check for updates."));
+			});
+		});
+		actions.append(openBtn);
+		aboutUpdateStatus.replaceChildren(text, actions);
+	} else {
+		aboutUpdateStatus.replaceChildren(text);
+	}
+	aboutUpdateStatus.hidden = false;
+}
+
+aboutCheckUpdates.addEventListener("click", () => {
+	if (aboutUpdateChecking) return;
+	aboutUpdateChecking = true;
+	aboutCheckUpdates.disabled = true;
+	aboutCheckUpdates.textContent = localizePhrase("Checking…");
+	aboutUpdateStatus.dataset.state = "checking";
+	aboutUpdateStatus.replaceChildren(node("span", localizePhrase("Checking…"), "about-update-status-text"));
+	aboutUpdateStatus.hidden = false;
+	void api.checkUpdates().then((reply) => {
+		if (!reply.ok) {
+			renderAboutUpdateError(reply.error || localizePhrase("Could not check for updates."));
+			return;
+		}
+		renderAboutUpdateResult(reply.data);
+	}).catch((error: unknown) => {
+		renderAboutUpdateError(error instanceof Error ? error.message : localizePhrase("Could not check for updates."));
+	}).finally(() => {
+		aboutUpdateChecking = false;
+		aboutCheckUpdates.disabled = false;
+		aboutCheckUpdates.textContent = localizePhrase("Check for updates");
+	});
 });
 
 const chipPreviewDialog = element("chip-preview-dialog", HTMLDialogElement);
