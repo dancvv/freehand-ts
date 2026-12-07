@@ -66,6 +66,7 @@ export const channels = {
 	probeConnection: "freehand:probe-connection",
 	suggest: "freehand:suggest",
 	update: "freehand:update",
+	sseResync: "freehand:sse-resync",
 };
 
 export type Reply<T> = { readonly ok: true; readonly data: T } |
@@ -142,6 +143,7 @@ export interface ModelOptionView {
 export interface Connection {
 	readonly connectionId?: string | null;
 	readonly connectionName?: string | null;
+	readonly connectionScope?: string;
 	readonly provider: ProviderName;
 	readonly model: string;
 	readonly endpoint: string;
@@ -380,7 +382,10 @@ export interface TurnTarget {
 	readonly id: string;
 }
 
-export type Meter = Omit<SessionStatusSnapshot, "sessionDir">;
+export interface Meter extends Omit<SessionStatusSnapshot, "sessionDir"> {
+	readonly connectionId: string | null;
+	readonly connectionScope: string;
+}
 
 export type Update =
 	| { readonly kind: "phase"; readonly text: string }
@@ -430,6 +435,11 @@ export interface Workspace {
 		readonly nextQuestion?: boolean;
 		readonly suggestionTurn?: string | null;
 	} | null;
+}
+
+export interface SseResyncEvent {
+	readonly view: Workspace | null;
+	readonly resetRevision?: boolean;
 }
 
 export type ExternalUpdate = { token: string; frame: ObservationFrame } | { token: string; error: string };
@@ -485,4 +495,5 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 	probeConnection(request?: ProbeConnectionRequest): Promise<Reply<ConnectionProbeResult>>;
 	suggest(request: SuggestionRequest): Promise<Reply<SuggestionResult>>;
 	onUpdate(listener: (update: DesktopUpdate) => void): () => void;
+	onSseResync?(listener: (event: SseResyncEvent) => void): () => void;
 }

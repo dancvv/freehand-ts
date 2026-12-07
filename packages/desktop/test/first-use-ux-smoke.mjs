@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
 import { chromium } from "playwright-core";
+import { createSession, readSessionConfig, writeSessionConfig } from "@freehandts/host";
 import { startWebServer } from "../dist/web-server.js";
 
 async function startServer(handler) {
@@ -454,11 +455,24 @@ try {
 		await expect(rowB).toHaveAttribute("aria-selected", "false");
 		await expect(startPicker.locator(".model-picker-settings-btn")).toHaveText("Configure connections…");
 
-		// Switch to Profile B -> draft preserved -> immediate one-step send with zero Settings modal!
+		// #186: Star identical model slug "local-coder" on Profile A -> Profile B's row stays unstarred!
+		await rowA.locator(".model-picker-star").click();
+		await expect(rowA.locator(".model-picker-star")).toHaveAttribute("aria-pressed", "true");
+		await expect(rowB.locator(".model-picker-star")).toHaveAttribute("aria-pressed", "false");
+
+		// Switch to Profile B -> draft preserved -> recent recorded under prof-b (NOT prof-a!) -> immediate one-step send with zero Settings modal!
 		await rowB.locator(".model-picker-choose").click();
 		await expect(startPicker).toBeHidden();
 		await expect(page.locator("#start-model")).toContainText("Profile B · local-coder");
 		await expect(page.locator("#start-prompt")).toHaveValue("Hello B");
+		const pickerListsAfterSwitch = await page.evaluate(() => ({
+			favs: JSON.parse(localStorage.getItem("freehand.modelPicker.favoritesByConnection") || "{}"),
+			recents: JSON.parse(localStorage.getItem("freehand.modelPicker.recentByConnection") || "{}"),
+		}));
+		assert.deepEqual(pickerListsAfterSwitch.favs["prof-a"], ["local-coder"]);
+		assert.equal(pickerListsAfterSwitch.favs["prof-b"], undefined);
+		assert.deepEqual(pickerListsAfterSwitch.recents["prof-b"], ["local-coder"]);
+		assert.equal(pickerListsAfterSwitch.recents["prof-a"], undefined);
 		await page.locator("#start-prompt").press("Enter");
 		await expect(page.locator("#settings-dialog")).toBeHidden();
 		await expect(page.locator("#timeline .message.assistant")).toContainText("Profile B ok tool done.", { timeout: 15_000 });
@@ -519,8 +533,56 @@ try {
 		const sessionPicker = page.locator("#model-picker-popover");
 		await expect(sessionPicker).toBeVisible();
 		await expect(sessionPicker.locator('.model-picker-row[data-connection-id]')).toHaveCount(0);
+		// #186: Session bound to Profile B does NOT inherit Profile A's star on "local-coder"
+		await expect(sessionPicker.locator('.model-picker-row[data-model="local-coder"] .model-picker-star').first()).toHaveAttribute("aria-pressed", "false");
 		await page.keyboard.press("Escape");
 		await expect(sessionPicker).toBeHidden();
+
+		// #186: Two unlinked history sessions on distinct endpoints sharing "local-coder" keep isolated favorites/recents!
+		const unlinked1 = createSession({ cwd: project, homeDir: multiHome, surface: "graphical", sandbox: "host" });
+		const unlinked1Cfg = { ...readSessionConfig(unlinked1.dir), api_base: "http://127.0.0.1:5901/v1", model: "local-coder" };
+		delete unlinked1Cfg.connection_id;
+		writeSessionConfig(unlinked1.dir, unlinked1Cfg);
+		const unlinked2 = createSession({ cwd: project, homeDir: multiHome, surface: "graphical", sandbox: "host" });
+		const unlinked2Cfg = { ...readSessionConfig(unlinked2.dir), api_base: "http://127.0.0.1:5902/v1", model: "local-coder" };
+		delete unlinked2Cfg.connection_id;
+		writeSessionConfig(unlinked2.dir, unlinked2Cfg);
+		await page.evaluate(async (id) => {
+			const res = await window.freehand.openSession(id);
+			if (!res.ok) throw new Error(res.error);
+		}, unlinked1.id);
+		await page.reload({ waitUntil: "domcontentloaded" });
+		await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+		await page.locator("#compose-model").click();
+		await expect(sessionPicker).toBeVisible();
+		const u1Star = sessionPicker.locator('.model-picker-row[data-model="local-coder"] .model-picker-star').first();
+		await expect(u1Star).toHaveAttribute("aria-pressed", "false");
+		await u1Star.click();
+		await expect(u1Star).toHaveAttribute("aria-pressed", "true");
+		await page.keyboard.press("Escape");
+		await expect(sessionPicker).toBeHidden();
+
+		await page.evaluate(async (id) => {
+			const res = await window.freehand.openSession(id);
+			if (!res.ok) throw new Error(res.error);
+		}, unlinked2.id);
+		await page.reload({ waitUntil: "domcontentloaded" });
+		await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+		await page.locator("#compose-model").click();
+		await expect(sessionPicker).toBeVisible();
+		await expect(sessionPicker.locator('.model-picker-row[data-model="local-coder"] .model-picker-star').first()).toHaveAttribute("aria-pressed", "false");
+		await page.keyboard.press("Escape");
+		await expect(sessionPicker).toBeHidden();
+
+		// Reopen the Profile B session so the rest of Scenario 2 tests Profile B session probe and advanced views
+		await page.evaluate(async () => {
+			const v = await window.freehand.view();
+			if (!v.ok) throw new Error(v.error);
+			const firstTab = v.data.tabs[0];
+			if (firstTab) await window.freehand.openSession(firstTab.id);
+		});
+		await page.reload({ waitUntil: "domcontentloaded" });
+		await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 
 		// Session-scope probe in Settings probes Session B's bound endpoint even if Profile A is active default.
 		await page.locator("#open-settings").click();

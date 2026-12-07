@@ -59,7 +59,7 @@ import {
 	type AuthoritativeSessionRoot,
 	type WorkbenchStateSnapshot,
 } from "./project-workbench-main.js";
-import { applySessionSettings, parseSettingsChange, probeDesktopConnection, readDefaultConnectionSummary, readDesktopSettings, requireBash, requireCredentials, saveDefaults } from "./settings.js";
+import { applySessionSettings, parseSettingsChange, probeDesktopConnection, readDefaultConnectionSummary, readDesktopSettings, requireBash, requireCredentials, resolveSessionConnectionScope, saveDefaults } from "./settings.js";
 import { readSuggestionTurn, SuggestionManager, writeSuggestionTurn } from "./suggestions.js";
 import type { SessionLibraryContext } from "./session-library-core.js";
 import type { UserShellSessionTarget } from "./user-shell-main.js";
@@ -348,7 +348,7 @@ export class DesktopWorkspace {
 		const live = this.selected ? this.activeTurns.get(this.selected) ?? null : null;
 		const result: Workspace["session"] = live ? {
 			title: sessionInfo(live.session.sessionDir)?.title || "New session",
-			meter: meterFor(live.session),
+			meter: meterFor(live.session, this.home),
 			elapsedSeconds: live.session.agent.meta.elapsed_s ?? 0,
 			entries: [...live.entries],
 		} : this.selected ? this.readSession(this.selected) : null;
@@ -901,6 +901,7 @@ export class DesktopWorkspace {
 			directory, items, provider: config.provider, checkInterrupted: true,
 			...(typeof info.meta["status"] === "string" ? { persistedStatus: info.meta["status"] } : {}),
 		});
+		const connectionIdentity = resolveSessionConnectionScope(raw, this.home);
 		return {
 			title: info.title || "New session",
 			entries: replay.entries,
@@ -924,7 +925,9 @@ export class DesktopWorkspace {
 				lastContextTokens: number("last_context_tokens"),
 				contextWindow: config.context_window,
 				costUsd: number("cost_usd"),
-				costKnown: info.meta["cost_known"] !== false,
+				costKnown: readMetaCostKnown(info.meta),
+				connectionId: connectionIdentity.connectionId,
+				connectionScope: connectionIdentity.connectionScope,
 			},
 		};
 	}
@@ -1616,7 +1619,7 @@ export class DesktopWorkspace {
 				const update = displayEvent(event, turn);
 				if (update) this.publish(turn, update);
 				if (event.type === "tool_start" || event.type === "model_call" || event.type === "turn_result") {
-					this.publish(turn, { kind: "meter", meter: meterFor(session) });
+					this.publish(turn, { kind: "meter", meter: meterFor(session, this.home) });
 				}
 			}
 		} catch (error) {
@@ -1798,9 +1801,35 @@ export function errorMessage(error: unknown): string {
 	return (error instanceof Error ? error.message : String(error)).slice(0, 4_000);
 }
 
-function meterFor(session: FreehandSession): Meter {
+function readMetaCostKnown(meta: JsonObject): boolean {
+	const rawKnown = meta["cost_known"];
+	const rawCost = meta["cost_usd"];
+	if (rawKnown === false || rawKnown === null) return false;
+	if (rawCost === null) return false;
+	if (rawCost !== undefined && (typeof rawCost !== "number" || !Number.isFinite(rawCost))) return false;
+	if (typeof rawKnown === "boolean") return rawKnown;
+	if (rawKnown !== undefined) return false;
+	if (typeof rawCost === "number" && Number.isFinite(rawCost)) return true;
+	const turns = typeof meta["turn"] === "number" ? meta["turn"] : 0;
+	const calls = typeof meta["model_calls"] === "number" ? meta["model_calls"] : 0;
+	return turns === 0 && calls === 0;
+}
+
+function meterFor(session: FreehandSession, home: string): Meter {
 	const { sessionDir, ...meter } = session.statusSnapshot();
-	return meter;
+	let raw: JsonObject;
+	try {
+		raw = readSessionConfig(sessionDir);
+	} catch {
+		raw = { provider: meter.provider, model: meter.model };
+	}
+	const connectionIdentity = resolveSessionConnectionScope(raw, home);
+	return {
+		...meter,
+		costKnown: meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd),
+		connectionId: connectionIdentity.connectionId,
+		connectionScope: connectionIdentity.connectionScope,
+	};
 }
 
 function displayEvent(event: SessionEvent, turn: LiveTurn): LiveUpdate | null {

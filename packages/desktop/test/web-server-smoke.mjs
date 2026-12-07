@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect } from "@playwright/test";
 import { chromium } from "playwright-core";
+import { createSession } from "@freehandts/host";
 import { startWebServer } from "../dist/web-server.js";
 
 const repoDir = fileURLToPath(new URL("../../..", import.meta.url));
@@ -38,7 +39,9 @@ const project2 = join(root, "demo-project-2");
 const model = "gpt-6.1-sol";
 const problems = [];
 const consoleErrors = [];
+let allowExpectedSseDropError = false;
 let holdSecondTurn = null;
+let holdSseDropTurn = null;
 let turnCount = 0;
 const concurrentWaiters = new Map();
 
@@ -58,8 +61,27 @@ const fakeApi = createServer(async (req, res) => {
 		const lastUser = [...(body.input ?? [])].reverse().find((item) => item.role === "user");
 		const lastUserText = JSON.stringify(lastUser ?? "");
 		const isSlow = lastUserText.includes("SLOW_TURN");
+		const isSseDrop = lastUserText.includes("SSE_DROP_TURN");
 		const winTagMatch = /WIN_TAG_([A-Z0-9_]+)/.exec(lastUserText);
 		res.writeHead(200, { "content-type": "text/event-stream" });
+		if (isSseDrop) {
+			res.write(`data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Before SSE drop... " })}\n\n`);
+			await new Promise((resolveHold) => {
+				holdSseDropTurn = resolveHold;
+			});
+			res.write(`data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "After SSE drop recovered cleanly." })}\n\n`);
+			res.write(`data: ${JSON.stringify({
+				type: "response.completed",
+				response: {
+					status: "completed",
+					model,
+					output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Before SSE drop... After SSE drop recovered cleanly." }] }],
+					usage: { input_tokens: 21, output_tokens: 16 },
+				},
+			})}\n\n`);
+			res.end();
+			return;
+		}
 		if (isSlow) {
 			res.write(`data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Working on slow turn... " })}\n\n`);
 			await new Promise((resolveHold) => {
@@ -137,7 +159,10 @@ try {
 		),
 		writeFile(join(project, "page-style.css"), "#title { color: rgb(18, 52, 86); }\n"),
 		writeFile(join(project, "page-script.js"), "document.getElementById('js-badge').textContent = 'relative-js-loaded';\n"),
+		writeFile(join(project, 'quoted"name.ts'), "export const quoted = true;\n"),
+		writeFile(join(project, "中文.ts"), "export const unicode = true;\n"),
 	]);
+	execFileSync("git", ["init", "-q"], { cwd: project });
 	await new Promise((done) => fakeApi.listen(0, "127.0.0.1", done));
 	await writeFile(join(home, "config.json"), JSON.stringify({
 		model,
@@ -182,11 +207,14 @@ try {
 	} catch {
 		browser = await chromium.launch({ channel: "chrome", headless: true });
 	}
-	const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+	const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, acceptDownloads: true });
 	const page = await context.newPage();
 	page.on("pageerror", (error) => problems.push(error));
 	page.on("console", (msg) => {
-		if (msg.type() === "error") consoleErrors.push(msg.text());
+		if (msg.type() === "error") {
+			if (allowExpectedSseDropError && msg.text().includes("ERR_INCOMPLETE_CHUNKED_ENCODING")) return;
+			consoleErrors.push(msg.text());
+		}
 	});
 
 	await page.goto(webServer.launchUrl, { waitUntil: "domcontentloaded" });
@@ -212,6 +240,17 @@ try {
 	const cmdTexts = await slashPopup.locator(".composer-popup-key").allTextContents();
 	assert.deepEqual(cmdTexts.slice(0, 8), ["/new", "/resume", "/model", "/diff", "/files", "/rewind", "/tools", "/settings"]);
 	await page.keyboard.press("Escape");
+
+	// #171: Verify @ file completion returns unescaped quoted"name.ts and 中文.ts in real Chromium
+	await page.locator("#prompt").focus();
+	await page.locator("#prompt").fill('@quoted"');
+	await expect(slashPopup).toBeVisible({ timeout: 10_000 });
+	await expect(slashPopup.locator(".composer-popup-key").first()).toHaveText('quoted"name.ts');
+	await page.locator("#prompt").fill("@中文");
+	await expect(slashPopup).toBeVisible({ timeout: 10_000 });
+	await expect(slashPopup.locator(".composer-popup-key").first()).toHaveText("中文.ts");
+	await page.keyboard.press("Escape");
+	await page.locator("#prompt").fill("");
 
 	// Run streaming turn 1 and inspect HTML relative-asset preview inside browser
 	await page.locator("#prompt").fill("Hello from browser web mode");
@@ -374,6 +413,111 @@ try {
 	await expect(page.locator(".assistant .message-text").last()).toContainText("Reply for WIN_TAG_CONCURRENT_A");
 	assert.equal((await readServerView(page2)).session?.meter.sessionId, sessionB);
 
+	// 2c. P6a: Mid-turn forced EventSource disconnect on page1 with pending composer draft + isolated page2
+	await page.locator("#prompt").fill("Run SSE_DROP_TURN now");
+	await page.locator("#prompt").press("Enter");
+	await expect(page.locator(".assistant .message-text").last()).toContainText("Before SSE drop...", { timeout: 15_000 });
+	// Type an unsent composer draft while the turn is actively streaming and let it save
+	await page.locator("#prompt").fill("PENDING_SSE_DRAFT_SURVIVES");
+	await page.waitForTimeout(350);
+	// Force-close ONLY page1's active /api/events SSE stream mid-turn!
+	allowExpectedSseDropError = true;
+	assert.equal(webServer.closeSseClients(page1ClientId), 1, "Expected 1 active SSE client on page1");
+	// While page1's SSE stream is down, finish page1's turn AND run an independent turn on page2!
+	holdSseDropTurn?.();
+	holdSseDropTurn = null;
+	await page2.locator("#prompt").fill("Send WIN_TAG_DURING_DROP");
+	await page2.locator("#prompt").press("Enter");
+	await expect(page2.locator(".assistant .message-text").last()).toContainText("Reply for WIN_TAG_DURING_DROP", { timeout: 15_000 });
+	await expect(page2.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	// Without any page reload, page1's EventSource reconnects, replays/resyncs the full final reply, returns to Ready, and preserves the pending draft!
+	await expect(page.locator(".assistant .message-text").last()).toContainText("Before SSE drop... After SSE drop recovered cleanly.", { timeout: 15_000 });
+	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	allowExpectedSseDropError = false;
+	await expect(page.locator("#prompt")).toHaveValue("PENDING_SSE_DRAFT_SURVIVES");
+	assert.equal(await page.locator(".assistant .message-text", { hasText: "WIN_TAG_DURING_DROP" }).count(), 0);
+	assert.equal(await page2.locator(".assistant .message-text", { hasText: "After SSE drop recovered cleanly." }).count(), 0);
+
+	// 2d. P6b: Real Playwright browser downloads for Session Library HTML, Markdown, and Workspace Data Drafts!
+	await page.locator("#open-session-library").click();
+	const libDialog = page.locator("#session-library-dialog");
+	await expect(libDialog).toBeVisible({ timeout: 10_000 });
+	const sessionACard = libDialog.locator(`.session-library-card[data-library-session-id="${sessionA}"]`).first();
+	await expect(sessionACard).toBeVisible({ timeout: 10_000 });
+
+	const [htmlDownload] = await Promise.all([
+		page.waitForEvent("download"),
+		sessionACard.locator('[data-row-action="export-html"]').click(),
+	]);
+	assert.match(htmlDownload.suggestedFilename(), /\.html$/);
+	const htmlDownloadPath = await htmlDownload.path();
+	assert.ok(htmlDownloadPath, "Expected downloaded HTML file path");
+	const htmlBytes = await readFile(htmlDownloadPath, "utf8");
+	assert.match(htmlBytes, /^<!doctype html>/i);
+	assert.ok(htmlBytes.includes("After SSE drop recovered cleanly."), "Downloaded HTML must contain full reply");
+	await expect(page.locator("#session-library-toast")).toContainText("Exported HTML to");
+
+	const [mdDownload] = await Promise.all([
+		page.waitForEvent("download"),
+		sessionACard.locator('[data-row-action="export-md"]').click(),
+	]);
+	assert.match(mdDownload.suggestedFilename(), /\.md$/);
+	const mdDownloadPath = await mdDownload.path();
+	assert.ok(mdDownloadPath, "Expected downloaded Markdown file path");
+	const mdBytes = await readFile(mdDownloadPath, "utf8");
+	assert.ok(mdBytes.includes(sessionA), "Downloaded Markdown must include session ID");
+	assert.ok(mdBytes.includes("After SSE drop recovered cleanly."), "Downloaded Markdown must contain full reply");
+	await expect(page.locator("#session-library-toast")).toContainText("Exported MD to");
+	await page.locator("#session-library-close").click();
+	await expect(libDialog).toBeHidden();
+
+	// Export saved drafts from Settings -> Data & Health -> #wd-export-drafts
+	await page.locator("#open-settings").click();
+	await expect(page.locator("#settings-dialog")).toBeVisible();
+	await page.locator('#settings-nav [data-settings-section="settings-workspace-data"]').click();
+	await expect(page.locator("#wd-export-drafts")).toBeVisible({ timeout: 10_000 });
+	const [draftsDownload] = await Promise.all([
+		page.waitForEvent("download"),
+		page.locator("#wd-export-drafts").click(),
+	]);
+	assert.match(draftsDownload.suggestedFilename(), /^freehandts-drafts-\d{4}-\d{2}-\d{2}\.json$/);
+	const draftsDownloadPath = await draftsDownload.path();
+	assert.ok(draftsDownloadPath, "Expected downloaded drafts JSON file path");
+	const draftsBundle = JSON.parse(await readFile(draftsDownloadPath, "utf8"));
+	assert.equal(draftsBundle.formatVersion, 1);
+	assert.ok(
+		draftsBundle.drafts.some((d) => d.sessionId === sessionA && d.text === "PENDING_SSE_DRAFT_SURVIVES"),
+		`Expected saved draft in exported bundle, got ${JSON.stringify(draftsBundle.drafts)}`,
+	);
+	await expect(page.locator("#settings-workspace-data")).toContainText("Exported");
+	await page.locator("#settings-close").click();
+	await expect(page.locator("#settings-dialog")).toBeHidden();
+
+	// 2e. P6d: Unknown cost surfaced in Context Drawer menu summary (including nullable/missing legacy metadata)
+	const unknownCostSession = createSession({ cwd: project, homeDir: home, surface: "graphical", sandbox: "host" });
+	await mkdir(join(unknownCostSession.dir, ".state"), { recursive: true });
+	await writeFile(
+		join(unknownCostSession.dir, ".state", "meta.json"),
+		JSON.stringify({ turn: 1, model_calls: 1, last_context_tokens: 345, cost_known: null, cost_usd: null }),
+	);
+	await page.evaluate(async (id) => {
+		const res = await window.freehand.openSession(id);
+		if (!res.ok) throw new Error(res.error);
+	}, unknownCostSession.id);
+	await page.reload({ waitUntil: "domcontentloaded" });
+	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+	await page.locator("#session-menu-button").click();
+	await expect(page.locator("#session-menu-summary")).toContainText("345");
+	await expect(page.locator("#session-menu-summary")).toContainText("Cost unknown");
+	await page.keyboard.press("Escape");
+	// Restore Session A on page1 for the remaining multi-window assertions below
+	await page.evaluate(async (id) => {
+		const res = await window.freehand.openSession(id);
+		if (!res.ok) throw new Error(res.error);
+	}, sessionA);
+	await page.reload({ waitUntil: "domcontentloaded" });
+	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
+
 	// Auxiliary window.open("/", "_blank") WITHOUT noopener (Chromium clones sessionStorage, window.name = "")
 	const [pageAux] = await Promise.all([
 		context.waitForEvent("page"),
@@ -523,6 +667,7 @@ try {
 	process.stdout.write("Web server (fht web) real Chromium browser smoke passed.\n");
 } finally {
 	if (holdSecondTurn) holdSecondTurn();
+	if (holdSseDropTurn) holdSseDropTurn();
 	for (const done of concurrentWaiters.values()) done();
 	concurrentWaiters.clear();
 	await browser?.close();

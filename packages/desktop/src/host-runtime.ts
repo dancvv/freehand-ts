@@ -14,10 +14,13 @@ import { desktopSessionId, projectPath } from "./paths.js";
 import { readArtifactExportBytes, readArtifactImage, readArtifactPreview, resolveArtifactFile } from "./project-artifact.js";
 import { readProjectPreview } from "./project-file-preview.js";
 import { channels, type ArtifactAction, type ArtifactActionResult, type Workspace } from "./protocol.js";
+import { renderSessionExport, type RenderedSessionExport } from "./session-library-core.js";
 import { registerSessionLibrary } from "./session-library-main.js";
+import type { SessionExportFormat } from "./session-library-protocol.js";
 import { registerUserShell } from "./user-shell-main.js";
 import { assertSessionTargetField } from "./window-state.js";
 import { registerWorkbench } from "./workbench-main.js";
+import { buildDraftExportBundle, type WorkspaceDataContext } from "./workspace-data-core.js";
 import { registerWorkspaceData } from "./workspace-data-main.js";
 import { errorMessage, type DesktopWorkspace } from "./workspace.js";
 
@@ -63,9 +66,19 @@ export interface HostPlatform<W extends HostWindowContext = HostWindowContext> {
 	readonly isWindowDestroyed?: (win: W) => boolean;
 }
 
+export interface RenderedDraftExport {
+	readonly filename: string;
+	readonly content: string;
+	readonly bytes: number;
+	readonly draftsCount: number;
+	readonly unreadableCount: number;
+}
+
 export interface HostRuntime {
 	readonly htmlPreviews: HtmlPreviewServer;
 	readonly readBoundArtifactExport: (request: unknown) => Promise<Awaited<ReturnType<typeof readArtifactExportBytes>>>;
+	readonly renderSessionExport: (request: { readonly sessionId: unknown; readonly format: unknown }) => RenderedSessionExport;
+	readonly buildDraftExport: () => RenderedDraftExport;
 	readonly dispose: () => void;
 }
 
@@ -117,6 +130,26 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 			view: () => workspace.view(),
 		},
 	});
+	const workspaceDataContext = (): WorkspaceDataContext => ({
+		homeDir: workspace.libraryContext().homeDir,
+		stateFile: platform.stateFile,
+		appVersion: platform.appVersion,
+		isSessionRunning: (id) => workspace.isRunning(id),
+		runningSessionsCount: () => workspace.runningCount(),
+		hasRunningTerminalInDir: (dir) => workbench.hasRunningTerminalInDir(dir),
+		runningTerminalsCount: () => {
+			let count = 0;
+			for (const item of workspace.view().recent) {
+				try {
+					if (workbench.hasRunningTerminal(desktopSessionId(item.id))) count += 1;
+				} catch {
+					/* ignore invalid session IDs */
+				}
+			}
+			return count;
+		},
+	});
+
 	registerWorkspaceData({
 		handle,
 		host: {
@@ -128,25 +161,7 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 				}),
 			saveFile: (saveOptions) => platform.saveFile(null, saveOptions),
 			openPath: (target) => platform.openPath(target),
-			context: () => ({
-				homeDir: workspace.libraryContext().homeDir,
-				stateFile: platform.stateFile,
-				appVersion: platform.appVersion,
-				isSessionRunning: (id) => workspace.isRunning(id),
-				runningSessionsCount: () => workspace.runningCount(),
-				hasRunningTerminalInDir: (dir) => workbench.hasRunningTerminalInDir(dir),
-				runningTerminalsCount: () => {
-					let count = 0;
-					for (const item of workspace.view().recent) {
-						try {
-							if (workbench.hasRunningTerminal(desktopSessionId(item.id))) count += 1;
-						} catch {
-							/* ignore invalid session IDs */
-						}
-					}
-					return count;
-				},
-			}),
+			context: workspaceDataContext,
 		},
 	});
 
@@ -365,6 +380,31 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 	return {
 		htmlPreviews,
 		readBoundArtifactExport: (request) => withBoundArtifact(request, (roots, path) => readArtifactExportBytes(path, roots)),
+		renderSessionExport: (request) => {
+			const id = desktopSessionId(request.sessionId);
+			if (request.format !== "html" && request.format !== "md") {
+				throw new Error("Export format must be html or md.");
+			}
+			const format: SessionExportFormat = request.format;
+			return renderSessionExport({
+				homeDir: workspace.libraryContext().homeDir,
+				sessionId: id,
+				format,
+			});
+		},
+		buildDraftExport: () => {
+			const bundle = buildDraftExportBundle(workspaceDataContext());
+			const stamp = new Date().toISOString().slice(0, 10);
+			const filename = `freehandts-drafts-${stamp}.json`;
+			const content = `${JSON.stringify(bundle, null, 2)}\n`;
+			return {
+				filename,
+				content,
+				bytes: Buffer.byteLength(content, "utf8"),
+				draftsCount: bundle.drafts.length,
+				unreadableCount: bundle.unreadableDrafts.length,
+			};
+		},
 		dispose: () => {
 			invalidateComposerFileIndex();
 			htmlPreviews.close();
