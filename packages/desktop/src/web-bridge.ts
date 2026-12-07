@@ -5,7 +5,7 @@ import type { PickedComposerFile } from "./composer-files-protocol.js";
 import { createGitWorkbenchBridge } from "./git-workbench-preload.js";
 import { createHistoryActionsBridge } from "./history-actions-preload.js";
 import { subscribeChannel } from "./ipc-schema.js";
-import { channels, type DesktopBridge, type DesktopUpdate, type ExternalUpdate, type Reply } from "./protocol.js";
+import { channels, type DesktopBridge, type DesktopUpdate, type ExternalUpdate, type Reply, type SseResyncEvent } from "./protocol.js";
 import { decodeRpcValue, encodeRpcValue } from "./rpc-wire.js";
 import { createSessionLibraryBridge } from "./session-library-preload.js";
 import { createUserShellBridge } from "./user-shell-preload.js";
@@ -23,13 +23,17 @@ class HttpIpcRenderer {
 	private readonly windowIdPromise: Promise<string>;
 	private resolvedWindowId: string | null = null;
 	private disposed = false;
+	private lastEventId: string | null = null;
+	private hadError = false;
+	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	private reconnectDelayMs = 500;
 
 	public constructor(windowIdPromise: Promise<string>) {
 		this.windowIdPromise = windowIdPromise.then((id) => {
 			this.resolvedWindowId = id;
 			return id;
 		});
-		void this.connectEvents();
+		void this.connectEvents(false);
 	}
 
 	public getWindowId(): Promise<string> {
@@ -38,6 +42,10 @@ class HttpIpcRenderer {
 
 	public disconnectEvents(): void {
 		this.disposed = true;
+		if (this.reconnectTimer !== null) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
 		if (this.eventSource) {
 			this.eventSource.close();
 			this.eventSource = null;
@@ -46,27 +54,79 @@ class HttpIpcRenderer {
 
 	public reconnectEvents(): void {
 		this.disposed = false;
-		void this.connectEvents();
+		if (this.reconnectTimer !== null) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		void this.connectEvents(true);
 	}
 
-	private async connectEvents(): Promise<void> {
+	private dispatch(channel: string, decoded: unknown): void {
+		const set = this.listeners.get(channel);
+		if (!set || set.size === 0) return;
+		const fakeEvent = {} as IpcRendererEvent;
+		for (const listener of [...set]) {
+			listener(fakeEvent, decoded);
+		}
+	}
+
+	private scheduleReconnect(): void {
+		if (this.disposed || this.reconnectTimer !== null) return;
+		const delay = this.reconnectDelayMs;
+		this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 5_000);
+		this.reconnectTimer = setTimeout(() => {
+			this.reconnectTimer = null;
+			void this.connectEvents(true);
+		}, delay);
+	}
+
+	private async resyncFromView(resetRevision: boolean): Promise<void> {
+		if (this.disposed) return;
+		const reply = await this.invoke(channels.view);
+		if (this.disposed || !reply.ok) return;
+		this.dispatch(channels.sseResync, { view: reply.data, resetRevision });
+	}
+
+	private async connectEvents(isReconnect: boolean): Promise<void> {
 		if (this.eventSource || this.disposed) return;
 		const windowId = await this.windowIdPromise;
 		if (this.eventSource || this.disposed) return;
-		const es = new EventSource(`/api/events?windowId=${encodeURIComponent(windowId)}`);
+		const params = new URLSearchParams({ windowId });
+		if (isReconnect) {
+			if (this.lastEventId) params.set("lastEventId", this.lastEventId);
+			else params.set("resync", "1");
+		}
+		const es = new EventSource(`/api/events?${params.toString()}`);
+		es.addEventListener("connected", (event) => {
+			const id = (event as MessageEvent).lastEventId;
+			if (id) this.lastEventId = id;
+		});
+		es.onopen = () => {
+			if (this.eventSource !== es) return;
+			this.reconnectDelayMs = 500;
+			const recovering = this.hadError;
+			this.hadError = false;
+			if (recovering && this.lastEventId === null) {
+				void this.resyncFromView(true);
+			}
+		};
 		es.onmessage = (event) => {
+			if (event.lastEventId) this.lastEventId = event.lastEventId;
 			try {
 				const parsed = JSON.parse(event.data) as { channel?: string; payload?: unknown };
 				if (!parsed || typeof parsed.channel !== "string") return;
-				const set = this.listeners.get(parsed.channel);
-				if (!set || set.size === 0) return;
-				const decoded = decodeRpcValue(parsed.payload);
-				const fakeEvent = {} as IpcRendererEvent;
-				for (const listener of [...set]) {
-					listener(fakeEvent, decoded);
-				}
+				this.dispatch(parsed.channel, decodeRpcValue(parsed.payload));
 			} catch {
 				/* ignore malformed event frames */
+			}
+		};
+		es.onerror = () => {
+			if (this.disposed || this.eventSource !== es) return;
+			this.hadError = true;
+			if (es.readyState === EventSource.CLOSED) {
+				es.close();
+				this.eventSource = null;
+				this.scheduleReconnect();
 			}
 		};
 		this.eventSource = es;
@@ -330,6 +390,7 @@ function installWebBridge(): void {
 		probeConnection: (request) => ipc.invoke(channels.probeConnection, request),
 		suggest: (request) => ipc.invoke(channels.suggest, request),
 		onUpdate: (listener) => subscribeChannel<DesktopUpdate>(ipc, channels.update, listener),
+		onSseResync: (listener) => subscribeChannel<SseResyncEvent>(ipc, channels.sseResync, listener),
 	};
 
 	Object.defineProperty(window, "freehand", {

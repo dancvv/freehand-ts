@@ -66,6 +66,7 @@ export const channels = {
 	probeConnection: "freehand:probe-connection",
 	suggest: "freehand:suggest",
 	update: "freehand:update",
+	sseResync: "freehand:sse-resync",
 };
 
 export type Reply<T> = { readonly ok: true; readonly data: T } |
@@ -436,6 +437,11 @@ export interface Workspace {
 	} | null;
 }
 
+export interface SseResyncEvent {
+	readonly view: Workspace | null;
+	readonly resetRevision?: boolean;
+}
+
 export type ExternalUpdate = { token: string; frame: ObservationFrame } | { token: string; error: string };
 export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, HistoryActionsBridge, SessionLibraryBridge, ComposerFilesBridge, WindowBridge, WorkspaceDataBridge, UserShellBridge, WebPreviewBridge {
 	externalOwner(id: string): Promise<Reply<ObservationOwner | null>>;
@@ -489,4 +495,5 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 	probeConnection(request?: ProbeConnectionRequest): Promise<Reply<ConnectionProbeResult>>;
 	suggest(request: SuggestionRequest): Promise<Reply<SuggestionResult>>;
 	onUpdate(listener: (update: DesktopUpdate) => void): () => void;
+	onSseResync?(listener: (event: SseResyncEvent) => void): () => void;
 }
