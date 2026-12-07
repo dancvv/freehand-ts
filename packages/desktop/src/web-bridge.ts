@@ -373,6 +373,62 @@ async function downloadBrowserDraftsExport(windowId: string): Promise<Reply<Draf
 	}
 }
 
+const BROWSER_RELEASES_BASE_PATH = "/dancvv/freehand-ts/releases";
+const BROWSER_NPM_PACKAGE_URL = "https://www.npmjs.com/package/freehandts";
+const BROWSER_RELEASE_TAG_RE =
+	/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
+const BROWSER_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+function isAllowedBrowserReleaseUrl(raw: unknown): raw is string {
+	if (typeof raw !== "string" || raw.length === 0 || raw.length > 2048) return false;
+	if (BROWSER_CONTROL_CHAR_RE.test(raw) || /\s/.test(raw) || raw.includes("\\") || raw.includes("?") || raw.includes("#")) {
+		return false;
+	}
+	if (raw === BROWSER_NPM_PACKAGE_URL) return true;
+	let parsed: URL;
+	try {
+		parsed = new URL(raw);
+	} catch {
+		return false;
+	}
+	if (parsed.protocol !== "https:" || parsed.origin !== "https://github.com") return false;
+	if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") return false;
+	const afterScheme = raw.slice("https://".length);
+	const slashIdx = afterScheme.indexOf("/");
+	const authority = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
+	if (authority.includes("@")) return false;
+	const rawPath = slashIdx >= 0 ? afterScheme.slice(slashIdx) : "";
+	if (rawPath.includes("..") || rawPath.includes("//") || rawPath.split("/").includes(".")) return false;
+	if (rawPath !== parsed.pathname) return false;
+	if (parsed.pathname === BROWSER_RELEASES_BASE_PATH) return true;
+	if (parsed.pathname.startsWith(`${BROWSER_RELEASES_BASE_PATH}/tag/`)) {
+		const tag = parsed.pathname.slice(`${BROWSER_RELEASES_BASE_PATH}/tag/`.length);
+		return !tag.includes("/") && BROWSER_RELEASE_TAG_RE.test(tag);
+	}
+	if (parsed.pathname.startsWith(`${BROWSER_RELEASES_BASE_PATH}/download/`)) {
+		const parts = parsed.pathname.slice(`${BROWSER_RELEASES_BASE_PATH}/download/`.length).split("/");
+		if (parts.length !== 2) return false;
+		const tag = parts[0]!;
+		const encodedName = parts[1]!;
+		if (!BROWSER_RELEASE_TAG_RE.test(tag) || encodedName.length === 0 || encodedName.includes("..")) return false;
+		try {
+			const decoded = decodeURIComponent(encodedName);
+			return (
+				decoded.length > 0 &&
+				decoded !== "." &&
+				decoded !== ".." &&
+				!decoded.includes("..") &&
+				!decoded.includes("/") &&
+				!decoded.includes("\\") &&
+				!BROWSER_CONTROL_CHAR_RE.test(decoded)
+			);
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
 function installWebBridge(): void {
 	if (typeof window === "undefined" || "freehand" in window) return;
 	document.documentElement.dataset.freehandClient = "web";
@@ -521,6 +577,15 @@ function installWebBridge(): void {
 		saveSettings: (change) => ipc.invoke(channels.saveSettings, change),
 		probeConnection: (request) => ipc.invoke(channels.probeConnection, request),
 		suggest: (request) => ipc.invoke(channels.suggest, request),
+		checkUpdates: () => ipc.invoke(channels.checkUpdates) as ReturnType<DesktopBridge["checkUpdates"]>,
+		openReleaseUrl: async (url) => {
+			if (!isAllowedBrowserReleaseUrl(url)) {
+				return { ok: false, error: "Only official FreeHandTS release URLs can be opened." };
+			}
+			const res = (await ipc.invoke(channels.openReleaseUrl, url)) as Reply<void>;
+			if (res.ok) window.open(url, "_blank", "noopener,noreferrer");
+			return res;
+		},
 		onUpdate: (listener) => subscribeChannel<DesktopUpdate>(ipc, channels.update, listener),
 		onSseResync: (listener) => subscribeChannel<SseResyncEvent>(ipc, channels.sseResync, listener),
 	};

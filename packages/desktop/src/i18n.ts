@@ -82,6 +82,9 @@ const STATIC_COPY: readonly ElementCopy[] = [
 	{ selector: "#settings-cancel", en: "Cancel", zh: "取消" },
 	{ selector: "#settings-save", en: "Save changes", zh: "保存更改" },
 
+	// About dialog
+	{ selector: "#about-check-updates", en: "Check for updates", zh: "检查更新" },
+
 	// Add project dialog
 	{ selector: "#add-project-title", en: "Add project", zh: "添加项目" },
 	{ selector: "#add-project-tab-local", en: "Local path", zh: "本地目录" },
@@ -109,6 +112,12 @@ const DYNAMIC_PHRASES: Readonly<Record<string, string>> = {
 	"Message FreeHandTS…": "给 FreeHandTS 发消息…",
 	"Message FreeHandTS, or quote a reply…": "给 FreeHandTS 发消息，或引用回复…",
 	"Add a follow-up to this turn or queue the next turn…": "补充当前轮次，或排入下一轮…",
+	"Check for updates": "检查更新",
+	"Checking…": "正在检查…",
+	"Open installer download": "打开安装包下载",
+	"Open release page": "打开发布页面",
+	"View on npm": "在 npm 查看",
+	"Could not check for updates.": "无法检查更新。",
 };
 
 let currentLanguage: UiLanguage = "en";

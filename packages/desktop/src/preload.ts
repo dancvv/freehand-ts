@@ -67,6 +67,8 @@ const bridge: DesktopBridge = {
 	saveSettings: (change) => ipcRenderer.invoke(channels.saveSettings, change),
 	probeConnection: (request) => ipcRenderer.invoke(channels.probeConnection, request),
 	suggest: (request) => ipcRenderer.invoke(channels.suggest, request),
+	checkUpdates: () => ipcRenderer.invoke(channels.checkUpdates),
+	openReleaseUrl: (url) => ipcRenderer.invoke(channels.openReleaseUrl, url),
 	onUpdate: (listener) => subscribeChannel<DesktopUpdate>(ipcRenderer, channels.update, listener),
 };
 

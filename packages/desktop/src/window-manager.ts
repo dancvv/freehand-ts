@@ -44,6 +44,7 @@ export interface WindowManagerOptions {
 	readonly iconPath: string;
 	readonly onDispose?: () => void;
 	readonly onWebContentsCreated?: (webContents: WebContents) => void;
+	readonly onCheckUpdates?: (win: BrowserWindow | null) => Promise<void>;
 }
 
 export class DesktopWindowManager {
@@ -317,6 +318,13 @@ export class DesktopWindowManager {
 				this.focusedManagedWindow()?.browser.close();
 			},
 		};
+		const checkUpdatesItem: MenuItemConstructorOptions = {
+			label: "Check for Updates…",
+			enabled: Boolean(this.options.onCheckUpdates),
+			click: () => {
+				void this.options.onCheckUpdates?.(this.currentBrowserWindow());
+			},
+		};
 		const template: MenuItemConstructorOptions[] = [
 			...(mac
 				? [
@@ -324,6 +332,7 @@ export class DesktopWindowManager {
 							label: app.name,
 							submenu: [
 								{ role: "about" as const },
+								checkUpdatesItem,
 								{ type: "separator" as const },
 								{ role: "services" as const },
 								{ type: "separator" as const },
@@ -376,6 +385,10 @@ export class DesktopWindowManager {
 						? [{ role: "zoom" as const }, { type: "separator" as const }, { role: "front" as const }]
 						: [closeWindowItem]),
 				],
+			},
+			{
+				label: "Help",
+				submenu: [checkUpdatesItem],
 			},
 		];
 		Menu.setApplicationMenu(Menu.buildFromTemplate(template));
