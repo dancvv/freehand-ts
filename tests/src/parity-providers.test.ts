@@ -805,7 +805,8 @@ test("Chat Completions normalizes malformed image shapes on the wire, preserves 
 });
 
 test("Providers send freehand/<version> User-Agent by default while preserving explicit case-insensitive User-Agent headers", async (t) => {
-	assert.equal(USER_AGENT, `freehand/${CORE_VERSION}`);
+	assert.equal(CORE_VERSION, JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version);
+	assert.equal(USER_AGENT, "freehand/0.1.2");
 	for (const headerName of [null, "User-Agent", "user-agent", "USER-AGENT", "uSeR-aGeNt"] as const) {
 		const input: Record<string, string> = { "Content-Type": "application/json", "X-Test-Header": "unchanged" };
 		if (headerName) input[headerName] = "custom-client/1.0";
