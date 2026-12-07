@@ -3,6 +3,7 @@ import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, posix as posixPath, relative, resolve, win32 as win32Path } from "node:path";
 import { imageMime } from "@freehandts/core";
+import { findRelatedWorktreeRoot } from "@freehandts/host";
 import { parseArtifactReference } from "./project-file-path.js";
 import type { ArtifactImage, ArtifactMeta, ArtifactPreview, ArtifactRootKind } from "./protocol.js";
 
@@ -325,8 +326,10 @@ export async function resolveArtifactFile(rawPath: unknown, roots: ArtifactRoots
 
 	// 2. Enforce root containment on the canonical path:
 	//    - Paths lexically inside session/project (including via aliases) must stay inside that root.
-	//    - Remaining absolute paths must resolve inside projectRoot or tempRoots.
+	//    - Remaining absolute paths must resolve inside projectRoot, a live registered sibling Git
+	//      worktree of projectRoot's repository, or tempRoots.
 	let finalRoot: CanonicalRoot | null = null;
+	let isRelatedWorktree = false;
 	if (lexicallyInSession) {
 		// Any valid file staying within sessionRoot was handled in step 1; reaching here means symlink escape.
 		finalRoot = null;
@@ -335,25 +338,39 @@ export async function resolveArtifactFile(rawPath: unknown, roots: ArtifactRoots
 	} else if (isPathWithinRoot(canonical, projectRoot.path)) {
 		finalRoot = projectRoot;
 	} else {
-		for (const root of tempRoots) {
-			if (isPathWithinRoot(canonical, root.path)) {
-				finalRoot = root;
-				break;
+		const relatedRoot = findRelatedWorktreeRoot(projectRoot.path, canonical);
+		if (relatedRoot) {
+			finalRoot = { kind: "project", path: relatedRoot };
+			isRelatedWorktree = true;
+		} else {
+			for (const root of tempRoots) {
+				if (isPathWithinRoot(canonical, root.path)) {
+					finalRoot = root;
+					break;
+				}
 			}
 		}
 	}
 
 	if (!finalRoot) {
-		throw new Error("This file is outside the session's working, session and temporary directories.");
+		throw new Error(
+			"This file is outside the session's working directory, its Git worktrees, and the session or temporary directories.",
+		);
 	}
 
 	// 3. Enforce known project ownership so temp fallback (or a temp-root project) never crosses
 	//    into another registered project or another session's working directory.
 	if (finalRoot.kind === "temp") {
 		if (otherProjectRoots.some((dir) => isPathWithinRoot(canonical, dir))) {
-			throw new Error("This file is outside the session's working, session and temporary directories.");
+			throw new Error(
+				"This file is outside the session's working directory, its Git worktrees, and the session or temporary directories.",
+			);
 		}
 		if (fileStat.nlink !== 1) {
+			throw new Error("This file is unavailable inside the current project.");
+		}
+		const relSegments = relative(finalRoot.path, canonical).split(/[\\/]+/u).filter(Boolean);
+		if (relSegments.some((segment) => segment.toLowerCase() === ".git")) {
 			throw new Error("This file is unavailable inside the current project.");
 		}
 	}
@@ -361,10 +378,13 @@ export async function resolveArtifactFile(rawPath: unknown, roots: ArtifactRoots
 	// 4. Block .git internal files, multi-link hardlinks, and cross-project reads when project is a temp root.
 	if (finalRoot.kind === "project") {
 		if (
+			!isRelatedWorktree &&
 			tempRoots.some((tempRoot) => isSamePath(projectRoot.path, tempRoot.path)) &&
 			otherProjectRoots.some((dir) => isPathWithinRoot(canonical, dir))
 		) {
-			throw new Error("This file is outside the session's working, session and temporary directories.");
+			throw new Error(
+				"This file is outside the session's working directory, its Git worktrees, and the session or temporary directories.",
+			);
 		}
 		if (fileStat.nlink !== 1) {
 			throw new Error("This file is unavailable inside the current project.");
@@ -379,7 +399,7 @@ export async function resolveArtifactFile(rawPath: unknown, roots: ArtifactRoots
 	const ext = extname(canonical).toLowerCase();
 	return {
 		path: canonical,
-		displayPath: formatDisplayPath(canonical, finalRoot),
+		displayPath: isRelatedWorktree ? canonical : formatDisplayPath(canonical, finalRoot),
 		name: basename(canonical),
 		rootKind: finalRoot.kind,
 		rootPath: finalRoot.path,

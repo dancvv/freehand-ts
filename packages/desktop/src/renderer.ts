@@ -1425,6 +1425,7 @@ const projectRail = new ProjectRail({
 	onCopyPath: (path) => {
 		void request(() => api.copyCode(path)).catch(showError);
 	},
+	searchSessions: (query) => api.sessionLibrarySearch(query),
 });
 
 function renderSidebar(): void {

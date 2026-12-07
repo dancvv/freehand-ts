@@ -580,7 +580,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 				const exported = await workspace.runInWindow(win.id, () =>
 					runtime.readBoundArtifactExport({ sessionId, path: artifactPath }),
 				);
-				const safeName = exported.resolved.name.replace(/["\\\r\n]/g, "_");
+				const safeName = exported.resolved.name.replace(/[^\x20-\x7e]|["\\]/g, "_") || "download";
 				res.writeHead(200, {
 					"Content-Type": "application/octet-stream",
 					"Content-Length": String(exported.bytes.byteLength),
