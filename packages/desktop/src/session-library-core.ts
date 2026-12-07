@@ -18,6 +18,7 @@ import {
 	imageMime,
 	isJsonObject,
 	isProviderName,
+	normalizePersistedCost,
 	type JsonObject,
 	type MutableJsonObject,
 	type ProviderName,
@@ -1203,10 +1204,10 @@ export function renderSessionExport(options: {
 			const cachedTok = typeof meta["cached_tokens"] === "number" ? meta["cached_tokens"] : 0;
 			const outTok = typeof meta["output_tokens"] === "number" ? meta["output_tokens"] : 0;
 			const cachedPct = inTok > 0 ? Math.round((100 * cachedTok) / inTok) : 0;
-			const costStr =
-				meta["cost_known"] !== false
-					? `$${(typeof meta["cost_usd"] === "number" ? meta["cost_usd"] : 0).toFixed(2)} at API prices`
-					: "cost unknown";
+			const { costUsd, costKnown } = normalizePersistedCost(meta);
+			const costStr = costKnown
+				? `$${costUsd.toFixed(2)} at API prices`
+				: "cost unknown";
 			out.push(
 				"---",
 				"",
@@ -1275,9 +1276,9 @@ export function renderSessionExport(options: {
 		const cachedTok = typeof meta["cached_tokens"] === "number" ? meta["cached_tokens"] : 0;
 		const cached = inp > 0 ? `${Math.round((100 * cachedTok) / inp)}%` : "–";
 		const outTok = typeof meta["output_tokens"] === "number" ? meta["output_tokens"] : 0;
-		const costKnown = meta["cost_known"] !== false;
+		const { costUsd, costKnown } = normalizePersistedCost(meta);
 		const costPrefix = meta["auth"] === "chatgpt" ? "≈" : "";
-		const cost = costKnown ? `${costPrefix}$${(typeof meta["cost_usd"] === "number" ? meta["cost_usd"] : 0).toFixed(2)}` : "unknown";
+		const cost = costKnown ? `${costPrefix}$${costUsd.toFixed(2)}` : "unknown";
 		stats.push(
 			["Model calls", String(meta["model_calls"] ?? 0)],
 			["Tool calls", String(meta["tool_calls"] ?? 0)],

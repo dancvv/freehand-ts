@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { freehandHome, isJsonObject, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
+import { freehandHome, isJsonObject, normalizePersistedCost, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
 import { configuredSandboxMode, createSession, folderTrust, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehandts/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
@@ -902,6 +902,7 @@ export class DesktopWorkspace {
 			...(typeof info.meta["status"] === "string" ? { persistedStatus: info.meta["status"] } : {}),
 		});
 		const connectionIdentity = resolveSessionConnectionScope(raw, this.home);
+		const { costUsd, costKnown } = normalizePersistedCost(info.meta);
 		return {
 			title: info.title || "New session",
 			entries: replay.entries,
@@ -924,8 +925,8 @@ export class DesktopWorkspace {
 				outputTokens: number("output_tokens"),
 				lastContextTokens: number("last_context_tokens"),
 				contextWindow: config.context_window,
-				costUsd: number("cost_usd"),
-				costKnown: readMetaCostKnown(info.meta),
+				costUsd,
+				costKnown,
 				connectionId: connectionIdentity.connectionId,
 				connectionScope: connectionIdentity.connectionScope,
 			},
@@ -1801,20 +1802,6 @@ export function errorMessage(error: unknown): string {
 	return (error instanceof Error ? error.message : String(error)).slice(0, 4_000);
 }
 
-function readMetaCostKnown(meta: JsonObject): boolean {
-	const rawKnown = meta["cost_known"];
-	const rawCost = meta["cost_usd"];
-	if (rawKnown === false || rawKnown === null) return false;
-	if (rawCost === null) return false;
-	if (rawCost !== undefined && (typeof rawCost !== "number" || !Number.isFinite(rawCost))) return false;
-	if (typeof rawKnown === "boolean") return rawKnown;
-	if (rawKnown !== undefined) return false;
-	if (typeof rawCost === "number" && Number.isFinite(rawCost)) return true;
-	const turns = typeof meta["turn"] === "number" ? meta["turn"] : 0;
-	const calls = typeof meta["model_calls"] === "number" ? meta["model_calls"] : 0;
-	return turns === 0 && calls === 0;
-}
-
 function meterFor(session: FreehandSession, home: string): Meter {
 	const { sessionDir, ...meter } = session.statusSnapshot();
 	let raw: JsonObject;
@@ -1826,7 +1813,7 @@ function meterFor(session: FreehandSession, home: string): Meter {
 	const connectionIdentity = resolveSessionConnectionScope(raw, home);
 	return {
 		...meter,
-		costKnown: meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd),
+		costKnown: meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd) && meter.costUsd >= 0,
 		connectionId: connectionIdentity.connectionId,
 		connectionScope: connectionIdentity.connectionScope,
 	};

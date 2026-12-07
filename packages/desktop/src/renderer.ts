@@ -1918,7 +1918,7 @@ function renderMeter(meter: Meter, elapsed: number) {
 	layout.contextBar.hidden = !hasWindow;
 	layout.contextBar.max = Math.max(1, meter.contextWindow ?? 1);
 	layout.contextBar.value = meter.lastContextTokens;
-	const cost = meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd)
+	const cost = meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd) && meter.costUsd >= 0
 		? currency.format(meter.costUsd)
 		: "Unknown";
 	modelPicker.updateMeter(meter);
