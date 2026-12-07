@@ -346,3 +346,94 @@ test("SecurityError from navigator.locks falls back to BroadcastChannel without 
 	assert.equal(claim.windowId, existing);
 	claim.release();
 });
+
+test("duplicate tab with async BroadcastChannel held reply never passes AbortSignal or queues pending Web Locks", async () => {
+	const baseLocks = createFakeLockManager();
+	let usedSignal = false;
+	let queuedWithoutIfAvailable = 0;
+	const strictLocks = {
+		isHeld: (name) => baseLocks.isHeld(name),
+		request(name, options, callback) {
+			if (options?.signal) usedSignal = true;
+			if (!options?.ifAvailable && baseLocks.isHeld(name)) {
+				// Simulate Chromium's dropped-abort Web Locks bug: queued requests with
+				// AbortSignal can ignore an immediate abort and hang forever.
+				queuedWithoutIfAvailable += 1;
+				return new Promise(() => {});
+			}
+			return baseLocks.request(name, options, callback);
+		},
+	};
+	const hub = createFakeBroadcastHub({ asyncDelivery: true });
+	const tab1 = makeTabEnv({ locks: strictLocks, createChannel: () => hub.createChannel(), idPrefix: "web_tab1_" });
+	const claim1 = await claimWebWindowId(tab1.env);
+
+	const start = Date.now();
+	const dup = makeTabEnv({
+		locks: strictLocks,
+		createChannel: () => hub.createChannel(),
+		initialStorage: [[WEB_WINDOW_ID_STORAGE_KEY, claim1.windowId]],
+		windowName: tab1.getName(),
+		idPrefix: "web_dup_",
+		lockTimeoutMs: 2_000,
+	});
+	const claim2 = await claimWebWindowId(dup.env);
+	const elapsed = Date.now() - start;
+
+	assert.equal(usedSignal, false, "claimWebWindowId must not pass AbortSignal to navigator.locks.request");
+	assert.equal(queuedWithoutIfAvailable, 0, "claimWebWindowId must not queue pending lock requests");
+	assert.notEqual(claim2.windowId, claim1.windowId);
+	assert.ok(elapsed < 500, `Expected async BroadcastChannel held reply to abort fast, took ${elapsed}ms`);
+	assert.equal(strictLocks.isHeld(`freehand_web_window:${claim1.windowId}`), true);
+	assert.equal(strictLocks.isHeld(`freehand_web_window:${claim2.windowId}`), true);
+
+	// Reloading tab1 afterwards still preserves claim1.windowId with zero interference from dup.
+	claim1.release();
+	const reloaded = makeTabEnv({
+		locks: strictLocks,
+		createChannel: () => hub.createChannel(),
+		initialStorage: [[WEB_WINDOW_ID_STORAGE_KEY, claim1.windowId]],
+		windowName: tab1.getName(),
+		idPrefix: "web_reload_",
+	});
+	const claim1Reloaded = await claimWebWindowId(reloaded.env);
+	assert.equal(claim1Reloaded.windowId, claim1.windowId);
+
+	claim1Reloaded.release();
+	claim2.release();
+});
+
+test("competing simultaneous clones with Web Locks and BroadcastChannel resolve to distinct locked IDs", async () => {
+	const locks = createFakeLockManager();
+	const hub = createFakeBroadcastHub({ asyncDelivery: true });
+	const sharedId = "web_race_lock_12345678";
+	const sharedName = `${WEB_WINDOW_NAME_PREFIX}${sharedId}`;
+
+	const raceA = makeTabEnv({
+		locks,
+		createChannel: () => hub.createChannel(),
+		initialStorage: [[WEB_WINDOW_ID_STORAGE_KEY, sharedId]],
+		windowName: sharedName,
+		generateNonce: () => "nonce_a",
+		idPrefix: "web_lock_race_a_",
+		lockTimeoutMs: 60,
+	});
+	const raceB = makeTabEnv({
+		locks,
+		createChannel: () => hub.createChannel(),
+		initialStorage: [[WEB_WINDOW_ID_STORAGE_KEY, sharedId]],
+		windowName: sharedName,
+		generateNonce: () => "nonce_b",
+		idPrefix: "web_lock_race_b_",
+		lockTimeoutMs: 60,
+	});
+
+	const [resA, resB] = await Promise.all([claimWebWindowId(raceA.env), claimWebWindowId(raceB.env)]);
+	assert.notEqual(resA.windowId, resB.windowId);
+	assert.ok(resA.windowId === sharedId || resB.windowId === sharedId);
+	assert.equal(locks.isHeld(`freehand_web_window:${resA.windowId}`), true);
+	assert.equal(locks.isHeld(`freehand_web_window:${resB.windowId}`), true);
+
+	resA.release();
+	resB.release();
+});

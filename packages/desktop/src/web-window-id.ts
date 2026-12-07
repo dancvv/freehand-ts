@@ -6,6 +6,7 @@ export const WEB_NEW_WINDOW_PARAM = "newWindow";
 export const WEB_WINDOW_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 
 const DEFAULT_LOCK_TIMEOUT_MS = 50;
+const DEFAULT_LOCK_RETRY_MS = 5;
 const DEFAULT_BROADCAST_PROBE_MS = 120;
 
 export interface LockManagerLike {
@@ -64,8 +65,8 @@ function parseClaimMessage(raw: unknown): ClaimMessage | null {
 	return { type, windowId, nonce };
 }
 
-function isAbortError(error: unknown): boolean {
-	return Boolean(error && typeof error === "object" && "name" in error && (error as { name?: unknown }).name === "AbortError");
+function monotonicNow(): number {
+	return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
 function defaultGenerateId(): string {
@@ -94,18 +95,14 @@ function consumeNewWindowFlag(href: string, replaceUrl: (cleanUrl: string) => vo
 	}
 }
 
-function tryAcquireLock(
-	locks: LockManagerLike,
-	windowId: string,
-	options: { readonly ifAvailable?: boolean; readonly signal?: AbortSignal },
-): Promise<LockResult> {
+function tryAcquireLock(locks: LockManagerLike, windowId: string): Promise<LockResult> {
 	return new Promise((resolve) => {
 		let settled = false;
 		let pending: Promise<void>;
 		try {
 			pending = locks.request(
 				`${WEB_WINDOW_LOCK_PREFIX}${windowId}`,
-				{ mode: "exclusive", ...options },
+				{ mode: "exclusive", ifAvailable: true },
 				(lock) => {
 					if (!lock) {
 						if (!settled) {
@@ -124,19 +121,27 @@ function tryAcquireLock(
 					});
 				},
 			);
-		} catch (error) {
+		} catch {
 			if (!settled) {
 				settled = true;
-				resolve({ status: isAbortError(error) ? "busy" : "unsupported" });
+				resolve({ status: "unsupported" });
 			}
 			return;
 		}
-		pending.catch((error: unknown) => {
-			if (!settled) {
-				settled = true;
-				resolve({ status: isAbortError(error) ? "busy" : "unsupported" });
-			}
-		});
+		pending.then(
+			() => {
+				if (!settled) {
+					settled = true;
+					resolve({ status: "unsupported" });
+				}
+			},
+			() => {
+				if (!settled) {
+					settled = true;
+					resolve({ status: "unsupported" });
+				}
+			},
+		);
 	});
 }
 
@@ -236,8 +241,17 @@ export async function claimWebWindowId(env: WebWindowIdEnv): Promise<WebWindowId
 	const tryClaimCandidate = async (id: string): Promise<boolean> => {
 		const locks = env.locks ?? null;
 		if (locks) {
-			const controller = new AbortController();
+			// Use non-blocking `ifAvailable: true` lock attempts instead of passing an
+			// `AbortSignal` to `navigator.locks.request`: Chromium can drop an abort that
+			// fires right after `locks.request()`, leaving the promise hung indefinitely
+			// and an orphaned pending lock queued in the browser process.
 			let peerConflict = false;
+			const sleepState: { wake: (() => void) | null } = { wake: null };
+			const wakePendingSleep = (): void => {
+				const wake = sleepState.wake;
+				sleepState.wake = null;
+				wake?.();
+			};
 			const nonce = nonceFactory();
 			if (channel) {
 				activeProbe = {
@@ -245,7 +259,7 @@ export async function claimWebWindowId(env: WebWindowIdEnv): Promise<WebWindowId
 					nonce,
 					onConflict: () => {
 						peerConflict = true;
-						controller.abort();
+						wakePendingSleep();
 					},
 				};
 				try {
@@ -254,24 +268,46 @@ export async function claimWebWindowId(env: WebWindowIdEnv): Promise<WebWindowId
 					/* ignore */
 				}
 			}
-			if (peerConflict) {
-				if (activeProbe?.nonce === nonce) activeProbe = null;
-				return false;
-			}
-			const timer = setTimeout(() => controller.abort(), lockTimeoutMs);
-			const result = await tryAcquireLock(locks, id, { signal: controller.signal });
-			clearTimeout(timer);
-			if (activeProbe?.nonce === nonce) activeProbe = null;
-			if (result.status === "acquired") {
-				if (peerConflict) {
-					result.release();
-					return false;
+			const sleepOrConflict = (ms: number): Promise<void> => {
+				if (peerConflict || ms <= 0) return Promise.resolve();
+				return new Promise((resolve) => {
+					const finish = () => {
+						clearTimeout(timer);
+						if (sleepState.wake === finish) sleepState.wake = null;
+						resolve();
+					};
+					const timer = setTimeout(finish, ms);
+					sleepState.wake = finish;
+				});
+			};
+			let fallbackToBroadcast = false;
+			try {
+				const deadline = monotonicNow() + Math.max(0, lockTimeoutMs);
+				for (;;) {
+					if (peerConflict) return false;
+					const result = await tryAcquireLock(locks, id);
+					if (result.status === "acquired") {
+						if (peerConflict) {
+							result.release();
+							return false;
+						}
+						releaseLock = result.release;
+						return true;
+					}
+					if (result.status === "unsupported") {
+						fallbackToBroadcast = true;
+						break;
+					}
+					if (peerConflict) return false;
+					const remaining = deadline - monotonicNow();
+					if (remaining <= 0) return false;
+					await sleepOrConflict(Math.min(DEFAULT_LOCK_RETRY_MS, remaining));
 				}
-				releaseLock = result.release;
-				return true;
+			} finally {
+				wakePendingSleep();
+				if (activeProbe?.nonce === nonce) activeProbe = null;
 			}
-			if (result.status === "busy") return false;
-			// Lock API exists but rejected with a non-AbortError (e.g. SecurityError): fall back to BroadcastChannel.
+			if (!fallbackToBroadcast || peerConflict) return false;
 		}
 		return await probeViaBroadcast(id);
 	};
@@ -287,7 +323,7 @@ export async function claimWebWindowId(env: WebWindowIdEnv): Promise<WebWindowId
 		for (let attempt = 0; attempt < 4; attempt++) {
 			const fresh = env.generateId();
 			if (env.locks) {
-				const acquired = await tryAcquireLock(env.locks, fresh, { ifAvailable: true });
+				const acquired = await tryAcquireLock(env.locks, fresh);
 				if (acquired.status === "busy") continue;
 				if (acquired.status === "acquired") releaseLock = acquired.release;
 			}
@@ -332,7 +368,7 @@ export async function claimWebWindowId(env: WebWindowIdEnv): Promise<WebWindowId
 			attachChannelHandler(channel);
 		}
 		if (!releaseLock && env.locks) {
-			const res = await tryAcquireLock(env.locks, claimed, { ifAvailable: true });
+			const res = await tryAcquireLock(env.locks, claimed);
 			if (res.status === "acquired") releaseLock = res.release;
 		}
 		ownedId = claimed;
