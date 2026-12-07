@@ -129,7 +129,7 @@ export function buildInitializeResponse(options: { version: string; authMethods?
 		agentCapabilities: {
 			loadSession: true,
 			promptCapabilities: { image: true, audio: false, embeddedContext: true },
-			mcpCapabilities: { http: false, sse: false },
+			mcpCapabilities: { http: true, sse: false },
 			sessionCapabilities: { list: {}, resume: {}, close: {} },
 		},
 		authMethods: (options.authMethods ?? []).map(({ id, name, description }) => ({ id, name, ...(description === undefined ? {} : { description }) })),

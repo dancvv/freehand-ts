@@ -32,6 +32,7 @@ import {
 	allSessions,
 	attachHooks,
 	buildContextBlock,
+	callAcpMcpTool,
 	callMcpProxyEndpoint,
 	collectUsageStats,
 	configuredMcpServers,
@@ -49,7 +50,9 @@ import {
 	formatMcpToolResultText,
 	formatUsageStatsReport,
 	gatewaySetting,
+	hasPriorAcpMcpBinding,
 	isMcpProxyAlive,
+	listAcpMcpTools,
 	listRemoteModels,
 	loadSettings,
 	lookupModelMetadata,
@@ -61,12 +64,15 @@ import {
 	newSessionConfig,
 	readSettings,
 	refreshModelsCache,
+	resolveSessionMcpServers,
 	resumeConfig,
+	runAcpMcpWorker,
 	SERVICES,
 	SESSION_BOUND_OVERRIDES,
 	saveSetting,
 	servePersistentMcpDaemon,
 	SettingsError,
+	settingsPath,
 	sessionsForCwd,
 	sessionsRootDir,
 	skillDirs,
@@ -75,6 +81,7 @@ import {
 	trashSession,
 	type McpServerSpec,
 	type SandboxMode,
+	type SessionMcpServerSpec,
 } from "@freehandts/host";
 import { FreehandSession, observeSession, runJsonlRpcServer } from "@freehandts/sdk";
 import { createPlainHeadlessRenderer, formatHeadlessJsonEvent, type PlainHeadlessRenderer } from "./headless-output.js";
@@ -1086,14 +1093,73 @@ async function ensurePersistentMcpRunning(
 	);
 }
 
+function isSandboxMaskedSettingsFile(homeDir: string): boolean {
+	const file = settingsPath(homeDir);
+	try {
+		const st = statSync(file);
+		if (st.isCharacterDevice() || st.size === 0) return true;
+	} catch (err) {
+		const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+		if (code === "EACCES" || code === "EPERM") return true;
+		return false;
+	}
+	try {
+		readFileSync(file, "utf8");
+		return false;
+	} catch (err) {
+		const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+		return code === "EACCES" || code === "EPERM";
+	}
+}
+
+function readMcpSettings(homeDir: string, sessionDir: string | undefined, allowSessionFallback: boolean): MutableJsonObject {
+	try {
+		return readSettings(homeDir);
+	} catch (err) {
+		if (
+			err instanceof SettingsError &&
+			allowSessionFallback &&
+			sessionDir &&
+			hasPriorAcpMcpBinding(sessionDir) &&
+			isSandboxMaskedSettingsFile(homeDir)
+		) {
+			return {};
+		}
+		throw err;
+	}
+}
+
 async function handleMcpCommand(
 	args: readonly string[],
 	io: Required<Pick<CliIo, "stdin" | "stdout" | "stderr" | "homeDir">> & Pick<CliIo, "cliEntryPath">,
 ): Promise<number> {
-	const settings = readSettings(io.homeDir);
-	const rawServers: JsonObject = isJsonObject(settings["mcp_servers"]) ? settings["mcp_servers"] : {};
-	const known = configuredMcpServers(settings);
 	const action = args[0] ?? "list";
+	if (action === "_acp_worker") {
+		return await runAcpMcpWorker(io.stdin, io.stdout, { exitOnStdinClose: io.stdin === process.stdin });
+	}
+
+	const sessionDir = process.env["FREEHANDTS_SESSION"];
+	const sessionReadOp = action === "list" || action === "tools" || action === "call";
+	let settings: MutableJsonObject;
+	try {
+		settings = readMcpSettings(io.homeDir, sessionDir, sessionReadOp);
+	} catch (err) {
+		if (err instanceof SettingsError) {
+			io.stderr.write(`${err.message}\n`);
+			return 2;
+		}
+		throw err;
+	}
+	const rawServers: JsonObject = isJsonObject(settings["mcp_servers"]) ? settings["mcp_servers"] : {};
+	let known: Record<string, SessionMcpServerSpec> = configuredMcpServers(settings);
+	if (sessionReadOp && sessionDir) {
+		try {
+			known = resolveSessionMcpServers(settings, sessionDir);
+		} catch (err) {
+			io.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+			return 1;
+		}
+	}
 
 	if (action === "list") {
 		const entries = Object.entries(known);
@@ -1102,7 +1168,8 @@ async function handleMcpCommand(
 			return 0;
 		}
 		for (const [name, spec] of entries) {
-			io.stdout.write(`${name}  ${describeMcpSpec(spec)}${spec.persistent ? " (persistent)" : ""}\n`);
+			const label = spec.acpSocket !== undefined ? "ACP session server" : describeMcpSpec(spec);
+			io.stdout.write(`${name}  ${label}${spec.persistent ? " (persistent)" : ""}\n`);
 		}
 		return 0;
 	}
@@ -1186,19 +1253,26 @@ async function handleMcpCommand(
 	}
 
 	if (action === "_daemon") {
+		if (spec.acpSocket !== undefined) {
+			io.stderr.write(`No global persistent MCP server named ${JSON.stringify(serverName)}.\n`);
+			return 2;
+		}
 		await servePersistentMcpDaemon(serverName, spec, { homeDir: io.homeDir });
 		return 0;
 	}
 
 	const timeoutIdx = args.indexOf("--timeout");
-	const timeoutMs = timeoutIdx >= 0 && args[timeoutIdx + 1] ? Number(args[timeoutIdx + 1]) * 1000 : 120_000;
+	const parsedTimeoutMs = timeoutIdx >= 0 && args[timeoutIdx + 1] ? Number(args[timeoutIdx + 1]) * 1000 : 120_000;
+	const timeoutMs = Number.isFinite(parsedTimeoutMs) && parsedTimeoutMs > 0 ? parsedTimeoutMs : 120_000;
 
 	try {
 		if (action === "tools") {
 			const asJson = args.includes("--json");
 			const toolFilter = args[2] && !args[2].startsWith("-") ? args[2] : undefined;
 			let tools: JsonObject[];
-			if (spec.persistent && !spec.url) {
+			if (spec.acpSocket !== undefined) {
+				tools = await listAcpMcpTools(serverName, spec, timeoutMs);
+			} else if (spec.persistent && !spec.url) {
 				const endpoint = await ensurePersistentMcpRunning(serverName, spec, io.homeDir, io.cliEntryPath);
 				const reply = await callMcpProxyEndpoint(endpoint, { op: "tools" }, timeoutMs);
 				tools = Array.isArray(reply["tools"]) ? reply["tools"].filter(isJsonObject) : [];
@@ -1258,7 +1332,9 @@ async function handleMcpCommand(
 			}
 
 			let result: JsonObject;
-			if (spec.persistent && !spec.url) {
+			if (spec.acpSocket !== undefined) {
+				result = await callAcpMcpTool(serverName, spec, toolName, parsedArgs, timeoutMs);
+			} else if (spec.persistent && !spec.url) {
 				const endpoint = await ensurePersistentMcpRunning(serverName, spec, io.homeDir, io.cliEntryPath);
 				const reply = await callMcpProxyEndpoint(
 					endpoint,
@@ -1717,6 +1793,10 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 	if (parsed.version) {
 		io.stdout.write(`freehandts ${CORE_VERSION}\n`);
 		return 0;
+	}
+
+	if (parsed.subcommand === "mcp") {
+		return await handleMcpCommand(parsed.subArgs, io);
 	}
 
 	try {

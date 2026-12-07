@@ -1175,6 +1175,7 @@ export function buildContextBlock(
 		readonly project?: boolean;
 		readonly homeDir?: string;
 		readonly mcpCliCommand?: string;
+		readonly mcpNames?: readonly string[];
 		readonly sandbox?: SandboxMode | SandboxConfig;
 	},
 ): string {
@@ -1215,8 +1216,9 @@ export function buildContextBlock(
 		);
 	}
 
-	const settings = loadSettings(homeDir);
-	const mcpNames = Object.keys(configuredMcpServers(settings));
+	const mcpNames = options?.mcpNames !== undefined
+		? [...options.mcpNames]
+		: Object.keys(configuredMcpServers(loadSettings(homeDir)));
 	if (mcpNames.length > 0 && sandboxMode !== "docker") {
 		parts.push(mcpFirstMessageNote(mcpNames, options?.mcpCliCommand ?? "freehandts mcp"));
 	}

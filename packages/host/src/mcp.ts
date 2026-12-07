@@ -50,6 +50,7 @@ export interface McpServerSpec {
 	readonly url?: string;
 	readonly headers?: Readonly<Record<string, string>>;
 	readonly persistent?: boolean;
+	readonly literal?: boolean;
 }
 
 export function expandEnvPlaceholders(value: string): string {
@@ -81,7 +82,7 @@ export function mcpFirstMessageNote(serverNames: readonly string[], cliCommand: 
 
 interface McpTransport {
 	isAlive(): boolean;
-	send(msg: JsonObject): Promise<void>;
+	send(msg: JsonObject, timeoutMs?: number): Promise<void>;
 	receive(timeoutMs: number): Promise<JsonObject>;
 	close(): Promise<void>;
 }
@@ -100,7 +101,7 @@ class StdioMcpTransport implements McpTransport {
 		}
 		if (spec.env) {
 			for (const [k, v] of Object.entries(spec.env)) {
-				env[k] = expandEnvPlaceholders(v);
+				env[k] = spec.literal ? v : expandEnvPlaceholders(v);
 			}
 		}
 		const cmd = spec.command ?? "";
@@ -246,6 +247,9 @@ class StdioMcpTransport implements McpTransport {
 	}
 }
 
+const MCP_HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_MCP_HTTP_REDIRECTS = 5;
+
 class HttpMcpTransport implements McpTransport {
 	private readonly url: string;
 	private readonly baseHeaders: Record<string, string>;
@@ -261,12 +265,12 @@ class HttpMcpTransport implements McpTransport {
 		this.baseHeaders = {};
 		if (spec.headers) {
 			for (const [k, v] of Object.entries(spec.headers)) {
-				this.baseHeaders[k] = expandEnvPlaceholders(v);
+				this.baseHeaders[k] = spec.literal ? v : expandEnvPlaceholders(v);
 			}
 		}
 	}
 
-	public async send(msg: JsonObject): Promise<void> {
+	public async send(msg: JsonObject, timeoutMs: number = this.timeoutMs): Promise<void> {
 		const headers: Record<string, string> = {
 			"Content-Type": "application/json",
 			Accept: "application/json, text/event-stream",
@@ -277,13 +281,47 @@ class HttpMcpTransport implements McpTransport {
 		if (this.protocolVersion) headers["MCP-Protocol-Version"] = this.protocolVersion;
 
 		const sseAbort = new AbortController();
-		const signal = AbortSignal.any([sseAbort.signal, AbortSignal.timeout(this.timeoutMs)]);
-		const resp = await proxyFetch(this.url, {
-			method: "POST",
-			headers,
-			body: JSON.stringify(msg),
-			signal,
-		});
+		const signal = AbortSignal.any([sseAbort.signal, AbortSignal.timeout(timeoutMs)]);
+		const body = JSON.stringify(msg);
+		let currentUrl = new URL(this.url);
+		let method: "POST" | "GET" = "POST";
+		let resp!: Response;
+		for (let hop = 0; ; hop += 1) {
+			resp = await proxyFetch(currentUrl, {
+				method,
+				headers,
+				...(method === "POST" ? { body } : {}),
+				redirect: "manual",
+				signal,
+			});
+			const location = resp.headers.get("location");
+			if (!MCP_HTTP_REDIRECT_STATUSES.has(resp.status) || !location) {
+				break;
+			}
+			void resp.body?.cancel().catch(() => {});
+			if (hop >= MAX_MCP_HTTP_REDIRECTS) {
+				throw new McpError("MCP HTTP server exceeded maximum redirects");
+			}
+			let nextUrl: URL;
+			try {
+				nextUrl = new URL(location, currentUrl);
+			} catch {
+				throw new McpError("MCP HTTP server returned an invalid redirect location");
+			}
+			if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+				throw new McpError("MCP HTTP server redirected to an unsupported protocol");
+			}
+			if (nextUrl.username || nextUrl.password) {
+				throw new McpError("MCP HTTP server redirect must not include credentials");
+			}
+			if (nextUrl.origin !== currentUrl.origin) {
+				throw new McpError("MCP HTTP server attempted a cross-origin redirect");
+			}
+			if (resp.status === 301 || resp.status === 302 || resp.status === 303) {
+				method = "GET";
+			}
+			currentUrl = nextUrl;
+		}
 		if (!resp.ok) {
 			const detail = (await resp.text()).slice(0, 500).trim();
 			throw new McpError(`the server answered HTTP ${resp.status}${detail ? `: ${detail}` : ""}`);
@@ -293,7 +331,7 @@ class HttpMcpTransport implements McpTransport {
 		const wantedId = "method" in msg && "id" in msg ? msg["id"] : undefined;
 		if (ctype === "text/event-stream" && resp.body) {
 			try {
-				for await (const { data } of iterSse(resp.body, sseAbort.signal, this.timeoutMs)) {
+				for await (const { data } of iterSse(resp.body, sseAbort.signal, timeoutMs)) {
 					this.ingestJsonText(data);
 					if (
 						wantedId !== undefined &&
@@ -380,24 +418,27 @@ export class McpClient {
 		}
 	}
 
-	public async request(method: string, params?: JsonObject): Promise<JsonObject> {
+	public async request(method: string, params?: JsonObject, timeoutMs: number = this.timeoutMs): Promise<JsonObject> {
 		this.seq += 1;
 		const id = this.seq;
-		await this.transport.send({
-			jsonrpc: "2.0",
-			id,
-			method,
-			...(params ? { params } : {}),
-		});
+		await this.transport.send(
+			{
+				jsonrpc: "2.0",
+				id,
+				method,
+				...(params ? { params } : {}),
+			},
+			timeoutMs,
+		);
 		while (true) {
-			const msg = await this.transport.receive(this.timeoutMs);
+			const msg = await this.transport.receive(timeoutMs);
 			if ("method" in msg) {
 				if ("id" in msg && msg["id"] !== undefined) {
 					const reply =
 						msg["method"] === "ping"
 							? { result: {} }
 							: { error: { code: -32601, message: "not supported by this client" } };
-					await this.transport.send({ jsonrpc: "2.0", id: msg["id"] as JsonValue, ...reply });
+					await this.transport.send({ jsonrpc: "2.0", id: msg["id"] as JsonValue, ...reply }, timeoutMs);
 				}
 				continue;
 			}
@@ -410,12 +451,12 @@ export class McpClient {
 		}
 	}
 
-	public async listTools(): Promise<JsonObject[]> {
+	public async listTools(timeoutMs: number = this.timeoutMs): Promise<JsonObject[]> {
 		const found: JsonObject[] = [];
 		let cursor: string | null = null;
 		const seenCursors = new Set<string>();
 		for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
-			const page = await this.request("tools/list", cursor ? { cursor } : undefined);
+			const page = await this.request("tools/list", cursor ? { cursor } : undefined, timeoutMs);
 			if (Array.isArray(page["tools"])) {
 				for (const t of page["tools"]) {
 					if (isJsonObject(t) && typeof t["name"] === "string" && t["name"]) {
@@ -436,8 +477,8 @@ export class McpClient {
 		throw new McpError("the server's tool list exceeded 50 pages; the list is incomplete");
 	}
 
-	public async callTool(name: string, args: JsonObject): Promise<JsonObject> {
-		return await this.request("tools/call", { name, arguments: args });
+	public async callTool(name: string, args: JsonObject, timeoutMs: number = this.timeoutMs): Promise<JsonObject> {
+		return await this.request("tools/call", { name, arguments: args }, timeoutMs);
 	}
 
 	public async close(): Promise<void> {
