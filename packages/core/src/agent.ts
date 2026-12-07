@@ -55,8 +55,9 @@ import {
 import {
 	appendBatchCheckpointResult,
 	BATCH_CHECKPOINT_FILENAME,
+	BatchCheckpointRecoveryError,
 	clearBatchCheckpoint as removeBatchCheckpoint,
-	readBatchCheckpoint,
+	loadBatchCheckpoint,
 	readFailedRequest,
 	recordedCallIds,
 	retainNewCalls,
@@ -1000,13 +1001,12 @@ export class Agent {
 		const cpPath = this.batchCheckpointPath();
 		if (!existsSync(cpPath)) return false;
 
-		const loaded = readBatchCheckpoint(cpPath);
-		if (!loaded) {
+		const loaded = loadBatchCheckpoint(cpPath);
+		if (loaded.status === "absent") {
 			this.clearBatchCheckpoint();
 			return false;
 		}
 
-		const { start, results } = loaded;
 		const transcriptPath = join(this.sessionDir, "transcript.json");
 		let diskRaw: Buffer | null = null;
 		let diskSha: string | null = null;
@@ -1020,6 +1020,22 @@ export class Agent {
 				// Invalid JSON on disk is handled by loadTranscriptIfEdited below.
 			}
 		}
+
+		if (loaded.status === "unrecoverable") {
+			if (
+				loaded.start &&
+				diskSha !== null &&
+				this.transcriptSha === diskSha &&
+				this.transcriptSha !== loaded.start.base_transcript_sha
+			) {
+				this.clearBatchCheckpoint();
+				return false;
+			}
+			// Preserve durable evidence on disk; never silently clear or mislabel completed calls as interrupted.
+			throw new BatchCheckpointRecoveryError(cpPath, loaded.reason, loaded.lineNumber);
+		}
+
+		const { start, results } = loaded.checkpoint;
 
 		const callIdSet = new Set(start.call_ids.filter(Boolean));
 		const hasAnyCallId = (items: readonly JsonObject[]): boolean => {
