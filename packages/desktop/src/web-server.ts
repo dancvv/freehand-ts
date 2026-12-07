@@ -595,6 +595,84 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			return;
 		}
 
+		// Authenticated session export (HTML / Markdown) for browser download
+		if (req.method === "GET" && pathname === "/api/session-export") {
+			if (!isAuthenticated(req)) {
+				sendText(res, 401, "Unauthorized.");
+				return;
+			}
+			const origin = req.headers.origin;
+			if (origin && origin !== `http://${hostHeader}` && origin !== `https://${hostHeader}`) {
+				sendText(res, 403, "Cross-origin request rejected.");
+				return;
+			}
+			const sessionId = url.searchParams.get("sessionId") ?? "";
+			const format = url.searchParams.get("format") ?? "";
+			const windowHeader = typeof req.headers["x-freehand-window-id"] === "string"
+				? req.headers["x-freehand-window-id"]
+				: undefined;
+			const win = ensureClientWindow(windowHeader ?? (url.searchParams.get("windowId") ?? undefined));
+			try {
+				const rendered = workspace.runInWindow(win.id, () =>
+					runtime.renderSessionExport({ sessionId, format }),
+				);
+				const bytes = Buffer.from(rendered.content, "utf8");
+				const safeName = rendered.defaultFilename.replace(/["\\\r\n/]/g, "_");
+				const contentType = rendered.format === "html" ? "text/html; charset=utf-8" : "text/markdown; charset=utf-8";
+				res.writeHead(200, {
+					"Content-Type": contentType,
+					"Content-Length": String(bytes.byteLength),
+					"Content-Disposition": `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(rendered.defaultFilename)}`,
+					"Cache-Control": "no-store",
+					"X-Content-Type-Options": "nosniff",
+					...(rendered.format === "html" ? { "Content-Security-Policy": "sandbox" } : {}),
+					"X-Freehand-Export-Filename": encodeURIComponent(rendered.defaultFilename),
+					"X-Freehand-Export-Bytes": String(bytes.byteLength),
+					"X-Freehand-Export-Session-Id": rendered.sessionId,
+				});
+				res.end(bytes);
+			} catch (error) {
+				sendText(res, 400, errorMessage(error));
+			}
+			return;
+		}
+
+		// Authenticated saved drafts export (JSON) for browser download
+		if (req.method === "GET" && pathname === "/api/drafts-export") {
+			if (!isAuthenticated(req)) {
+				sendText(res, 401, "Unauthorized.");
+				return;
+			}
+			const origin = req.headers.origin;
+			if (origin && origin !== `http://${hostHeader}` && origin !== `https://${hostHeader}`) {
+				sendText(res, 403, "Cross-origin request rejected.");
+				return;
+			}
+			const windowHeader = typeof req.headers["x-freehand-window-id"] === "string"
+				? req.headers["x-freehand-window-id"]
+				: undefined;
+			const win = ensureClientWindow(windowHeader ?? (url.searchParams.get("windowId") ?? undefined));
+			try {
+				const exported = workspace.runInWindow(win.id, () => runtime.buildDraftExport());
+				const bytes = Buffer.from(exported.content, "utf8");
+				const safeName = exported.filename.replace(/["\\\r\n/]/g, "_");
+				res.writeHead(200, {
+					"Content-Type": "application/json; charset=utf-8",
+					"Content-Length": String(bytes.byteLength),
+					"Content-Disposition": `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
+					"Cache-Control": "no-store",
+					"X-Content-Type-Options": "nosniff",
+					"X-Freehand-Export-Filename": encodeURIComponent(exported.filename),
+					"X-Freehand-Drafts-Count": String(exported.draftsCount),
+					"X-Freehand-Unreadable-Count": String(exported.unreadableCount),
+				});
+				res.end(bytes);
+			} catch (error) {
+				sendText(res, 400, errorMessage(error));
+			}
+			return;
+		}
+
 		// RPC endpoint
 		if (req.method === "POST" && pathname.startsWith("/api/rpc/")) {
 			if (!isAuthenticated(req)) {
