@@ -3,6 +3,7 @@ import type { ToolSpec } from "../prompt.js";
 import { proxyFetch } from "../proxy.js";
 import {
 	deploymentName,
+	finiteNumber,
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
 	iterSse,
@@ -358,16 +359,19 @@ export class GeminiProvider implements ModelProvider {
 	}
 
 	private parseGeminiUsage(meta: JsonObject | undefined): NormalizedModelResponse["usage"] {
-		const u = meta ?? {};
-		const prompt = typeof u["promptTokenCount"] === "number" ? u["promptTokenCount"] : 0;
-		const cached = typeof u["cachedContentTokenCount"] === "number" ? u["cachedContentTokenCount"] : 0;
-		const candidates = typeof u["candidatesTokenCount"] === "number" ? u["candidatesTokenCount"] : 0;
-		const thoughts = typeof u["thoughtsTokenCount"] === "number" ? u["thoughtsTokenCount"] : 0;
+		if (!meta) return null;
+		const prompt = finiteNumber(meta["promptTokenCount"]);
+		const cached = finiteNumber(meta["cachedContentTokenCount"]);
+		const candidates = finiteNumber(meta["candidatesTokenCount"]);
+		const thoughts = finiteNumber(meta["thoughtsTokenCount"]);
+		if (prompt === null && cached === null && candidates === null && thoughts === null) {
+			return null;
+		}
 		return {
-			input_tokens: prompt,
-			input_tokens_details: { cached_tokens: cached, cache_write_tokens: 0 },
-			output_tokens: candidates + thoughts,
-			output_tokens_details: { reasoning_tokens: thoughts },
+			input_tokens: prompt ?? 0,
+			input_tokens_details: { cached_tokens: cached ?? 0, cache_write_tokens: 0 },
+			output_tokens: (candidates ?? 0) + (thoughts ?? 0),
+			output_tokens_details: { reasoning_tokens: thoughts ?? 0 },
 		};
 	}
 
@@ -401,7 +405,7 @@ export class GeminiProvider implements ModelProvider {
 		const parts: JsonObject[] = [];
 		let finishReason: string | null = null;
 		let blocked: string | null = null;
-		let usageMeta: JsonObject | undefined;
+		let usageMeta: Record<string, JsonValue> | undefined;
 		let modelVersion = fallbackModel;
 		let startedThought = false;
 
@@ -425,7 +429,12 @@ export class GeminiProvider implements ModelProvider {
 				modelVersion = parsed["modelVersion"];
 			}
 			if (isJsonObject(parsed["usageMetadata"])) {
-				usageMeta = parsed["usageMetadata"];
+				for (const [k, v] of Object.entries(parsed["usageMetadata"])) {
+					if (v !== null && v !== undefined) {
+						usageMeta ??= {};
+						usageMeta[k] = v;
+					}
+				}
 			}
 			blocked = promptBlockReason(parsed["promptFeedback"]) ?? blocked;
 			const candidates = Array.isArray(parsed["candidates"]) ? parsed["candidates"] : [];

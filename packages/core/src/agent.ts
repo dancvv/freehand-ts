@@ -147,6 +147,43 @@ function readJsonOrNull(filePath: string): unknown {
 	}
 }
 
+function hasPositiveNumber(obj: JsonObject, key: string): boolean {
+	const value = obj[key];
+	return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function hasUsageEvidence(obj: JsonObject): boolean {
+	return (
+		hasPositiveNumber(obj, "model_calls") ||
+		hasPositiveNumber(obj, "input_tokens") ||
+		hasPositiveNumber(obj, "cached_tokens") ||
+		hasPositiveNumber(obj, "cache_write_tokens") ||
+		hasPositiveNumber(obj, "output_tokens") ||
+		hasPositiveNumber(obj, "reasoning_tokens") ||
+		hasPositiveNumber(obj, "last_context_tokens")
+	);
+}
+
+function normalizePersistedCost(raw: JsonObject): { readonly costUsd: number; readonly costKnown: boolean } {
+	const hasCostField = "cost_usd" in raw && raw["cost_usd"] !== undefined;
+	const rawCost = raw["cost_usd"];
+	const hasFiniteCost = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0;
+	const costUsd = hasFiniteCost ? rawCost : 0;
+
+	const hasKnownField = "cost_known" in raw && raw["cost_known"] !== undefined;
+	const rawKnown = raw["cost_known"];
+	if (rawKnown === false || (hasKnownField && typeof rawKnown !== "boolean")) {
+		return { costUsd, costKnown: false };
+	}
+	if (hasCostField && !hasFiniteCost) {
+		return { costUsd: 0, costKnown: false };
+	}
+	if (!hasFiniteCost && hasUsageEvidence(raw)) {
+		return { costUsd: 0, costKnown: false };
+	}
+	return { costUsd, costKnown: true };
+}
+
 function transcriptItems(value: unknown): JsonObject[] | null {
 	const items = isJsonObject(value) ? value["items"] : value;
 	return Array.isArray(items) && items.every(isJsonObject) ? items : null;
@@ -481,6 +518,14 @@ interface PendingMessage {
 	readonly id?: string;
 }
 
+interface AccountedResponseState {
+	callCounted: boolean;
+	usageCounted: boolean;
+	costKnown: boolean;
+}
+
+const MAX_ACCOUNTED_RESPONSES = 1024;
+
 export class Agent {
 	public readonly sessionDir: string;
 	public readonly logDir: string;
@@ -523,7 +568,9 @@ export class Agent {
 	private noStreamOptions = false;
 	private inbox: PendingMessage[] = [];
 	private activeReqNum: number | null = null;
-	private readonly accountedResponseIds = new Set<string>();
+	private readonly accountedResponses = new Map<string, AccountedResponseState>();
+	private unknownCostPermanent = false;
+	private lastResponseId: string | null = null;
 	private summaryAcc = "";
 	private pendingSummaries: string[] = [];
 	private compacting = false;
@@ -794,7 +841,16 @@ export class Agent {
 			return false;
 		}
 		this.savedMeta = JSON.stringify(metaRaw);
-		this.meta = { ...this.meta, ...(metaRaw as unknown as Partial<AgentMeta>) };
+		const { costUsd, costKnown } = normalizePersistedCost(metaRaw);
+		this.meta = {
+			...this.meta,
+			...(metaRaw as unknown as Partial<AgentMeta>),
+			cost_usd: costUsd,
+			cost_known: costKnown,
+		};
+		this.unknownCostPermanent = !costKnown;
+		this.accountedResponses.clear();
+		this.lastResponseId = null;
 		this.editedPending = Boolean(this.meta.transcript_edit_pending);
 		const transcriptPath = join(this.sessionDir, "transcript.json");
 		this.transcriptSha = this.meta.transcript_sha;
@@ -1177,7 +1233,13 @@ export class Agent {
 				if (innerErr instanceof CancelledError) throw innerErr;
 				if (innerErr instanceof HTTPStatusError) {
 					const me = new ModelError(innerErr.status, innerErr.body);
-					if (innerErr.status < 500 || (me.code && NON_RETRYABLE_CODES.has(me.code)) || reqAttempt === reqLimit) {
+					// Some servers (e.g. Apple's `fm serve`) report a context overflow as 5xx; resending cannot make it fit.
+					if (
+						innerErr.status < 500 ||
+						(me.code && NON_RETRYABLE_CODES.has(me.code)) ||
+						isContextOverflowError(me.status, me.code, me.body) ||
+						reqAttempt === reqLimit
+					) {
 						throw innerErr;
 					}
 					const wait = innerErr.retryAfterSec ?? retryDelaySec(reqAttempt);
@@ -1332,7 +1394,7 @@ export class Agent {
 						forceRefresh = true;
 						continue;
 					}
-					if (me.code && NON_RETRYABLE_CODES.has(me.code)) {
+					if ((me.code && NON_RETRYABLE_CODES.has(me.code)) || isContextOverflowError(me.status, me.code, me.body)) {
 						throw me;
 					}
 					const isRateLimit =
@@ -1358,6 +1420,7 @@ export class Agent {
 					if (
 						(me.code && NON_RETRYABLE_CODES.has(me.code)) ||
 						isImageInputError(err.body) ||
+						isContextOverflowError(me.status, me.code, me.body) ||
 						(this.editedPending && rejectsTranscriptEdit(me))
 					) {
 						throw me;
@@ -1429,40 +1492,109 @@ export class Agent {
 		throw this.gaveUp(lastErr);
 	}
 
+	private setAccountedResponse(key: string, state: AccountedResponseState): void {
+		if (!this.accountedResponses.has(key) && this.accountedResponses.size >= MAX_ACCOUNTED_RESPONSES) {
+			const oldest = this.accountedResponses.entries().next();
+			if (!oldest.done) {
+				const [oldKey, oldState] = oldest.value;
+				this.accountedResponses.delete(oldKey);
+				if (!oldState.costKnown) {
+					this.unknownCostPermanent = true;
+				}
+			}
+		}
+		this.accountedResponses.set(key, state);
+	}
+
+	private recomputeCostKnown(): void {
+		if (this.unknownCostPermanent) {
+			this.meta.cost_known = false;
+			return;
+		}
+		for (const entry of this.accountedResponses.values()) {
+			if (!entry.costKnown) {
+				this.meta.cost_known = false;
+				return;
+			}
+		}
+		this.meta.cost_known = true;
+	}
+
 	public accountUsage(resp: NormalizedModelResponse): void {
 		const u = resp.usage;
-		if (!u) return;
-		if (resp.response_id) {
-			const key = JSON.stringify([this.provider.name, this.cfg.api_base, resp.response_id]);
-			if (this.accountedResponseIds.has(key)) return;
-			this.accountedResponseIds.add(key);
-		}
-		const inp = u.input_tokens;
-		const cached = u.input_tokens_details.cached_tokens;
-		const written = u.input_tokens_details.cache_write_tokens;
-		const out = u.output_tokens;
-		const reasoning = u.output_tokens_details.reasoning_tokens;
+		const key = resp.response_id
+			? JSON.stringify([this.provider.name, this.cfg.api_base, resp.response_id])
+			: null;
+		const existing = key ? this.accountedResponses.get(key) : undefined;
+		const needCall = !existing?.callCounted;
+		const needUsage = u !== null && !existing?.usageCounted;
+		if (!needCall && !needUsage) return;
 
-		const { costUsd, known } = computeUsageCost({
-			model: this.cfg.model,
-			usage: u,
-			overridePricing: this.cfg.pricing_per_token,
-			homeDir: this.authStore.root,
-		});
-		if (!known) {
-			this.meta.cost_known = false;
+		const latencyS = resp._latency_s ?? 0;
+		if (needCall) {
+			this.meta.model_calls += 1;
+			this.meta.model_latency_s =
+				Math.round((this.meta.model_latency_s + latencyS) * 10) / 10;
+			this.lastResponseId = key;
 		}
-		this.meta.model_calls += 1;
-		this.meta.input_tokens += inp;
-		this.meta.cached_tokens += cached;
-		this.meta.cache_write_tokens += written;
-		this.meta.output_tokens += out;
-		this.meta.reasoning_tokens += reasoning;
-		this.meta.cost_usd = Math.round((this.meta.cost_usd + costUsd) * 1e6) / 1e6;
-		this.meta.last_context_tokens = inp;
-		this.contextEst = null;
-		this.meta.model_latency_s =
-			Math.round((this.meta.model_latency_s + (resp._latency_s ?? 0)) * 10) / 10;
+
+		if (needUsage && u !== null) {
+			const inp = u.input_tokens;
+			const cached = u.input_tokens_details.cached_tokens;
+			const written = u.input_tokens_details.cache_write_tokens;
+			const out = u.output_tokens;
+			const reasoning = u.output_tokens_details.reasoning_tokens;
+
+			const { costUsd, known } = computeUsageCost({
+				model: this.cfg.model,
+				usage: u,
+				overridePricing: this.cfg.pricing_per_token,
+				homeDir: this.authStore.root,
+			});
+			if (!known) {
+				this.unknownCostPermanent = true;
+			}
+			if (key) {
+				this.setAccountedResponse(key, { callCounted: true, usageCounted: true, costKnown: known });
+			}
+			this.recomputeCostKnown();
+
+			this.meta.input_tokens += inp;
+			this.meta.cached_tokens += cached;
+			this.meta.cache_write_tokens += written;
+			this.meta.output_tokens += out;
+			this.meta.reasoning_tokens += reasoning;
+			this.meta.cost_usd = Math.round((this.meta.cost_usd + costUsd) * 1e6) / 1e6;
+			if (needCall || (key !== null && key === this.lastResponseId)) {
+				this.meta.last_context_tokens = inp;
+				this.contextEst = null;
+			}
+
+			this.journal("model_call", {
+				request: this.activeReqNum,
+				...(resp.response_id ? { response_id: resp.response_id } : {}),
+				model: resp.model,
+				request_model: this.cfg.model,
+				...(this.compacting ? { purpose: "compaction" } : {}),
+				status: resp.status,
+				input_tokens: inp,
+				cached_tokens: cached,
+				cache_write_tokens: written,
+				output_tokens: out,
+				reasoning_tokens: reasoning,
+				cost_usd: known ? Math.round(costUsd * 1e6) / 1e6 : null,
+				latency_s: Math.round((needCall ? latencyS : 0) * 10) / 10,
+				...(resp.incomplete_details ? { incomplete: resp.incomplete_details } : {}),
+			});
+			return;
+		}
+
+		if (key) {
+			this.setAccountedResponse(key, { callCounted: true, usageCounted: false, costKnown: false });
+		} else {
+			this.unknownCostPermanent = true;
+		}
+		this.recomputeCostKnown();
 
 		this.journal("model_call", {
 			request: this.activeReqNum,
@@ -1471,13 +1603,13 @@ export class Agent {
 			request_model: this.cfg.model,
 			...(this.compacting ? { purpose: "compaction" } : {}),
 			status: resp.status,
-			input_tokens: inp,
-			cached_tokens: cached,
-			cache_write_tokens: written,
-			output_tokens: out,
-			reasoning_tokens: reasoning,
-			cost_usd: known ? Math.round(costUsd * 1e6) / 1e6 : null,
-			latency_s: Math.round((resp._latency_s ?? 0) * 10) / 10,
+			input_tokens: null,
+			cached_tokens: null,
+			cache_write_tokens: null,
+			output_tokens: null,
+			reasoning_tokens: null,
+			cost_usd: null,
+			latency_s: Math.round(latencyS * 10) / 10,
 			...(resp.incomplete_details ? { incomplete: resp.incomplete_details } : {}),
 		});
 	}
@@ -1796,6 +1928,20 @@ export class Agent {
 				summary: `max_session_cost_usd=${this.cfg.max_session_cost_usd} reached`,
 			};
 		}
+		if (!this.meta.cost_known) {
+			if (this.cfg.max_cost_usd !== null) {
+				return {
+					status: "stopped_max_cost",
+					summary: `max_cost_usd=${this.cfg.max_cost_usd} cannot be enforced because model cost is unknown`,
+				};
+			}
+			if (this.cfg.max_session_cost_usd !== null) {
+				return {
+					status: "stopped_max_cost",
+					summary: `max_session_cost_usd=${this.cfg.max_session_cost_usd} cannot be enforced because model cost is unknown`,
+				};
+			}
+		}
 		return null;
 	}
 
@@ -1960,7 +2106,7 @@ export class Agent {
 			}
 			this.accountUsage(resp);
 			overflowCompacted = false;
-			if (usageCheckpoint) {
+			if (usageCheckpoint && resp.usage !== null) {
 				this.meta.compaction_usage = { ...usageCheckpoint, tokens: this.meta.last_context_tokens };
 			}
 
