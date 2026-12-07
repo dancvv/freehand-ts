@@ -627,6 +627,17 @@ try {
 	const putBackBtn = page.locator('[data-history-action="put-back"]');
 	await expect(putBackBtn).toBeVisible({ timeout: 10_000 });
 	await expect(putBackBtn).toHaveText("Put them back");
+
+	// Post-revert edit to conflict.txt: clicking "Put them back" surfaces the conflict, preserves the edit, and retains the banner/backup!
+	writeFileSync(join(cwd, "conflict.txt"), "edited-after-revert\n");
+	await putBackBtn.click();
+	await expect(page.locator("#notice")).toContainText("changed after the forced revert", { timeout: 10_000 });
+	await expect(putBackBtn).toBeVisible();
+	await expect(putBackBtn).toBeEnabled();
+	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "edited-after-revert\n");
+
+	// After restoring the baseline, clicking the retained "Put them back" button restores human-after-preview!
+	writeFileSync(join(cwd, "conflict.txt"), "base\n");
 	await putBackBtn.click();
 	await expect(putBackBtn).toBeHidden({ timeout: 10_000 });
 	assert.equal(readFileSync(join(cwd, "conflict.txt"), "utf8"), "human-after-preview\n");

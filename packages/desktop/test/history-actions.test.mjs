@@ -532,7 +532,14 @@ test("HistoryActionsService line-aware rewind preserves disjoint edits, guards s
 	await assert.rejects(() => busyService.putBack({ sessionId }), /Another conversation is working in this folder/);
 	assert.equal(readFileSync(join(env.cwd, "conflict.txt"), "utf8"), "orig\n");
 
-	// putBack works across fresh FreehandSession.open() calls, restores human-v2, and clears overwrittenPaths!
+	// Post-revert overlapping edit blocks putBack cleanly and retains overwrittenPaths!
+	writeFileSync(join(env.cwd, "conflict.txt"), "edited-after-revert\n");
+	await assert.rejects(() => service.putBack({ sessionId }), /changed after the forced revert/);
+	assert.equal(readFileSync(join(env.cwd, "conflict.txt"), "utf8"), "edited-after-revert\n");
+	assert.deepEqual(service.inspect({ sessionId }).overwrittenPaths, ["conflict.txt"]);
+
+	// Once baseline is restored, putBack works across fresh FreehandSession.open() calls, restores human-v2, and clears overwrittenPaths!
+	writeFileSync(join(env.cwd, "conflict.txt"), "orig\n");
 	const restored = await service.putBack({ sessionId });
 	assert.deepEqual(restored.files.map((f) => f.path), ["conflict.txt"]);
 	assert.equal(readFileSync(join(env.cwd, "conflict.txt"), "utf8"), "human-v2\n");

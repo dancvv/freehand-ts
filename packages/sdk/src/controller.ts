@@ -87,6 +87,7 @@ import {
 	sessionSandboxConfig,
 	readSessionConfig,
 	resumeConfig,
+	SnapshotConflict,
 	SnapshotError,
 	Snapshots,
 	writeSessionConfig,
@@ -829,6 +830,9 @@ export class FreehandSession {
 			try {
 				done = await this.snapshots.putBack();
 			} catch (error) {
+				if (error instanceof SnapshotConflict) {
+					throw new HistoryActionError(error.message, "snapshot_conflict", error.paths);
+				}
 				if (error instanceof SnapshotError) {
 					throw new HistoryActionError(`The files could not be restored: ${error.message}`, "snapshot_error");
 				}
