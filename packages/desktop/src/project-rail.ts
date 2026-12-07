@@ -1,4 +1,6 @@
-import type { ProjectGroup, RecentSession, Workspace } from "./protocol.js";
+import type { ProjectGroup, RecentSession, Reply, Workspace } from "./protocol.js";
+import { renderHighlightedText } from "./search-highlight.js";
+import type { SessionSearchResponse } from "./session-library-protocol.js";
 
 export interface ProjectLabel {
 	readonly name: string;
@@ -41,6 +43,7 @@ export interface RailModelInput {
 	readonly recent: readonly RecentSession[];
 	readonly activeSessionId: string | null;
 	readonly query: string;
+	readonly searchSnippets?: ReadonlyMap<string, string>;
 	readonly isProjectExpanded: (path: string) => boolean;
 	readonly filterCollapsedPaths?: ReadonlySet<string>;
 	readonly isRunning: (sessionId: string) => boolean;
@@ -76,6 +79,7 @@ export interface ProjectRailOptions {
 	readonly onTrustProject: (path: string) => void;
 	readonly onRemoveProject: (path: string) => void;
 	readonly onCopyPath: (path: string) => void;
+	readonly searchSessions?: (query: string) => Promise<Reply<SessionSearchResponse>>;
 }
 
 type FocusDescriptor =
@@ -203,6 +207,7 @@ export function computeRailModel(input: RailModelInput): RailModel {
 		const filteredSessions = hasQuery
 			? sessions.filter((item) => {
 				if (folderMatches) return true;
+				if (input.searchSnippets?.has(item.id)) return true;
 				const shownTitle = input.displayTitle(item.id, item.title);
 				return matches(shownTitle) || matches(item.cwd);
 			})
@@ -233,6 +238,8 @@ export function computeRailModel(input: RailModelInput): RailModel {
 
 	const ungrouped = input.recent.filter((item) => {
 		if (input.project !== null || item.project !== null) return false;
+		if (!hasQuery) return true;
+		if (input.searchSnippets?.has(item.id)) return true;
 		const shownTitle = input.displayTitle(item.id, item.title);
 		return matches(shownTitle) || matches(item.cwd) || matches("no project");
 	});
@@ -276,6 +283,11 @@ export class ProjectRail {
 	private currentView: Workspace | null = null;
 	private busy = false;
 	private lastQuery = "";
+	private lastActiveSessionId: string | null = null;
+	private searchGen = 0;
+	private searchTimer: ReturnType<typeof setTimeout> | null = null;
+	private searchQuery = "";
+	private searchSnippets = new Map<string, string>();
 	private readonly filterCollapsedPaths = new Set<string>();
 
 	private activeMenu: {
@@ -310,13 +322,53 @@ export class ProjectRail {
 	};
 
 	private readonly handleFilterInput = (): void => {
-		const nextQuery = this.opts.filterInput.value.trim().toLowerCase();
-		if (nextQuery !== this.lastQuery) {
+		const trimmed = this.opts.filterInput.value.trim();
+		const nextQuery = trimmed.toLowerCase();
+		const changed = nextQuery !== this.lastQuery;
+		if (changed) {
 			this.lastQuery = nextQuery;
 			this.filterCollapsedPaths.clear();
+			this.opts.list.scrollTop = 0;
+		}
+		if (!nextQuery) {
+			this.resetSearchState();
+			if (this.currentView) {
+				this.renderTree(this.currentView, { busy: this.busy });
+			}
+			return;
+		}
+		if (this.searchQuery !== nextQuery) {
+			this.searchQuery = "";
+			this.searchSnippets = new Map();
 		}
 		if (this.currentView) {
 			this.renderTree(this.currentView, { busy: this.busy });
+		}
+		if (this.opts.searchSessions && (changed || this.searchQuery !== nextQuery)) {
+			const mine = ++this.searchGen;
+			if (this.searchTimer) clearTimeout(this.searchTimer);
+			this.searchTimer = setTimeout(async () => {
+				this.searchTimer = null;
+				try {
+					const reply = await this.opts.searchSessions!(trimmed);
+					if (mine !== this.searchGen) return;
+					if (this.opts.filterInput.value.trim().toLowerCase() !== nextQuery) return;
+					if (!reply.ok) return;
+					const nextSnippets = new Map<string, string>();
+					for (const hit of reply.data.hits) {
+						if (!hit.item.archived) {
+							nextSnippets.set(hit.item.id, hit.snippet);
+						}
+					}
+					this.searchQuery = nextQuery;
+					this.searchSnippets = nextSnippets;
+					if (this.currentView) {
+						this.renderTree(this.currentView, { busy: this.busy });
+					}
+				} catch {
+					// Keep local sidebar filtering usable if search fails.
+				}
+			}, 90);
 		}
 	};
 
@@ -417,6 +469,7 @@ export class ProjectRail {
 
 	public dispose(): void {
 		this.closeMenu(false);
+		this.resetSearchState();
 		this.opts.filterInput.removeEventListener("input", this.handleFilterInput);
 		this.opts.filterInput.removeEventListener("keydown", this.handleFilterKeydown);
 		this.opts.list.removeEventListener("keydown", this.handleListKeydown);
@@ -441,14 +494,21 @@ export class ProjectRail {
 		if (openMenuPath) this.closeMenu(false);
 
 		const activeId = workspace.session?.meter.sessionId ?? null;
+		const activeChanged = activeId !== null && activeId !== this.lastActiveSessionId;
+		this.lastActiveSessionId = activeId;
 		const visiblePaths = this.opts.collectPaths(workspace);
 		const itemDepths = this.opts.computePathDepths(visiblePaths, 1);
+		const rawQuery = this.opts.filterInput.value.trim();
+		const activeSnippets = rawQuery && this.searchQuery === rawQuery.toLowerCase()
+			? this.searchSnippets
+			: undefined;
 		const model = computeRailModel({
 			project: workspace.project,
 			projectGroups: workspace.projectGroups,
 			recent: workspace.recent,
 			activeSessionId: activeId,
 			query: this.opts.filterInput.value,
+			searchSnippets: activeSnippets,
 			isProjectExpanded: this.opts.isProjectExpanded,
 			filterCollapsedPaths: this.filterCollapsedPaths,
 			isRunning: this.opts.isRunning,
@@ -491,13 +551,27 @@ export class ProjectRail {
 				pin.setAttribute("aria-label", "Pinned");
 				titleRow.append(pin);
 			}
-			titleRow.append(el("span", shownTitle, "session-title"));
+			const titleEl = el("span", undefined, "session-title");
+			if (model.hasQuery) {
+				renderHighlightedText(titleEl, shownTitle, rawQuery, Infinity);
+			} else {
+				titleEl.textContent = shownTitle;
+			}
+			titleRow.append(titleEl);
 			if (isRunning) {
 				titleRow.append(el("span", "Running", "session-status-badge is-running"));
 			} else if (isUnread) {
 				titleRow.append(el("span", "Updated", "session-status-badge is-unread"));
 			}
 			body.append(titleRow);
+
+			const searchSnippet = model.hasQuery ? activeSnippets?.get(item.id) : undefined;
+			if (searchSnippet) {
+				button.classList.add("hit");
+				const lineEl = el("span", undefined, "session-search-line");
+				renderHighlightedText(lineEl, searchSnippet, rawQuery, 12);
+				body.append(lineEl);
+			}
 
 			const showSecondaryMeta = groupPath === undefined
 				? true
@@ -680,6 +754,9 @@ export class ProjectRail {
 
 		if (focusSnapshot) {
 			this.restoreFocus(focusSnapshot);
+		} else if (activeChanged) {
+			const activeRow = this.opts.list.querySelector<HTMLElement>('.session-item[aria-current="true"]');
+			activeRow?.scrollIntoView({ block: "nearest" });
 		}
 	}
 
@@ -738,10 +815,22 @@ export class ProjectRail {
 		this.opts.listHeading.textContent = workspace.projectGroups.length > 0 ? "Projects" : "Sessions";
 	}
 
+	private resetSearchState(): void {
+		this.searchGen += 1;
+		if (this.searchTimer) {
+			clearTimeout(this.searchTimer);
+			this.searchTimer = null;
+		}
+		this.searchQuery = "";
+		this.searchSnippets = new Map();
+	}
+
 	private clearFilter(): void {
 		this.opts.filterInput.value = "";
 		this.lastQuery = "";
+		this.resetSearchState();
 		this.filterCollapsedPaths.clear();
+		this.opts.list.scrollTop = 0;
 		if (this.currentView) {
 			this.renderTree(this.currentView, { busy: this.busy });
 		}

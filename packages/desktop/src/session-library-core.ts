@@ -697,6 +697,22 @@ function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntry[] {
 	return out;
 }
 
+function adjustSurrogateStart(line: string, index: number): number {
+	if (index > 0 && index < line.length) {
+		const code = line.charCodeAt(index);
+		if (code >= 0xdc00 && code <= 0xdfff) return index - 1;
+	}
+	return index;
+}
+
+function adjustSurrogateEnd(line: string, index: number): number {
+	if (index > 0 && index < line.length) {
+		const prev = line.charCodeAt(index - 1);
+		if (prev >= 0xd800 && prev <= 0xdbff) return index + 1;
+	}
+	return index;
+}
+
 function findMatchingSnippet(texts: readonly string[], needle: string, terms: readonly string[]): string | null {
 	for (const text of texts) {
 		for (const rawLine of text.split(/\r?\n/)) {
@@ -704,12 +720,18 @@ function findMatchingSnippet(texts: readonly string[], needle: string, terms: re
 			if (!line) continue;
 			const lower = line.toLowerCase();
 			let index = lower.indexOf(needle);
+			let matchedLen = needle.length;
 			if (index < 0 && terms.length > 1 && terms.every((term) => lower.includes(term))) {
-				index = lower.indexOf(terms[0] ?? "");
+				const firstTerm = terms[0] ?? "";
+				index = lower.indexOf(firstTerm);
+				matchedLen = firstTerm.length;
 			}
 			if (index >= 0) {
-				const start = Math.max(0, index - 40);
-				const end = Math.min(line.length, index + 80);
+				if (lower.length !== line.length) {
+					return line.length > 240 ? `${line.slice(0, adjustSurrogateEnd(line, 240))}…` : line;
+				}
+				const start = adjustSurrogateStart(line, Math.max(0, index - 40));
+				const end = adjustSurrogateEnd(line, Math.min(line.length, index + Math.max(80, matchedLen + 40)));
 				return `${start > 0 ? "…" : ""}${line.slice(start, end)}${end < line.length ? "…" : ""}`;
 			}
 		}

@@ -386,6 +386,30 @@
 	font-weight: 580;
 }
 
+#sidebar .session-item .session-title mark {
+	background: var(--accent-soft);
+	color: var(--ink);
+	font-weight: 650;
+	border-radius: 2px;
+}
+
+#sidebar .session-item .session-search-line {
+	display: block;
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	color: var(--muted);
+	font-size: 11px;
+	line-height: 1.35;
+}
+
+#sidebar .session-item .session-search-line mark {
+	background: none;
+	color: var(--ink);
+	font-weight: 600;
+}
+
 #sidebar .session-status-badge {
 	flex: 0 0 auto;
 	font-size: 10px;
