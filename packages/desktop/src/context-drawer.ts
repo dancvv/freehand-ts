@@ -14,6 +14,14 @@ const KIND_LABELS: Readonly<Record<ModelContextKind, string>> = {
 const COALESCE_STRIP_THRESHOLD = 160;
 const currency = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 4 });
 
+export function formatMeterCost(meter: {
+	readonly costKnown?: boolean | null;
+	readonly costUsd?: number | null;
+}): string {
+	const known = meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd);
+	return known ? currency.format(meter.costUsd) : "Cost unknown";
+}
+
 export function formatContextTokens(count: number): string {
 	if (!Number.isFinite(count) || count <= 0) return "0";
 	if (count >= 1e6) return `${(count / 1e6).toFixed(1)}M`;
@@ -469,8 +477,8 @@ export class ContextDrawer {
 		const used = hasWindow
 			? `${formatContextTokens(meter.lastContextTokens)} of ${formatContextTokens(meter.contextWindow ?? 0)} tokens in context`
 			: `${formatContextTokens(meter.lastContextTokens)} tokens in context`;
-		const cost = meter.costKnown ? currency.format(meter.costUsd) : "";
-		this.ui.menuSummary.textContent = [used, cost].filter(Boolean).join(" · ");
+		const cost = formatMeterCost(meter);
+		this.ui.menuSummary.textContent = `${used} · ${cost}`;
 		this.ui.menuSummary.hidden = false;
 	}
 }

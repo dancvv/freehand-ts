@@ -225,6 +225,8 @@ test("@ file search stays strictly inside workspace cwd and respects .gitignore"
 	await writeFile(join(project, "ignored.log"), "secret");
 	await writeFile(join(project, "src", "helper.ts"), "export const x = 1;\n");
 	await writeFile(join(project, "README.md"), "# Project\n");
+	await writeFile(join(project, 'quoted"name.ts'), "export const q = 1;\n");
+	await writeFile(join(project, "中文.ts"), "export const zh = 1;\n");
 	await writeFile(join(outside, "outside-secret.txt"), "external");
 
 	execFileSync("git", ["init", "-q"], { cwd: project });
@@ -233,11 +235,17 @@ test("@ file search stays strictly inside workspace cwd and respects .gitignore"
 	assert.ok(all.includes("src/helper.ts"));
 	assert.ok(all.includes("src/"));
 	assert.ok(all.includes("README.md"));
+	assert.ok(all.includes('quoted"name.ts'), `Expected unescaped quoted filename, got: ${JSON.stringify(all)}`);
+	assert.ok(all.includes("中文.ts"), `Expected unescaped Unicode filename, got: ${JSON.stringify(all)}`);
 	assert.equal(all.includes("ignored.log"), false);
 	assert.equal(all.some((entry) => entry.includes("outside")), false);
 
 	const matches = await searchComposerFiles(project, "help");
 	assert.equal(matches[0], "src/helper.ts");
+	const quotedMatches = await searchComposerFiles(project, 'quoted"');
+	assert.equal(quotedMatches[0], 'quoted"name.ts');
+	const unicodeMatches = await searchComposerFiles(project, "中文");
+	assert.equal(unicodeMatches[0], "中文.ts");
 });
 
 test("inspectPickedFile handles external image, text, oversized/NUL errors, and binary path cards", async (t) => {

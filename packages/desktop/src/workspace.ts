@@ -933,7 +933,7 @@ export class DesktopWorkspace {
 				lastContextTokens: number("last_context_tokens"),
 				contextWindow: config.context_window,
 				costUsd: number("cost_usd"),
-				costKnown: info.meta["cost_known"] !== false,
+				costKnown: readMetaCostKnown(info.meta),
 				connectionId: connectionIdentity.connectionId,
 				connectionScope: connectionIdentity.connectionScope,
 			},
@@ -1809,6 +1809,20 @@ export function errorMessage(error: unknown): string {
 	return (error instanceof Error ? error.message : String(error)).slice(0, 4_000);
 }
 
+function readMetaCostKnown(meta: JsonObject): boolean {
+	const rawKnown = meta["cost_known"];
+	const rawCost = meta["cost_usd"];
+	if (rawKnown === false || rawKnown === null) return false;
+	if (rawCost === null) return false;
+	if (rawCost !== undefined && (typeof rawCost !== "number" || !Number.isFinite(rawCost))) return false;
+	if (typeof rawKnown === "boolean") return rawKnown;
+	if (rawKnown !== undefined) return false;
+	if (typeof rawCost === "number" && Number.isFinite(rawCost)) return true;
+	const turns = typeof meta["turn"] === "number" ? meta["turn"] : 0;
+	const calls = typeof meta["model_calls"] === "number" ? meta["model_calls"] : 0;
+	return turns === 0 && calls === 0;
+}
+
 function meterFor(session: FreehandSession, home: string): Meter {
 	const { sessionDir, ...meter } = session.statusSnapshot();
 	let raw: JsonObject;
@@ -1820,6 +1834,7 @@ function meterFor(session: FreehandSession, home: string): Meter {
 	const connectionIdentity = resolveSessionConnectionScope(raw, home);
 	return {
 		...meter,
+		costKnown: meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd),
 		connectionId: connectionIdentity.connectionId,
 		connectionScope: connectionIdentity.connectionScope,
 	};
