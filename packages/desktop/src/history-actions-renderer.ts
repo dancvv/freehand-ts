@@ -145,6 +145,20 @@ const STYLE_CSS = `
 .rewind-file .removed {
 	color: #cf222e;
 }
+.rewind-file .rewind-kept,
+.rewind-file .rewind-conflict {
+	font-size: 11px;
+	white-space: nowrap;
+	margin-left: auto;
+	margin-right: 4px;
+}
+.rewind-file .rewind-kept {
+	color: var(--muted, #666);
+}
+.rewind-file .rewind-conflict {
+	color: var(--red, #cf222e);
+	font-weight: 500;
+}
 .rewind-status {
 	font-size: 12px;
 	color: var(--muted, #666);
@@ -159,6 +173,37 @@ const STYLE_CSS = `
 	justify-content: flex-end;
 	gap: 8px;
 	margin-top: 14px;
+}
+.rewind-dialog .rewind-confirm.danger {
+	background: var(--red, #cf222e);
+	color: #fff;
+	border-color: transparent;
+}
+.history-put-back-banner {
+	position: fixed;
+	bottom: 20px;
+	right: 20px;
+	z-index: 60;
+	max-width: min(460px, calc(100vw - 32px));
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 10px;
+	padding: 10px 14px;
+	border-radius: 10px;
+	border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
+	background: var(--panel, #1e1f22);
+	color: var(--ink, inherit);
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+	font-size: 12.5px;
+}
+.history-put-back-banner .history-put-back-text {
+	flex: 1 1 200px;
+}
+.history-put-back-banner .history-put-back-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
 }
 `;
 
@@ -179,6 +224,7 @@ export interface HistoryActionsRendererOptions {
 	readonly applyDraft: (sessionId: string, draft: ComposerDraft) => void;
 	readonly focusComposer: () => void;
 	readonly onError: (message: string, recovery?: SettingsChange["scope"]) => void;
+	readonly onInfo?: (message: string) => void;
 	readonly onNoticeClear?: () => void;
 }
 
@@ -241,6 +287,7 @@ function historyDecorationKey(inspection: HistoryInspection, disabled: boolean):
 		inspection.busy ? "1" : "0",
 		disabled ? "1" : "0",
 		inspection.tryAgain ? `${inspection.tryAgain.n}:${inspection.tryAgain.entryIndex}` : "-",
+		inspection.overwrittenPaths.join(","),
 	].join("|");
 }
 
@@ -290,6 +337,9 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 	let syncGeneration = 0;
 	let actionBusy = false;
 	let activeDialog: HTMLDialogElement | null = null;
+	let putBackBanner: HTMLElement | null = null;
+	let putBackBannerKey = "";
+	let dismissedPutBackKey = "";
 	let disposed = false;
 
 	const closeDialog = () => {
@@ -300,13 +350,99 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 		}
 	};
 
+	const hidePutBackBanner = () => {
+		if (putBackBanner) {
+			putBackBanner.remove();
+			putBackBanner = null;
+		}
+		putBackBannerKey = "";
+	};
+
+	const showPutBackBanner = (sessionId: string, paths: readonly string[], fresh: boolean) => {
+		if (disposed || paths.length === 0 || options.getSessionId() !== sessionId) {
+			hidePutBackBanner();
+			return;
+		}
+		const key = `${sessionId}|${paths.join(",")}`;
+		if (!fresh && dismissedPutBackKey === key) return;
+		if (fresh) dismissedPutBackKey = "";
+		if (putBackBanner && putBackBannerKey === key && putBackBanner.isConnected) return;
+		hidePutBackBanner();
+
+		const banner = el("div", "", "history-put-back-banner");
+		banner.setAttribute("role", "status");
+		banner.dataset.sessionId = sessionId;
+		const listed =
+			paths.slice(0, 3).join(", ") +
+			(paths.length > 3 ? ` and ${paths.length - 3} more` : "");
+		const text = el(
+			"span",
+			`Rewound; your changes to ${paths.length} file${paths.length === 1 ? "" : "s"} were replaced (${listed}).`,
+			"history-put-back-text",
+		);
+		const actions = el("div", "", "history-put-back-actions");
+		const putBackBtn = el("button", "Put them back", "history-put-back-btn");
+		putBackBtn.type = "button";
+		putBackBtn.dataset.historyAction = "put-back";
+		const dismissBtn = el("button", "Dismiss", "outline history-put-back-dismiss");
+		dismissBtn.type = "button";
+
+		dismissBtn.addEventListener("click", () => {
+			dismissedPutBackKey = key;
+			hidePutBackBanner();
+		});
+
+		putBackBtn.addEventListener("click", () => {
+			if (actionBusy || disposed || options.getSessionId() !== sessionId) return;
+			actionBusy = true;
+			putBackBtn.disabled = true;
+			dismissBtn.disabled = true;
+			options.onNoticeClear?.();
+			void (async () => {
+				try {
+					const result = await unwrap(() => options.bridge.historyPutBack({ sessionId }));
+					if (disposed || options.getSessionId() !== sessionId) return;
+					dismissedPutBackKey = "";
+					hidePutBackBanner();
+					options.applyView(result.view);
+					options.onInfo?.(
+						`Put back ${result.files.length} file${result.files.length === 1 ? "" : "s"}.`,
+					);
+					options.focusComposer();
+				} catch (error) {
+					if (disposed || options.getSessionId() !== sessionId) return;
+					putBackBtn.disabled = false;
+					dismissBtn.disabled = false;
+					const { message, recovery } = errorDetails(error);
+					options.onError(message, recovery);
+				} finally {
+					actionBusy = false;
+				}
+			})();
+		});
+
+		actions.append(putBackBtn, dismissBtn);
+		banner.append(text, actions);
+		document.body.append(banner);
+		putBackBanner = banner;
+		putBackBannerKey = key;
+	};
+
 	const openRewindDialog = (
 		sessionId: string,
 		target: HistoryAskedTarget,
 		inspection: HistoryInspection,
-	): Promise<RewindMode | null> => {
+		onConfirm: (choice: {
+			readonly what: RewindMode;
+			readonly force: boolean;
+			readonly previewToken: string | null;
+		}) => Promise<
+			| { readonly ok: true }
+			| { readonly ok: false; readonly retryPreview: boolean; readonly message: string; readonly recovery?: SettingsChange["scope"] }
+		>,
+	): Promise<void> => {
 		closeDialog();
-		return new Promise<RewindMode | null>((resolveChoice) => {
+		return new Promise<void>((resolveDone) => {
 			const dialog = el("dialog", "", "settings-dialog rewind-dialog");
 			activeDialog = dialog;
 			const form = el("form");
@@ -356,6 +492,9 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 			const radios = new Map<RewindMode, { readonly input: HTMLInputElement; readonly row: HTMLLabelElement }>();
 			let selectedMode: RewindMode = "both";
 			let loading = true;
+			let submitting = false;
+			let conflicts = 0;
+			let previewToken: string | null = null;
 
 			for (const def of modeDefs) {
 				const row = el("label", "", "rewind-mode-option");
@@ -386,23 +525,34 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 			document.body.append(dialog);
 
 			let settled = false;
-			const finish = (choice: RewindMode | null) => {
+			const finish = () => {
 				if (settled) return;
 				settled = true;
 				if (activeDialog === dialog) activeDialog = null;
 				if (dialog.open) dialog.close();
 				dialog.remove();
-				resolveChoice(choice);
+				resolveDone();
 			};
 
 			const isActive = () =>
 				!disposed && !settled && dialog.open && dialog.isConnected && options.getSessionId() === sessionId;
 
+			const willOverwriteConflicts = () => {
+				const chosen = radios.get(selectedMode);
+				const revertsFiles = selectedMode === "both" || selectedMode === "code";
+				return conflicts > 0 && revertsFiles && Boolean(chosen && !chosen.input.disabled);
+			};
+
 			const updateConfirmState = () => {
 				const chosen = radios.get(selectedMode);
 				const revertsFiles = selectedMode === "both" || selectedMode === "code";
+				const danger = willOverwriteConflicts();
 				listing.classList.toggle("not-restoring", !revertsFiles);
-				confirmBtn.disabled = !chosen || chosen.input.disabled || (loading && revertsFiles);
+				confirmBtn.textContent = danger ? "Revert anyway" : "Confirm rewind";
+				confirmBtn.classList.toggle("danger", danger);
+				confirmBtn.disabled = submitting || !chosen || chosen.input.disabled || (loading && revertsFiles);
+				cancelBtn.disabled = submitting;
+				closeBtn.disabled = submitting;
 			};
 
 			for (const [mode, { input }] of radios) {
@@ -414,23 +564,25 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 				});
 			}
 
-			closeBtn.addEventListener("click", () => finish(null));
-			cancelBtn.addEventListener("click", () => finish(null));
+			closeBtn.addEventListener("click", () => { if (!submitting) finish(); });
+			cancelBtn.addEventListener("click", () => { if (!submitting) finish(); });
 			dialog.addEventListener("cancel", (event) => {
 				event.preventDefault();
-				finish(null);
-			});
-			form.addEventListener("submit", (event) => {
-				event.preventDefault();
-				if (!confirmBtn.disabled && isActive()) finish(selectedMode);
+				if (!submitting) finish();
 			});
 
-			const renderPreview = (data: HistoryRewindPreview) => {
+			const renderPreview = (data: HistoryRewindPreview, staleBanner?: string) => {
 				listing.replaceChildren();
 				for (const file of data.files) {
 					const row = el("div", "", "rewind-file");
 					const name = el("span", file.path, "file-name");
 					name.title = file.path;
+					row.append(name);
+					if (file.conflict) {
+						row.append(el("span", "Overwrites your changes", "rewind-conflict"));
+					} else if (file.kept) {
+						row.append(el("span", "Keeps your changes", "rewind-kept"));
+					}
 					const stat = el("span", "", "file-stat");
 					if (file.status === "A") {
 						stat.append(el("span", "Delete", "removed"));
@@ -439,9 +591,12 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 					} else {
 						stat.append(el("span", `+${file.added}`, "added"), el("span", `−${file.deleted}`, "removed"));
 					}
-					row.append(name, stat);
+					row.append(stat);
 					listing.append(row);
 				}
+
+				conflicts = data.files.filter((file) => file.conflict).length;
+				previewToken = data.previewToken;
 
 				const allowFiles = data.canRevertFiles && !data.off && data.files.length > 0;
 				const allowTalk = data.canRevertConversation;
@@ -465,23 +620,34 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 					}
 				}
 
+				const conflictNote = conflicts > 0
+					? `${conflicts} file${conflicts === 1 ? "" : "s"} also changed after the agent edited ${conflicts === 1 ? "it" : "them"}, in the same places. Reverting replaces those changes; you can put them back afterwards.`
+					: "";
+				let summaryText: string;
 				if (!allowTalk && allowFiles) {
-					status.textContent = "A context edit took this message out of the transcript; only the files can go back.";
+					summaryText = conflictNote
+						? `A context edit took this message out of the transcript; only the files can go back. ${conflictNote}`
+						: "A context edit took this message out of the transcript; only the files can go back.";
 				} else if (!allowTalk && !allowFiles) {
-					status.textContent = data.off ?? "This message can no longer be rewound.";
+					summaryText = data.off ?? "This message can no longer be rewound.";
 				} else if (data.off) {
-					status.textContent = data.off;
+					summaryText = data.off;
+				} else if (conflictNote) {
+					summaryText = conflictNote;
 				} else if (data.files.length === 0) {
-					status.textContent = "No file changes to revert.";
+					summaryText = "No file changes to revert.";
+				} else if (data.files.some((file) => file.kept)) {
+					summaryText = `${data.files.length} file${data.files.length === 1 ? "" : "s"} will be reverted if you include files; your later edits in other lines will be kept.`;
 				} else {
-					status.textContent = `${data.files.length} file${data.files.length === 1 ? "" : "s"} will be reverted if you include files.`;
+					summaryText = `${data.files.length} file${data.files.length === 1 ? "" : "s"} will be reverted if you include files.`;
 				}
+				status.textContent = staleBanner ? `${staleBanner} ${summaryText}` : summaryText;
 				status.hidden = !status.textContent;
 			};
 
-			const loadPreview = async () => {
+			const loadPreview = async (staleBanner?: string) => {
 				loading = true;
-				status.textContent = "Loading file scope preview…";
+				status.textContent = staleBanner ? `${staleBanner} Refreshing preview…` : "Loading file scope preview…";
 				status.hidden = false;
 				updateConfirmState();
 				try {
@@ -494,7 +660,7 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 						}),
 					);
 					if (!isActive()) return;
-					renderPreview(data);
+					renderPreview(data, staleBanner);
 				} catch (error) {
 					if (!isActive()) return;
 					const { message } = errorDetails(error);
@@ -511,6 +677,36 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 				}
 			};
 
+			form.addEventListener("submit", (event) => {
+				event.preventDefault();
+				if (confirmBtn.disabled || submitting || !isActive()) return;
+				const choice = {
+					what: selectedMode,
+					force: willOverwriteConflicts(),
+					previewToken,
+				};
+				submitting = true;
+				updateConfirmState();
+				void (async () => {
+					const outcome = await onConfirm(choice);
+					if (!isActive()) {
+						finish();
+						return;
+					}
+					submitting = false;
+					if (outcome.ok) {
+						finish();
+						return;
+					}
+					if (outcome.retryPreview) {
+						void loadPreview(outcome.message);
+						return;
+					}
+					finish();
+					options.onError(outcome.message, outcome.recovery);
+				})();
+			});
+
 			dialog.showModal();
 			void loadPreview();
 		});
@@ -518,37 +714,56 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 
 	const runRewind = async (sessionId: string, target: HistoryAskedTarget, inspection: HistoryInspection) => {
 		if (actionBusy || options.getSessionId() !== sessionId) return;
-		const what = await openRewindDialog(sessionId, target, inspection);
-		if (!what || disposed || options.getSessionId() !== sessionId) return;
-		actionBusy = true;
-		options.onNoticeClear?.();
-		try {
-			await options.flushDraft();
-			if (disposed || options.getSessionId() !== sessionId) return;
-			const result = await unwrap(() =>
-				options.bridge.historyRewind({
-					sessionId,
-					n: target.n,
-					what,
-					draftVersion: options.getDraftVersion(),
-					expectedText: target.text,
-					expectedCount: inspection.askedCount,
-					expectedTranscriptSha: inspection.transcriptSha,
-				}),
-			);
-			if (disposed || options.getSessionId() !== sessionId) return;
-			options.applyView(result.view);
-			if (result.draft) {
-				options.applyDraft(sessionId, result.draft);
+		await openRewindDialog(sessionId, target, inspection, async (choice) => {
+			if (actionBusy || disposed || options.getSessionId() !== sessionId) {
+				return { ok: false, retryPreview: false, message: "The session changed." };
 			}
-			options.focusComposer();
-		} catch (error) {
-			if (disposed || options.getSessionId() !== sessionId) return;
-			const { message, recovery } = errorDetails(error);
-			options.onError(message, recovery);
-		} finally {
-			actionBusy = false;
-		}
+			actionBusy = true;
+			options.onNoticeClear?.();
+			try {
+				await options.flushDraft();
+				if (disposed || options.getSessionId() !== sessionId) {
+					return { ok: false, retryPreview: false, message: "The session changed." };
+				}
+				const result = await unwrap(() =>
+					options.bridge.historyRewind({
+						sessionId,
+						n: target.n,
+						what: choice.what,
+						...(choice.force ? { force: true } : {}),
+						...(choice.previewToken ? { expectedPreviewToken: choice.previewToken } : {}),
+						draftVersion: options.getDraftVersion(),
+						expectedText: target.text,
+						expectedCount: inspection.askedCount,
+						expectedTranscriptSha: inspection.transcriptSha,
+					}),
+				);
+				if (disposed || options.getSessionId() !== sessionId) return { ok: true };
+				options.applyView(result.view);
+				if (result.draft) {
+					options.applyDraft(sessionId, result.draft);
+				}
+				if (result.overwritten.length > 0) {
+					showPutBackBanner(sessionId, result.overwritten, true);
+				} else if (choice.what === "code" || choice.what === "both") {
+					hidePutBackBanner();
+					options.onInfo?.(
+						result.conversation
+							? "Rewound."
+							: `${result.fileCount} file${result.fileCount === 1 ? "" : "s"} restored.`,
+					);
+				}
+				options.focusComposer();
+				return { ok: true };
+			} catch (error) {
+				const { message, recovery } = errorDetails(error);
+				const retryPreview =
+					/Files changed since the preview|changed after the agent edited/i.test(message);
+				return { ok: false, retryPreview, message, ...(recovery ? { recovery } : {}) };
+			} finally {
+				actionBusy = false;
+			}
+		});
 	};
 
 	const runBranch = async (sessionId: string, target: HistoryAskedTarget, inspection: HistoryInspection) => {
@@ -703,13 +918,18 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 			const sessionId = state.sessionId;
 			if (!sessionId) {
 				closeDialog();
+				hidePutBackBanner();
 				clearDecorations(state.timeline);
 				return;
 			}
 			if (activeDialog && options.getSessionId() !== sessionId) {
 				closeDialog();
 			}
+			if (putBackBanner && putBackBanner.dataset.sessionId !== sessionId) {
+				hidePutBackBanner();
+			}
 			if (state.running) {
+				hidePutBackBanner();
 				clearDecorations(state.timeline);
 				return;
 			}
@@ -717,6 +937,11 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 				.then((inspection) => {
 					if (disposed || generation !== syncGeneration || options.getSessionId() !== sessionId) return;
 					decorate(state, inspection);
+					if (inspection.overwrittenPaths.length > 0 && !inspection.busy && !state.externalLocked) {
+						showPutBackBanner(sessionId, inspection.overwrittenPaths, false);
+					} else {
+						hidePutBackBanner();
+					}
 				})
 				.catch(() => {
 					// Inspection is read-only; leave existing timeline intact if unavailable.
@@ -725,6 +950,7 @@ export function bindHistoryActions(options: HistoryActionsRendererOptions): Hist
 		dispose(): void {
 			disposed = true;
 			closeDialog();
+			hidePutBackBanner();
 		},
 	};
 }
