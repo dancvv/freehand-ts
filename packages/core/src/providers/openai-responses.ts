@@ -2,6 +2,7 @@ import { proxyFetch, resolveProxyForUrl } from "../proxy.js";
 import {
 	CancelledError,
 	deploymentName,
+	finiteNumber,
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
 	iterSse,
@@ -74,22 +75,23 @@ function sendableItems(items: readonly JsonObject[]): JsonObject[] {
 function parseResponsesUsage(rawUsage: JsonValue | undefined): NormalizedModelResponse["usage"] {
 	if (!isJsonObject(rawUsage)) return null;
 	const u = rawUsage;
-	if (typeof u["input_tokens"] !== "number" && typeof u["output_tokens"] !== "number" &&
-		typeof u["cost_usd"] !== "number") return null;
+	const inp = finiteNumber(u["input_tokens"]);
+	const out = finiteNumber(u["output_tokens"]);
+	const cost = finiteNumber(u["cost_usd"]);
+	if (inp === null && out === null && cost === null) return null;
 	const inpDetails = isJsonObject(u["input_tokens_details"]) ? u["input_tokens_details"] : {};
 	const outDetails = isJsonObject(u["output_tokens_details"]) ? u["output_tokens_details"] : {};
 	return {
-		input_tokens: typeof u["input_tokens"] === "number" ? u["input_tokens"] : 0,
+		input_tokens: inp ?? 0,
 		input_tokens_details: {
-			cached_tokens: typeof inpDetails["cached_tokens"] === "number" ? inpDetails["cached_tokens"] : 0,
-			cache_write_tokens:
-				typeof inpDetails["cache_write_tokens"] === "number" ? inpDetails["cache_write_tokens"] : 0,
+			cached_tokens: finiteNumber(inpDetails["cached_tokens"]) ?? 0,
+			cache_write_tokens: finiteNumber(inpDetails["cache_write_tokens"]) ?? 0,
 		},
-		output_tokens: typeof u["output_tokens"] === "number" ? u["output_tokens"] : 0,
+		output_tokens: out ?? 0,
 		output_tokens_details: {
-			reasoning_tokens: typeof outDetails["reasoning_tokens"] === "number" ? outDetails["reasoning_tokens"] : 0,
+			reasoning_tokens: finiteNumber(outDetails["reasoning_tokens"]) ?? 0,
 		},
-		...(typeof u["cost_usd"] === "number" ? { cost_usd: u["cost_usd"] } : {}),
+		...(cost !== null ? { cost_usd: cost } : {}),
 	};
 }
 
@@ -541,7 +543,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				if (settled) return;
 				settled = true;
 				try {
-					if (lastFinal?.usage) ctx.accountIntermediate(lastFinal);
+					if (lastFinal) ctx.accountIntermediate(lastFinal);
 					reject(err);
 				} catch (accountError) {
 					reject(accountError);
@@ -683,8 +685,14 @@ export class OpenAIResponsesProvider implements ModelProvider {
 								}
 								return;
 							}
-							if (id) completedWithUsage.set(id, final.usage !== null);
-							if (lastFinal?.usage) ctx.accountIntermediate(lastFinal);
+							if (id) {
+								if (completedWithUsage.size >= 256) {
+									const oldest = completedWithUsage.keys().next();
+									if (!oldest.done) completedWithUsage.delete(oldest.value);
+								}
+								completedWithUsage.set(id, final.usage !== null);
+							}
+							if (lastFinal) ctx.accountIntermediate(lastFinal);
 							if (Array.isArray(final.output)) output.push(...final.output);
 							lastFinal = final;
 							streaming = false;

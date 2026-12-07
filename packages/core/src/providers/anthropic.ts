@@ -7,6 +7,7 @@ import type { ToolSpec } from "../prompt.js";
 import { proxyFetch } from "../proxy.js";
 import {
 	deploymentName,
+	finiteNumber,
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
 	isValidAnthropicImageSource,
@@ -191,6 +192,26 @@ export function computeAnthropicCachePoints(
 		}
 	}
 	return points.sort((a, b) => a - b);
+}
+
+function parseAnthropicUsage(rawUsage: JsonValue | undefined): NormalizedModelResponse["usage"] {
+	if (!isJsonObject(rawUsage)) return null;
+	const plainIn = finiteNumber(rawUsage["input_tokens"]);
+	const readTok = finiteNumber(rawUsage["cache_read_input_tokens"]);
+	const writeTok = finiteNumber(rawUsage["cache_creation_input_tokens"]);
+	const outTok = finiteNumber(rawUsage["output_tokens"]);
+	if (plainIn === null && readTok === null && writeTok === null && outTok === null) {
+		return null;
+	}
+	const p = plainIn ?? 0;
+	const r = readTok ?? 0;
+	const w = writeTok ?? 0;
+	return {
+		input_tokens: p + r + w,
+		input_tokens_details: { cached_tokens: r, cache_write_tokens: w },
+		output_tokens: outTok ?? 0,
+		output_tokens_details: { reasoning_tokens: 0 },
+	};
 }
 
 export class AnthropicProvider implements ModelProvider {
@@ -429,7 +450,10 @@ export class AnthropicProvider implements ModelProvider {
 			messages,
 			stream: cfg.stream,
 		};
-		if (!isOld) {
+		if (!isOld && (cfg.reasoning_effort === "none" || cfg.reasoning_effort === "off")) {
+			// Claude has no "none" effort: thinking is turned off instead.
+			baseParams["thinking"] = { type: "disabled" };
+		} else if (!isOld) {
 			const thinking: Record<string, JsonValue> = { type: "adaptive" };
 			if (cfg.reasoning_summary) {
 				thinking["display"] = "summarized";
@@ -518,12 +542,6 @@ export class AnthropicProvider implements ModelProvider {
 			throw new StreamInterrupted("the stream ended before message_stop (no stop_reason)");
 		}
 		ctx.updateRequestEnds(messages.length);
-		const u = isJsonObject(finalMsg["usage"]) ? finalMsg["usage"] : {};
-		const readTok = typeof u["cache_read_input_tokens"] === "number" ? u["cache_read_input_tokens"] : 0;
-		const writeTok = typeof u["cache_creation_input_tokens"] === "number" ? u["cache_creation_input_tokens"] : 0;
-		const plainIn = typeof u["input_tokens"] === "number" ? u["input_tokens"] : 0;
-		const outTok = typeof u["output_tokens"] === "number" ? u["output_tokens"] : 0;
-
 		const isIncomplete = stopReason === "max_tokens" || stopReason === "model_context_window_exceeded";
 		const stopDetails = isJsonObject(finalMsg["stop_details"]) ? finalMsg["stop_details"] : null;
 		return {
@@ -538,12 +556,7 @@ export class AnthropicProvider implements ModelProvider {
 			...(finalMsg["input_transformations"] !== undefined
 				? { input_transformations: finalMsg["input_transformations"] }
 				: {}),
-			usage: {
-				input_tokens: plainIn + readTok + writeTok,
-				input_tokens_details: { cached_tokens: readTok, cache_write_tokens: writeTok },
-				output_tokens: outTok,
-				output_tokens_details: { reasoning_tokens: 0 },
-			},
+			usage: parseAnthropicUsage(finalMsg["usage"]),
 		};
 	}
 
@@ -582,7 +595,9 @@ export class AnthropicProvider implements ModelProvider {
 				if (typeof msg["model"] === "string") model = msg["model"];
 				inputTransformations = msg["input_transformations"];
 				if (isJsonObject(msg["usage"])) {
-					usage = { ...usage, ...(msg["usage"] as Record<string, JsonValue>) };
+					for (const [k, v] of Object.entries(msg["usage"])) {
+						if (v !== null && v !== undefined) usage[k] = v;
+					}
 				}
 			} else if (kind === "content_block_start" && typeof parsed["index"] === "number" && isJsonObject(parsed["content_block"])) {
 				const idx = parsed["index"];
@@ -632,7 +647,9 @@ export class AnthropicProvider implements ModelProvider {
 					inputTransformations = delta["input_transformations"] ?? inputTransformations;
 				}
 				if (isJsonObject(parsed["usage"])) {
-					usage = { ...usage, ...(parsed["usage"] as Record<string, JsonValue>) };
+					for (const [k, v] of Object.entries(parsed["usage"])) {
+						if (v !== null && v !== undefined) usage[k] = v;
+					}
 				}
 			} else if (kind === "message_stop") {
 				sawMessageStop = true;
@@ -652,7 +669,7 @@ export class AnthropicProvider implements ModelProvider {
 			model,
 			stop_reason: stopReason,
 			content: orderedContent,
-			usage,
+			...(Object.keys(usage).length > 0 ? { usage } : {}),
 			...(stopDetails !== undefined ? { stop_details: stopDetails } : {}),
 			...(inputTransformations !== undefined ? { input_transformations: inputTransformations } : {}),
 		};

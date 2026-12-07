@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { extractPlainText } from "../compaction.js";
 import type { ToolSpec } from "../prompt.js";
 import { proxyFetch } from "../proxy.js";
 import {
 	deploymentName,
+	finiteNumber,
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
 	isValidAnthropicImageSource,
@@ -127,6 +129,7 @@ function chatSendsReasoning(
 }
 
 function chatEffortFields(effort: ReasoningEffort, host: string, slug: string): Record<string, JsonValue> {
+	if (!effort) return {};
 	const off = effort === "none" || effort === "off";
 	if (host.includes("openrouter.ai")) {
 		return { reasoning: { effort: off ? "none" : effort } };
@@ -156,18 +159,35 @@ function chatEffortFields(effort: ReasoningEffort, host: string, slug: string): 
 		host.endsWith("z.ai") ||
 		/^glm-(?:4\.[567]|5)/.test(slug)
 	) {
-		if (slug.startsWith("glm-5.3")) {
+		if (/^glm-(?:5\.[3-9]|[6-9])/.test(slug)) {
+			// GLM-5.3 and later always think; disabled -> error.
 			return off
 				? { thinking: { type: "enabled" } }
 				: { thinking: { type: "enabled" }, reasoning_effort: effort };
 		}
+		if (slug.startsWith("glm-5.2") && !off) {
+			return { thinking: { type: "enabled" }, reasoning_effort: effort };
+		}
 		return { thinking: { type: off ? "disabled" : "enabled" } };
+	}
+	if (
+		slug === "minimax-m4" &&
+		(host === "api.minimax.io" || host === "api.minimax.cn" || host === "api.minimaxi.com")
+	) {
+		// M4 always reasons adaptively; off/none are not valid effort values.
+		return effort === "low" || effort === "medium" || effort === "high" || effort === "xhigh" || effort === "max"
+			? { reasoning_effort: effort }
+			: {};
 	}
 	if (
 		["minimax.io", "minimax.cn", "minimaxi.com"].some((h) => host.endsWith(h)) ||
 		/^minimax-m[23]/.test(slug)
 	) {
-		if (slug.startsWith("minimax-m3") && !slug.startsWith("minimax-m3.1")) {
+		if (slug.startsWith("minimax-m3.1")) {
+			// MiniMax-M3.1-Flash always thinks, low to max; disabled/none -> 400.
+			return off ? {} : { reasoning_effort: effort };
+		}
+		if (slug.startsWith("minimax-m3")) {
 			return { thinking: { type: off ? "disabled" : "adaptive" } };
 		}
 		return {};
@@ -443,11 +463,15 @@ export class OpenAIChatProvider implements ModelProvider {
 					);
 				}
 				messages.push(m);
-			} else if (role === "tool" && isMistral) {
-				messages.push({
-					...it,
-					tool_call_id: mistralToolId(String(it["tool_call_id"] ?? ""), idMap),
-				});
+			} else if (role === "tool") {
+				// Gateways that validate tool content as a string reject array content parts;
+				// stringify on the outgoing wire copy without mutating the stored transcript.
+				const content = typeof it["content"] === "string" ? it["content"] : extractPlainText(it["content"]);
+				messages.push(
+					isMistral
+						? { ...it, content, tool_call_id: mistralToolId(String(it["tool_call_id"] ?? ""), idMap) }
+						: { ...it, content },
+				);
 			} else {
 				if (isMistral && role === "user" && messages.at(-1)?.["role"] === "tool") {
 					messages.push({ role: "assistant", content: "Done." });
@@ -481,24 +505,24 @@ export class OpenAIChatProvider implements ModelProvider {
 	}
 
 	private parseUsage(rawUsage: JsonValue | undefined): NormalizedModelResponse["usage"] {
-		const u = isJsonObject(rawUsage) ? rawUsage : {};
+		if (!isJsonObject(rawUsage)) return null;
+		const u = rawUsage;
+		const promptTokens = finiteNumber(u["prompt_tokens"]);
+		const completionTokens = finiteNumber(u["completion_tokens"]);
+		const cost = finiteNumber(u["cost"]);
+		if (promptTokens === null && completionTokens === null && cost === null) return null;
 		const pDetails = isJsonObject(u["prompt_tokens_details"]) ? u["prompt_tokens_details"] : {};
 		const cDetails = isJsonObject(u["completion_tokens_details"]) ? u["completion_tokens_details"] : {};
-		const cached =
-			typeof pDetails["cached_tokens"] === "number"
-				? pDetails["cached_tokens"]
-				: typeof u["prompt_cache_hit_tokens"] === "number"
-					? u["prompt_cache_hit_tokens"]
-					: 0;
-		const written = typeof pDetails["cache_write_tokens"] === "number" ? pDetails["cache_write_tokens"] : 0;
+		const cached = finiteNumber(pDetails["cached_tokens"]) ?? finiteNumber(u["prompt_cache_hit_tokens"]) ?? 0;
+		const written = finiteNumber(pDetails["cache_write_tokens"]) ?? 0;
 		return {
-			input_tokens: typeof u["prompt_tokens"] === "number" ? u["prompt_tokens"] : 0,
+			input_tokens: promptTokens ?? 0,
 			input_tokens_details: { cached_tokens: cached, cache_write_tokens: written },
-			output_tokens: typeof u["completion_tokens"] === "number" ? u["completion_tokens"] : 0,
+			output_tokens: completionTokens ?? 0,
 			output_tokens_details: {
-				reasoning_tokens: typeof cDetails["reasoning_tokens"] === "number" ? cDetails["reasoning_tokens"] : 0,
+				reasoning_tokens: finiteNumber(cDetails["reasoning_tokens"]) ?? 0,
 			},
-			...(typeof u["cost"] === "number" ? { cost_usd: u["cost"] } : {}),
+			...(cost !== null ? { cost_usd: cost } : {}),
 		};
 	}
 
@@ -599,7 +623,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		let reasoning = "";
 		let model: string | null = null;
 		let finish: string | null = null;
-		let usage: JsonValue | undefined;
+		let usage: MutableJsonObject | undefined;
 		let done = false;
 		let startedReasoning = false;
 		let refused = false;
@@ -629,7 +653,14 @@ export class OpenAIChatProvider implements ModelProvider {
 				);
 			}
 			if (typeof chunk["model"] === "string") model = chunk["model"];
-			if (isJsonObject(chunk["usage"])) usage = chunk["usage"];
+			if (isJsonObject(chunk["usage"])) {
+				for (const [k, v] of Object.entries(chunk["usage"])) {
+					if (v !== null && v !== undefined) {
+						usage ??= {};
+						usage[k] = v;
+					}
+				}
+			}
 			const choices = Array.isArray(chunk["choices"]) ? chunk["choices"] : [];
 			for (const c of choices) {
 				if (!isJsonObject(c) || (c["index"] !== undefined && c["index"] !== 0)) continue;
