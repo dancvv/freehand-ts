@@ -335,9 +335,13 @@ export class OpenAIChatProvider implements ModelProvider {
 					}
 				}
 				if (inserted.length > 0) {
-					items.splice(i + 1, 0, ...inserted);
+					let insertAt = i + 1;
+					while (insertAt < items.length && items[insertAt]!["role"] === "tool") {
+						insertAt += 1;
+					}
+					items.splice(insertAt, 0, ...inserted);
 					added += inserted.length;
-					i += inserted.length;
+					i = insertAt + inserted.length - 1;
 				}
 			}
 			i += 1;
