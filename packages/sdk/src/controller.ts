@@ -341,6 +341,8 @@ export class FreehandSession {
 
 	private readonly mcpCliCommand: string | undefined;
 	private readonly hooks: ReturnType<typeof attachHooks> | null;
+	private mcpNames: readonly string[] | null = null;
+	private mcpRefreshNote: string | null = null;
 	private busy = false;
 	private turnRunning = false;
 	private pendingBoundaryWrite: Promise<void> = Promise.resolve();
@@ -436,9 +438,16 @@ export class FreehandSession {
 		return this.agent.meta.context_sent !== true;
 	}
 
+	public setMcpContext(options: { readonly names?: readonly string[] | null; readonly refreshNote?: string | null }): void {
+		if (options.names !== undefined) this.mcpNames = options.names;
+		if (options.refreshNote !== undefined) this.mcpRefreshNote = options.refreshNote;
+	}
+
 	private prepareUserText(rawText: string): { readonly text: string; readonly sentContext: boolean } {
 		if (this.agent.meta.context_sent === true) {
-			return { text: rawText, sentContext: false };
+			const refresh = this.mcpRefreshNote;
+			this.mcpRefreshNote = null;
+			return { text: refresh ? `${refresh}\n\n${rawText}` : rawText, sentContext: false };
 		}
 		// Upstream control.py:676-679: missing project_instructions defaults to trusted (is not False).
 		let trusted = true;
@@ -450,8 +459,10 @@ export class FreehandSession {
 			project: trusted,
 			homeDir: this.homeDir,
 			mcpCliCommand: this.mcpCliCommand,
+			...(this.mcpNames !== null ? { mcpNames: this.mcpNames } : {}),
 			sandbox: { ...sessionSandboxConfig(this.sessionDir, this.homeDir), mode: this.sandboxMode },
 		});
+		this.mcpRefreshNote = null;
 		this.agent.meta.context_sent = true;
 		this.agent.meta.context_item = this.agent.items.length + (this.agent.notes.length > 0 ? 1 : 0);
 		this.agent.saveMeta();

@@ -1,10 +1,15 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from "node:fs";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { AuthError, CancelledError, CORE_VERSION, HTTPStatusError, isJsonObject, ModelError, type JsonObject, type ReasoningEffort, type TurnResult } from "@freehandts/core";
-import { allSessions, discoverSlashCommands, expandSlashCommand, findSession, folderTrust, readModelsCache, readSessionConfig, sessionInfo } from "@freehandts/host";
+import {
+	ACP_MCP_MAX_BYTES, AcpMcpBroker, AcpMcpLeaseError, AcpMcpValidationError, allSessions, buildAcpMcpRefreshNote,
+	discoverSlashCommands, expandSlashCommand, findSession, folderTrust, hasPriorAcpMcpBinding, loadSettings,
+	readModelsCache, readSessionConfig, resolveSessionMcpServers, sessionInfo, validateAcpMcpServers,
+	type McpServerSpec,
+} from "@freehandts/host";
 import { CLIENT_COMMAND_CATALOG } from "@freehandts/host/client-ux";
 import { FreehandSession, type OpenSessionOptions } from "@freehandts/sdk";
 import {
@@ -33,10 +38,12 @@ type CancelMode = "none" | "session_cancel" | "cancel_request" | "close";
 interface AcpSessionEntry {
 	readonly id: string;
 	readonly session: FreehandSession;
+	broker: AcpMcpBroker | null;
 	active: { id: AcpRequestId; cancel: CancelMode; promise: Promise<void>; stopTails: () => void } | null;
 	lastUsageKey: string;
 }
 
+const MAX_OPEN_SESSIONS = 64;
 const efforts: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "none", "off", "max"];
 const taken = [
 	...Object.values(CLIENT_COMMAND_CATALOG).flatMap((spec) => [spec.cmd, ...spec.aliases]),
@@ -47,9 +54,14 @@ const taken = [
 export async function runAcpServer(options: RunAcpServerOptions): Promise<number> {
 	const sessions = new Map<string, AcpSessionEntry>();
 	const closedIds = new Set<string>();
+	const inFlightLifecycle = new Set<string>();
 	const pending = new Set<Promise<void>>();
 	let capabilities: AcpClientCapabilities | null = null;
 	let stopping = false;
+	const mcpCliCommand = options.cliEntryPath ? `"${process.execPath}" "${options.cliEntryPath}" mcp` : "freehandts mcp";
+	const workerCommand = options.cliEntryPath
+		? [process.execPath, options.cliEntryPath, "mcp", "_acp_worker"]
+		: undefined;
 	const write = (line: string) => { if (!stopping) options.stdout.write(line + "\n"); };
 	const update = (id: string, value: JsonObject) => write(encodeSessionUpdate(id, value));
 	const reply = (id: AcpRequestId, result: JsonObject) => write(encodeJsonRpcResult(id, result));
@@ -70,14 +82,57 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 		if (!entry || closedIds.has(id)) throw notFound(id);
 		return entry;
 	};
-	const attach = (cwd: string, sessionDir?: string): AcpSessionEntry => {
+	const validateMcpSpecs = (raw: readonly JsonObject[], cwd: string): Record<string, McpServerSpec> => {
+		try {
+			return validateAcpMcpServers(raw, cwd, options.homeDir);
+		} catch (error) {
+			if (error instanceof AcpMcpValidationError) {
+				throw new AcpError(JSONRPC_INVALID_PARAMS, error.message);
+			}
+			throw error;
+		}
+	};
+	const createBroker = async (sessionDir: string, specs: Readonly<Record<string, McpServerSpec>>): Promise<AcpMcpBroker> => {
+		try {
+			return await AcpMcpBroker.create(sessionDir, specs, {
+				homeDir: options.homeDir,
+				...(workerCommand ? { workerCommand } : {}),
+			});
+		} catch (error) {
+			if (error instanceof AcpMcpLeaseError) {
+				throw new AcpError(JSONRPC_INVALID_REQUEST, error.message);
+			}
+			throw error;
+		}
+	};
+	const applyMcpContext = (entry: AcpSessionEntry, hasClientMcpBinding: boolean, isReconnect: boolean): void => {
+		if (!hasClientMcpBinding) {
+			entry.session.setMcpContext({ names: null, refreshNote: null });
+			return;
+		}
+		const known = resolveSessionMcpServers(loadSettings(options.homeDir), entry.session.sessionDir);
+		const activeNames = Object.entries(known)
+			.filter(([, spec]) => !spec.acpRemoved)
+			.map(([name]) => name);
+		if (entry.session.isFresh()) {
+			entry.session.setMcpContext({ names: activeNames, refreshNote: null });
+		} else if (isReconnect && entry.session.sandboxMode !== "docker") {
+			entry.session.setMcpContext({
+				names: activeNames,
+				refreshNote: buildAcpMcpRefreshNote(activeNames, mcpCliCommand),
+			});
+		} else {
+			entry.session.setMcpContext({ names: activeNames, refreshNote: null });
+		}
+	};
+	const attach = (cwd: string, sessionDir?: string, broker: AcpMcpBroker | null = null): AcpSessionEntry => {
 		const session = FreehandSession.open({
 			cwd, sessionDir, surface: "headless", interactive: false, homeDir: options.homeDir,
 			sandbox: options.sandbox, overrides: options.overrides, providerFactory: options.providerFactory,
 			logToStderr: false, notifySessionStart: false,
-			mcpCliCommand: options.cliEntryPath ? `"${process.execPath}" "${options.cliEntryPath}" mcp` : "freehandts mcp",
+			mcpCliCommand,
 		});
-		const entry = { id: basename(session.sessionDir), session, active: null, lastUsageKey: "" };
+		const entry: AcpSessionEntry = { id: basename(session.sessionDir), session, broker, active: null, lastUsageKey: "" };
 		sessions.set(entry.id, entry);
 		return entry;
 	};
@@ -91,6 +146,7 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 		if (!entry.active) return;
 		if (entry.active.cancel !== "close") entry.active.cancel = mode;
 		entry.active.stopTails();
+		entry.broker?.cancel();
 		entry.session.cancel();
 	};
 
@@ -183,7 +239,33 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 					break;
 				case "session/new": {
 					const parsed = parseNewSessionParams(params);
-					const entry = attach(directory(parsed.cwd, options.cwd));
+					const cwd = directory(parsed.cwd);
+					if (sessions.size >= MAX_OPEN_SESSIONS) throw new AcpError(JSONRPC_INVALID_REQUEST, "Too many open sessions");
+					const specs = validateMcpSpecs(parsed.mcpServers, cwd);
+					const hasClientMcp = Object.keys(specs).length > 0;
+					const entry = attach(cwd);
+					try {
+						if (hasClientMcp) {
+							entry.broker = await createBroker(entry.session.sessionDir, specs);
+						}
+						applyMcpContext(entry, hasClientMcp, false);
+					} catch (error) {
+						entry.broker?.close();
+						entry.broker = null;
+						sessions.delete(entry.id);
+						try {
+							rmSync(entry.session.sessionDir, { recursive: true, force: true });
+						} catch {
+							// Best-effort cleanup of freshly created session directory.
+						}
+						throw error;
+					}
+					if (stopping) {
+						entry.broker?.close();
+						entry.broker = null;
+						sessions.delete(entry.id);
+						return;
+					}
 					const available = commands(entry);
 					reply(id, buildNewSessionResponse(entry.id, config(entry)));
 					update(entry.id, available);
@@ -192,22 +274,60 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 				case "session/load":
 				case "session/resume": {
 					const parsed = method === "session/load" ? parseLoadSessionParams(params) : parseResumeSessionParams(params);
-					const cwd = directory(parsed.cwd, options.cwd);
-					let entry = sessions.get(parsed.sessionId);
-					if (entry && closedIds.has(parsed.sessionId)) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is closing");
-					if (!entry) {
-						const path = findSession(parsed.sessionId, options.homeDir);
-						if (!path || basename(path) !== parsed.sessionId) throw notFound(parsed.sessionId);
-						entry = attach(cwd, path);
+					const cwd = directory(parsed.cwd);
+					if (inFlightLifecycle.has(parsed.sessionId)) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is busy");
+					inFlightLifecycle.add(parsed.sessionId);
+					try {
+						const existing = sessions.get(parsed.sessionId);
+						if (existing && closedIds.has(parsed.sessionId)) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is closing");
+						if (existing?.active) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is busy");
+						if (!existing && sessions.size >= MAX_OPEN_SESSIONS) throw new AcpError(JSONRPC_INVALID_REQUEST, "Too many open sessions");
+						const sessionPath = existing ? existing.session.sessionDir : findSession(parsed.sessionId, options.homeDir);
+						if (!sessionPath || basename(sessionPath) !== parsed.sessionId) throw notFound(parsed.sessionId);
+						const savedWorkdir = existing ? existing.session.workdir : savedSessionWorkdir(sessionPath);
+						if (savedWorkdir && canonicalPath(savedWorkdir) !== canonicalPath(cwd)) {
+							throw new AcpError(JSONRPC_INVALID_PARAMS, "cwd does not match the saved session directory");
+						}
+						const specs = validateMcpSpecs(parsed.mcpServers ?? [], cwd);
+						const needsBroker = Object.keys(specs).length > 0 || hasPriorAcpMcpBinding(sessionPath);
+						let entry: AcpSessionEntry;
+						if (existing) {
+							existing.broker?.close();
+							existing.broker = null;
+							if (needsBroker) {
+								existing.broker = await createBroker(sessionPath, specs);
+							}
+							applyMcpContext(existing, needsBroker, true);
+							entry = existing;
+						} else {
+							const broker = needsBroker ? await createBroker(sessionPath, specs) : null;
+							let attached: AcpSessionEntry | null = null;
+							try {
+								attached = attach(cwd, sessionPath, broker);
+								applyMcpContext(attached, needsBroker, true);
+							} catch (error) {
+								broker?.close();
+								if (attached) sessions.delete(attached.id);
+								throw error;
+							}
+							entry = attached;
+						}
+						if (stopping) {
+							entry.broker?.close();
+							entry.broker = null;
+							sessions.delete(entry.id);
+							return;
+						}
+						closedIds.delete(parsed.sessionId);
+						if (method === "session/load") {
+							const available = commands(entry);
+							replayHistory(entry.session, (value) => update(parsed.sessionId, value));
+							reply(id, buildLoadSessionResponse(config(entry)));
+							update(entry.id, available);
+						} else reply(id, buildResumeSessionResponse(config(entry)));
+					} finally {
+						inFlightLifecycle.delete(parsed.sessionId);
 					}
-					if (entry.active) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is busy");
-					closedIds.delete(parsed.sessionId);
-					if (method === "session/load") {
-						const available = commands(entry);
-						replayHistory(entry.session, (value) => update(parsed.sessionId, value));
-						reply(id, buildLoadSessionResponse(config(entry)));
-						update(entry.id, available);
-					} else reply(id, buildResumeSessionResponse(config(entry)));
 					break;
 				}
 				case "session/list": {
@@ -232,6 +352,8 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 							cancel(entry, "close");
 							await entry.active.promise;
 						}
+						entry.broker?.close();
+						entry.broker = null;
 						sessions.delete(sessionId);
 					}
 					reply(id, buildCloseSessionResponse());
@@ -240,7 +362,7 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 				case "session/set_config_option": {
 					const { sessionId, configId, value } = parseSetConfigOptionParams(params);
 					const entry = get(sessionId);
-					if (entry.active) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is busy");
+					if (entry.active || inFlightLifecycle.has(sessionId)) throw new AcpError(JSONRPC_INVALID_REQUEST, "Session is busy");
 					if (configId === "model" && typeof value === "string" && models(entry.session, options.homeDir).includes(value)) {
 						if (entry.session.agent.cfg.model !== value) await entry.session.switchModel(value);
 					} else if (configId === "thought_level") {
@@ -254,7 +376,7 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 				case "session/prompt": {
 					const parsed = parsePromptParams(params);
 					const entry = get(parsed.sessionId);
-					if (entry.active) throw new AcpError(JSONRPC_INVALID_REQUEST, "A prompt is already in progress for this session");
+					if (entry.active || inFlightLifecycle.has(parsed.sessionId)) throw new AcpError(JSONRPC_INVALID_REQUEST, "A prompt is already in progress for this session");
 					await prompt(entry, id, parsed, capabilities);
 					break;
 				}
@@ -277,6 +399,10 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 		await new Promise<void>((done) => {
 			lines.on("line", (line) => {
 				if (stopping || !line.trim()) return;
+				if (Buffer.byteLength(line, "utf8") > ACP_MCP_MAX_BYTES) {
+					write(encodeJsonRpcError(null, JSONRPC_INVALID_REQUEST, "ACP message exceeds 16 MiB."));
+					return;
+				}
 				const msg = parseJsonRpcMessage(line);
 				switch (msg.kind) {
 					case "error": write(encodeJsonRpcError(msg.id, msg.code, msg.message, msg.data)); break;
@@ -309,6 +435,10 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 	} finally {
 		stop();
 		await Promise.allSettled(pending);
+		for (const entry of sessions.values()) {
+			entry.broker?.close();
+			entry.broker = null;
+		}
 		sessions.clear();
 		process.removeListener("SIGINT", stop);
 		process.removeListener("SIGTERM", stop);
@@ -324,12 +454,24 @@ function canonicalPath(path: string): string {
 	try { return realpathSync(path); } catch { return resolve(path); }
 }
 
-function directory(cwd: string, base: string): string {
+function directory(cwd: string): string {
+	if (!isAbsolute(cwd) || cwd.includes("\0")) {
+		throw new AcpError(JSONRPC_INVALID_PARAMS, "cwd must be an existing absolute directory");
+	}
 	try {
-		const path = realpathSync(resolve(base, cwd));
+		const path = realpathSync(cwd);
 		if (statSync(path).isDirectory()) return path;
 	} catch { /* Invalid client directory. */ }
-	throw new AcpError(JSONRPC_INVALID_PARAMS, "cwd must be an existing directory");
+	throw new AcpError(JSONRPC_INVALID_PARAMS, "cwd must be an existing absolute directory");
+}
+
+function savedSessionWorkdir(sessionDir: string): string | null {
+	try {
+		const cfg = readSessionConfig(sessionDir);
+		if (typeof cfg["workdir"] === "string" && cfg["workdir"]) return cfg["workdir"];
+	} catch { /* Fall back to session.json. */ }
+	const info = sessionInfo(sessionDir);
+	return info?.cwd ?? null;
 }
 
 function models(session: FreehandSession, homeDir: string): string[] {
