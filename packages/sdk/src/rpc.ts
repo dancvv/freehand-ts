@@ -8,7 +8,8 @@ import {
 	type ReasoningEffort,
 	type ResponseImagePart,
 } from "@freehandts/core";
-import { FreehandSession, type OpenSessionOptions, type SessionEvent } from "./controller.js";
+import { SnapshotConflict, SnapshotStalePreviewError } from "@freehandts/host";
+import { FreehandSession, HistoryActionError, isRewindMode, type OpenSessionOptions, type RewindMode, type SessionEvent } from "./controller.js";
 import { observeSession, SESSION_PROTOCOL_VERSION, type ObservationCursor, type ObservationFrame } from "./observation.js";
 
 export type RpcCommand =
@@ -20,7 +21,18 @@ export type RpcCommand =
 	  }
 	| { readonly op: "steer"; readonly id?: string; readonly text: string }
 	| { readonly op: "cancel"; readonly id?: string }
-	| { readonly op: "undo"; readonly id?: string }
+	| { readonly op: "undo_preview"; readonly id?: string }
+	| { readonly op: "undo"; readonly id?: string; readonly force?: boolean; readonly expected_preview_token?: string }
+	| { readonly op: "rewind_preview"; readonly id?: string; readonly n: number }
+	| {
+			readonly op: "rewind";
+			readonly id?: string;
+			readonly n: number;
+			readonly what: RewindMode;
+			readonly force?: boolean;
+			readonly expected_preview_token?: string;
+	  }
+	| { readonly op: "put_back"; readonly id?: string }
 	| { readonly op: "diff"; readonly id?: string; readonly path?: string }
 	| {
 			readonly op: "switch_model";
@@ -38,7 +50,14 @@ export type RpcOutboundMessage =
 	| { readonly type: "observation"; readonly id?: string; readonly frame: ObservationFrame }
 	| { readonly type: "event"; readonly id?: string; readonly event: SessionEvent }
 	| { readonly type: "response"; readonly id?: string; readonly op: RpcCommand["op"]; readonly ok: true; readonly data: unknown }
-	| { readonly type: "error"; readonly id?: string; readonly op?: string; readonly message: string };
+	| {
+			readonly type: "error";
+			readonly id?: string;
+			readonly op?: string;
+			readonly message: string;
+			readonly code?: string;
+			readonly conflictPaths?: readonly string[];
+	  };
 
 function isReasoningEffort(v: unknown): v is ReasoningEffort {
 	return (
@@ -83,8 +102,59 @@ export function parseRpcCommand(raw: unknown): RpcCommand {
 		}
 		case "cancel":
 			return { op: "cancel", ...(id ? { id } : {}) };
-		case "undo":
-			return { op: "undo", ...(id ? { id } : {}) };
+		case "undo_preview":
+			return { op: "undo_preview", ...(id ? { id } : {}) };
+		case "undo": {
+			const force = raw["force"];
+			if (force !== undefined && typeof force !== "boolean") {
+				throw new Error('undo "force" must be a boolean');
+			}
+			const token = raw["expected_preview_token"];
+			if (token !== undefined && (typeof token !== "string" || !/^[0-9a-f]{1,128}$/.test(token))) {
+				throw new Error('undo "expected_preview_token" must be a hex string');
+			}
+			return {
+				op: "undo",
+				...(id ? { id } : {}),
+				...(force !== undefined ? { force } : {}),
+				...(token !== undefined ? { expected_preview_token: token } : {}),
+			};
+		}
+		case "rewind_preview": {
+			const n = raw["n"];
+			if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) {
+				throw new Error('rewind_preview requires a non-negative integer "n"');
+			}
+			return { op: "rewind_preview", ...(id ? { id } : {}), n };
+		}
+		case "rewind": {
+			const n = raw["n"];
+			if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) {
+				throw new Error('rewind requires a non-negative integer "n"');
+			}
+			const what = raw["what"];
+			if (!isRewindMode(what)) {
+				throw new Error('rewind requires "what" to be "conversation", "code", or "both"');
+			}
+			const force = raw["force"];
+			if (force !== undefined && typeof force !== "boolean") {
+				throw new Error('rewind "force" must be a boolean');
+			}
+			const token = raw["expected_preview_token"];
+			if (token !== undefined && (typeof token !== "string" || !/^[0-9a-f]{1,128}$/.test(token))) {
+				throw new Error('rewind "expected_preview_token" must be a hex string');
+			}
+			return {
+				op: "rewind",
+				...(id ? { id } : {}),
+				n,
+				what,
+				...(force !== undefined ? { force } : {}),
+				...(token !== undefined ? { expected_preview_token: token } : {}),
+			};
+		}
+		case "put_back":
+			return { op: "put_back", ...(id ? { id } : {}) };
 		case "diff":
 			return {
 				op: "diff",
@@ -228,15 +298,77 @@ export async function runJsonlRpcServer(
 						data: { cancelled: true },
 					});
 					return;
+				case "undo_preview":
+					await enqueueMutation(async () => {
+						const preview = await session.undoPreview();
+						writeMsg({
+							type: "response",
+							...(cmd.id ? { id: cmd.id } : {}),
+							op: "undo_preview",
+							ok: true,
+							data: preview,
+						});
+					});
+					return;
 				case "undo":
 					await enqueueMutation(async () => {
-						const undone = await session.undo();
+						const undone = await session.undo({
+							...(cmd.force !== undefined ? { force: cmd.force } : {}),
+							...(cmd.expected_preview_token !== undefined ? { expectedPreviewToken: cmd.expected_preview_token } : {}),
+						});
 						writeMsg({
 							type: "response",
 							...(cmd.id ? { id: cmd.id } : {}),
 							op: "undo",
 							ok: true,
 							data: undone,
+						});
+					});
+					return;
+				case "rewind_preview":
+					await enqueueMutation(async () => {
+						const preview = await session.rewindPreview(cmd.n);
+						writeMsg({
+							type: "response",
+							...(cmd.id ? { id: cmd.id } : {}),
+							op: "rewind_preview",
+							ok: true,
+							data: preview,
+						});
+					});
+					return;
+				case "rewind":
+					await enqueueMutation(async () => {
+						const result = await session.rewind(cmd.n, cmd.what, {
+							...(cmd.force !== undefined ? { force: cmd.force } : {}),
+							...(cmd.expected_preview_token !== undefined ? { expectedPreviewToken: cmd.expected_preview_token } : {}),
+						});
+						writeMsg({
+							type: "response",
+							...(cmd.id ? { id: cmd.id } : {}),
+							op: "rewind",
+							ok: true,
+							data: {
+								n: result.n,
+								what: result.what,
+								conversation: result.conversation,
+								text: result.text,
+								fileCount: result.fileCount,
+								files: result.files,
+								overwritten: result.overwritten,
+							},
+						});
+					});
+					return;
+				case "put_back":
+					await enqueueMutation(async () => {
+						const restored = await session.putBack();
+						writeMsg({
+							type: "response",
+							...(cmd.id ? { id: cmd.id } : {}),
+							op: "put_back",
+							ok: true,
+							data: restored,
 						});
 					});
 					return;
@@ -288,11 +420,27 @@ export async function runJsonlRpcServer(
 					return;
 			}
 		} catch (err) {
+			const code =
+				err instanceof HistoryActionError
+					? err.code
+					: err instanceof SnapshotConflict
+						? "snapshot_conflict"
+						: err instanceof SnapshotStalePreviewError
+							? "stale_preview"
+							: undefined;
+			const conflictPaths =
+				err instanceof HistoryActionError
+					? err.conflictPaths
+					: err instanceof SnapshotConflict || err instanceof SnapshotStalePreviewError
+						? err.paths
+						: undefined;
 			writeMsg({
 				type: "error",
 				...(cmd.id ? { id: cmd.id } : {}),
 				op: cmd.op,
 				message: err instanceof Error ? err.message : String(err),
+				...(code ? { code } : {}),
+				...(conflictPaths ? { conflictPaths } : {}),
 			});
 		}
 	};
