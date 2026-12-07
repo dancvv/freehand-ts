@@ -95,6 +95,10 @@ export const USER_AGENT = "freehand/0.1.2";
 export const IMAGE_REMOVED_NOTE =
 	"[harness] an attached image was removed because the API rejected it as invalid image data]";
 
+export function finiteNumber(value: unknown): number | null {
+	return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 export function withDefaultUserAgent(headers: Readonly<Record<string, string>>): Record<string, string> {
 	if (Object.keys(headers).some((key) => key.toLowerCase() === "user-agent")) {
 		return { ...headers };
