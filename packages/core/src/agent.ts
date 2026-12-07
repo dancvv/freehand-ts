@@ -52,7 +52,19 @@ import {
 	type ModelProvider,
 	type ProviderSendContext,
 } from "./providers/index.js";
-import { readFailedRequest, recordedCallIds, retainNewCalls } from "./recovery.js";
+import {
+	appendBatchCheckpointResult,
+	BATCH_CHECKPOINT_FILENAME,
+	clearBatchCheckpoint as removeBatchCheckpoint,
+	readBatchCheckpoint,
+	readFailedRequest,
+	recordedCallIds,
+	retainNewCalls,
+	writeBatchCheckpointStart,
+	type BatchCheckpointMeta,
+	type BatchCheckpointResult,
+	type BatchCheckpointStart,
+} from "./recovery.js";
 import { filterEnv } from "./shellenv.js";
 import {
 	DEFAULT_CONFIG,
@@ -586,6 +598,7 @@ export class Agent {
 	private readonly user: string;
 	private configSource: string | null = null;
 	private savedMeta: string | null = null;
+	private diskTranscriptLen = 0;
 
 	public constructor(options?: AgentOptions) {
 		this.sessionDir = options?.sessionDir ?? process.env["FREEHANDTS_SESSION"] ?? "/freehandts";
@@ -798,6 +811,7 @@ export class Agent {
 		this.savedBytes = raw.byteLength;
 		this.transcriptSha = sha256Bytes(raw);
 		this.savedLen = this.items.length;
+		this.diskTranscriptLen = this.items.length;
 		this.meta.transcript_sha = this.transcriptSha;
 		if (good && !this.editedPending) {
 			this.saveLastGood(this.items);
@@ -873,6 +887,7 @@ export class Agent {
 		}
 		this.items = items ?? this.readLastGood() ?? [];
 		this.savedLen = this.items.length;
+		this.diskTranscriptLen = this.items.length;
 		return true;
 	}
 
@@ -904,6 +919,7 @@ export class Agent {
 		this.trace.edit(this.meta.turn, when, oldItems, parsedItems);
 		this.adoptEdit([...parsedItems, ...tail]);
 		this.transcriptSha = currentSha;
+		this.diskTranscriptLen = parsedItems.length;
 		this.meta.transcript_edits += 1;
 		const keptNote =
 			tail.length > 0 ? `; the ${tail.length} items of the current turn were appended after them` : "";
@@ -966,9 +982,176 @@ export class Agent {
 		return configChanged;
 	}
 
+	private batchCheckpointPath(): string {
+		return join(this.stateDir, BATCH_CHECKPOINT_FILENAME);
+	}
+
+	private clearBatchCheckpoint(): void {
+		removeBatchCheckpoint(this.batchCheckpointPath());
+	}
+
+	private batchCheckpointMeta(): BatchCheckpointMeta {
+		return {
+			turn: this.meta.turn,
+			model_calls: this.meta.model_calls,
+			input_tokens: this.meta.input_tokens,
+			cached_tokens: this.meta.cached_tokens,
+			cache_write_tokens: this.meta.cache_write_tokens,
+			output_tokens: this.meta.output_tokens,
+			reasoning_tokens: this.meta.reasoning_tokens,
+			cost_usd: this.meta.cost_usd,
+			cost_known: this.meta.cost_known,
+			last_context_tokens: this.meta.last_context_tokens,
+			model_latency_s: this.meta.model_latency_s,
+			tool_calls: this.meta.tool_calls,
+			bash_calls: this.meta.bash_calls,
+		};
+	}
+
+	private applyCheckpointMeta(start: BatchCheckpointStart, results: readonly BatchCheckpointResult[]): void {
+		const m = start.meta;
+		const last = results.at(-1);
+		const hadNewModelCall = m.model_calls > this.meta.model_calls;
+		this.meta.turn = Math.max(this.meta.turn, m.turn);
+		this.meta.model_calls = Math.max(this.meta.model_calls, m.model_calls);
+		this.meta.input_tokens = Math.max(this.meta.input_tokens, m.input_tokens);
+		this.meta.cached_tokens = Math.max(this.meta.cached_tokens, m.cached_tokens);
+		this.meta.cache_write_tokens = Math.max(this.meta.cache_write_tokens, m.cache_write_tokens);
+		this.meta.output_tokens = Math.max(this.meta.output_tokens, m.output_tokens);
+		this.meta.reasoning_tokens = Math.max(this.meta.reasoning_tokens, m.reasoning_tokens);
+		this.meta.cost_usd = Math.max(this.meta.cost_usd, m.cost_usd);
+		this.meta.model_latency_s = Math.max(this.meta.model_latency_s, m.model_latency_s);
+		if (hadNewModelCall && m.last_context_tokens > 0) {
+			this.meta.last_context_tokens = m.last_context_tokens;
+			this.contextEst = null;
+		}
+		if (!m.cost_known) {
+			this.meta.cost_known = false;
+			this.unknownCostPermanent = true;
+		}
+		this.meta.tool_calls = Math.max(this.meta.tool_calls, last?.tool_calls ?? m.tool_calls);
+		this.meta.bash_calls = Math.max(this.meta.bash_calls, last?.bash_calls ?? m.bash_calls);
+	}
+
+	private recoverInterruptedBatch(): boolean {
+		const cpPath = this.batchCheckpointPath();
+		if (!existsSync(cpPath)) return false;
+
+		const loaded = readBatchCheckpoint(cpPath);
+		if (!loaded) {
+			this.clearBatchCheckpoint();
+			return false;
+		}
+
+		const { start, results } = loaded;
+		const transcriptPath = join(this.sessionDir, "transcript.json");
+		let diskRaw: Buffer | null = null;
+		let diskSha: string | null = null;
+		let diskItems: JsonObject[] | null = null;
+		if (existsSync(transcriptPath)) {
+			try {
+				diskRaw = readFileSync(transcriptPath);
+				diskSha = sha256Bytes(diskRaw);
+				diskItems = transcriptItems(JSON.parse(diskRaw.toString("utf8")));
+			} catch {
+				// Invalid JSON on disk is handled by loadTranscriptIfEdited below.
+			}
+		}
+
+		const callIdSet = new Set(start.call_ids.filter(Boolean));
+		const hasAnyCallId = (items: readonly JsonObject[]): boolean => {
+			if (callIdSet.size === 0) return false;
+			const recorded = recordedCallIds(start.provider, items);
+			for (const id of callIdSet) {
+				if (recorded.has(id)) return true;
+			}
+			return false;
+		};
+
+		// Stale checkpoint: meta.json was already saved for a newer transcript after batch_start.
+		if (diskSha !== null && this.transcriptSha === diskSha && this.transcriptSha !== start.base_transcript_sha) {
+			this.clearBatchCheckpoint();
+			return false;
+		}
+
+		// Crash right after saveTranscript() committed the batch but before saveMeta()/cleanup.
+		if (diskItems && hasAnyCallId(diskItems)) {
+			if (hasAnyCallId(this.items) && diskSha !== null && diskRaw !== null) {
+				const localSha = sha256Bytes(Buffer.from(`${JSON.stringify({ items: this.items }, null, 1)}\n`, "utf8"));
+				if (localSha === diskSha) {
+					this.transcriptSha = diskSha;
+					this.savedBytes = diskRaw.byteLength;
+					this.savedLen = this.items.length;
+					this.diskTranscriptLen = this.items.length;
+					this.meta.transcript_sha = diskSha;
+					this.applyCheckpointMeta(start, results);
+					this.saveMeta();
+				}
+			}
+			this.clearBatchCheckpoint();
+			return false;
+		}
+
+		if (hasAnyCallId(this.items)) {
+			this.clearBatchCheckpoint();
+			return false;
+		}
+
+		// If transcript.json already matches the accepted base of this batch (e.g. a pre-call edit
+		// or progress reminder saved before meta.json was updated), restore from that base.
+		if (
+			diskSha !== null &&
+			diskRaw !== null &&
+			diskItems !== null &&
+			diskSha === start.base_transcript_sha &&
+			this.transcriptSha !== diskSha
+		) {
+			this.items = diskItems;
+			this.transcriptSha = diskSha;
+			this.savedBytes = diskRaw.byteLength;
+			this.savedLen = diskItems.length;
+			this.diskTranscriptLen = diskItems.length;
+			this.editedPending = false;
+		}
+
+		const batchProvider =
+			start.provider === this.provider.name ? this.provider : this.providerFactory(start.provider);
+		const batchItems: JsonObject[] = [...start.digest_items, ...results.map((r) => r.item)];
+		const repaired = batchProvider.pairCalls(batchItems, NO_RESULT_TEXT);
+
+		let tailItems: JsonObject[] = [...start.prefix_items, ...batchItems];
+		if (start.provider !== this.provider.name) {
+			tailItems = convertTranscript(tailItems, start.provider, this.provider.name);
+		}
+
+		this.items.push(...tailItems);
+		for (const note of start.notes) {
+			this.notes.push(note);
+		}
+		this.applyCheckpointMeta(start, results);
+
+		if (repaired > 0) {
+			this.notes.push(
+				`[harness] ${repaired} tool call(s) had no result because the agent process stopped before they returned; each got an error result. Re-run them if still needed.`,
+			);
+			this.journal("tool_result_repair", { added: repaired });
+		}
+
+		// Reconcile any mid-batch or post-crash edit to transcript.json while preserving the
+		// recovered turn tail and snapshotting last_good with paired calls.
+		// Any pre-batch edit had already been accepted by the model before this batch started.
+		this.editedPending = false;
+		this.loadTranscriptIfEdited("mid-turn");
+		this.saveTranscript(!this.editedPending);
+		this.saveMeta();
+		this.clearBatchCheckpoint();
+		return true;
+	}
+
 	public async editSession<T>(edit: () => T | Promise<T>): Promise<T> {
 		return await this.withSessionLock(async () => {
 			this.syncFromOtherProcess();
+			this.recoverInterruptedBatch();
 			return await edit();
 		});
 	}
@@ -1018,6 +1201,8 @@ export class Agent {
 			});
 			this.saveTranscript();
 			this.saveMeta();
+		} else {
+			this.diskTranscriptLen = this.items.length;
 		}
 	}
 
@@ -1915,6 +2100,7 @@ export class Agent {
 		this.abortController = new AbortController();
 		this.saveTranscript();
 		this.saveMeta();
+		this.clearBatchCheckpoint();
 	}
 
 	private costStop(): TurnResult | null {
@@ -2154,6 +2340,7 @@ export class Agent {
 			if (progress !== null) {
 				progress.observe(digest.reply);
 			}
+			const digestStartIdx = this.items.length;
 			this.items.push(...digest.items);
 			if (resp.status === "incomplete") {
 				this.notes.push(
@@ -2168,6 +2355,24 @@ export class Agent {
 			}
 			if (resp.input_transformations !== undefined) {
 				this.journal("input_transformations", { entries: resp.input_transformations });
+			}
+
+			let batchId: string | null = null;
+			if (digest.calls.length > 0) {
+				batchId = randomUUID();
+				const baseLen = Math.min(this.diskTranscriptLen, digestStartIdx);
+				writeBatchCheckpointStart(this.batchCheckpointPath(), {
+					v: 1,
+					kind: "batch_start",
+					batch_id: batchId,
+					provider: this.provider.name,
+					base_transcript_sha: this.transcriptSha,
+					prefix_items: this.items.slice(baseLen, digestStartIdx),
+					digest_items: digest.items,
+					call_ids: digest.calls.map((call) => call.call_id),
+					notes: [...this.notes],
+					meta: this.batchCheckpointMeta(),
+				});
 			}
 
 			for (let k = 1; k <= digest.calls.length; k += 1) {
@@ -2215,7 +2420,19 @@ export class Agent {
 					}
 				}
 
-				this.items.push(this.provider.toolResult(call.call_id, toolResultText));
+				const resultItem = this.provider.toolResult(call.call_id, toolResultText);
+				this.items.push(resultItem);
+				if (batchId !== null) {
+					appendBatchCheckpointResult(this.batchCheckpointPath(), {
+						v: 1,
+						kind: "tool_result",
+						batch_id: batchId,
+						call_id: call.call_id,
+						item: resultItem,
+						tool_calls: this.meta.tool_calls,
+						bash_calls: this.meta.bash_calls,
+					});
+				}
 				this.observe({
 					kind: "tool_end",
 					name: call.name,
@@ -2232,6 +2449,9 @@ export class Agent {
 			}
 			this.saveTranscript();
 			this.saveMeta();
+			if (batchId !== null) {
+				this.clearBatchCheckpoint();
+			}
 			this.log(
 				`${this.statusLine().slice(10)} | ${digest.calls.length} tool calls | ${this.items.length} items`,
 			);
@@ -2280,6 +2500,7 @@ export class Agent {
 		this.journal("finish", { status, summary: summary.slice(0, 2000) });
 		this.saveTranscript();
 		this.saveMeta();
+		this.clearBatchCheckpoint();
 		const costStr = this.meta.cost_known ? `$${this.meta.cost_usd.toFixed(2)}` : "cost unknown";
 		this.log(`finished: ${status} after ${this.meta.turn} turns, ${costStr}`);
 	}
@@ -2297,6 +2518,7 @@ export class Agent {
 					`start: model=${this.cfg.model} effort=${this.cfg.reasoning_effort} api=${this.cfg.api_base}`,
 				);
 			} else {
+				this.recoverInterruptedBatch();
 				this.loadTranscriptIfEdited("between turns");
 				if (!this.editedPending) this.repairToolPairs();
 				this.log(`resumed at turn ${this.meta.turn} (${this.items.length} items)`);
@@ -2337,6 +2559,7 @@ export class Agent {
 				this.journal("turn_end", { status: "error", summary });
 			}
 			this.saveMeta();
+			this.clearBatchCheckpoint();
 		} catch {
 			// Keep the original error when the session files cannot be saved.
 		}
@@ -2365,6 +2588,7 @@ export class Agent {
 			}
 			this.syncFromOtherProcess();
 			this.checkCancel();
+			this.recoverInterruptedBatch();
 			this.loadTranscriptIfEdited("between turns");
 			if (!this.editedPending) this.repairToolPairs();
 			text = options?.prepare?.(text) ?? text;
@@ -2380,6 +2604,7 @@ export class Agent {
 			this.resetCancel();
 			this.syncFromOtherProcess();
 			this.checkCancel();
+			this.recoverInterruptedBatch();
 			this.loadPrompt();
 			const failure = readFailedRequest(this.meta);
 			const transcript = join(this.sessionDir, "transcript.json");

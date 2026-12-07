@@ -186,9 +186,23 @@ export class GeminiProvider implements ModelProvider {
 					}
 				}
 				if (responses.length > 0) {
-					items.splice(i + 1, 0, { role: "user", parts: responses });
+					let insertAt = i + 1;
+					while (insertAt < items.length) {
+						const next = items[insertAt]!;
+						const parts = next["parts"];
+						if (
+							next["role"] !== "user" ||
+							!Array.isArray(parts) ||
+							parts.length === 0 ||
+							!parts.every((part) => isJsonObject(part) && isJsonObject(part["functionResponse"]))
+						) {
+							break;
+						}
+						insertAt += 1;
+					}
+					items.splice(insertAt, 0, { role: "user", parts: responses });
 					added += responses.length;
-					i += 1;
+					i = insertAt;
 				}
 			}
 			i += 1;
