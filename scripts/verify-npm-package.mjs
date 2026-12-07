@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import ts from "typescript";
 
 const execFileAsync = promisify(execFile);
 
@@ -43,6 +45,419 @@ const RAW_IMPORT_LEAK_RE = /ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|Cannot find pa
 
 if (!existsSync(join(PKG_DIR, "package.json"))) {
 	throw new Error("dist/npm-package does not exist. Run `npm run build:npm` first.");
+}
+
+function runTscCheck(cwd, tsconfigPath) {
+	const tscBin = join(ROOT, "node_modules", "typescript", "bin", "tsc");
+	assert.ok(existsSync(tscBin), `Missing TypeScript compiler at ${tscBin}.`);
+	try {
+		execFileSync(process.execPath, [tscBin, "-p", tsconfigPath, "--noEmit", "--pretty", "false"], {
+			cwd,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		return { ok: true, output: "" };
+	} catch (error) {
+		const stdout = typeof error?.stdout === "string" ? error.stdout : "";
+		const stderr = typeof error?.stderr === "string" ? error.stderr : "";
+		return { ok: false, output: `${stdout}\n${stderr}`.trim() };
+	}
+}
+
+function verifyInstalledDeclarationsAgainstRuntime(installedPkgDir, sdkRuntime) {
+	const entryDts = join(installedPkgDir, "dist", "index.d.mts");
+	assert.ok(existsSync(entryDts), `Missing installed ESM declaration entrypoint: ${entryDts}`);
+	assert.ok(existsSync(join(installedPkgDir, "dist", "index.d.ts")), "Missing compat dist/index.d.ts re-export");
+
+	const program = ts.createProgram([entryDts], {
+		target: ts.ScriptTarget.ES2023,
+		module: ts.ModuleKind.NodeNext,
+		moduleResolution: ts.ModuleResolutionKind.NodeNext,
+		lib: ["lib.es2023.d.ts"],
+		typeRoots: [join(ROOT, "node_modules", "@types")],
+		strict: true,
+		skipLibCheck: false,
+		noEmit: true,
+	});
+	const preEmit = ts.getPreEmitDiagnostics(program);
+	assert.equal(
+		preEmit.length,
+		0,
+		`Installed declaration program reported diagnostics:\n${preEmit.map((d) => ts.flattenDiagnosticMessageText(d.messageText, " ")).join("\n")}`,
+	);
+	const checker = program.getTypeChecker();
+	const sf = program.getSourceFile(entryDts);
+	assert.ok(sf, `Missing SourceFile for ${entryDts}`);
+	const modSym = checker.getSymbolAtLocation(sf);
+	assert.ok(modSym, "Missing module symbol for installed index.d.mts");
+
+	const isTypeOnlyExportSymbol = (sym) => {
+		const decls = sym.declarations ?? [];
+		if (decls.length === 0) return false;
+		return decls.every((decl) => {
+			if (ts.isExportSpecifier(decl)) {
+				const exportDecl = decl.parent?.parent;
+				return decl.isTypeOnly || Boolean(exportDecl && ts.isExportDeclaration(exportDecl) && exportDecl.isTypeOnly);
+			}
+			if (ts.isImportSpecifier(decl)) {
+				const importClause = decl.parent?.parent;
+				return decl.isTypeOnly || Boolean(importClause && ts.isImportClause(importClause) && importClause.isTypeOnly);
+			}
+			return false;
+		});
+	};
+
+	const declaredValues = [];
+	let sessionSym = null;
+	for (const exp of checker.getExportsOfModule(modSym)) {
+		if (isTypeOnlyExportSymbol(exp)) continue;
+		const target = exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp;
+		if (target.flags & ts.SymbolFlags.Value) {
+			declaredValues.push(exp.getName());
+		}
+		if (exp.getName() === "FreehandSession") {
+			sessionSym = target;
+		}
+	}
+	declaredValues.sort();
+	const runtimeExports = Object.keys(sdkRuntime).sort();
+	assert.deepEqual(
+		declaredValues,
+		runtimeExports,
+		"Declared value exports in dist/index.d.mts must exactly match runtime exports in dist/index.mjs",
+	);
+
+	assert.ok(sessionSym, "Expected FreehandSession declaration symbol");
+	const sessionDecl = sessionSym.declarations?.find((d) => ts.isClassDeclaration(d));
+	assert.ok(sessionDecl && ts.isClassDeclaration(sessionDecl), "Expected FreehandSession class declaration");
+	const declaredStaticMethods = new Set();
+	const declaredInstanceMethods = new Set();
+	const declaredPrivateMembers = new Set();
+	for (const member of sessionDecl.members) {
+		if (!member.name || !ts.isIdentifier(member.name)) continue;
+		const mods = ts.getModifiers(member) ?? [];
+		const isPrivate = mods.some((m) => m.kind === ts.SyntaxKind.PrivateKeyword || m.kind === ts.SyntaxKind.ProtectedKeyword);
+		if (isPrivate) {
+			declaredPrivateMembers.add(member.name.text);
+			continue;
+		}
+		if (!ts.isMethodDeclaration(member)) continue;
+		const isStatic = mods.some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
+		if (isStatic) declaredStaticMethods.add(member.name.text);
+		else declaredInstanceMethods.add(member.name.text);
+	}
+	const runtimeInstanceMethods = new Set(
+		Object.getOwnPropertyNames(sdkRuntime.FreehandSession.prototype).filter(
+			(name) => name !== "constructor" && typeof sdkRuntime.FreehandSession.prototype[name] === "function",
+		),
+	);
+	const runtimeStaticMethods = new Set(
+		Object.getOwnPropertyNames(sdkRuntime.FreehandSession).filter(
+			(name) => !["length", "name", "prototype"].includes(name) && typeof sdkRuntime.FreehandSession[name] === "function",
+		),
+	);
+	for (const method of declaredStaticMethods) {
+		assert.equal(typeof sdkRuntime.FreehandSession[method], "function", `Declared static FreehandSession.${method} missing at runtime`);
+	}
+	for (const method of runtimeStaticMethods) {
+		assert.ok(
+			declaredStaticMethods.has(method) || declaredPrivateMembers.has(method),
+			`Runtime static FreehandSession.${method} missing from declarations`,
+		);
+	}
+	for (const method of declaredInstanceMethods) {
+		assert.equal(typeof sdkRuntime.FreehandSession.prototype[method], "function", `Declared FreehandSession#${method} missing at runtime`);
+	}
+	for (const method of runtimeInstanceMethods) {
+		assert.ok(
+			declaredInstanceMethods.has(method) || declaredPrivateMembers.has(method),
+			`Runtime FreehandSession#${method} missing from declarations`,
+		);
+	}
+}
+
+function verifyIsolatedTypeScriptConsumer(stageRoot, installedPkgDir) {
+	const consumerDir = join(stageRoot, "typecheck-consumer");
+	const consumerNodeModules = join(consumerDir, "node_modules");
+	mkdirSync(join(consumerNodeModules, "@types"), { recursive: true });
+	cpSync(installedPkgDir, join(consumerNodeModules, "freehandts"), { recursive: true });
+	cpSync(join(ROOT, "node_modules", "@types", "node"), join(consumerNodeModules, "@types", "node"), { recursive: true });
+	const undiciTypes = join(ROOT, "node_modules", "undici-types");
+	if (existsSync(undiciTypes)) {
+		cpSync(undiciTypes, join(consumerNodeModules, "undici-types"), { recursive: true });
+	}
+	assert.equal(existsSync(join(consumerNodeModules, "@freehandts")), false, "Consumer must not have @freehandts workspace packages");
+
+	writeFileSync(
+		join(consumerDir, "package.json"),
+		JSON.stringify({ name: "freehandts-typecheck-consumer", private: true, type: "module" }, null, "\t") + "\n",
+		"utf8",
+	);
+
+	const positiveSrc = [
+		'import { PassThrough, type Readable, type Writable } from "node:stream";',
+		"import {",
+		"\tFreehandSession,",
+		"\tHistoryActionError,",
+		"\tSESSION_PROTOCOL_VERSION,",
+		"\tTryAgainSendError,",
+		"\taskedMessages,",
+		"\tcomputeCutPoint,",
+		"\textractInlineImagesFromUserItem,",
+		"\tformatSharedShellOutput,",
+		"\tisRewindMode,",
+		"\tlistStoredImages,",
+		"\tnormalizeUserSelectionText,",
+		"\tobservationOwner,",
+		"\tobserveSession,",
+		"\tparseRpcCommand,",
+		"\treadMessageRecords,",
+		"\treadStoredPicture,",
+		"\treadStoredPictures,",
+		"\treadTranscriptSha,",
+		"\trunJsonlRpcServer,",
+		"\tsaidItem,",
+		"\tstripLeadingContext,",
+		"\tuserItemText,",
+		"\ttype DiffScope,",
+		"\ttype JsonlRpcServerOptions,",
+		"\ttype ModelSwitchOptions,",
+		"\ttype ObservationCursor,",
+		"\ttype ObservationFrame,",
+		"\ttype ObservationOwner,",
+		"\ttype OpenSessionOptions,",
+		"\ttype ResponseImagePart,",
+		"\ttype RewindMode,",
+		"\ttype RpcCommand,",
+		"\ttype RpcOutboundMessage,",
+		"\ttype SandboxConfig,",
+		"\ttype SessionEdit,",
+		"\ttype SessionEvent,",
+		"\ttype SessionStatusSnapshot,",
+		"\ttype TurnResult,",
+		'} from "freehandts";',
+		"",
+		"const sandboxCfg: SandboxConfig = { mode: \"host\", allowNetwork: false };",
+		"const openOpts: OpenSessionOptions = {",
+		"\tsurface: \"tui\",",
+		"\tcwd: \"/tmp\",",
+		"\tinteractive: true,",
+		"\toverrides: { model: \"gpt-6.1-sol\" },",
+		"\tsandbox: sandboxCfg,",
+		"\thomeDir: \"/tmp/home\",",
+		"\tlogToStderr: false,",
+		"\tmcpCliCommand: \"fht\",",
+		"\thooks: false,",
+		"\tnotifySessionStart: false,",
+		"};",
+		"const session: FreehandSession = FreehandSession.open(openOpts);",
+		"const fresh: boolean = session.isFresh();",
+		"const snapshot: SessionStatusSnapshot = session.statusSnapshot();",
+		"const md: string = session.exportMarkdown();",
+		"const html: string = session.exportHtml();",
+		"const forked: string = session.fork();",
+		"session.notifySessionStart();",
+		"session.steer(\"hi\");",
+		"const img: ResponseImagePart = { type: \"input_image\", image_url: \"data:image/png;base64,AA==\", detail: \"auto\" };",
+		"session.queueFollowUp(\"next\", [img], \"id-1\");",
+		"session.cancel();",
+		"session.appendLog(\"ok\");",
+		"const asked = session.askedMessages();",
+		"const switchOpts: ModelSwitchOptions = { provider: \"openai-responses\", reasoningEffort: \"high\" };",
+		"const diffScope: DiffScope = { kind: \"latest\" };",
+		"const rewindMode: RewindMode = isRewindMode(\"both\") ? \"both\" : \"conversation\";",
+		"const owner: ObservationOwner | null = observationOwner(session.sessionDir);",
+		"const cmd: RpcCommand = parseRpcCommand({ op: \"ping\", id: \"1\" });",
+		"const version: number = SESSION_PROTOCOL_VERSION;",
+		"const shellText: string = formatSharedShellOutput(\"ls\", \"ok\", 0, { stopped: false });",
+		"const said = saidItem(\"openai-responses\", \"hello\");",
+		"const stripped: string = stripLeadingContext(\"<context>x</context>hi\");",
+		"const norm: string = normalizeUserSelectionText(\"hi\");",
+		"const sha: string = readTranscriptSha(session.sessionDir);",
+		"const records = readMessageRecords(session.sessionDir);",
+		"const imgs = listStoredImages(session.sessionDir);",
+		"const asked2 = askedMessages(session.sessionDir);",
+		"const userText = userItemText({ role: \"user\", content: \"hi\" });",
+		"const inlineImgs = extractInlineImagesFromUserItem({ role: \"user\", content: [] });",
+		"const cut = computeCutPoint([], null, \"hi\", 0, false);",
+		"const errCheck = [HistoryActionError, TryAgainSendError, readStoredPicture, readStoredPictures];",
+		"",
+		"async function exerciseAsync(input: Readable, output: Writable): Promise<void> {",
+		"\tconst turnResult: TurnResult = await session.submit(\"hello\", [img]);",
+		"\tfor await (const ev of session.submitStream(\"hello\", [img], { onAccepted: () => {} })) {",
+		"\t\tconst checked: SessionEvent = ev;",
+		"\t\tif (checked.type === \"turn_result\") void checked.result.status;",
+		"\t}",
+		"\tfor await (const ev of session.retryReplyStream(\"fail-1\")) {",
+		"\t\tvoid ev.type;",
+		"\t}",
+		"\tawait session.editSession((edit: SessionEdit) => {",
+		"\t\tedit.setProjectInstructions(true);",
+		"\t\tedit.switchModel(\"gpt-6.1-sol\", switchOpts);",
+		"\t\tedit.setReasoningEffort(\"medium\");",
+		"\t\tedit.addSharedShellOutput(\"pwd\", \"/tmp\", 0, { stopped: false });",
+		"\t});",
+		"\tawait session.setProjectInstructions(false);",
+		"\tawait session.addSharedShellOutput(\"echo hi\", \"hi\", 0, { stopped: false });",
+		"\tawait session.switchModel(\"gpt-6.1-sol\", switchOpts);",
+		"\tawait session.undo();",
+		"\tawait session.undoTurn(\"abc123\");",
+		"\tawait session.diff();",
+		"\tawait session.diffScope(diffScope, \"README.md\");",
+		"\tawait session.rewindPreview(0, { expectedText: \"hi\" });",
+		"\tawait session.rewind(0, rewindMode);",
+		"\tawait session.branch(0);",
+		"\tawait session.rewindForTryAgain(0);",
+		"\tawait session.tryAgain(0);",
+		"\tfor await (const ev of session.tryAgainStream(0)) {",
+		"\t\tvoid ev.type;",
+		"\t}",
+		"\tconst cursor: ObservationCursor = { runId: \"00000000-0000-0000-0000-000000000000\", sequence: 0 };",
+		"\tconst ac = new AbortController();",
+		"\tconst stream: AsyncGenerator<ObservationFrame> = observeSession(session.sessionDir, cursor, ac.signal, session.homeDir, owner?.key);",
+		"\tfor await (const frame of stream) {",
+		"\t\tif (frame.kind === \"event\") void frame.event;",
+		"\t}",
+		"\tconst rpcOpts: JsonlRpcServerOptions = { session };",
+		"\tconst rpcVoid: Promise<void> = runJsonlRpcServer(input, output, rpcOpts);",
+		"\tawait rpcVoid;",
+		"\tconst rpcVoid2: Promise<void> = runJsonlRpcServer(new PassThrough(), new PassThrough(), openOpts);",
+		"\tawait rpcVoid2;",
+		"\tconst outbound: RpcOutboundMessage = { type: \"ready\", protocolVersion: version, session: snapshot };",
+		"\tvoid [fresh, md, html, forked, asked, cmd, shellText, said, stripped, norm, sha, records, imgs, asked2, userText, inlineImgs, cut, errCheck, turnResult, outbound];",
+		"}",
+		"void exerciseAsync;",
+		"",
+	].join("\n");
+	writeFileSync(join(consumerDir, "positive.ts"), positiveSrc, "utf8");
+
+	const positiveConfigs = [
+		{
+			name: "strict-nodenext",
+			config: {
+				compilerOptions: {
+					target: "ES2023",
+					module: "NodeNext",
+					moduleResolution: "NodeNext",
+					lib: ["ES2023"],
+					strict: true,
+					noUncheckedIndexedAccess: true,
+					exactOptionalPropertyTypes: true,
+					verbatimModuleSyntax: true,
+					skipLibCheck: false,
+					noEmit: true,
+				},
+				files: ["positive.ts"],
+			},
+		},
+		{
+			name: "strict-nodenext-dom",
+			config: {
+				compilerOptions: {
+					target: "ES2023",
+					module: "NodeNext",
+					moduleResolution: "NodeNext",
+					lib: ["ES2023", "DOM"],
+					strict: true,
+					skipLibCheck: false,
+					noEmit: true,
+				},
+				files: ["positive.ts"],
+			},
+		},
+		{
+			name: "strict-bundler",
+			config: {
+				compilerOptions: {
+					target: "ES2023",
+					module: "ESNext",
+					moduleResolution: "Bundler",
+					lib: ["ES2023"],
+					strict: true,
+					skipLibCheck: false,
+					noEmit: true,
+				},
+				files: ["positive.ts"],
+			},
+		},
+	];
+	for (const { name, config } of positiveConfigs) {
+		const cfgPath = join(consumerDir, `tsconfig.${name}.json`);
+		writeFileSync(cfgPath, `${JSON.stringify(config, null, "\t")}\n`, "utf8");
+		const res = runTscCheck(consumerDir, cfgPath);
+		assert.equal(res.ok, true, `Isolated positive typecheck (${name}) failed:\n${res.output}`);
+	}
+
+	const negativeCases = [
+		{
+			name: "rpc-old-single-object-arg",
+			code: 'import { FreehandSession, runJsonlRpcServer } from "freehandts";\nconst session = FreehandSession.open();\nvoid runJsonlRpcServer({ session });\n',
+			pattern: /TS2554|TS2345/,
+		},
+		{
+			name: "rpc-wrong-arg-types",
+			code: 'import { runJsonlRpcServer } from "freehandts";\nvoid runJsonlRpcServer("not-readable", 42);\n',
+			pattern: /TS2345/,
+		},
+		{
+			name: "rpc-wrong-return-number",
+			code: 'import { PassThrough } from "node:stream";\nimport { runJsonlRpcServer } from "freehandts";\nasync function bad() { const exitCode: number = await runJsonlRpcServer(new PassThrough(), new PassThrough()); return exitCode; }\nvoid bad;\n',
+			pattern: /TS2322/,
+		},
+		{
+			name: "observe-old-options-bag",
+			code: 'import { observeSession } from "freehandts";\nvoid observeSession("/tmp/s", { cursor: { runId: "a", sequence: 0 } });\n',
+			pattern: /TS2353|TS2345/,
+		},
+		{
+			name: "open-invalid-surface",
+			code: 'import { FreehandSession } from "freehandts";\nvoid FreehandSession.open({ surface: "invalid-surface" });\n',
+			pattern: /TS2322/,
+		},
+		{
+			name: "switch-model-invalid-effort",
+			code: 'import { FreehandSession } from "freehandts";\nconst s = FreehandSession.open();\nvoid s.switchModel("gpt-6.1-sol", { reasoningEffort: "turbo" });\n',
+			pattern: /TS2322/,
+		},
+		{
+			name: "rewind-invalid-mode",
+			code: 'import { FreehandSession } from "freehandts";\nconst s = FreehandSession.open();\nvoid s.rewind(0, "everything");\n',
+			pattern: /TS2345/,
+		},
+		{
+			name: "type-only-agent-as-value",
+			code: 'import { Agent } from "freehandts";\nvoid new Agent();\n',
+			pattern: /TS136[12]/,
+		},
+	];
+	for (const neg of negativeCases) {
+		const fileName = `negative-${neg.name}.ts`;
+		const cfgName = `tsconfig.negative-${neg.name}.json`;
+		writeFileSync(join(consumerDir, fileName), neg.code, "utf8");
+		writeFileSync(
+			join(consumerDir, cfgName),
+			JSON.stringify(
+				{
+					compilerOptions: {
+						target: "ES2023",
+						module: "NodeNext",
+						moduleResolution: "NodeNext",
+						lib: ["ES2023"],
+						strict: true,
+						skipLibCheck: false,
+						noEmit: true,
+					},
+					files: [fileName],
+				},
+				null,
+				"\t",
+			) + "\n",
+			"utf8",
+		);
+		const res = runTscCheck(consumerDir, join(consumerDir, cfgName));
+		assert.equal(res.ok, false, `Expected negative typecheck (${neg.name}) to fail, but tsc succeeded.`);
+		assert.match(res.output, neg.pattern, `Negative typecheck (${neg.name}) failed with unexpected error:\n${res.output}`);
+	}
 }
 
 function isInsideDir(candidate, parent) {
@@ -273,9 +688,22 @@ for (const dir of [packDir, emptyCacheDir, omitInstallDir, omitHomeDir, omitWork
 try {
 	// 1. Pack standalone freehandts tarball and verify manifest invariants.
 	const pkgManifest = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8"));
+	assert.equal(pkgManifest.type, "module");
 	assert.equal(pkgManifest.engines?.node, expectedNodeEngine);
 	assert.equal(pkgManifest.dependencies, undefined, "Published package must keep zero required dependencies");
 	assert.deepEqual(pkgManifest.optionalDependencies, { "@lydell/node-pty": expectedPtyVersion });
+	assert.deepEqual(pkgManifest.bin, { freehandts: "dist/bin.mjs", fht: "dist/bin.mjs" });
+	assert.equal(pkgManifest.main, "./dist/index.mjs");
+	assert.equal(pkgManifest.types, "./dist/index.d.mts");
+	assert.deepEqual(pkgManifest.exports, {
+		".": {
+			types: "./dist/index.d.mts",
+			import: "./dist/index.mjs",
+		},
+		"./cli": {
+			import: "./dist/bin.mjs",
+		},
+	});
 
 	const mainPack = packTarball(PKG_DIR, packDir);
 	assert.equal(mainPack.info.name, "freehandts");
@@ -330,13 +758,55 @@ try {
 	assert.equal(acpExit, 0);
 	console.log("Verified --omit=optional fht acp stdio server (initialize, session/new, session/close)");
 
-	// 5. Verify ESM SDK import from installed --omit=optional package.
-	const sdkEntry = pathToFileURL(join(omitInstallDir, "node_modules", "freehandts", "dist", "index.mjs")).href;
+	// 5. Verify ESM SDK runtime exports, live RPC stream server, declaration parity, and isolated NodeNext typechecks.
+	const installedPkgDir = join(omitInstallDir, "node_modules", "freehandts");
+	const sdkEntry = pathToFileURL(join(installedPkgDir, "dist", "index.mjs")).href;
 	const sdk = await import(sdkEntry);
 	assert.equal(typeof sdk.FreehandSession, "function");
 	assert.equal(typeof sdk.observeSession, "function");
 	assert.equal(typeof sdk.runJsonlRpcServer, "function");
-	console.log("Verified --omit=optional ESM SDK exports (FreehandSession, observeSession, runJsonlRpcServer)");
+	assert.equal(typeof sdk.parseRpcCommand, "function");
+	assert.equal(typeof sdk.observationOwner, "function");
+	assert.equal(sdk.SESSION_PROTOCOL_VERSION, 1);
+
+	// Exercise public runtime entry points directly from the installed tarball.
+	const sdkSession = sdk.FreehandSession.open({
+		cwd: omitWorkDir,
+		homeDir: omitHomeDir,
+		sandbox: "host",
+		hooks: false,
+		notifySessionStart: false,
+	});
+	const sdkSnap = sdkSession.statusSnapshot();
+	assert.equal(typeof sdkSnap.sessionId, "string");
+	assert.equal(sdkSnap.costKnown, true);
+	assert.equal(sdkSnap.costUsd, 0);
+	assert.deepEqual(sdk.parseRpcCommand({ op: "ping", id: "p1" }), { op: "ping", id: "p1" });
+	assert.equal(sdk.observationOwner(sdkSession.sessionDir), null);
+
+	const rpcIn = new PassThrough();
+	const rpcOut = new PassThrough();
+	const rpcFrames = [];
+	const rpcRl = createInterface({ input: rpcOut, crlfDelay: Infinity });
+	rpcRl.on("line", (line) => {
+		if (line.trim()) rpcFrames.push(JSON.parse(line));
+	});
+	const rpcPromise = sdk.runJsonlRpcServer(rpcIn, rpcOut, { session: sdkSession });
+	rpcIn.write(`${JSON.stringify({ op: "ping", id: "verify-ping" })}\n`);
+	rpcIn.write(`${JSON.stringify({ op: "status", id: "verify-status" })}\n`);
+	rpcIn.end();
+	const rpcReturn = await rpcPromise;
+	rpcOut.end();
+	rpcRl.close();
+	assert.equal(rpcReturn, undefined, "runJsonlRpcServer must resolve to void");
+	assert.equal(rpcFrames[0]?.type, "ready");
+	assert.equal(rpcFrames[0]?.protocolVersion, sdk.SESSION_PROTOCOL_VERSION);
+	assert.deepEqual(rpcFrames.find((f) => f.id === "verify-ping")?.data, { pong: true });
+	assert.equal(rpcFrames.find((f) => f.id === "verify-status")?.data?.sessionId, sdkSnap.sessionId);
+
+	verifyInstalledDeclarationsAgainstRuntime(installedPkgDir, sdk);
+	verifyIsolatedTypeScriptConsumer(stage, installedPkgDir);
+	console.log("Verified --omit=optional ESM SDK runtime, declaration parity, and isolated strict NodeNext positive/negative typechecks");
 
 	// 6. Verify live `fht web` on --omit=optional install serves UI and reports clean unavailable PTY capability.
 	const omitWeb = await startInstalledWeb(fhtOmit, omitWorkDir, omitEnv);

@@ -129,10 +129,12 @@ export function parseRpcCommand(raw: unknown): RpcCommand {
 	}
 }
 
+export type JsonlRpcServerOptions = OpenSessionOptions | { readonly session: FreehandSession };
+
 export async function runJsonlRpcServer(
 	input: Readable,
 	output: Writable,
-	options?: OpenSessionOptions | { readonly session: FreehandSession },
+	options?: JsonlRpcServerOptions,
 ): Promise<void> {
 	const session =
 		options && "session" in options ? options.session : FreehandSession.open({ notifySessionStart: false, ...(options ?? {}), logToStderr: false });
