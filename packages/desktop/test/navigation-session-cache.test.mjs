@@ -93,8 +93,14 @@ test("the live sidebar observes history edits, metadata replacement, trash and r
 	mkdirSync(join(b.dir, ".state"), { recursive: true });
 	const meta = join(b.dir, ".state", "meta.json");
 	writeFileSync(meta, "{");
-	assert.deepEqual(workspace.view().recent.map(row => row.id), [a.id]);
+	// Corrupt runtime .state/meta.json falls back to {} instead of hiding a valid session (#192).
+	assert.equal(workspace.view().recent[0].id, b.id);
 	writeFileSync(meta, "{}");
+	assert.equal(workspace.view().recent[0].id, b.id);
+	const savedSessionJson = readFileSync(session, "utf8");
+	writeFileSync(session, "{");
+	assert.deepEqual(workspace.view().recent.map(row => row.id), [a.id]);
+	writeFileSync(session, savedSessionJson);
 	assert.equal(workspace.view().recent[0].id, b.id);
 });
 
