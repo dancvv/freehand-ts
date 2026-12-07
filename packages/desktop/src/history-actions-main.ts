@@ -1,7 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { isJsonObject, parseAgentConfig, type JsonObject, type SessionId } from "@freehandts/core";
-import { readSessionConfig, workspacesOverlap } from "@freehandts/host";
+import { readSessionConfig, readTranscriptItems, workspacesOverlap } from "@freehandts/host";
 import {
 	askedMessages,
 	isRewindMode,
@@ -49,20 +47,6 @@ export interface HistoryActionsHost {
 	readonly recordDraftSession?: (sessionId: SessionId) => void;
 	readonly view: () => Workspace;
 	readonly withEditLock: <T>(action: () => Promise<T>) => Promise<T>;
-}
-
-function readTranscriptItems(sessionDir: string): JsonObject[] {
-	const file = join(sessionDir, "transcript.json");
-	if (!existsSync(file)) return [];
-	try {
-		const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-		if (isJsonObject(parsed) && Array.isArray(parsed["items"])) {
-			return parsed["items"].filter(isJsonObject);
-		}
-	} catch {
-		// Journal replay still works if transcript.json is missing or unreadable.
-	}
-	return [];
 }
 
 function parseRequestObject(value: unknown): JsonObject {
