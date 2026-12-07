@@ -44,7 +44,9 @@ async function runStatusCommand(session: FreehandSession): Promise<string> {
 	await tui.see("Tokens:");
 	tui.send("/quit");
 	assert.equal(await tui.done, 0);
-	return tui.output();
+	const tokensLine = tui.output().split("\n").find((line) => line.startsWith("Tokens:"));
+	assert.ok(tokensLine, `Expected Tokens: status line in ${JSON.stringify(tui.output())}`);
+	return tokensLine;
 }
 
 function makeFixture(t: TestContext, prefix: string, overrides?: JsonObject) {
@@ -110,7 +112,7 @@ test("TUI /status preserves explicit zero ($0.00) and positive known cost", asyn
 	assert.doesNotMatch(outPaid, /cost unknown/);
 });
 
-test("TUI /status preserves old session meta.json without cost_known (or null cost_known)", async (t) => {
+test("TUI /status preserves legacy stored cost, fresh unused sessions, and shows 'cost unknown' when usage exists without valid cost", async (t) => {
 	const fx = makeFixture(t, "freehand-tui-status-legacy-");
 	const initial = FreehandSession.open({ sessionDir: fx.sessionDir, cwd: fx.cwd, homeDir: fx.home, sandbox: "host" });
 	initial.agent.meta.input_tokens = 900;
@@ -122,7 +124,7 @@ test("TUI /status preserves old session meta.json without cost_known (or null co
 	const rawMeta: unknown = JSON.parse(readFileSync(metaPath, "utf8"));
 	assert.ok(isJsonObject(rawMeta));
 
-	// Legacy session: cost_known property omitted entirely.
+	// Legacy session: real stored numeric cost_usd preserved when cost_known flag is absent.
 	const withoutCostKnown: Record<string, unknown> = { ...rawMeta };
 	delete withoutCostKnown["cost_known"];
 	writeFileSync(metaPath, `${JSON.stringify(withoutCostKnown, null, "\t")}\n`, "utf8");
@@ -134,17 +136,47 @@ test("TUI /status preserves old session meta.json without cost_known (or null co
 	assert.match(outLegacy, /Tokens: in 900 \(cached 0\), out 40 · \$0\.15/);
 	assert.doesNotMatch(outLegacy, /cost unknown/);
 
-	// Old/partial meta.json with explicit null cost_known and missing cost_usd defaults to known $0.00.
+	// Historical session with actual usage (900 in, 40 out), cost_known: null, and no saved cost -> 'cost unknown' (NOT $0.00).
 	const withNullCostKnown: Record<string, unknown> = { ...withoutCostKnown, cost_known: null };
 	delete withNullCostKnown["cost_usd"];
 	writeFileSync(metaPath, `${JSON.stringify(withNullCostKnown, null, "\t")}\n`, "utf8");
 
 	const reopenedNull = FreehandSession.open({ sessionDir: fx.sessionDir, cwd: fx.cwd, homeDir: fx.home, sandbox: "host" });
-	assert.equal(reopenedNull.statusSnapshot().costKnown, true);
-	assert.equal(reopenedNull.statusSnapshot().costUsd, 0);
+	assert.equal(reopenedNull.statusSnapshot().costKnown, false);
 	const outNull = await runStatusCommand(reopenedNull);
-	assert.match(outNull, /Tokens: in 900 \(cached 0\), out 40 · \$0\.00/);
-	assert.doesNotMatch(outNull, /cost unknown/);
+	assert.match(outNull, /Tokens: in 900 \(cached 0\), out 40 · cost unknown/);
+	assert.doesNotMatch(outNull, /\$0\.00/);
+
+	// Historical session with actual usage and invalid cost_usd (null) -> 'cost unknown'.
+	const withNullCostUsd: Record<string, unknown> = { ...withoutCostKnown, cost_usd: null };
+	writeFileSync(metaPath, `${JSON.stringify(withNullCostUsd, null, "\t")}\n`, "utf8");
+
+	const reopenedNullCost = FreehandSession.open({ sessionDir: fx.sessionDir, cwd: fx.cwd, homeDir: fx.home, sandbox: "host" });
+	assert.equal(reopenedNullCost.statusSnapshot().costKnown, false);
+	const outNullCost = await runStatusCommand(reopenedNullCost);
+	assert.match(outNullCost, /Tokens: in 900 \(cached 0\), out 40 · cost unknown/);
+	assert.doesNotMatch(outNullCost, /\$0\.00/);
+
+	// Fresh unused session (zero tokens and zero model calls) keeps $0.00 even if legacy meta lacks cost fields.
+	const freshMeta: Record<string, unknown> = {
+		...withoutCostKnown,
+		model_calls: 0,
+		input_tokens: 0,
+		cached_tokens: 0,
+		cache_write_tokens: 0,
+		output_tokens: 0,
+		reasoning_tokens: 0,
+		cost_known: null,
+	};
+	delete freshMeta["cost_usd"];
+	writeFileSync(metaPath, `${JSON.stringify(freshMeta, null, "\t")}\n`, "utf8");
+
+	const reopenedFresh = FreehandSession.open({ sessionDir: fx.sessionDir, cwd: fx.cwd, homeDir: fx.home, sandbox: "host" });
+	assert.equal(reopenedFresh.statusSnapshot().costKnown, true);
+	assert.equal(reopenedFresh.statusSnapshot().costUsd, 0);
+	const outFresh = await runStatusCommand(reopenedFresh);
+	assert.match(outFresh, /Tokens: in 0 \(cached 0\), out 0 · \$0\.00/);
+	assert.doesNotMatch(outFresh, /cost unknown/);
 });
 
 test("TUI /status reflects live unpriced model turn as 'cost unknown' vs zero-priced model as '$0.00'", async (t) => {

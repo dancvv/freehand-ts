@@ -438,6 +438,14 @@ const manifest = {
 	optionalDependencies: {
 		"@lydell/node-pty": ptyVersion,
 	},
+	peerDependencies: {
+		"@types/node": ">=22.0.0",
+	},
+	peerDependenciesMeta: {
+		"@types/node": {
+			optional: true,
+		},
+	},
 	bin: {
 		freehandts: "dist/bin.mjs",
 		fht: "dist/bin.mjs",
