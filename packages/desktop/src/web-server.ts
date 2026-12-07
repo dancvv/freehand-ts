@@ -9,7 +9,7 @@ import { CORE_VERSION, freehandHome, isJsonObject } from "@freehandts/core";
 import { ExternalTurn } from "./external-turn.js";
 import { registerHostChannels, type HostTransport, type HostWindowContext } from "./host-runtime.js";
 import { projectPath } from "./paths.js";
-import { channels, type DesktopUpdate, type Reply } from "./protocol.js";
+import { channels, type DesktopUpdate, type Reply, type Workspace } from "./protocol.js";
 import { decodeRpcValue, encodeRpcValue } from "./rpc-wire.js";
 import { SettingsRequiredError } from "./settings.js";
 import { webPreviewChannels, type WebPreviewConfig } from "./web-preview-protocol.js";
@@ -21,6 +21,8 @@ import { DesktopWorkspace, errorMessage } from "./workspace.js";
 const COOKIE_NAME = "freehand_web_token";
 const MAX_RPC_BODY_BYTES = 32 * 1024 * 1024;
 const CLIENT_WINDOW_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+export const SSE_RING_MAX_FRAMES = 256;
+export const SSE_RING_MAX_BYTES = 2 * 1024 * 1024;
 
 const STATIC_MIME: Readonly<Record<string, string>> = {
 	".js": "text/javascript; charset=utf-8",
@@ -50,6 +52,8 @@ export interface StartWebServerOptions {
 	readonly distDir?: string;
 	readonly token?: string;
 	readonly appVersion?: string;
+	readonly sseRingMaxFrames?: number;
+	readonly sseRingMaxBytes?: number;
 }
 
 export interface RunningWebServer {
@@ -58,14 +62,38 @@ export interface RunningWebServer {
 	readonly token: string;
 	readonly baseUrl: string;
 	readonly launchUrl: string;
+	readonly closeSseClients: (clientKey?: string) => number;
 	readonly close: () => Promise<void>;
+}
+
+interface SseRingEntry {
+	readonly seq: number;
+	readonly frame: string;
+	readonly bytes: number;
 }
 
 interface WebClientWindow extends HostWindowContext {
 	readonly clientKey: string;
 	readonly external: ExternalTurn;
 	readonly sseClients: Set<ServerResponse>;
+	sseSeq: number;
+	readonly sseRing: SseRingEntry[];
+	sseRingBytes: number;
 	copiedText?: string;
+}
+
+function parseSseEventId(
+	raw: string,
+	expectedEpoch: string,
+): { readonly matchedEpoch: boolean; readonly seq: number | null } {
+	const sepIdx = raw.indexOf(":");
+	if (sepIdx <= 0) return { matchedEpoch: false, seq: null };
+	const epoch = raw.slice(0, sepIdx);
+	const seqRaw = raw.slice(sepIdx + 1);
+	if (!/^\d+$/.test(seqRaw)) return { matchedEpoch: false, seq: null };
+	const seq = Number(seqRaw);
+	if (!Number.isSafeInteger(seq) || seq < 0) return { matchedEpoch: false, seq: null };
+	return { matchedEpoch: epoch === expectedEpoch, seq };
 }
 
 type RpcHandler = (value: unknown, win: WebClientWindow) => unknown | Promise<unknown>;
@@ -170,11 +198,32 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 
 	const windowsByClientKey = new Map<string, WebClientWindow>();
 	const handlers = new Map<string, RpcHandler>();
+	const serverEpoch = randomBytes(8).toString("hex");
+	const ringMaxFrames = Math.max(0, Math.min(SSE_RING_MAX_FRAMES, options.sseRingMaxFrames ?? SSE_RING_MAX_FRAMES));
+	const ringMaxBytes = Math.max(0, Math.min(SSE_RING_MAX_BYTES, options.sseRingMaxBytes ?? SSE_RING_MAX_BYTES));
 	let boundPort = 0;
 
+	const appendSseRing = (win: WebClientWindow, seq: number, frame: string): void => {
+		const bytes = Buffer.byteLength(frame, "utf8");
+		if (ringMaxFrames <= 0 || ringMaxBytes <= 0 || bytes > ringMaxBytes) {
+			win.sseRing.length = 0;
+			win.sseRingBytes = 0;
+			return;
+		}
+		win.sseRing.push({ seq, frame, bytes });
+		win.sseRingBytes += bytes;
+		while (win.sseRing.length > ringMaxFrames || win.sseRingBytes > ringMaxBytes) {
+			const evicted = win.sseRing.shift();
+			if (!evicted) break;
+			win.sseRingBytes = Math.max(0, win.sseRingBytes - evicted.bytes);
+		}
+	};
+
 	const sendSseToWindow = (win: WebClientWindow, channel: string, payload: unknown): void => {
+		const seq = ++win.sseSeq;
+		const frame = `id: ${serverEpoch}:${seq}\ndata: ${JSON.stringify({ channel, payload: encodeRpcValue(payload) })}\n\n`;
+		appendSseRing(win, seq, frame);
 		if (win.sseClients.size === 0) return;
-		const frame = `data: ${JSON.stringify({ channel, payload: encodeRpcValue(payload) })}\n\n`;
 		for (const res of [...win.sseClients]) {
 			if (res.writableEnded || res.destroyed) {
 				win.sseClients.delete(res);
@@ -235,6 +284,9 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			id: workspaceWindowId,
 			clientKey,
 			sseClients,
+			sseSeq: 0,
+			sseRing: [],
+			sseRingBytes: 0,
 			external: new ExternalTurn(
 				(sessionId) => workspace.externalWork(sessionId),
 				(update) => sendSseToWindow(win, channels.externalUpdate, update),
@@ -430,7 +482,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			return;
 		}
 
-		// SSE event stream
+		// SSE event stream (per-window monotonic IDs, bounded ring replay, durable resync on gap/restart)
 		if (req.method === "GET" && pathname === "/api/events") {
 			if (!isAuthenticated(req)) {
 				sendJson(res, 401, { ok: false, error: "Unauthorized." });
@@ -438,31 +490,80 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			}
 			const clientKey = url.searchParams.get("windowId") ?? undefined;
 			const win = ensureClientWindow(clientKey);
+			res.socket?.setNoDelay?.(true);
 			res.writeHead(200, {
 				"Content-Type": "text/event-stream; charset=utf-8",
 				"Cache-Control": "no-cache, no-transform",
 				Connection: "keep-alive",
 				"X-Accel-Buffering": "no",
 			});
-			res.write(": connected\n\n");
+			res.write("retry: 500\n");
+
+			const headerLastId = typeof req.headers["last-event-id"] === "string" ? req.headers["last-event-id"].trim() : "";
+			const queryLastId = (url.searchParams.get("lastEventId") ?? "").trim();
+			const rawLastId = headerLastId || queryLastId;
+			const forceResync = url.searchParams.get("resync") === "1";
+
+			const writeResync = (resetRevision: boolean): void => {
+				let resyncView: Workspace | null = null;
+				try {
+					resyncView = workspace.view(win.id);
+				} catch {
+					resyncView = null;
+				}
+				const payload = encodeRpcValue({ view: resyncView, resetRevision });
+				res.write(`id: ${serverEpoch}:${win.sseSeq}\ndata: ${JSON.stringify({ channel: channels.sseResync, payload })}\n\n`);
+			};
+
+			if (!rawLastId && !forceResync) {
+				res.write(`event: connected\nid: ${serverEpoch}:${win.sseSeq}\ndata: {}\n\n`);
+			} else if (forceResync) {
+				writeResync(true);
+			} else {
+				const parsed = parseSseEventId(rawLastId, serverEpoch);
+				if (parsed.matchedEpoch && parsed.seq === win.sseSeq) {
+					res.write(`event: connected\nid: ${serverEpoch}:${win.sseSeq}\ndata: {}\n\n`);
+				} else if (
+					parsed.matchedEpoch &&
+					parsed.seq !== null &&
+					parsed.seq < win.sseSeq &&
+					win.sseRing.length > 0 &&
+					win.sseRing[0]!.seq <= parsed.seq + 1 &&
+					win.sseRing[win.sseRing.length - 1]!.seq === win.sseSeq
+				) {
+					for (const entry of win.sseRing) {
+						if (entry.seq > parsed.seq) {
+							res.write(entry.frame);
+						}
+					}
+				} else {
+					const resetRevision = !parsed.matchedEpoch || (parsed.seq !== null && parsed.seq > win.sseSeq);
+					writeResync(resetRevision);
+				}
+			}
+
+			res.flushHeaders?.();
 			win.sseClients.add(res);
+			let cleaned = false;
 			const timer = setInterval(() => {
 				if (res.writableEnded || res.destroyed) {
-					clearInterval(timer);
-					win.sseClients.delete(res);
+					cleanup();
 					return;
 				}
 				try {
 					res.write(": ping\n\n");
 				} catch {
-					clearInterval(timer);
-					win.sseClients.delete(res);
+					cleanup();
 				}
 			}, 25_000);
-			req.on("close", () => {
+			const cleanup = (): void => {
+				if (cleaned) return;
+				cleaned = true;
 				clearInterval(timer);
 				win.sseClients.delete(res);
-			});
+			};
+			req.on("close", cleanup);
+			res.on("close", cleanup);
 			return;
 		}
 
@@ -631,12 +732,30 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 	const launchUrl = `${baseUrl}/?token=${encodeURIComponent(token)}`;
 	let closed = false;
 
+	const closeSseClients = (clientKey?: string): number => {
+		let count = 0;
+		const targets = clientKey
+			? [windowsByClientKey.get(clientKey)].filter((win): win is WebClientWindow => win !== undefined)
+			: [...windowsByClientKey.values()];
+		for (const win of targets) {
+			for (const sse of [...win.sseClients]) {
+				win.sseClients.delete(sse);
+				count += 1;
+				try {
+					sse.destroy();
+				} catch {}
+			}
+		}
+		return count;
+	};
+
 	return {
 		port: boundPort,
 		host,
 		token,
 		baseUrl,
 		launchUrl,
+		closeSseClients,
 		close: async () => {
 			if (closed) return;
 			closed = true;
@@ -648,6 +767,8 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 					} catch {}
 				}
 				win.sseClients.clear();
+				win.sseRing.length = 0;
+				win.sseRingBytes = 0;
 				workspace.unregisterWindow(win.id);
 			}
 			windowsByClientKey.clear();
