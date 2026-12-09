@@ -89,6 +89,7 @@ interface RawSessionRecord {
 interface ExportTimelineEntry {
 	readonly kind: "user" | "shared" | "assistant" | "bash" | "edit" | "compaction" | "compaction_failed" | "interrupt" | "refusal";
 	readonly text?: string;
+	readonly rawText?: string;
 	readonly ts?: number | null;
 	readonly queued?: boolean;
 	readonly images?: number;
@@ -522,17 +523,22 @@ type StoredMessageRecord = ReturnType<typeof readMessageRecords>[number];
 
 function recordMatchesUser(entry: ExportTimelineEntry, record: StoredMessageRecord): boolean {
 	if (entry.images !== undefined && (record.pictures?.length ?? 0) > entry.images) return false;
-	const entryText = entry.text ?? "";
-	const recText = record.text.trim();
-	if (entryText === recText) return true;
-	if (recText.length > 0 && record.text.length === 4000 && entryText.startsWith(recText)) return true;
-	if (recText.startsWith("<context>") && recText.includes("</context>")) {
-		const stripped = stripLeadingContext(recText);
-		if (entryText === stripped || (stripped.length > 0 && record.text.length === 4000 && entryText.startsWith(stripped))) {
-			return true;
+	const raw = entry.rawText;
+	if (raw !== undefined) {
+		if (raw.slice(0, 4000) === record.text) return true;
+		if (raw.startsWith("<context>")) {
+			const close = raw.indexOf("</context>");
+			if (close >= 0) {
+				const body = raw.slice(close + "</context>".length);
+				if (body.slice(0, 4000) === record.text) return true;
+				if (body.startsWith("\n\n") && body.slice(2, 4002) === record.text) return true;
+				if (body.trimStart().slice(0, 4000) === record.text) return true;
+			}
 		}
 	}
-	return false;
+	const entryText = entry.text ?? "";
+	const recText = record.text.trim();
+	return entryText === recText || (recText.length > 0 && record.text.length === 4000 && entryText.startsWith(recText));
 }
 
 function recordTimeDelta(entry: ExportTimelineEntry, record: StoredMessageRecord): number {
@@ -697,7 +703,7 @@ function parseJsonLine(raw: string): JsonObject | null {
 	}
 }
 
-function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "user" | "assistant"; readonly text: string }> {
+function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "user" | "assistant"; readonly text: string; readonly rawText?: string }> {
 	const raw = readBoundedText(join(sessionDir, "transcript.json"), MAX_TRANSCRIPT_BYTES);
 	if (!raw) return [];
 	let parsed: unknown;
@@ -717,7 +723,7 @@ function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "
 		normalized = items;
 	}
 
-	const messages: Array<{ readonly role: "user" | "assistant"; readonly text: string }> = [];
+	const messages: Array<{ readonly role: "user" | "assistant"; readonly text: string; readonly rawText?: string }> = [];
 	for (const item of normalized) {
 		const role = item["role"];
 		if (role !== "user" && role !== "assistant") continue;
@@ -736,7 +742,7 @@ function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "
 		}
 		if (role === "user" && text.trimStart().startsWith("[harness]")) continue;
 		const cleaned = role === "user" ? stripLeadingContext(text) : text.trim();
-		if (cleaned) messages.push({ role, text: cleaned });
+		if (cleaned) messages.push(role === "user" ? { role, text: cleaned, rawText: text } : { role, text: cleaned });
 	}
 	return messages;
 }
@@ -799,6 +805,7 @@ function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntry[] {
 					out.push({
 						kind: "user",
 						text: stripLeadingContext(rawText),
+						rawText,
 						ts: typeof ev["ts"] === "number" ? ev["ts"] : null,
 						queued,
 						images,
@@ -857,7 +864,7 @@ function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntry[] {
 
 	if (out.length === 0 && !sawRewind) {
 		for (const msg of extractTranscriptMessages(sessionDir)) {
-			out.push({ kind: msg.role, text: msg.text });
+			out.push(msg.rawText !== undefined ? { kind: msg.role, text: msg.text, rawText: msg.rawText } : { kind: msg.role, text: msg.text });
 		}
 	}
 
