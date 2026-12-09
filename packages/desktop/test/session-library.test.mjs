@@ -498,6 +498,43 @@ test("PR#155 & PR#215: HTML export preserves image pairing across rewind and lab
 		const localIdx = recHtml.indexOf("Local PNG picture");
 		const pngIdx = recHtml.indexOf(secondPng.toString("base64"));
 		assert.ok(pngIdx > localIdx, "local PNG must render under the second message, not the earlier URL-only message");
+
+		// Mixed SDK + unrecorded headless CLI resume turns must keep each recorded PNG on its own turn.
+		const mixedSession = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(mixedSession.dir, "images"), { recursive: true });
+		writeFileSync(join(mixedSession.dir, "images", "0001.png"), TINY_PNG);
+		writeFileSync(join(mixedSession.dir, "images", "0002.png"), secondPng);
+		mkdirSync(join(mixedSession.dir, "log"), { recursive: true });
+		writeFileSync(
+			join(mixedSession.dir, "log", "journal.jsonl"),
+			[
+				{ ts: 10, turn: 1, kind: "user", text: "SDK first", images: 1 },
+				{ ts: 11, turn: 1, kind: "assistant", text: "R1" },
+				{ ts: 20, turn: 2, kind: "user", text: "CLI middle text", images: 0 },
+				{ ts: 21, turn: 2, kind: "assistant", text: "R2" },
+				{ ts: 30, turn: 3, kind: "user", text: "SDK second", images: 1 },
+				{ ts: 31, turn: 3, kind: "assistant", text: "R3" },
+				{ ts: 40, turn: 4, kind: "user", text: "CLI trailing text", images: 0 },
+				{ ts: 41, turn: 4, kind: "assistant", text: "R4" },
+			].map((e) => JSON.stringify(e)).join("\n") + "\n",
+			"utf8",
+		);
+		writeJson(join(mixedSession.dir, "messages.json"), [
+			{ items: 0, commit: null, text: "SDK first", time: 10, pictures: ["0001.png"] },
+			{ items: 4, commit: null, text: "SDK second", time: 30, pictures: ["0002.png"] },
+		]);
+		writeJson(join(mixedSession.dir, ".state", "meta.json"), { turn: 4, status: "idle", model_calls: 4, tool_calls: 0, input_tokens: 50, cached_tokens: 0, output_tokens: 10, cost_usd: 0, cost_known: true });
+		const mixedHtml = renderSessionExport({ homeDir, sessionId: mixedSession.id, format: "html" }).content;
+		const mixedPairs = Array.from(
+			mixedHtml.matchAll(/<div class="you">([^<]*)<\/div>((?:<img[^>]*>)*)/g),
+			(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+		);
+		assert.deepEqual(mixedPairs, [
+			["SDK first", ["0001.png"]],
+			["CLI middle text", []],
+			["SDK second", ["0002.png"]],
+			["CLI trailing text", []],
+		]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -198,7 +198,9 @@ export function rejectsTranscriptEdit(error: ModelError): boolean {
 						return false;
 					}
 					const kind = `${String(entry["type"] ?? "")} ${String(entry["msg"] ?? "")}`;
-					return /\b(?:missing|field required|type|enum|extra|literal|union|value_error|invalid)\b/i.test(kind);
+					return /(?:^|[^a-z])(?:missing|field required|type|parsing|enum|extra|literal|union|value_error|none_required|too_short|too_long|pattern_mismatch|invalid)(?:$|[^a-z])/i.test(
+						kind,
+					);
 				};
 				return detail.some(isHistoryIssue);
 			}
@@ -531,6 +533,7 @@ export class Agent {
 
 	public cfg: AgentConfig = { ...DEFAULT_CONFIG };
 	public prompt = "";
+	private rawPrompt = "";
 	public items: JsonObject[] = [];
 	public transcriptSha = "";
 	public savedLen = 0;
@@ -768,9 +771,14 @@ export class Agent {
 		} else {
 			rawPrompt = readFileSync(promptPath, "utf8");
 		}
-		this.prompt = renderPrompt({
+		this.rawPrompt = rawPrompt;
+		this.prompt = this.renderSessionPrompt(rawPrompt, "$FREEHANDTS_SESSION/transcript.json");
+	}
+
+	private renderSessionPrompt(rawPrompt: string, transcriptPath: string): string {
+		return renderPrompt({
 			rawPrompt,
-			transcriptPath: "$FREEHANDTS_SESSION/transcript.json",
+			transcriptPath,
 			imagePartLabel: this.provider.imagePart,
 			...(this.cfg.progress_updates ? { progressPrompt: PROGRESS_PROMPT } : {}),
 		});
@@ -1838,13 +1846,17 @@ export class Agent {
 			return false;
 		}
 		let prepared = prepareCompaction(this.items, effective.keep_recent_tokens);
-		if (!prepared && force && !opts.enabled) {
+		if (force && !opts.enabled) {
 			const itemTokens = estimateTokensForValue(this.items);
-			if (itemTokens > 512) {
-				const candidate =
-					prepareCompaction(this.items, Math.floor(itemTokens * 0.5)) ?? prepareCompaction(this.items, 0);
-				if (candidate && estimateTokensForValue([...candidate.history, ...candidate.prefix]) > 256) {
-					prepared = candidate;
+			const discarded = (c: ReturnType<typeof prepareCompaction>): number =>
+				c ? estimateTokensForValue([...c.history, ...c.prefix]) : 0;
+			if (itemTokens > 512 && discarded(prepared) <= 256) {
+				for (const keep of [Math.floor(itemTokens * 0.5), 0]) {
+					const candidate = prepareCompaction(this.items, keep);
+					if (discarded(candidate) > 256) {
+						prepared = candidate;
+						break;
+					}
 				}
 			}
 		}
@@ -2631,15 +2643,13 @@ export class Agent {
 			this.loadPrompt();
 			const failure = readFailedRequest(this.meta);
 			const transcript = join(this.sessionDir, "transcript.json");
-			const legacyPrompt = this.prompt.replaceAll(
-				"$FREEHANDTS_SESSION/transcript.json",
-				join(this.sessionDir, "transcript.json"),
-			);
+			const legacyPrompt = this.rawPrompt.includes("{transcript_path}")
+				? this.renderSessionPrompt(this.rawPrompt, transcript)
+				: null;
 			const requestMatches =
 				failure !== undefined &&
-				failure !== null &&
 				(failure.request === this.requestIdentity() ||
-					(legacyPrompt !== this.prompt && failure.request === this.requestIdentity(legacyPrompt)));
+					(legacyPrompt !== null && failure.request === this.requestIdentity(legacyPrompt)));
 			if (!failure || failure.id !== id || !requestMatches ||
 				this.editedPending || !existsSync(transcript) ||
 				sha256Bytes(readFileSync(transcript)) !== failure.transcript_sha || this.provider.openCalls(this.items).length) {

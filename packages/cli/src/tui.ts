@@ -6,9 +6,11 @@ import { ReadStream, WriteStream } from "node:tty";
 import {
 	AuthStore,
 	CORE_VERSION,
+	DEFAULT_CONFIG,
 	getProvider,
 	isJsonObject,
 	isProviderName,
+	parseAgentConfig,
 	SessionBusyError,
 	type MutableJsonObject,
 	type ProviderName,
@@ -33,6 +35,7 @@ import {
 	gatewaySetting,
 	loadSettings,
 	lookupModelMetadata,
+	modelChanges,
 	modelEfforts,
 	normalizeEffortInput,
 	readModelsCache,
@@ -452,91 +455,126 @@ export function availableModelItems(session: FreehandSession): OverlayPickerItem
 	return items;
 }
 
+function readConnectionProfileConfig(data: JsonObject, cid: string): JsonObject | null {
+	const profiles = isJsonObject(data["connections"]) ? data["connections"] : null;
+	const rawEntry = profiles ? profiles[cid] : undefined;
+	const entry = isJsonObject(rawEntry) ? rawEntry : null;
+	return entry && isJsonObject(entry["config"]) ? entry["config"] : null;
+}
+
 async function applyConnectionToSessionAndDefaults(
 	session: FreehandSession,
 	patch: {
 		readonly model: string;
-		readonly provider: ProviderName;
+		readonly provider?: ProviderName;
 		readonly apiBase?: string | null;
 		readonly apiKeyEnv?: string | null;
 		readonly auth?: "auto" | "api_key" | "chatgpt" | "none";
 		readonly activeConnectionId?: string;
-		readonly gateway?: JsonObject | null;
 	},
 ): Promise<void> {
-	const prov = getProvider(patch.provider);
-	const apiBase = patch.apiBase === undefined ? prov.defaultApiBase : (patch.apiBase || prov.defaultApiBase);
-	const apiKeyEnv = patch.apiKeyEnv === undefined ? prov.defaultApiKeyEnv : (patch.apiKeyEnv || prov.defaultApiKeyEnv);
-	const authMode = patch.auth ?? "api_key";
+	const fallbackProvider = patch.provider ?? "openai-responses";
+	const fallbackProv = getProvider(fallbackProvider);
+	const fallbackApiBase = patch.apiBase === undefined ? fallbackProv.defaultApiBase : (patch.apiBase || fallbackProv.defaultApiBase);
+	const fallbackApiKeyEnv = patch.apiKeyEnv === undefined ? fallbackProv.defaultApiKeyEnv : (patch.apiKeyEnv || fallbackProv.defaultApiKeyEnv);
+	const fallbackAuth = patch.auth ?? "api_key";
+
+	let targetCfg: JsonObject | null = null;
+	if (patch.activeConnectionId) {
+		const preview: MutableJsonObject = structuredClone(readSettings(session.homeDir));
+		syncConnection(preview);
+		targetCfg = readConnectionProfileConfig(preview, patch.activeConnectionId);
+	}
+	const profileCfg: JsonObject = targetCfg ?? {
+		model: patch.model,
+		provider: fallbackProvider,
+		api_base: fallbackApiBase,
+		api_key_env: fallbackApiKeyEnv,
+		auth: fallbackAuth,
+	};
+
+	await session.editSession(() => {
+		const saved: MutableJsonObject = { ...readSessionConfig(session.sessionDir) };
+		delete saved["accounts"];
+		delete saved["model_defaults"];
+		applyProfileToTopLevel(saved, profileCfg);
+		const gw = gatewaySetting(saved);
+		const model = typeof saved["model"] === "string" && saved["model"] ? saved["model"] : patch.model;
+		const route = gw ? gatewayRoute(model, gw) : null;
+		const provName: ProviderName =
+			route && isProviderName(route["provider"])
+				? route["provider"]
+				: isProviderName(saved["provider"])
+					? saved["provider"]
+					: fallbackProvider;
+		const prov = getProvider(provName);
+		saved["provider"] = provName;
+		saved["model"] = model;
+		if (saved["auth"] === undefined) saved["auth"] = "auto";
+		if (saved["api_key_env"] === undefined) saved["api_key_env"] = prov.defaultApiKeyEnv;
+		if (route) {
+			Object.assign(saved, route);
+			if (provName === "anthropic" && saved["cache_control_mode"] === undefined) {
+				saved["cache_control_mode"] = "blocks";
+			}
+		}
+		if (typeof saved["api_base"] !== "string" || !saved["api_base"]) {
+			saved["api_base"] = prov.defaultApiBase;
+		}
+		saved["gateway"] = gw;
+		if (patch.activeConnectionId) {
+			saved["connection_id"] = patch.activeConnectionId;
+		}
+		saved["reasoning_effort"] =
+			typeof saved["reasoning_effort"] === "string"
+				? saved["reasoning_effort"]
+				: patch.activeConnectionId
+					? DEFAULT_CONFIG.reasoning_effort
+					: session.agent.cfg.reasoning_effort;
+		const defaults: MutableJsonObject = {};
+		for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"]) {
+			defaults[key] = saved[key] ?? null;
+		}
+		saved["model_defaults"] = defaults;
+		Object.assign(saved, modelChanges(saved, model, session.homeDir));
+		const next = parseAgentConfig(saved);
+		if (!next.api_base) {
+			throw new Error(`Provide an API base for ${provName} in a new session or use a configured gateway.`);
+		}
+		const offered = modelEfforts(saved, model, session.homeDir);
+		const fitted = fitEffort(next.reasoning_effort, offered);
+		next.reasoning_effort = fitted;
+		saved["reasoning_effort"] = fitted;
+		if (next.provider !== session.agent.cfg.provider) {
+			session.agent.switchApi(model, next.provider, next);
+		} else {
+			session.agent.cfg = next;
+		}
+		writeSessionConfig(session.sessionDir, saved);
+	});
 
 	await withSettingsLock(() => {
 		const data: MutableJsonObject = { ...readSettings(session.homeDir) };
 		if (patch.activeConnectionId) {
 			syncConnection(data);
-			const profiles = isJsonObject(data["connections"]) ? data["connections"] : null;
-			const rawEntry = profiles ? profiles[patch.activeConnectionId] : undefined;
-			const entry = isJsonObject(rawEntry) ? rawEntry : null;
-			const targetCfg = entry && isJsonObject(entry["config"]) ? entry["config"] : null;
-			if (targetCfg) {
-				applyProfileToTopLevel(data, targetCfg);
+			const latestTarget = readConnectionProfileConfig(data, patch.activeConnectionId) ?? targetCfg;
+			if (latestTarget) {
+				applyProfileToTopLevel(data, latestTarget);
 			} else {
-				data["model"] = patch.model;
-				data["provider"] = patch.provider;
-				data["api_base"] = apiBase;
-				data["api_key_env"] = apiKeyEnv;
-				data["auth"] = authMode;
+				applyProfileToTopLevel(data, profileCfg);
 			}
 			data["active_connection"] = patch.activeConnectionId;
 		} else {
+			delete data["gateway"];
 			data["model"] = patch.model;
-			data["provider"] = patch.provider;
-			data["api_base"] = apiBase;
-			data["api_key_env"] = apiKeyEnv;
-			data["auth"] = authMode;
+			data["provider"] = fallbackProvider;
+			data["api_base"] = fallbackApiBase;
+			data["api_key_env"] = fallbackApiKeyEnv;
+			data["auth"] = fallbackAuth;
 			syncConnection(data);
 		}
 		writeSettings(data, session.homeDir);
 	}, session.homeDir);
-
-	const activeGateway = patch.gateway ?? null;
-	await session.switchModel(patch.model, { provider: patch.provider });
-	await session.editSession(() => {
-		const saved: MutableJsonObject = { ...readSessionConfig(session.sessionDir) };
-		saved["provider"] = patch.provider;
-		saved["model"] = patch.model;
-		saved["api_base"] = apiBase;
-		saved["api_key_env"] = apiKeyEnv;
-		saved["auth"] = authMode;
-		if (patch.activeConnectionId) {
-			const hadGateway = gatewaySetting(saved) !== null;
-			saved["connection_id"] = patch.activeConnectionId;
-			if (activeGateway) {
-				saved["gateway"] = structuredClone(activeGateway);
-				if (saved["cache_control_mode"] === undefined) saved["cache_control_mode"] = "blocks";
-			} else {
-				delete saved["gateway"];
-				if (hadGateway && saved["cache_control_mode"] === "blocks") delete saved["cache_control_mode"];
-			}
-		}
-		const offered = modelEfforts(saved, patch.model, session.homeDir);
-		const fitted = fitEffort(session.agent.cfg.reasoning_effort, offered);
-		saved["reasoning_effort"] = fitted;
-		writeSessionConfig(session.sessionDir, saved);
-		session.agent.cfg.api_base = apiBase;
-		session.agent.cfg.api_key_env = apiKeyEnv;
-		session.agent.cfg.auth = authMode;
-		session.agent.cfg.reasoning_effort = fitted;
-		if (patch.activeConnectionId) {
-			session.agent.cfg.cache_control_mode =
-				saved["cache_control_mode"] === "blocks"
-					? "blocks"
-					: saved["cache_control_mode"] === "auto"
-						? "auto"
-						: activeGateway
-							? "blocks"
-							: "auto";
-		}
-	});
 }
 
 export interface InteractiveTuiOptions {
@@ -1187,25 +1225,11 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		const beforeEffort = session.agent.cfg.reasoning_effort;
 		if (rawChoice.startsWith("conn:")) {
 			const cid = rawChoice.slice(5);
-			const latest = loadSettings(session.homeDir);
-			const profiles = isJsonObject(latest["connections"]) ? latest["connections"] : null;
-			const entry = profiles && isJsonObject(profiles[cid]) ? profiles[cid] : null;
-			const cfg = entry && isJsonObject(entry["config"]) ? entry["config"] : null;
+			const cfg = readConnectionProfileConfig(loadSettings(session.homeDir), cid);
 			if (cfg && typeof cfg["model"] === "string" && cfg["model"]) {
-				const gw = gatewaySetting(cfg);
-				const routed: JsonObject = gw ? { ...cfg, ...gatewayRoute(cfg["model"], gw), gateway: gw } : cfg;
-				const prov = isProviderName(routed["provider"]) ? routed["provider"] : "openai-responses";
-				const auth = routed["auth"] === "auto" || routed["auth"] === "api_key" || routed["auth"] === "chatgpt" || routed["auth"] === "none"
-					? routed["auth"]
-					: "auto";
 				await applyConnectionToSessionAndDefaults(session, {
 					model: cfg["model"],
-					provider: prov,
-					apiBase: typeof routed["api_base"] === "string" ? routed["api_base"] : null,
-					apiKeyEnv: typeof routed["api_key_env"] === "string" ? routed["api_key_env"] : null,
-					auth,
 					activeConnectionId: cid,
-					gateway: gw,
 				});
 				const afterOffered = modelEfforts(readSessionConfig(session.sessionDir), session.agent.cfg.model, session.homeDir);
 				if (session.agent.cfg.reasoning_effort !== beforeEffort && afterOffered.length > 0) {

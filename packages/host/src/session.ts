@@ -535,19 +535,38 @@ export function connectionIdentityBase(config: JsonObject): readonly [ProviderNa
 	return [provName, base, env];
 }
 
+function effectiveAccounts(raw: unknown): Map<string, string> {
+	const out = new Map<string, string>();
+	if (!isJsonObject(raw)) return out;
+	for (const [prefix, account] of Object.entries(raw)) {
+		if (!prefix || typeof account !== "string" || !account) continue;
+		let shadowed = false;
+		for (const existing of out.keys()) {
+			if (prefix.startsWith(existing)) {
+				shadowed = true;
+				break;
+			}
+		}
+		if (!shadowed) out.set(prefix, account);
+	}
+	return out;
+}
+
 export function sameGatewayIdentity(left: JsonObject, right: JsonObject): boolean {
 	const leftBase = normalizeEndpointUrl(String(left["api_base"] ?? ""));
 	const rightBase = normalizeEndpointUrl(String(right["api_base"] ?? ""));
-	const leftAnthropic = normalizeEndpointUrl(typeof left["anthropic_api_base"] === "string" ? left["anthropic_api_base"] : "");
-	const rightAnthropic = normalizeEndpointUrl(typeof right["anthropic_api_base"] === "string" ? right["anthropic_api_base"] : "");
+	const leftAnthropic = normalizeEndpointUrl(String(gatewayRoute("claude-", left)["api_base"] ?? ""));
+	const rightAnthropic = normalizeEndpointUrl(String(gatewayRoute("claude-", right)["api_base"] ?? ""));
 	const leftEnv = typeof left["api_key_env"] === "string" ? left["api_key_env"] : "";
 	const rightEnv = typeof right["api_key_env"] === "string" ? right["api_key_env"] : "";
-	return (
-		leftBase === rightBase &&
-		leftAnthropic === rightAnthropic &&
-		leftEnv === rightEnv &&
-		JSON.stringify(left["accounts"] ?? null) === JSON.stringify(right["accounts"] ?? null)
-	);
+	if (leftBase !== rightBase || leftAnthropic !== rightAnthropic || leftEnv !== rightEnv) return false;
+	const leftAccounts = effectiveAccounts(left["accounts"]);
+	const rightAccounts = effectiveAccounts(right["accounts"]);
+	if (leftAccounts.size !== rightAccounts.size) return false;
+	for (const [prefix, account] of leftAccounts) {
+		if (rightAccounts.get(prefix) !== account) return false;
+	}
+	return true;
 }
 
 export function sameConnectionIdentity(sessionCfg: JsonObject, profileConfig: JsonObject): boolean {

@@ -89,6 +89,7 @@ interface RawSessionRecord {
 interface ExportTimelineEntry {
 	readonly kind: "user" | "shared" | "assistant" | "bash" | "edit" | "compaction" | "compaction_failed" | "interrupt" | "refusal";
 	readonly text?: string;
+	readonly ts?: number | null;
 	readonly queued?: boolean;
 	readonly images?: number;
 	readonly imageStart?: number;
@@ -517,6 +518,86 @@ function stripLeadingContext(raw: string): string {
 	return raw.trim();
 }
 
+type StoredMessageRecord = ReturnType<typeof readMessageRecords>[number];
+
+function recordMatchesUser(entry: ExportTimelineEntry, record: StoredMessageRecord): boolean {
+	if ((record.pictures?.length ?? 0) > (entry.images ?? 0)) return false;
+	const entryText = entry.text ?? "";
+	const recText = stripLeadingContext(record.text);
+	return entryText === recText || (record.text.length === 4000 && entryText.startsWith(recText));
+}
+
+function matchMessageRecords(
+	users: readonly ExportTimelineEntry[],
+	records: readonly StoredMessageRecord[],
+): Array<StoredMessageRecord | null> {
+	const n = users.length;
+	const m = records.length;
+	const matched: Array<StoredMessageRecord | null> = new Array(n).fill(null);
+	if (n === 0 || m === 0) return matched;
+	if (n * m > 250_000) {
+		let u = 0;
+		for (const rec of records) {
+			while (u < n && !recordMatchesUser(users[u]!, rec)) u++;
+			if (u >= n) break;
+			matched[u++] = rec;
+		}
+		return matched;
+	}
+	const cols = m + 1;
+	const count = new Int32Array((n + 1) * cols);
+	const cost = new Float64Array((n + 1) * cols);
+	const take = new Uint8Array((n + 1) * cols);
+	for (let i = 1; i <= n; i++) {
+		const entry = users[i - 1]!;
+		for (let j = 1; j <= m; j++) {
+			const rec = records[j - 1]!;
+			const idx = i * cols + j;
+			const up = (i - 1) * cols + j;
+			const left = i * cols + (j - 1);
+			let bestCount = count[up]!;
+			let bestCost = cost[up]!;
+			let choice = 1;
+			if (count[left]! > bestCount || (count[left]! === bestCount && cost[left]! < bestCost)) {
+				bestCount = count[left]!;
+				bestCost = cost[left]!;
+				choice = 2;
+			}
+			if (recordMatchesUser(entry, rec)) {
+				const diag = (i - 1) * cols + (j - 1);
+				const candCount = count[diag]! + 1;
+				const delta = entry.ts !== null && entry.ts !== undefined && Number.isFinite(rec.time)
+					? Math.abs(entry.ts - rec.time)
+					: 0;
+				const candCost = cost[diag]! + delta;
+				if (candCount > bestCount || (candCount === bestCount && candCost <= bestCost)) {
+					bestCount = candCount;
+					bestCost = candCost;
+					choice = 3;
+				}
+			}
+			count[idx] = bestCount;
+			cost[idx] = bestCost;
+			take[idx] = choice;
+		}
+	}
+	let i = n;
+	let j = m;
+	while (i > 0 && j > 0) {
+		const choice = take[i * cols + j]!;
+		if (choice === 3) {
+			matched[i - 1] = records[j - 1]!;
+			i--;
+			j--;
+		} else if (choice === 1) {
+			i--;
+		} else {
+			j--;
+		}
+	}
+	return matched;
+}
+
 function safeReadBashOutput(sessionDir: string, source: unknown, command: string): string {
 	if (typeof source !== "string" || !source) return "";
 	const outputsDir = canonicalOrResolved(join(sessionDir, "log", "outputs"));
@@ -645,6 +726,7 @@ function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntry[] {
 					out.push({
 						kind: "user",
 						text: stripLeadingContext(rawText),
+						ts: typeof ev["ts"] === "number" ? ev["ts"] : null,
 						queued,
 						images,
 						imageStart,
@@ -1261,16 +1343,15 @@ export function renderSessionExport(options: {
 	const storedImages = readStoredImages(dir);
 	const storedSet = new Set(storedImages);
 	const records = readMessageRecords(dir);
-	const acceptedUserCount = timeline.reduce((n, entry) => n + (entry.kind === "user" && !entry.queued ? 1 : 0), 0);
-	const recordOffset = acceptedUserCount - records.length;
+	const acceptedUsers = timeline.filter((entry) => entry.kind === "user" && !entry.queued);
+	const matchedRecords = matchMessageRecords(acceptedUsers, records);
 	let acceptedIndex = 0;
 	const parts: string[] = [];
 	for (const entry of timeline) {
 		if (entry.kind === "user") {
 			let pics = "";
 			if (!entry.queued) {
-				const recIndex = acceptedIndex++ - recordOffset;
-				const record = recIndex >= 0 && recIndex < records.length ? records[recIndex]! : null;
+				const record = matchedRecords[acceptedIndex++] ?? null;
 				if (record && (record.pictures !== undefined || record.items !== undefined)) {
 					for (const name of record.pictures ?? []) {
 						const imgPath = join(dir, "images", name);
