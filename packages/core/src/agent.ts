@@ -183,6 +183,9 @@ function isImageInputError(body: string): boolean {
 	);
 }
 
+const PYDANTIC_SCHEMA_ERROR_TYPE_RE =
+	/^(?:missing|extra_forbidden|enum|literal_error|value_error(?:\.|$)|assertion_error|none_required|json_invalid|invalid_key|finite_number|multiple_of|too_short|too_long|is_instance_of|is_subclass_of|recursion_loop|no_such_attribute|set_item_not_hashable|greater_than(?:_equal)?|less_than(?:_equal)?|type_error(?:\.|$)|union_tag_|url_|uuid_|date_|time_delta_|datetime_|timezone_|decimal_|bytes_|string_|int_|float_|bool_|list_|dict_|set_|tuple_|frozen_)|_(?:type|parsing|too_short|too_long|pattern_mismatch|scheme|syntax|format|length|argument|invalid)$/i;
+
 export function rejectsTranscriptEdit(error: ModelError): boolean {
 	if (error.status === 400) return true;
 	if (error.status === 422) {
@@ -197,10 +200,10 @@ export function rejectsTranscriptEdit(error: ModelError): boolean {
 					if ((loc[start] !== "messages" && loc[start] !== "input") || typeof loc[start + 1] !== "number") {
 						return false;
 					}
-					const kind = `${String(entry["type"] ?? "")} ${String(entry["msg"] ?? "")}`;
-					return /(?:^|[^a-z])(?:missing|field required|type|parsing|enum|extra|literal|union|value_error|none_required|too_short|too_long|pattern_mismatch|invalid)(?:$|[^a-z])/i.test(
-						kind,
-					);
+					const errType = typeof entry["type"] === "string" ? entry["type"].trim() : "";
+					if (errType) return PYDANTIC_SCHEMA_ERROR_TYPE_RE.test(errType);
+					return typeof entry["msg"] === "string" &&
+						/\b(?:field required|missing field|invalid type|unknown variant|unknown field)\b/i.test(entry["msg"]);
 				};
 				return detail.some(isHistoryIssue);
 			}
@@ -1848,9 +1851,11 @@ export class Agent {
 		let prepared = prepareCompaction(this.items, effective.keep_recent_tokens);
 		if (force && !opts.enabled) {
 			const itemTokens = estimateTokensForValue(this.items);
+			if (itemTokens <= 512) return false;
 			const discarded = (c: ReturnType<typeof prepareCompaction>): number =>
 				c ? estimateTokensForValue([...c.history, ...c.prefix]) : 0;
-			if (itemTokens > 512 && discarded(prepared) <= 256) {
+			if (discarded(prepared) <= 256) {
+				prepared = null;
 				for (const keep of [Math.floor(itemTokens * 0.5), 0]) {
 					const candidate = prepareCompaction(this.items, keep);
 					if (discarded(candidate) > 256) {
@@ -2643,9 +2648,10 @@ export class Agent {
 			this.loadPrompt();
 			const failure = readFailedRequest(this.meta);
 			const transcript = join(this.sessionDir, "transcript.json");
-			const legacyPrompt = this.rawPrompt.includes("{transcript_path}")
-				? this.renderSessionPrompt(this.rawPrompt, transcript)
-				: null;
+			const legacyPrompt =
+				failure !== undefined && !failure.prompt_path_env && this.rawPrompt.includes("{transcript_path}")
+					? this.renderSessionPrompt(this.rawPrompt, transcript)
+					: null;
 			const requestMatches =
 				failure !== undefined &&
 				(failure.request === this.requestIdentity() ||
@@ -2684,7 +2690,11 @@ export class Agent {
 			if (result.status === "error" && this.failedRequestHistory !== null && !this.editedPending && this.inbox.length === 0 &&
 				this.failedRequestHistory === fingerprintJson(this.items) && this.provider.openCalls(this.items).length === 0) {
 				this.meta.failed_request = {
-					id: randomUUID(), turn: this.meta.turn, transcript_sha: this.transcriptSha, request: this.requestIdentity(),
+					id: randomUUID(),
+					turn: this.meta.turn,
+					transcript_sha: this.transcriptSha,
+					request: this.requestIdentity(),
+					prompt_path_env: true,
 				};
 			}
 			this.saveMeta();

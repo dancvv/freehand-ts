@@ -535,6 +535,92 @@ test("PR#155 & PR#215: HTML export preserves image pairing across rewind and lab
 			["SDK second", ["0002.png"]],
 			["CLI trailing text", []],
 		]);
+
+		// Literal <context>...</context> in user turn 1 must still match messages.json without double-stripping.
+		const ctxSession = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(ctxSession.dir, "images"), { recursive: true });
+		writeFileSync(join(ctxSession.dir, "images", "0001.png"), secondPng);
+		mkdirSync(join(ctxSession.dir, "log"), { recursive: true });
+		writeFileSync(
+			join(ctxSession.dir, "log", "journal.jsonl"),
+			[
+				{ ts: 1, turn: 1, kind: "user", text: "<context>cwd: /tmp</context>\n\n<context>Reference</context>Describe", images: 1 },
+				{ ts: 2, turn: 2, kind: "user", text: "Local photo", images: 1 },
+			].map((e) => JSON.stringify(e)).join("\n") + "\n",
+			"utf8",
+		);
+		writeJson(join(ctxSession.dir, "messages.json"), [
+			{ items: 0, commit: null, text: "<context>Reference</context>Describe", time: 1 },
+			{ items: 2, commit: null, text: "Local photo", time: 2, pictures: ["0001.png"] },
+		]);
+		const ctxPairs = Array.from(
+			renderSessionExport({ homeDir, sessionId: ctxSession.id, format: "html" }).content.matchAll(
+				/<div class="you">([\s\S]*?)<\/div>((?:<img[^>]*>)*)/g,
+			),
+			(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+		);
+		assert.deepEqual(ctxPairs, [
+			["&lt;context&gt;Reference&lt;/context&gt;Describe", []],
+			["Local photo", ["0001.png"]],
+		]);
+
+		// Missing journal falls back to transcript.json (undefined image counts) and still emits recorded PNGs.
+		const noJournal = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(noJournal.dir, "images"), { recursive: true });
+		writeFileSync(join(noJournal.dir, "images", "0001.png"), TINY_PNG);
+		writeFileSync(join(noJournal.dir, "images", "0002.png"), secondPng);
+		writeJson(join(noJournal.dir, "transcript.json"), {
+			items: [
+				{ type: "message", role: "user", content: [{ type: "input_text", text: "First photo" }] },
+				{ type: "message", role: "user", content: [{ type: "input_text", text: "Second photo" }] },
+			],
+		});
+		writeJson(join(noJournal.dir, "messages.json"), [
+			{ items: 0, commit: null, text: "First photo", time: 1, pictures: ["0001.png"] },
+			{ items: 2, commit: null, text: "Second photo", time: 2, pictures: ["0002.png"] },
+		]);
+		const noJournalPairs = Array.from(
+			renderSessionExport({ homeDir, sessionId: noJournal.id, format: "html" }).content.matchAll(
+				/<div class="you">([^<]*)<\/div>((?:<img[^>]*>)*)/g,
+			),
+			(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+		);
+		assert.deepEqual(noJournalPairs, [
+			["First photo", ["0001.png"]],
+			["Second photo", ["0002.png"]],
+		]);
+
+		// Large session (> 500 turns) with identical text uses timestamps to avoid consuming CLI turn for SDK URL-only record.
+		const largeSession = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(largeSession.dir, "images"), { recursive: true });
+		writeFileSync(join(largeSession.dir, "images", "0001.png"), secondPng);
+		mkdirSync(join(largeSession.dir, "log"), { recursive: true });
+		const largeRows = [
+			{ ts: 1, turn: 1, kind: "user", text: "same", images: 0 },
+			{ ts: 2, turn: 2, kind: "user", text: "same", images: 1 },
+			{ ts: 3, turn: 3, kind: "user", text: "local PNG", images: 1 },
+		];
+		const largeRecs = [
+			{ items: 2, commit: null, text: "same", time: 2 },
+			{ items: 4, commit: null, text: "local PNG", time: 3, pictures: ["0001.png"] },
+		];
+		for (let i = 0; i < 499; i++) {
+			largeRows.push({ ts: i + 4, turn: i + 4, kind: "user", text: `regular ${i}`, images: 0 });
+			largeRecs.push({ items: (i + 3) * 2, commit: null, text: `regular ${i}`, time: i + 4 });
+		}
+		writeFileSync(join(largeSession.dir, "log", "journal.jsonl"), largeRows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+		writeJson(join(largeSession.dir, "messages.json"), largeRecs);
+		const largePairs = Array.from(
+			renderSessionExport({ homeDir, sessionId: largeSession.id, format: "html" }).content.matchAll(
+				/<div class="you">([^<]*)<\/div>((?:<img[^>]*>)*)/g,
+			),
+			(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+		).slice(0, 3);
+		assert.deepEqual(largePairs, [
+			["same", []],
+			["same", []],
+			["local PNG", ["0001.png"]],
+		]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

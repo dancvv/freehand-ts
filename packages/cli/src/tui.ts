@@ -479,90 +479,86 @@ async function applyConnectionToSessionAndDefaults(
 	const fallbackApiKeyEnv = patch.apiKeyEnv === undefined ? fallbackProv.defaultApiKeyEnv : (patch.apiKeyEnv || fallbackProv.defaultApiKeyEnv);
 	const fallbackAuth = patch.auth ?? "api_key";
 
-	let targetCfg: JsonObject | null = null;
-	if (patch.activeConnectionId) {
-		const preview: MutableJsonObject = structuredClone(readSettings(session.homeDir));
-		syncConnection(preview);
-		targetCfg = readConnectionProfileConfig(preview, patch.activeConnectionId);
-	}
-	const profileCfg: JsonObject = targetCfg ?? {
-		model: patch.model,
-		provider: fallbackProvider,
-		api_base: fallbackApiBase,
-		api_key_env: fallbackApiKeyEnv,
-		auth: fallbackAuth,
-	};
-
-	await session.editSession(() => {
-		const saved: MutableJsonObject = { ...readSessionConfig(session.sessionDir) };
-		delete saved["accounts"];
-		delete saved["model_defaults"];
-		applyProfileToTopLevel(saved, profileCfg);
-		const gw = gatewaySetting(saved);
-		const model = typeof saved["model"] === "string" && saved["model"] ? saved["model"] : patch.model;
-		const route = gw ? gatewayRoute(model, gw) : null;
-		const provName: ProviderName =
-			route && isProviderName(route["provider"])
-				? route["provider"]
-				: isProviderName(saved["provider"])
-					? saved["provider"]
-					: fallbackProvider;
-		const prov = getProvider(provName);
-		saved["provider"] = provName;
-		saved["model"] = model;
-		if (saved["auth"] === undefined) saved["auth"] = "auto";
-		if (saved["api_key_env"] === undefined) saved["api_key_env"] = prov.defaultApiKeyEnv;
-		if (route) {
-			Object.assign(saved, route);
-			if (provName === "anthropic" && saved["cache_control_mode"] === undefined) {
-				saved["cache_control_mode"] = "blocks";
-			}
-		}
-		if (typeof saved["api_base"] !== "string" || !saved["api_base"]) {
-			saved["api_base"] = prov.defaultApiBase;
-		}
-		saved["gateway"] = gw;
-		if (patch.activeConnectionId) {
-			saved["connection_id"] = patch.activeConnectionId;
-		}
-		saved["reasoning_effort"] =
-			typeof saved["reasoning_effort"] === "string"
-				? saved["reasoning_effort"]
-				: patch.activeConnectionId
-					? DEFAULT_CONFIG.reasoning_effort
-					: session.agent.cfg.reasoning_effort;
-		const defaults: MutableJsonObject = {};
-		for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"]) {
-			defaults[key] = saved[key] ?? null;
-		}
-		saved["model_defaults"] = defaults;
-		Object.assign(saved, modelChanges(saved, model, session.homeDir));
-		const next = parseAgentConfig(saved);
-		if (!next.api_base) {
-			throw new Error(`Provide an API base for ${provName} in a new session or use a configured gateway.`);
-		}
-		const offered = modelEfforts(saved, model, session.homeDir);
-		const fitted = fitEffort(next.reasoning_effort, offered);
-		next.reasoning_effort = fitted;
-		saved["reasoning_effort"] = fitted;
-		if (next.provider !== session.agent.cfg.provider) {
-			session.agent.switchApi(model, next.provider, next);
-		} else {
-			session.agent.cfg = next;
-		}
-		writeSessionConfig(session.sessionDir, saved);
-	});
-
-	await withSettingsLock(() => {
+	await withSettingsLock(async () => {
 		const data: MutableJsonObject = { ...readSettings(session.homeDir) };
+		let targetCfg: JsonObject | null = null;
 		if (patch.activeConnectionId) {
 			syncConnection(data);
-			const latestTarget = readConnectionProfileConfig(data, patch.activeConnectionId) ?? targetCfg;
-			if (latestTarget) {
-				applyProfileToTopLevel(data, latestTarget);
-			} else {
-				applyProfileToTopLevel(data, profileCfg);
+			targetCfg = readConnectionProfileConfig(data, patch.activeConnectionId);
+			if (!targetCfg) {
+				throw new Error(`Connection ${patch.activeConnectionId} not found.`);
 			}
+		}
+		const profileCfg: JsonObject = targetCfg ?? {
+			model: patch.model,
+			provider: fallbackProvider,
+			api_base: fallbackApiBase,
+			api_key_env: fallbackApiKeyEnv,
+			auth: fallbackAuth,
+		};
+
+		await session.editSession(() => {
+			const saved: MutableJsonObject = { ...readSessionConfig(session.sessionDir) };
+			delete saved["accounts"];
+			delete saved["model_defaults"];
+			applyProfileToTopLevel(saved, profileCfg);
+			const gw = gatewaySetting(saved);
+			const model = typeof saved["model"] === "string" && saved["model"] ? saved["model"] : patch.model;
+			const route = gw ? gatewayRoute(model, gw) : null;
+			const provName: ProviderName =
+				route && isProviderName(route["provider"])
+					? route["provider"]
+					: isProviderName(saved["provider"])
+						? saved["provider"]
+						: fallbackProvider;
+			const prov = getProvider(provName);
+			saved["provider"] = provName;
+			saved["model"] = model;
+			if (saved["auth"] === undefined) saved["auth"] = "auto";
+			if (saved["api_key_env"] === undefined) saved["api_key_env"] = prov.defaultApiKeyEnv;
+			if (route) {
+				Object.assign(saved, route);
+				if (provName === "anthropic" && saved["cache_control_mode"] === undefined) {
+					saved["cache_control_mode"] = "blocks";
+				}
+			}
+			if (typeof saved["api_base"] !== "string" || !saved["api_base"]) {
+				saved["api_base"] = prov.defaultApiBase;
+			}
+			saved["gateway"] = gw;
+			if (patch.activeConnectionId) {
+				saved["connection_id"] = patch.activeConnectionId;
+			}
+			saved["reasoning_effort"] =
+				typeof saved["reasoning_effort"] === "string"
+					? saved["reasoning_effort"]
+					: patch.activeConnectionId
+						? DEFAULT_CONFIG.reasoning_effort
+						: session.agent.cfg.reasoning_effort;
+			const defaults: MutableJsonObject = {};
+			for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"]) {
+				defaults[key] = saved[key] ?? null;
+			}
+			saved["model_defaults"] = defaults;
+			Object.assign(saved, modelChanges(saved, model, session.homeDir));
+			const next = parseAgentConfig(saved);
+			if (!next.api_base) {
+				throw new Error(`Provide an API base for ${provName} in a new session or use a configured gateway.`);
+			}
+			const offered = modelEfforts(saved, model, session.homeDir);
+			const fitted = fitEffort(next.reasoning_effort, offered);
+			next.reasoning_effort = fitted;
+			saved["reasoning_effort"] = fitted;
+			if (next.provider !== session.agent.cfg.provider) {
+				session.agent.switchApi(model, next.provider, next);
+			} else {
+				session.agent.cfg = next;
+			}
+			writeSessionConfig(session.sessionDir, saved);
+		});
+
+		if (patch.activeConnectionId) {
+			applyProfileToTopLevel(data, profileCfg);
 			data["active_connection"] = patch.activeConnectionId;
 		} else {
 			delete data["gateway"];
