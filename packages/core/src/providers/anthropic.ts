@@ -221,6 +221,14 @@ export class AnthropicProvider implements ModelProvider {
 	public readonly imagePart = "an image block";
 	private blockCacheApiBase: string | null = null;
 
+	private normalizedApiBase(cfg: AgentConfig): string {
+		return (cfg.api_base || this.defaultApiBase).replace(/\/+$/, "");
+	}
+
+	private usesBlockCache(cfg: AgentConfig, apiBase: string): boolean {
+		return cfg.cache_control_mode === "blocks" || this.blockCacheApiBase === apiBase;
+	}
+
 	public user(parts: readonly UserInputPart[]): JsonObject {
 		const content: JsonObject[] = [];
 		for (const p of parts) {
@@ -244,7 +252,8 @@ export class AnthropicProvider implements ModelProvider {
 	}
 
 	public addNote(items: JsonObject[], cfg: AgentConfig, text: string): void {
-		const allowSystem = takesMidConversationSystem(cfg.model);
+		const apiBase = this.normalizedApiBase(cfg);
+		const allowSystem = !this.usesBlockCache(cfg, apiBase) && takesMidConversationSystem(cfg.model);
 		const last = items.at(-1);
 		if (allowSystem && last && last["role"] === "system" && typeof last["content"] === "string") {
 			items[items.length - 1] = { ...last, content: `${last["content"]}\n${text}` };
@@ -427,7 +436,7 @@ export class AnthropicProvider implements ModelProvider {
 
 	public async send(ctx: ProviderSendContext): Promise<NormalizedModelResponse> {
 		const { cfg } = ctx;
-		const apiBase = (cfg.api_base || this.defaultApiBase).replace(/\/+$/, "");
+		const apiBase = this.normalizedApiBase(cfg);
 		const direct = isDirectAnthropicHost(apiBase);
 		if (!ctx.token && direct) {
 			throw new HTTPStatusError(
@@ -446,22 +455,11 @@ export class AnthropicProvider implements ModelProvider {
 		const maxTokens = cfg.max_output_tokens ?? (isOld ? MAX_TOKENS_LEGACY : MAX_TOKENS_MODERN);
 		const rawSendable = sendableMessages(ctx.items).map(m => Array.isArray(m["content"])
 			? { ...m, content: m["content"].map(b => materializeBlock(b, ctx)) } : m);
-		const allowSys = takesMidConversationSystem(cfg.model);
-		const messages: JsonObject[] = rawSendable.map((m, idx) => {
-			if (m["role"] === "system") {
-				const next = rawSendable[idx + 1];
-				const validPos = allowSys && (idx + 1 === rawSendable.length || next?.["role"] === "assistant");
-				if (!validPos) {
-					return { ...m, role: "user" };
-				}
-			}
-			return m;
-		});
+		const modelTakesSystem = takesMidConversationSystem(cfg.model);
 
 		const baseParams: Record<string, JsonValue> = {
 			model: deploymentName(cfg.model, cfg.accounts),
 			max_tokens: maxTokens,
-			messages,
 			stream: cfg.stream,
 		};
 		if (!isOld && (cfg.reasoning_effort === "none" || cfg.reasoning_effort === "off")) {
@@ -491,6 +489,13 @@ export class AnthropicProvider implements ModelProvider {
 			headers["x-session-id"] = sessionUuid(ctx.sessionId);
 		}
 		const post = async (blockCache: boolean): Promise<Response> => {
+			const allowSys = !blockCache && modelTakesSystem;
+			const messages: JsonObject[] = rawSendable.map((m, idx) =>
+				m["role"] === "system" &&
+				!(allowSys && (idx + 1 === rawSendable.length || rawSendable[idx + 1]?.["role"] === "assistant"))
+					? { ...m, role: "user" }
+					: m,
+			);
 			// Block mode owns all four breakpoints, including those in an edited transcript.
 			const cacheMessages = blockCache ? messages.map(m => Array.isArray(m["content"])
 				? { ...m, content: m["content"].map(clearBlockCache) } : m) : messages;
@@ -519,7 +524,8 @@ export class AnthropicProvider implements ModelProvider {
 			return response;
 		};
 
-		const blockCache = cfg.cache_control_mode === "blocks" || this.blockCacheApiBase === apiBase;
+		const blockCache = this.usesBlockCache(cfg, apiBase);
+		let switchedBlockCache = false;
 		let resp: Response;
 		try {
 			resp = await post(blockCache);
@@ -528,7 +534,7 @@ export class AnthropicProvider implements ModelProvider {
 				throw error;
 			}
 			ctx.recordAttemptFailure(error);
-			this.blockCacheApiBase = apiBase;
+			switchedBlockCache = true;
 			resp = await post(true);
 		}
 
@@ -555,7 +561,8 @@ export class AnthropicProvider implements ModelProvider {
 		if (!stopReason) {
 			throw new StreamInterrupted("the stream ended before message_stop (no stop_reason)");
 		}
-		ctx.updateRequestEnds(messages.length);
+		if (switchedBlockCache) this.blockCacheApiBase = apiBase;
+		ctx.updateRequestEnds(rawSendable.length);
 		const isIncomplete = stopReason === "max_tokens" || stopReason === "model_context_window_exceeded";
 		const stopDetails = isJsonObject(finalMsg["stop_details"]) ? finalMsg["stop_details"] : null;
 		return {

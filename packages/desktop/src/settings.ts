@@ -40,7 +40,9 @@ import {
 	readSessionConfig,
 	readSettings,
 	safeProbeError,
+	applyProfileToTopLevel,
 	sameConnectionIdentity,
+	sameConnectionService,
 	savedModelsForConfig,
 	SERVICES,
 	settingsPath,
@@ -259,10 +261,12 @@ function materializeProfiles(settings: JsonObject): {
 		const topLevel = extractConnectionConfig(settings);
 		if (Object.keys(topLevel).length > 0) {
 			const existingActive = profiles[active]!;
+			const keepActiveModels =
+				existingActive.models !== undefined && sameConnectionService(existingActive.config, topLevel);
 			profiles[active] = {
 				name: existingActive.name,
 				config: topLevel,
-				...(existingActive.models !== undefined ? { models: existingActive.models } : {}),
+				...(keepActiveModels ? { models: existingActive.models } : {}),
 			};
 		}
 	}
@@ -279,20 +283,6 @@ function serializeProfiles(profiles: Record<string, StoredProfile>): MutableJson
 		};
 	}
 	return out;
-}
-
-function applyProfileToTopLevel(data: MutableJsonObject, config: JsonObject): void {
-	for (const key of CONNECTION_CONFIG_KEYS) {
-		delete data[key];
-	}
-	for (const key of CONNECTION_CONFIG_KEYS) {
-		if (Object.hasOwn(config, key) && config[key] !== undefined) {
-			data[key] = structuredClone(config[key]);
-		}
-	}
-	if (!gatewaySetting(data) && !isProviderName(data["provider"])) {
-		data["provider"] = "openai-responses";
-	}
 }
 
 function resolveProfilePreviewConfig(profileConfig: JsonObject): JsonObject {
@@ -1066,10 +1056,12 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		await saveKey(home, resolvedNext, change.apiKey);
 
 		const name = change.connectionName ?? existingProfile?.name ?? profileLabel(baseConfig);
+		const keepModels =
+			existingProfile?.models !== undefined && sameConnectionService(existingProfile.config, baseConfig);
 		profiles[cid] = {
 			name,
 			config: baseConfig,
-			...(existingProfile?.models !== undefined ? { models: existingProfile.models } : {}),
+			...(keepModels ? { models: existingProfile.models } : {}),
 		};
 		const nextSettings: MutableJsonObject = { ...settings };
 		nextSettings["active_connection"] = active;
