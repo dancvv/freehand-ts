@@ -607,6 +607,7 @@ export interface AgentMeta {
 		readonly turn: number;
 		readonly transcript_sha: string;
 		readonly request: string;
+		readonly prompt_path_env?: boolean;
 	};
 	model_calls: number;
 	input_tokens: number;

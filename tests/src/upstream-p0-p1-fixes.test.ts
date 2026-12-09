@@ -22,7 +22,7 @@ import {
 	type ProviderSendContext,
 	type StreamEvent,
 } from "@freehandts/core";
-import { createSession, exportSessionHtml, exportSessionMarkdown, readSettings, syncConnection, writeSettings } from "@freehandts/host";
+import { createSession, exportSessionHtml, exportSessionMarkdown, readSettings, syncConnection, withSettingsLock, writeSettings } from "@freehandts/host";
 import { FreehandSession } from "@freehandts/sdk";
 
 const TINY_PNG_DATA_URL =
@@ -155,7 +155,16 @@ test("#263 HTTP 422 missing non-content message field triggers edited-transcript
 		rejectsTranscriptEdit(
 			new ModelError(
 				422,
-				JSON.stringify({ detail: [{ loc: ["body", "messages", 1, "content"], msg: "Blocked by safety filter", type: "content_policy_violation" }] }),
+				JSON.stringify({ detail: [{ loc: ["body", "input", 2, "content", 0, "file_url"], msg: "URL scheme should be 'http' or 'https'", type: "url_scheme" }] }),
+			),
+		),
+		true,
+	);
+	assert.equal(
+		rejectsTranscriptEdit(
+			new ModelError(
+				422,
+				JSON.stringify({ detail: [{ loc: ["body", "messages", 1, "content"], msg: "The requested content_type is blocked by policy", type: "content_policy_violation" }] }),
 			),
 		),
 		false,
@@ -554,6 +563,30 @@ test("PR#209 TUI /model conn:<gateway> followed by /thinking keeps gateway confi
 	await runCmd("/model conn:BAD\n/quit\n").catch(() => {});
 	assert.equal(readSettings(home2)["active_connection"], "G", "failed activation must not change default active_connection");
 	assert.equal(s2.agent.cfg.model, "gemini-gw", "failed activation must leave live session intact");
+
+	// Concurrent profile edit while settings lock is held must apply the same updated snapshot to live session and settings.json.
+	assert.equal(await runCmd("/model conn:A\n/quit\n"), 0);
+	let pendingSwitch: Promise<number> | null = null;
+	await withSettingsLock(async () => {
+		pendingSwitch = runCmd("/model conn:G\n/quit\n");
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		const cur = readSettings(home2);
+		const curConns = cur["connections"] as Record<string, JsonObject>;
+		const gEntry = curConns["G"]!;
+		writeSettings(
+			{
+				...cur,
+				connections: {
+					...curConns,
+					G: { ...gEntry, config: { ...(gEntry["config"] as JsonObject), model: "gemini-updated" } },
+				},
+			},
+			home2,
+		);
+	}, home2);
+	assert.equal(await pendingSwitch!, 0);
+	assert.equal(readSettings(home2)["model"], "gemini-updated");
+	assert.equal(s2.agent.cfg.model, "gemini-updated");
 });
 
 test("PR#248 AnthropicProvider uses user notes on block-cache gateways and remembers auto fallback only after parsed success", async (t) => {
@@ -694,6 +727,20 @@ test("#242 system prompt uses $FREEHANDTS_SESSION/transcript.json, stays identic
 	edited.agent.saveMeta();
 	writeFileSync(join(edited.sessionDir, "prompt.md"), "Reference $FREEHANDTS_SESSION/transcript.json", "utf8");
 	await assert.rejects(() => edited.agent.retryFailedRequest("edited-req-1"), /can no longer be resumed/);
+
+	// Current-head failure (prompt_path_env: true) with literal absolute path must reject after changing to {transcript_path}.
+	const errSrv = await startServer(t, (_body, _req, res) => {
+		res.writeHead(400, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ error: { message: "temporarily unavailable model" } }));
+	});
+	const headFail = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6", api_base: errSrv.baseUrl });
+	writeFileSync(join(headFail.sessionDir, "prompt.md"), `Reference ${join(headFail.sessionDir, "transcript.json")}`, "utf8");
+	headFail.agent.loadPrompt();
+	assert.equal((await headFail.agent.submit("pending")).status, "error");
+	const headFailId = headFail.agent.meta.failed_request?.id;
+	assert.ok(headFailId);
+	writeFileSync(join(headFail.sessionDir, "prompt.md"), "Reference {transcript_path}", "utf8");
+	await assert.rejects(() => headFail.agent.retryFailedRequest(headFailId), /can no longer be resumed/);
 });
 
 test("PR#215 preserves valid edits on enabled overflow, retains compacted baseline across submits, and ignores threshold_tokens when disabled", async (t) => {
@@ -784,8 +831,8 @@ test("PR#215 preserves valid edits on enabled overflow, retains compacted baseli
 		compaction: { enabled: false, threshold_tokens: null, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
 	});
 	fPersist.agent.items = [
-		{ type: "message", role: "user", content: [{ type: "input_text", text: `ORIGINAL_BLOAT ${"history ".repeat(80)}` }] },
-		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply. ".repeat(80) }] },
+		{ type: "message", role: "user", content: [{ type: "input_text", text: `ORIGINAL_BLOAT ${"history ".repeat(260)}` }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply. ".repeat(260) }] },
 	];
 	fPersist.agent.saveTranscript();
 	fPersist.agent.saveMeta();
@@ -824,8 +871,8 @@ test("PR#215 preserves valid edits on enabled overflow, retains compacted baseli
 		});
 		concurrentPath = join(fc.sessionDir, "transcript.json");
 		fc.agent.items = [
-			{ type: "message", role: "user", content: [{ type: "input_text", text: "Old. ".repeat(80) }] },
-			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Ans. ".repeat(80) }] },
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "Old. ".repeat(260) }] },
+			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Ans. ".repeat(260) }] },
 		];
 		fc.agent.saveTranscript();
 		fc.agent.saveMeta();
@@ -881,8 +928,8 @@ test("PR#215 preserves valid edits on enabled overflow, retains compacted baseli
 			}
 		};
 		fp.agent.items = [
-			{ type: "message", role: "user", content: [{ type: "input_text", text: "Old. ".repeat(80) }] },
-			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Ans. ".repeat(80) }] },
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "Old. ".repeat(260) }] },
+			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Ans. ".repeat(260) }] },
 		];
 		fp.agent.saveTranscript();
 		fp.agent.saveMeta();
@@ -913,8 +960,8 @@ test("PR#215 preserves valid edits on enabled overflow, retains compacted baseli
 		compaction: { enabled: false, threshold_tokens: null, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
 	});
 	fm.agent.items = [
-		{ type: "message", role: "user", content: [{ type: "input_text", text: `PRE_LIMIT_BLOAT ${"history ".repeat(80)}` }] },
-		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply. ".repeat(80) }] },
+		{ type: "message", role: "user", content: [{ type: "input_text", text: `PRE_LIMIT_BLOAT ${"history ".repeat(260)}` }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply. ".repeat(260) }] },
 	];
 	fm.agent.saveTranscript();
 	fm.agent.saveMeta();
@@ -1061,6 +1108,32 @@ test("PR#215 real default compaction settings recover across 4K, 8K, 16K, and 32
 	fxUnknown.agent.saveMeta();
 	assert.equal((await fxUnknown.agent.submit("word".repeat(1500))).status, "replied");
 	assert.equal(unknownSummaries, 1);
+
+	// Tiny history with explicit keep_recent_tokens=0 and disabled compaction must not spend a summary call on prompt overflow.
+	let tinyCalls = 0;
+	const tinySrv = await startServer(t, (_body, _req, res) => {
+		tinyCalls += 1;
+		res.writeHead(400, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
+	});
+	const fxTiny = makeTempAgent(t, {
+		provider: "openai-responses",
+		model: "gpt-6",
+		api_base: tinySrv.baseUrl,
+		context_window: null,
+		max_output_tokens: 512,
+		compaction: { enabled: false, threshold_tokens: null, reserve_tokens: 16_384, keep_recent_tokens: 0, model_overrides: {} },
+	});
+	writeFileSync(join(fxTiny.sessionDir, "prompt.md"), "word".repeat(4100), "utf8");
+	fxTiny.agent.loadPrompt();
+	fxTiny.agent.items = [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "prior" }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "word".repeat(30) }] },
+	];
+	fxTiny.agent.saveTranscript();
+	fxTiny.agent.saveMeta();
+	assert.equal((await fxTiny.agent.submit("end")).status, "context_full");
+	assert.equal(tinyCalls, 1);
 });
 
 test("#232 append-only mid-turn image edit follows current turn reasoning and tool results", async (t) => {

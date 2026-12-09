@@ -521,10 +521,24 @@ function stripLeadingContext(raw: string): string {
 type StoredMessageRecord = ReturnType<typeof readMessageRecords>[number];
 
 function recordMatchesUser(entry: ExportTimelineEntry, record: StoredMessageRecord): boolean {
-	if ((record.pictures?.length ?? 0) > (entry.images ?? 0)) return false;
+	if (entry.images !== undefined && (record.pictures?.length ?? 0) > entry.images) return false;
 	const entryText = entry.text ?? "";
-	const recText = stripLeadingContext(record.text);
-	return entryText === recText || (record.text.length === 4000 && entryText.startsWith(recText));
+	const recText = record.text.trim();
+	if (entryText === recText) return true;
+	if (recText.length > 0 && record.text.length === 4000 && entryText.startsWith(recText)) return true;
+	if (recText.startsWith("<context>") && recText.includes("</context>")) {
+		const stripped = stripLeadingContext(recText);
+		if (entryText === stripped || (stripped.length > 0 && record.text.length === 4000 && entryText.startsWith(stripped))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function recordTimeDelta(entry: ExportTimelineEntry, record: StoredMessageRecord): number {
+	return entry.ts !== null && entry.ts !== undefined && Number.isFinite(record.time)
+		? Math.abs(entry.ts - record.time)
+		: 0;
 }
 
 function matchMessageRecords(
@@ -535,12 +549,74 @@ function matchMessageRecords(
 	const m = records.length;
 	const matched: Array<StoredMessageRecord | null> = new Array(n).fill(null);
 	if (n === 0 || m === 0) return matched;
-	if (n * m > 250_000) {
+	if (m <= n) {
+		const k = n - m;
+		if (m * (k + 1) <= 2_000_000) {
+			const cols = k + 1;
+			const dp = new Float64Array((m + 1) * cols);
+			dp.fill(Number.POSITIVE_INFINITY);
+			for (let s = 0; s <= k; s++) dp[s] = 0;
+			const take = new Uint8Array((m + 1) * cols);
+			for (let j = 1; j <= m; j++) {
+				const rec = records[j - 1]!;
+				for (let s = 0; s <= k; s++) {
+					const i = j - 1 + s;
+					const idx = j * cols + s;
+					let best = Number.POSITIVE_INFINITY;
+					let choice = 0;
+					if (s > 0 && dp[idx - 1]! < best) {
+						best = dp[idx - 1]!;
+						choice = 1;
+					}
+					if (recordMatchesUser(users[i]!, rec)) {
+						const prev = dp[(j - 1) * cols + s]!;
+						if (prev < Number.POSITIVE_INFINITY) {
+							const cand = prev + recordTimeDelta(users[i]!, rec);
+							if (cand <= best) {
+								best = cand;
+								choice = 2;
+							}
+						}
+					}
+					dp[idx] = best;
+					take[idx] = choice;
+				}
+			}
+			if (dp[m * cols + k]! < Number.POSITIVE_INFINITY) {
+				let j = m;
+				let s = k;
+				while (j > 0) {
+					const choice = take[j * cols + s]!;
+					if (choice === 2) {
+						matched[j - 1 + s] = records[j - 1]!;
+						j--;
+					} else {
+						s--;
+					}
+				}
+				return matched;
+			}
+		}
+	}
+	if (n * m > 2_000_000) {
 		let u = 0;
-		for (const rec of records) {
-			while (u < n && !recordMatchesUser(users[u]!, rec)) u++;
-			if (u >= n) break;
-			matched[u++] = rec;
+		for (let j = 0; j < m; j++) {
+			const rec = records[j]!;
+			const limit = Math.min(n - 1, n - (m - j));
+			let bestIdx = -1;
+			let bestDelta = Number.POSITIVE_INFINITY;
+			for (let i = u; i <= limit; i++) {
+				if (!recordMatchesUser(users[i]!, rec)) continue;
+				const d = recordTimeDelta(users[i]!, rec);
+				if (d <= bestDelta) {
+					bestDelta = d;
+					bestIdx = i;
+				}
+			}
+			if (bestIdx >= 0) {
+				matched[bestIdx] = rec;
+				u = bestIdx + 1;
+			}
 		}
 		return matched;
 	}
@@ -566,10 +642,7 @@ function matchMessageRecords(
 			if (recordMatchesUser(entry, rec)) {
 				const diag = (i - 1) * cols + (j - 1);
 				const candCount = count[diag]! + 1;
-				const delta = entry.ts !== null && entry.ts !== undefined && Number.isFinite(rec.time)
-					? Math.abs(entry.ts - rec.time)
-					: 0;
-				const candCost = cost[diag]! + delta;
+				const candCost = cost[diag]! + recordTimeDelta(entry, rec);
 				if (candCount > bestCount || (candCount === bestCount && candCost <= bestCost)) {
 					bestCount = candCount;
 					bestCost = candCost;
