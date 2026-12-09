@@ -186,6 +186,11 @@ function isImageInputError(body: string): boolean {
 const PYDANTIC_SCHEMA_ERROR_TYPE_RE =
 	/^(?:missing|extra_forbidden|enum|literal_error|value_error(?:\.|$)|assertion_error|none_required|json_invalid|invalid_key|finite_number|multiple_of|too_short|too_long|is_instance_of|is_subclass_of|recursion_loop|no_such_attribute|set_item_not_hashable|greater_than(?:_equal)?|less_than(?:_equal)?|type_error(?:\.|$)|union_tag_|url_|uuid_|date_|time_delta_|datetime_|timezone_|decimal_|bytes_|string_|int_|float_|bool_|list_|dict_|set_|tuple_|frozen_)|_(?:type|parsing|too_short|too_long|pattern_mismatch|scheme|syntax|format|length|argument|invalid)$/i;
 
+const TEXT_422_PATH_FIRST_RE =
+	/\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.[a-z0-9_]+|\[\d+\])*\s*:\s*(?:missing field|invalid type|unknown variant|unknown field)\b/i;
+const TEXT_422_ERR_FIRST_RE =
+	/\b(?:missing field|invalid type|unknown variant|unknown field)\b[^;,\n]{0,80}\b(?:at|in|for|on)\s+[`"']?(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.[a-z0-9_]+|\[\d+\])*(?![a-z0-9_])/i;
+
 export function rejectsTranscriptEdit(error: ModelError): boolean {
 	if (error.status === 400) return true;
 	if (error.status === 422) {
@@ -211,9 +216,7 @@ export function rejectsTranscriptEdit(error: ModelError): boolean {
 			// Fall through to plain-text / Serde diagnostic matching.
 		}
 		const message = extractErrorDetail(error.body);
-		return /\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.[a-z0-9_]+|\[\d+\])*\s*:\s*(?:missing field|invalid type|unknown variant|unknown field)\b/i.test(
-			message,
-		);
+		return TEXT_422_PATH_FIRST_RE.test(message) || TEXT_422_ERR_FIRST_RE.test(message);
 	}
 	if (error.status !== 200 || (error.code !== "validation_error" && error.code !== "invalid_request_error")) {
 		return false;
@@ -1850,17 +1853,19 @@ export class Agent {
 		}
 		let prepared = prepareCompaction(this.items, effective.keep_recent_tokens);
 		if (force && !opts.enabled) {
-			const itemTokens = estimateTokensForValue(this.items);
-			if (itemTokens <= 512) return false;
 			const discarded = (c: ReturnType<typeof prepareCompaction>): number =>
 				c ? estimateTokensForValue([...c.history, ...c.prefix]) : 0;
 			if (discarded(prepared) <= 256) {
+				const hadCut = prepared !== null;
 				prepared = null;
-				for (const keep of [Math.floor(itemTokens * 0.5), 0]) {
-					const candidate = prepareCompaction(this.items, keep);
-					if (discarded(candidate) > 256) {
-						prepared = candidate;
-						break;
+				const itemTokens = estimateTokensForValue(this.items);
+				if (hadCut || itemTokens > 512) {
+					for (const keep of [Math.floor(itemTokens * 0.5), 0]) {
+						const candidate = prepareCompaction(this.items, keep);
+						if (discarded(candidate) > 256) {
+							prepared = candidate;
+							break;
+						}
 					}
 				}
 			}

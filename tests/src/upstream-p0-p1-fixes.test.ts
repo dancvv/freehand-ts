@@ -124,6 +124,10 @@ test("#263 HTTP 422 missing non-content message field triggers edited-transcript
 	);
 	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"input.0.call_id: invalid type"}}')), true);
 	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"messages[121]:\\nmissing field `tool_call_id`"}}')), true);
+	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"missing field `text` at `input[1].content[0]`"}}')), true);
+	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"invalid type: expected string at input[1].content[0]"}}')), true);
+	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"missing field `name` at `tools[0]`"}}')), false);
+	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"missing field `x` at messages.12foo"}}')), false);
 	assert.equal(
 		rejectsTranscriptEdit(
 			new ModelError(
@@ -587,6 +591,37 @@ test("PR#209 TUI /model conn:<gateway> followed by /thinking keeps gateway confi
 	assert.equal(await pendingSwitch!, 0);
 	assert.equal(readSettings(home2)["model"], "gemini-updated");
 	assert.equal(s2.agent.cfg.model, "gemini-updated");
+
+	// Built-in preset switch (/model gemini-3.5-flash-lite) preserves max_output_tokens across live, default, and fresh sessions.
+	const prevGem = process.env["GEMINI_API_KEY"];
+	process.env["GEMINI_API_KEY"] = "gem-test-key";
+	t.after(() => {
+		if (prevGem === undefined) delete process.env["GEMINI_API_KEY"];
+		else process.env["GEMINI_API_KEY"] = prevGem;
+	});
+	const home3 = join(root, "home3");
+	mkdirSync(home3, { recursive: true });
+	writeSettings(
+		{
+			provider: "openai-responses",
+			model: "gpt-6",
+			api_key_env: "OPENAI_API_KEY",
+			auth: "api_key",
+			max_output_tokens: 900,
+		},
+		home3,
+	);
+	const s3 = FreehandSession.open({ cwd, homeDir: home3, hooks: false, sandbox: "host" });
+	const i3 = new PassThrough();
+	const o3 = new PassThrough();
+	const p3 = runInteractiveTui({ session: s3, input: i3, output: o3 });
+	i3.end("y\n/model gemini-3.5-flash-lite\n/quit\n");
+	assert.equal(await p3, 0);
+	assert.equal(s3.agent.cfg.provider, "gemini");
+	assert.equal(s3.agent.cfg.max_output_tokens, 900);
+	assert.equal(readSettings(home3)["max_output_tokens"], 900);
+	const s3Fresh = FreehandSession.open({ cwd, homeDir: home3, hooks: false, sandbox: "host" });
+	assert.equal(s3Fresh.agent.cfg.max_output_tokens, 900);
 });
 
 test("PR#248 AnthropicProvider uses user notes on block-cache gateways and remembers auto fallback only after parsed success", async (t) => {
@@ -1134,6 +1169,41 @@ test("PR#215 real default compaction settings recover across 4K, 8K, 16K, and 32
 	fxTiny.agent.saveMeta();
 	assert.equal((await fxTiny.agent.submit("end")).status, "context_full");
 	assert.equal(tinyCalls, 1);
+
+	// Marginal 390-token history with explicit keep_recent_tokens=20 (discarding > 256 tokens) recovers via fallback summary.
+	let marginalSummaries = 0;
+	const marginalSrv = await startServer(t, (body, _req, res) => {
+		const total = estimateTokensForValue([body["input"] ?? [], body["instructions"] ?? "", body["tools"] ?? []]) + 512;
+		const isSummary = Array.isArray(body["tools"]) && body["tools"].length === 0;
+		if (total > 4_096) {
+			res.writeHead(400, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
+			return;
+		}
+		if (isSummary) marginalSummaries += 1;
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ id: "m", model: "gpt-6", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] }));
+	});
+	const fxMarginal = makeTempAgent(t, {
+		provider: "openai-responses",
+		model: "gpt-6",
+		api_base: marginalSrv.baseUrl,
+		context_window: null,
+		max_output_tokens: 512,
+		compaction: { enabled: false, threshold_tokens: null, reserve_tokens: 16_384, keep_recent_tokens: 20, model_overrides: {} },
+	});
+	writeFileSync(join(fxMarginal.sessionDir, "prompt.md"), "word".repeat(3000), "utf8");
+	fxMarginal.agent.loadPrompt();
+	fxMarginal.agent.items = [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "word".repeat(175) }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "word".repeat(175) }] },
+	];
+	fxMarginal.agent.saveTranscript();
+	fxMarginal.agent.saveMeta();
+	assert.equal(estimateTokensForValue(fxMarginal.agent.items) < 512, true);
+	assert.equal((await fxMarginal.agent.submit("end")).status, "replied");
+	assert.equal(marginalSummaries, 1);
+	assert.equal(marginalSrv.requests.length, 3);
 });
 
 test("#232 append-only mid-turn image edit follows current turn reasoning and tool results", async (t) => {

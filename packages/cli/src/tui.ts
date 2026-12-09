@@ -490,6 +490,9 @@ async function applyConnectionToSessionAndDefaults(
 			}
 		}
 		const profileCfg: JsonObject = targetCfg ?? {
+			...(data["context_window"] !== undefined ? { context_window: data["context_window"] } : {}),
+			...(data["max_output_tokens"] !== undefined ? { max_output_tokens: data["max_output_tokens"] } : {}),
+			...(data["reasoning_effort"] !== undefined ? { reasoning_effort: data["reasoning_effort"] } : {}),
 			model: patch.model,
 			provider: fallbackProvider,
 			api_base: fallbackApiBase,
@@ -557,16 +560,10 @@ async function applyConnectionToSessionAndDefaults(
 			writeSessionConfig(session.sessionDir, saved);
 		});
 
+		applyProfileToTopLevel(data, profileCfg);
 		if (patch.activeConnectionId) {
-			applyProfileToTopLevel(data, profileCfg);
 			data["active_connection"] = patch.activeConnectionId;
 		} else {
-			delete data["gateway"];
-			data["model"] = patch.model;
-			data["provider"] = fallbackProvider;
-			data["api_base"] = fallbackApiBase;
-			data["api_key_env"] = fallbackApiKeyEnv;
-			data["auth"] = fallbackAuth;
 			syncConnection(data);
 		}
 		writeSettings(data, session.homeDir);

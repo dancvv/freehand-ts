@@ -547,6 +547,59 @@ function recordTimeDelta(entry: ExportTimelineEntry, record: StoredMessageRecord
 		: 0;
 }
 
+function matchRecordsBanded(
+	shortLen: number,
+	longLen: number,
+	matches: (shortIdx: number, longIdx: number) => boolean,
+	delta: (shortIdx: number, longIdx: number) => number,
+	preferLater: boolean,
+): Int32Array | null {
+	const k = longLen - shortLen;
+	if (shortLen * (k + 1) > 2_000_000) return null;
+	const cols = k + 1;
+	const dp = new Float64Array((shortLen + 1) * cols);
+	dp.fill(Number.POSITIVE_INFINITY);
+	for (let s = 0; s <= k; s++) dp[s] = 0;
+	const take = new Uint8Array((shortLen + 1) * cols);
+	for (let a = 1; a <= shortLen; a++) {
+		for (let s = 0; s <= k; s++) {
+			const b = a - 1 + s;
+			const idx = a * cols + s;
+			let best = Number.POSITIVE_INFINITY;
+			let choice = 0;
+			if (s > 0 && dp[idx - 1]! < best) {
+				best = dp[idx - 1]!;
+				choice = 1;
+			}
+			if (matches(a - 1, b)) {
+				const prev = dp[(a - 1) * cols + s]!;
+				if (prev < Number.POSITIVE_INFINITY) {
+					const cand = prev + delta(a - 1, b);
+					if (preferLater ? cand <= best : cand < best) {
+						best = cand;
+						choice = 2;
+					}
+				}
+			}
+			dp[idx] = best;
+			take[idx] = choice;
+		}
+	}
+	if (dp[shortLen * cols + k]! === Number.POSITIVE_INFINITY) return null;
+	const map = new Int32Array(shortLen);
+	let a = shortLen;
+	let s = k;
+	while (a > 0) {
+		if (take[a * cols + s] === 2) {
+			map[a - 1] = a - 1 + s;
+			a--;
+		} else {
+			s--;
+		}
+	}
+	return map;
+}
+
 function matchMessageRecords(
 	users: readonly ExportTimelineEntry[],
 	records: readonly StoredMessageRecord[],
@@ -556,67 +609,44 @@ function matchMessageRecords(
 	const matched: Array<StoredMessageRecord | null> = new Array(n).fill(null);
 	if (n === 0 || m === 0) return matched;
 	if (m <= n) {
-		const k = n - m;
-		if (m * (k + 1) <= 2_000_000) {
-			const cols = k + 1;
-			const dp = new Float64Array((m + 1) * cols);
-			dp.fill(Number.POSITIVE_INFINITY);
-			for (let s = 0; s <= k; s++) dp[s] = 0;
-			const take = new Uint8Array((m + 1) * cols);
-			for (let j = 1; j <= m; j++) {
-				const rec = records[j - 1]!;
-				for (let s = 0; s <= k; s++) {
-					const i = j - 1 + s;
-					const idx = j * cols + s;
-					let best = Number.POSITIVE_INFINITY;
-					let choice = 0;
-					if (s > 0 && dp[idx - 1]! < best) {
-						best = dp[idx - 1]!;
-						choice = 1;
-					}
-					if (recordMatchesUser(users[i]!, rec)) {
-						const prev = dp[(j - 1) * cols + s]!;
-						if (prev < Number.POSITIVE_INFINITY) {
-							const cand = prev + recordTimeDelta(users[i]!, rec);
-							if (cand <= best) {
-								best = cand;
-								choice = 2;
-							}
-						}
-					}
-					dp[idx] = best;
-					take[idx] = choice;
-				}
-			}
-			if (dp[m * cols + k]! < Number.POSITIVE_INFINITY) {
-				let j = m;
-				let s = k;
-				while (j > 0) {
-					const choice = take[j * cols + s]!;
-					if (choice === 2) {
-						matched[j - 1 + s] = records[j - 1]!;
-						j--;
-					} else {
-						s--;
-					}
-				}
-				return matched;
-			}
+		const map = matchRecordsBanded(
+			m,
+			n,
+			(j, i) => recordMatchesUser(users[i]!, records[j]!),
+			(j, i) => recordTimeDelta(users[i]!, records[j]!),
+			true,
+		);
+		if (map) {
+			for (let j = 0; j < m; j++) matched[map[j]!] = records[j]!;
+			return matched;
+		}
+	} else {
+		const map = matchRecordsBanded(
+			n,
+			m,
+			(i, j) => recordMatchesUser(users[i]!, records[j]!),
+			(i, j) => recordTimeDelta(users[i]!, records[j]!),
+			false,
+		);
+		if (map) {
+			for (let i = 0; i < n; i++) matched[i] = records[map[i]!]!;
+			return matched;
 		}
 	}
 	if (n * m > 2_000_000) {
 		let u = 0;
-		for (let j = 0; j < m; j++) {
+		for (let j = 0; j < m && u < n; j++) {
 			const rec = records[j]!;
-			const limit = Math.min(n - 1, n - (m - j));
+			const limit = m <= n ? Math.max(u, n - (m - j)) : n - 1;
 			let bestIdx = -1;
 			let bestDelta = Number.POSITIVE_INFINITY;
 			for (let i = u; i <= limit; i++) {
 				if (!recordMatchesUser(users[i]!, rec)) continue;
 				const d = recordTimeDelta(users[i]!, rec);
-				if (d <= bestDelta) {
+				if (d < bestDelta) {
 					bestDelta = d;
 					bestIdx = i;
+					if (d === 0) break;
 				}
 			}
 			if (bestIdx >= 0) {

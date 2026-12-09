@@ -648,6 +648,47 @@ test("PR#155 & PR#215: HTML export preserves image pairing across rewind and lab
 			["same", []],
 			["local PNG", ["0001.png"]],
 		]);
+
+		// Excess trailing messages.json records (e.g. 16 MiB journal cap) keep 0001.png on turn 2 on both sides of 2M cells and on greedy fallback.
+		for (const { users: userCount, forceGreedy } of [
+			{ users: 1400, forceGreedy: false },
+			{ users: 1415, forceGreedy: false },
+			{ users: 1420, forceGreedy: true },
+		]) {
+			const trunc = createSession({ cwd: project, homeDir, interactive: true });
+			mkdirSync(join(trunc.dir, "images"), { recursive: true });
+			writeFileSync(join(trunc.dir, "images", "0001.png"), secondPng);
+			mkdirSync(join(trunc.dir, "log"), { recursive: true });
+			const tRows = [
+				{ ts: 1, turn: 1, kind: "user", text: "remote pic", images: 1 },
+				{ ts: 2, turn: 2, kind: "user", text: "local pic", images: 1 },
+			];
+			const tRecs = [
+				{ items: 0, commit: null, text: "remote pic", time: 1 },
+				{ items: 2, commit: null, text: "local pic", time: 2, pictures: ["0001.png"] },
+			];
+			for (let i = 2; i < userCount; i++) {
+				tRows.push({ ts: i + 1, turn: i + 1, kind: "user", text: forceGreedy && i === 10 ? "cli unrecorded" : `t${i}`, images: 0 });
+				tRecs.push({ items: i * 2, commit: null, text: `t${i}`, time: i + 1 });
+			}
+			tRecs.push({ items: userCount * 2, commit: null, text: "truncated trailing", time: userCount + 1 });
+			writeFileSync(join(trunc.dir, "log", "journal.jsonl"), tRows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+			writeJson(join(trunc.dir, "messages.json"), tRecs);
+			const tPairs = Array.from(
+				renderSessionExport({ homeDir, sessionId: trunc.id, format: "html" }).content.matchAll(
+					/<div class="you">([^<]*)<\/div>((?:<img[^>]*>)*)/g,
+				),
+				(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+			).slice(0, 2);
+			assert.deepEqual(
+				tPairs,
+				[
+					["remote pic", []],
+					["local pic", ["0001.png"]],
+				],
+				`users=${userCount} forceGreedy=${forceGreedy}`,
+			);
+		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
