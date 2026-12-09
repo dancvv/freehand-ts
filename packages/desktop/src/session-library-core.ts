@@ -19,12 +19,13 @@ import {
 	isJsonObject,
 	isProviderName,
 	normalizePersistedCost,
+	withoutContextPrefix,
 	type JsonObject,
 	type MutableJsonObject,
 	type ProviderName,
 	type SessionId,
 } from "@freehandts/core";
-import { normalizeTranscriptItems, sessionInfo, sessionsRootDir, trashSession } from "@freehandts/host";
+import { matchMessageRecords, normalizeTranscriptItems, sessionInfo, sessionsRootDir, trashSession } from "@freehandts/host";
 import { readMessageRecords } from "@freehandts/sdk";
 import { atomicWrite } from "./composer-store.js";
 import { liveOwner } from "./history.js";
@@ -508,205 +509,6 @@ export function buildSessionLibrarySnapshot(context: SessionLibraryContext): Ses
 	};
 }
 
-function stripLeadingContext(raw: string): string {
-	if (raw.startsWith("<context>")) {
-		const closeIndex = raw.indexOf("</context>");
-		if (closeIndex >= 0) {
-			return raw.slice(closeIndex + "</context>".length).trim();
-		}
-		return "";
-	}
-	return raw.trim();
-}
-
-type StoredMessageRecord = ReturnType<typeof readMessageRecords>[number];
-
-function recordMatchesUser(entry: ExportTimelineEntry, record: StoredMessageRecord): boolean {
-	if (entry.images !== undefined && (record.pictures?.length ?? 0) > entry.images) return false;
-	const raw = entry.rawText;
-	if (raw !== undefined) {
-		if (raw.slice(0, 4000) === record.text) return true;
-		if (raw.startsWith("<context>")) {
-			const close = raw.indexOf("</context>");
-			if (close >= 0) {
-				const body = raw.slice(close + "</context>".length);
-				if (body.slice(0, 4000) === record.text) return true;
-				if (body.startsWith("\n\n") && body.slice(2, 4002) === record.text) return true;
-				if (body.trimStart().slice(0, 4000) === record.text) return true;
-			}
-		}
-	}
-	const entryText = entry.text ?? "";
-	const recText = record.text.trim();
-	return entryText === recText || (recText.length > 0 && record.text.length === 4000 && entryText.startsWith(recText));
-}
-
-function recordTimeDelta(entry: ExportTimelineEntry, record: StoredMessageRecord): number {
-	return entry.ts !== null && entry.ts !== undefined && Number.isFinite(record.time)
-		? Math.abs(entry.ts - record.time)
-		: 0;
-}
-
-function matchRecordsBanded(
-	shortLen: number,
-	longLen: number,
-	matches: (shortIdx: number, longIdx: number) => boolean,
-	delta: (shortIdx: number, longIdx: number) => number,
-	preferLater: boolean,
-): Int32Array | null {
-	const k = longLen - shortLen;
-	if (shortLen * (k + 1) > 2_000_000) return null;
-	const cols = k + 1;
-	const dp = new Float64Array((shortLen + 1) * cols);
-	dp.fill(Number.POSITIVE_INFINITY);
-	for (let s = 0; s <= k; s++) dp[s] = 0;
-	const take = new Uint8Array((shortLen + 1) * cols);
-	for (let a = 1; a <= shortLen; a++) {
-		for (let s = 0; s <= k; s++) {
-			const b = a - 1 + s;
-			const idx = a * cols + s;
-			let best = Number.POSITIVE_INFINITY;
-			let choice = 0;
-			if (s > 0 && dp[idx - 1]! < best) {
-				best = dp[idx - 1]!;
-				choice = 1;
-			}
-			if (matches(a - 1, b)) {
-				const prev = dp[(a - 1) * cols + s]!;
-				if (prev < Number.POSITIVE_INFINITY) {
-					const cand = prev + delta(a - 1, b);
-					if (preferLater ? cand <= best : cand < best) {
-						best = cand;
-						choice = 2;
-					}
-				}
-			}
-			dp[idx] = best;
-			take[idx] = choice;
-		}
-	}
-	if (dp[shortLen * cols + k]! === Number.POSITIVE_INFINITY) return null;
-	const map = new Int32Array(shortLen);
-	let a = shortLen;
-	let s = k;
-	while (a > 0) {
-		if (take[a * cols + s] === 2) {
-			map[a - 1] = a - 1 + s;
-			a--;
-		} else {
-			s--;
-		}
-	}
-	return map;
-}
-
-function matchMessageRecords(
-	users: readonly ExportTimelineEntry[],
-	records: readonly StoredMessageRecord[],
-): Array<StoredMessageRecord | null> {
-	const n = users.length;
-	const m = records.length;
-	const matched: Array<StoredMessageRecord | null> = new Array(n).fill(null);
-	if (n === 0 || m === 0) return matched;
-	if (m <= n) {
-		const map = matchRecordsBanded(
-			m,
-			n,
-			(j, i) => recordMatchesUser(users[i]!, records[j]!),
-			(j, i) => recordTimeDelta(users[i]!, records[j]!),
-			true,
-		);
-		if (map) {
-			for (let j = 0; j < m; j++) matched[map[j]!] = records[j]!;
-			return matched;
-		}
-	} else {
-		const map = matchRecordsBanded(
-			n,
-			m,
-			(i, j) => recordMatchesUser(users[i]!, records[j]!),
-			(i, j) => recordTimeDelta(users[i]!, records[j]!),
-			false,
-		);
-		if (map) {
-			for (let i = 0; i < n; i++) matched[i] = records[map[i]!]!;
-			return matched;
-		}
-	}
-	if (n * m > 2_000_000) {
-		let u = 0;
-		for (let j = 0; j < m && u < n; j++) {
-			const rec = records[j]!;
-			const limit = m <= n ? Math.max(u, n - (m - j)) : n - 1;
-			let bestIdx = -1;
-			let bestDelta = Number.POSITIVE_INFINITY;
-			for (let i = u; i <= limit; i++) {
-				if (!recordMatchesUser(users[i]!, rec)) continue;
-				const d = recordTimeDelta(users[i]!, rec);
-				if (d < bestDelta) {
-					bestDelta = d;
-					bestIdx = i;
-					if (d === 0) break;
-				}
-			}
-			if (bestIdx >= 0) {
-				matched[bestIdx] = rec;
-				u = bestIdx + 1;
-			}
-		}
-		return matched;
-	}
-	const cols = m + 1;
-	const count = new Int32Array((n + 1) * cols);
-	const cost = new Float64Array((n + 1) * cols);
-	const take = new Uint8Array((n + 1) * cols);
-	for (let i = 1; i <= n; i++) {
-		const entry = users[i - 1]!;
-		for (let j = 1; j <= m; j++) {
-			const rec = records[j - 1]!;
-			const idx = i * cols + j;
-			const up = (i - 1) * cols + j;
-			const left = i * cols + (j - 1);
-			let bestCount = count[up]!;
-			let bestCost = cost[up]!;
-			let choice = 1;
-			if (count[left]! > bestCount || (count[left]! === bestCount && cost[left]! < bestCost)) {
-				bestCount = count[left]!;
-				bestCost = cost[left]!;
-				choice = 2;
-			}
-			if (recordMatchesUser(entry, rec)) {
-				const diag = (i - 1) * cols + (j - 1);
-				const candCount = count[diag]! + 1;
-				const candCost = cost[diag]! + recordTimeDelta(entry, rec);
-				if (candCount > bestCount || (candCount === bestCount && candCost <= bestCost)) {
-					bestCount = candCount;
-					bestCost = candCost;
-					choice = 3;
-				}
-			}
-			count[idx] = bestCount;
-			cost[idx] = bestCost;
-			take[idx] = choice;
-		}
-	}
-	let i = n;
-	let j = m;
-	while (i > 0 && j > 0) {
-		const choice = take[i * cols + j]!;
-		if (choice === 3) {
-			matched[i - 1] = records[j - 1]!;
-			i--;
-			j--;
-		} else if (choice === 1) {
-			i--;
-		} else {
-			j--;
-		}
-	}
-	return matched;
-}
-
 function safeReadBashOutput(sessionDir: string, source: unknown, command: string): string {
 	if (typeof source !== "string" || !source) return "";
 	const outputsDir = canonicalOrResolved(join(sessionDir, "log", "outputs"));
@@ -771,7 +573,7 @@ function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "
 				.join("");
 		}
 		if (role === "user" && text.trimStart().startsWith("[harness]")) continue;
-		const cleaned = role === "user" ? stripLeadingContext(text) : text.trim();
+		const cleaned = (role === "user" ? withoutContextPrefix(text) : text).trim();
 		if (cleaned) messages.push(role === "user" ? { role, text: cleaned, rawText: text } : { role, text: cleaned });
 	}
 	return messages;
@@ -834,7 +636,7 @@ function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntry[] {
 					imageCursor += images;
 					out.push({
 						kind: "user",
-						text: stripLeadingContext(rawText),
+						text: withoutContextPrefix(rawText).trim(),
 						rawText,
 						ts: typeof ev["ts"] === "number" ? ev["ts"] : null,
 						queued,
@@ -1408,11 +1210,7 @@ export function renderSessionExport(options: {
 				out.push("## Model", "", entry.text ?? "", "");
 			} else if (entry.kind === "bash") {
 				const body = clipOutputLines(entry.output ?? "", MAX_EXPORT_MD_OUTPUT_LINES);
-				const status = entry.killed
-					? "killed (timeout)"
-					: entry.exitCode === null || entry.exitCode === undefined
-						? "interrupted"
-						: `exit ${entry.exitCode}`;
+				const status = entry.exitCode == null ? "interrupted" : entry.killed ? "killed (timeout)" : `exit ${entry.exitCode}`;
 				const dur = entry.durationS !== null && entry.durationS !== undefined ? `, ${entry.durationS}s` : "";
 				out.push(`${fence}console`, `$ ${entry.command ?? ""}`, ...body, `[${status}${dur}]`, fence, "");
 			} else if (entry.kind === "edit") {

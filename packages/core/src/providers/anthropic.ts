@@ -130,6 +130,12 @@ function clearBlockCache(block: JsonValue): JsonValue {
 	return "cache_control" in block ? clean : block;
 }
 
+function toolResultBlocks(message: JsonObject): readonly JsonValue[] | undefined {
+	const blocks = message["content"];
+	if (message["role"] !== "user" || !Array.isArray(blocks) || !blocks.length) return undefined;
+	return blocks.every(block => isJsonObject(block) && block["type"] === "tool_result") ? blocks : undefined;
+}
+
 function sendableMessages(items: readonly JsonObject[]): JsonObject[] {
 	const isBlockValid = (b: JsonValue): boolean => {
 		if (!isJsonObject(b)) return true;
@@ -141,13 +147,26 @@ function sendableMessages(items: readonly JsonObject[]): JsonObject[] {
 	};
 
 	const out: JsonObject[] = [];
+	let results: JsonValue[] | undefined;
 	for (const m of items) {
 		const c = m["content"];
+		let message = m;
 		if (Array.isArray(c)) {
 			const blocks = c.filter(isBlockValid);
-			if (blocks.length > 0) out.push(blocks.length === c.length ? m : { ...m, content: blocks });
-		} else if (typeof c === "string" && c.length > 0) {
-			out.push(m);
+			if (!blocks.length) continue;
+			if (blocks.length !== c.length) message = { ...m, content: blocks };
+		} else if (typeof c !== "string" || !c) {
+			continue;
+		}
+		const blocks = toolResultBlocks(message);
+		if (!blocks) {
+			results = undefined;
+			out.push(message);
+		} else if (results) {
+			for (const block of blocks) results.push(block);
+		} else {
+			results = [...blocks];
+			out.push({ ...message, content: results });
 		}
 	}
 	return out;
@@ -325,17 +344,7 @@ export class AnthropicProvider implements ModelProvider {
 				}
 				if (blocks.length > 0) {
 					let insertAt = i + 1;
-					while (insertAt < items.length) {
-						const next = items[insertAt]!;
-						const content = next["content"];
-						if (
-							next["role"] !== "user" ||
-							!Array.isArray(content) ||
-							content.length === 0 ||
-							!content.every((part) => isJsonObject(part) && part["type"] === "tool_result")
-						) {
-							break;
-						}
+					while (insertAt < items.length && toolResultBlocks(items[insertAt]!)) {
 						insertAt += 1;
 					}
 					items.splice(insertAt, 0, { role: "user", content: blocks });

@@ -15,23 +15,29 @@ import {
 import { basename, join } from "node:path";
 import {
 	Agent,
+	IMAGE_REMOVED_NOTE,
 	imageMime,
 	imagePart,
 	isJsonObject,
 	parseSessionId,
+	withoutContextPrefix,
 	type JsonObject,
 	type ResponseImagePart,
 	type SessionId,
 } from "@freehandts/core";
 import {
+	alignMessageRecords,
 	atomicWriteJson,
 	forkSession,
+	keptRecordPrefixLength,
 	readTranscriptItems,
 	readTranscriptItemsOrNull,
 	SnapshotConflict,
 	SnapshotError,
 	Snapshots,
 	SnapshotStalePreviewError,
+	type MatchableUserTurn,
+	type MessageRecordAlignment,
 	type SnapshotRestoreFileStat,
 } from "@freehandts/host";
 
@@ -153,6 +159,9 @@ export interface RecordedMessageHandle {
 }
 
 const SAFE_PICTURE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const UNCERTAIN_HISTORY_MESSAGE = "Cannot safely determine which saved messages to keep at this point.";
+const AMBIGUOUS_CHECKPOINT_MESSAGE =
+	"Cannot determine which saved file checkpoint belongs to this message.";
 const MIME_TO_EXT: Readonly<Record<string, string>> = {
 	"image/png": ".png",
 	"image/jpeg": ".jpg",
@@ -165,12 +174,7 @@ export function isRewindMode(value: unknown): value is RewindMode {
 }
 
 export function stripLeadingContext(text: string): string {
-	const stripped = text.startsWith("<context>")
-		? text.includes("</context>")
-			? text.slice(text.indexOf("</context>") + "</context>".length)
-			: ""
-		: text;
-	return stripped.trim();
+	return withoutContextPrefix(text).trim();
 }
 
 export function normalizeUserSelectionText(text: string): string {
@@ -419,8 +423,7 @@ export function consumePendingHarnessNotes(sessionDir: string, targetNotes: stri
 	}
 }
 
-export function userItemText(item: JsonObject): string {
-	if (item["role"] !== "user") return "";
+function itemText(item: JsonObject): string {
 	const content = item["content"];
 	if (typeof content === "string") return content;
 	if (Array.isArray(content)) {
@@ -445,27 +448,107 @@ export function userItemText(item: JsonObject): string {
 	return "";
 }
 
-function isHarnessNoteItem(item: JsonObject): boolean {
-	return userItemText(item).trimStart().startsWith("[harness]");
+export function userItemText(item: JsonObject): string {
+	if (item["role"] !== "user") return "";
+	return itemText(item);
 }
 
-function userItemHasImage(item: JsonObject): boolean {
+interface ParsedTranscriptUserItem {
+	readonly text: string;
+	readonly imagesCount: number;
+	readonly strippedText: string;
+	readonly strippedImageBlocks: number;
+}
+
+function isImageRemovedPlaceholderBlock(block: JsonObject, inGeminiParts: boolean): boolean {
+	if (block["text"] !== IMAGE_REMOVED_NOTE) return false;
+	if (inGeminiParts) {
+		return !("functionResponse" in block) && !("inlineData" in block);
+	}
+	return block["type"] === "input_text" || block["type"] === "text";
+}
+
+function parseTranscriptUserItem(item: JsonObject): ParsedTranscriptUserItem {
+	const imagesCount = userItemImageCount(item);
+	const content = item["content"];
+	if (typeof content === "string") {
+		const text = normalizeUserSelectionText(content);
+		return { text, imagesCount, strippedText: text, strippedImageBlocks: 0 };
+	}
+	const contentBlocks = Array.isArray(content) ? content : null;
+	const geminiBlocks = contentBlocks === null && Array.isArray(item["parts"]) ? item["parts"] : null;
+	const blocks = contentBlocks ?? geminiBlocks;
+	if (!blocks) {
+		return { text: "", imagesCount, strippedText: "", strippedImageBlocks: 0 };
+	}
+	const inGeminiParts = geminiBlocks !== null;
+	const literalParts: string[] = [];
+	const strippedParts: string[] = [];
+	let strippedImageBlocks = 0;
+	for (const block of blocks) {
+		if (!isJsonObject(block)) continue;
+		if (!inGeminiParts && block["type"] === "tool_result") continue;
+		if (typeof block["text"] !== "string") continue;
+		literalParts.push(block["text"]);
+		if (isImageRemovedPlaceholderBlock(block, inGeminiParts)) {
+			strippedImageBlocks += 1;
+		} else {
+			strippedParts.push(block["text"]);
+		}
+	}
+	return {
+		text: normalizeUserSelectionText(literalParts.join(" ")),
+		imagesCount,
+		strippedText: normalizeUserSelectionText(strippedParts.join(" ")),
+		strippedImageBlocks,
+	};
+}
+
+function isHarnessNoteItem(item: JsonObject): boolean {
+	const role = item["role"];
+	if (role !== "user" && role !== "developer" && role !== "system") return false;
+	if (role === "user") {
+		const parsed = parseTranscriptUserItem(item);
+		if (parsed.strippedImageBlocks > 0 || parsed.text === IMAGE_REMOVED_NOTE) return false;
+	}
+	return itemText(item).trimStart().startsWith("[harness]");
+}
+
+function isToolResponseUserItem(item: JsonObject): boolean {
 	if (item["role"] !== "user") return false;
+	const content = item["content"];
+	if (Array.isArray(content) && content.length > 0) {
+		if (content.every((block) => isJsonObject(block) && block["type"] === "tool_result")) {
+			return true;
+		}
+	}
+	const geminiParts = item["parts"];
+	if (Array.isArray(geminiParts) && geminiParts.length > 0) {
+		if (geminiParts.every((block) => isJsonObject(block) && isJsonObject(block["functionResponse"]))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function userItemImageCount(item: JsonObject): number {
+	if (item["role"] !== "user") return 0;
+	let count = 0;
 	const content = item["content"];
 	if (Array.isArray(content)) {
 		for (const block of content) {
 			if (!isJsonObject(block)) continue;
 			const typ = block["type"];
-			if (typ === "input_image" || typ === "image_url" || typ === "image") return true;
+			if (typ === "input_image" || typ === "image_url" || typ === "image") count += 1;
 		}
 	}
 	const geminiParts = item["parts"];
 	if (Array.isArray(geminiParts)) {
 		for (const block of geminiParts) {
-			if (isJsonObject(block) && isJsonObject(block["inlineData"])) return true;
+			if (isJsonObject(block) && isJsonObject(block["inlineData"])) count += 1;
 		}
 	}
-	return false;
+	return count;
 }
 
 export function extractInlineImagesFromUserItem(item: JsonObject): StoredPicture[] {
@@ -525,10 +608,10 @@ export function computeCutPoint(
 		for (let i = 0; i < items.length; i += 1) {
 			const item = items[i]!;
 			if (item["role"] !== "user") continue;
+			if (isToolResponseUserItem(item)) continue;
 			if (!allowHarness && isHarnessNoteItem(item)) continue;
-			const raw = userItemText(item);
-			const stripped = normalizeUserSelectionText(raw);
-			if (stripped.includes(snippet)) {
+			const parsed = parseTranscriptUserItem(item);
+			if (parsed.text.includes(snippet) || (parsed.strippedImageBlocks > 0 && parsed.strippedText.includes(snippet))) {
 				found.push(i);
 			}
 		}
@@ -536,25 +619,58 @@ export function computeCutPoint(
 		for (let i = 0; i < items.length; i += 1) {
 			const item = items[i]!;
 			if (item["role"] !== "user") continue;
+			if (isToolResponseUserItem(item)) continue;
 			if (isHarnessNoteItem(item)) continue;
-			if (normalizeUserSelectionText(userItemText(item)) !== "") continue;
-			if (!hasImages || userItemHasImage(item)) {
+			const parsed = parseTranscriptUserItem(item);
+			if (
+				!hasImages
+					? parsed.text === ""
+					: (parsed.text === "" && parsed.imagesCount > 0) ||
+						(parsed.strippedImageBlocks > 0 && parsed.strippedText === "")
+			) {
 				found.push(i);
 			}
 		}
 	}
 
-	if (record !== null && typeof record.items === "number" && Number.isInteger(record.items) && record.items >= 0) {
-		const at = record.items;
-		if (at <= items.length && found.some((idx) => idx >= at && idx <= at + 2)) {
+	const at = record?.items;
+	if (at !== undefined && Number.isInteger(at) && at >= 0 && at < items.length) {
+		const anchored = found.find(
+			(idx) => idx >= at && idx - at <= 2 && items.slice(at, idx).every(isHarnessNoteItem),
+		);
+		if (anchored !== undefined) {
 			return at;
 		}
 	}
-	if (found.length === 0) return null;
-	return found[Math.min(Math.max(0, nth), found.length - 1)]!;
+	const selected = found[Math.max(0, nth)];
+	if (selected === undefined) return null;
+	return selected;
 }
 
-export function askedMessages(sessionDir: string): AskedMessage[] {
+interface JournalUserEntry {
+	readonly text: string;
+	readonly imagesCount: number;
+	readonly matcherImages: number | undefined;
+}
+
+interface TranscriptUserRecord extends ParsedTranscriptUserItem {
+	readonly itemIndex: number;
+}
+
+interface ResolvedAskedMessage {
+	readonly message: AskedMessage;
+	readonly ambiguous: boolean;
+}
+
+interface ResolvedAskedSession {
+	readonly asked: readonly ResolvedAskedMessage[];
+	readonly records: readonly MessageRecord[];
+	readonly alignment: MessageRecordAlignment<MessageRecord>;
+	readonly journalUsers: readonly JournalUserEntry[];
+	readonly askedToJournalIndex: readonly number[];
+}
+
+function resolveAskedMessages(sessionDir: string): ResolvedAskedSession {
 	const journalPath = join(sessionDir, "log", "journal.jsonl");
 	const stored = listStoredImages(sessionDir);
 	const storedSet = new Set(stored);
@@ -562,12 +678,16 @@ export function askedMessages(sessionDir: string): AskedMessage[] {
 
 	interface RawAsked {
 		readonly text: string;
+		readonly rawText: string;
 		readonly imagesCount: number;
+		readonly matcherImages: number | undefined;
 		readonly ts: number | null;
 		readonly sequentialPictures: readonly string[];
 	}
 
 	const rawAsked: RawAsked[] = [];
+	const journalUsers: JournalUserEntry[] = [];
+	const userStartIndices: number[] = [];
 	let sawJournalUser = false;
 	let sawRewind = false;
 
@@ -584,56 +704,123 @@ export function askedMessages(sessionDir: string): AskedMessage[] {
 			if (!isJsonObject(event)) continue;
 			const kind = event["kind"];
 			if (kind === "user") {
-				if (event["context_only"] === true) continue;
+				const rawText = typeof event["text"] === "string" ? event["text"] : "";
 				const imagesRaw = event["images"];
 				const imagesCount = typeof imagesRaw === "number" && Number.isInteger(imagesRaw) && imagesRaw > 0 ? imagesRaw : 0;
+				const matcherImages =
+					typeof imagesRaw === "number" && Number.isInteger(imagesRaw) && imagesRaw >= 0 ? imagesRaw : undefined;
+				if (event["context_only"]) {
+					journalUsers.push({
+						text: normalizeUserSelectionText(rawText),
+						imagesCount: 0,
+						matcherImages: 0,
+					});
+					continue;
+				}
+				const queued = Boolean(event["queued"]);
 				const consumed: string[] = [];
-				if (!event["queued"] && imagesCount > 0) {
+				if (!queued && imagesCount > 0) {
 					for (let k = 0; k < imagesCount && storedCursor < stored.length; k += 1) {
 						consumed.push(stored[storedCursor++]!);
 					}
 				}
-				if (event["queued"] === true) continue;
+				if (queued) {
+					journalUsers.push({
+						text: normalizeUserSelectionText(rawText),
+						imagesCount,
+						matcherImages,
+					});
+					continue;
+				}
 				sawJournalUser = true;
-				const text = stripLeadingContext(typeof event["text"] === "string" ? event["text"] : "");
+				const text = stripLeadingContext(rawText);
 				const ts = typeof event["ts"] === "number" && Number.isFinite(event["ts"]) ? event["ts"] : null;
-				rawAsked.push({ text, imagesCount, ts, sequentialPictures: consumed });
+				userStartIndices.push(journalUsers.length);
+				journalUsers.push({
+					text: normalizeUserSelectionText(rawText),
+					imagesCount,
+					matcherImages,
+				});
+				rawAsked.push({ text, rawText, imagesCount, matcherImages, ts, sequentialPictures: consumed });
 			} else if (kind === "rewind") {
 				sawRewind = true;
 				const usersRaw = event["users"];
 				const users = typeof usersRaw === "number" && Number.isInteger(usersRaw) && usersRaw >= 0 ? usersRaw : 0;
+				const cutJournal = users < userStartIndices.length ? userStartIndices[users]! : journalUsers.length;
+				journalUsers.length = cutJournal;
+				userStartIndices.length = Math.min(users, userStartIndices.length);
 				rawAsked.length = Math.min(users, rawAsked.length);
 			}
 		}
 	}
 
 	if (!sawJournalUser && !sawRewind) {
+		journalUsers.length = 0;
+		userStartIndices.length = 0;
 		for (const item of readTranscriptItems(sessionDir)) {
-			if (item["role"] !== "user" || isHarnessNoteItem(item)) continue;
-			const text = stripLeadingContext(userItemText(item));
-			const hasImg = userItemHasImage(item);
-			if (!text && !hasImg) continue;
-			rawAsked.push({ text, imagesCount: hasImg ? 1 : 0, ts: null, sequentialPictures: [] });
+			if (item["role"] !== "user" || isHarnessNoteItem(item) || isToolResponseUserItem(item)) continue;
+			const rawText = userItemText(item);
+			const text = stripLeadingContext(rawText);
+			const imagesCount = userItemImageCount(item);
+			if (!text && imagesCount === 0) continue;
+			userStartIndices.push(journalUsers.length);
+			journalUsers.push({
+				text: normalizeUserSelectionText(rawText),
+				imagesCount,
+				matcherImages: undefined,
+			});
+			rawAsked.push({ text, rawText, imagesCount, matcherImages: undefined, ts: null, sequentialPictures: [] });
 		}
 	}
 
 	const records = readMessageRecords(sessionDir);
-	const offset = rawAsked.length - records.length;
-
-	return rawAsked.map((entry, n) => {
-		const recIndex = n - offset;
-		const record = recIndex >= 0 && recIndex < records.length ? records[recIndex]! : null;
-		const recordPictures = record?.pictures?.filter((name) => storedSet.has(name));
-		const pictures = recordPictures && recordPictures.length > 0 ? recordPictures : entry.sequentialPictures;
-		return {
-			n,
+	const alignment = alignMessageRecords(
+		rawAsked.map((entry) => ({
 			text: entry.text,
-			imagesCount: entry.imagesCount,
+			rawText: entry.rawText,
 			ts: entry.ts,
-			pictures,
-			record,
+			...(entry.matcherImages !== undefined ? { images: entry.matcherImages } : {}),
+		})),
+		records,
+	);
+	const claimedPictures = new Set<string>();
+	let hasModernRecords = false;
+	for (const rec of records) {
+		if (rec.pictures !== undefined || rec.items !== undefined) hasModernRecords = true;
+		for (const name of rec.pictures ?? []) claimedPictures.add(name);
+	}
+
+	const asked: ResolvedAskedMessage[] = rawAsked.map((entry, n) => {
+		const aligned = alignment.users[n]!;
+		const record = aligned.ambiguous ? null : aligned.record;
+		let pictures: readonly string[];
+		if (aligned.ambiguous) {
+			pictures = [];
+		} else if (record !== null && (record.pictures !== undefined || record.items !== undefined)) {
+			pictures = (record.pictures ?? []).filter((name) => storedSet.has(name));
+		} else if (record === null && hasModernRecords) {
+			pictures = [];
+		} else {
+			pictures = entry.sequentialPictures.filter((name) => !claimedPictures.has(name));
+		}
+		return {
+			message: {
+				n,
+				text: entry.text,
+				imagesCount: entry.imagesCount,
+				ts: entry.ts,
+				pictures,
+				record,
+			},
+			ambiguous: aligned.ambiguous,
 		};
 	});
+
+	return { asked, records, alignment, journalUsers, askedToJournalIndex: userStartIndices };
+}
+
+export function askedMessages(sessionDir: string): AskedMessage[] {
+	return resolveAskedMessages(sessionDir).asked.map((entry) => entry.message);
 }
 
 function validateSelection(
@@ -675,13 +862,82 @@ function validateSelection(
 	return target;
 }
 
-function nthMatchingFirstLine(shown: readonly AskedMessage[], n: number): number {
-	const target = firstLine(shown[n]!.text);
-	let count = 0;
-	for (let i = 0; i < n; i += 1) {
-		if (firstLine(shown[i]!.text) === target) count += 1;
+function matchesTranscriptTextAndImages(
+	entry: MatchableUserTurn,
+	text: string,
+	imagesCount: number,
+): boolean {
+	if (entry.images !== undefined && imagesCount > entry.images) return false;
+	const entryText = entry.text ?? "";
+	if (entryText.length === 0) {
+		if (text.length !== 0) return false;
+		return entry.images === undefined || entry.images === 0 || imagesCount > 0;
 	}
-	return count;
+	return entryText === text;
+}
+
+function transcriptUserMatches(entry: MatchableUserTurn, item: TranscriptUserRecord): boolean {
+	if (matchesTranscriptTextAndImages(entry, item.text, item.imagesCount)) return true;
+	if (item.strippedImageBlocks === 0) return false;
+	if (matchesTranscriptTextAndImages(entry, item.strippedText, item.imagesCount + item.strippedImageBlocks)) {
+		return true;
+	}
+	if (item.strippedImageBlocks >= 2 && item.strippedText.length === 0) {
+		return matchesTranscriptTextAndImages(
+			entry,
+			IMAGE_REMOVED_NOTE,
+			item.imagesCount + item.strippedImageBlocks - 1,
+		);
+	}
+	return false;
+}
+
+function transcriptCutPoints(
+	effectiveItems: readonly JsonObject[],
+	resolved: ResolvedAskedSession,
+): Array<number | null> {
+	const allowHarness = resolved.journalUsers.some((entry) => entry.text.startsWith("[harness]"));
+	const allowEmptyNoImage = resolved.journalUsers.some((entry) => entry.text.length === 0 && entry.imagesCount === 0);
+
+	const transcriptUsers: TranscriptUserRecord[] = [];
+	for (let i = 0; i < effectiveItems.length; i += 1) {
+		const item = effectiveItems[i]!;
+		if (item["role"] !== "user") continue;
+		if (isToolResponseUserItem(item)) continue;
+		if (!allowHarness && isHarnessNoteItem(item)) continue;
+		const parsed = parseTranscriptUserItem(item);
+		if (parsed.text.length === 0 && parsed.imagesCount === 0 && parsed.strippedImageBlocks === 0 && !allowEmptyNoImage) {
+			continue;
+		}
+		transcriptUsers.push({ itemIndex: i, ...parsed });
+	}
+
+	const alignment = alignMessageRecords(
+		resolved.journalUsers.map((entry) => ({
+			text: entry.text,
+			...(entry.matcherImages !== undefined ? { images: entry.matcherImages } : {}),
+		})),
+		transcriptUsers,
+		{ matches: transcriptUserMatches },
+	);
+	return resolved.askedToJournalIndex.map((journalIndex, askedIndex) => {
+		const aligned = alignment.users[journalIndex];
+		if (!aligned || aligned.ambiguous || aligned.record === null) return null;
+
+		const selected = aligned.record.itemIndex;
+		const at = resolved.asked[askedIndex]?.message.record?.items;
+		if (
+			at !== undefined &&
+			Number.isInteger(at) &&
+			at >= 0 &&
+			at < selected &&
+			selected - at <= 2 &&
+			effectiveItems.slice(at, selected).every(isHarnessNoteItem)
+		) {
+			return at;
+		}
+		return selected;
+	});
 }
 
 export function formatFileListing(changes: ReadonlyArray<readonly [string, string]>): string {
@@ -710,9 +966,12 @@ function resolvePicturesForMessage(
 		return found;
 	}
 	if (target.imagesCount > 0 && cut !== null) {
+		const allowHarness = normalizeUserSelectionText(target.text).startsWith("[harness]");
 		for (let i = cut; i <= Math.min(cut + 2, items.length - 1); i += 1) {
-			const extracted = extractInlineImagesFromUserItem(items[i]!);
-			if (extracted.length > 0) return extracted;
+			const item = items[i]!;
+			if (item["role"] !== "user" || isToolResponseUserItem(item)) continue;
+			if (!allowHarness && isHarnessNoteItem(item)) continue;
+			return extractInlineImagesFromUserItem(item);
 		}
 	}
 	return [];
@@ -730,18 +989,29 @@ export async function previewRewindSession(params: {
 	readonly options?: HistorySelectionOptions;
 }): Promise<RewindPreview> {
 	const { sessionDir, agent, snapshots, n, options } = params;
-	const shown = askedMessages(sessionDir);
+	const resolved = resolveAskedMessages(sessionDir);
+	const shown = resolved.asked.map((entry) => entry.message);
 	const currentSha = readTranscriptSha(sessionDir);
 	const target = validateSelection(shown, n, "There is no such message to go back to.", options, currentSha);
+	const resolvedTarget = resolved.asked[n]!;
 	const effectiveItems = readEffectiveTranscriptItems(sessionDir, agent);
-	const cut = computeCutPoint(
-		effectiveItems,
-		target.record,
-		target.text,
-		nthMatchingFirstLine(shown, n),
-		target.imagesCount > 0,
-	);
-	const canRevertConversation = cut !== null;
+	const cut = transcriptCutPoints(effectiveItems, resolved)[n] ?? null;
+	const knownPrefix = keptRecordPrefixLength(resolved.alignment, n) !== null;
+	const canRevertConversation = cut !== null && knownPrefix;
+
+	if (resolvedTarget.ambiguous) {
+		return {
+			n,
+			text: target.text,
+			pictures: target.pictures,
+			canRevertConversation,
+			canRevertFiles: false,
+			files: [],
+			conflicts: [],
+			previewToken: null,
+			off: knownPrefix ? snapshots.disabledReason ?? AMBIGUOUS_CHECKPOINT_MESSAGE : UNCERTAIN_HISTORY_MESSAGE,
+		};
+	}
 
 	const commit = target.record?.commit;
 	if (snapshots.disabledReason || !commit) {
@@ -803,22 +1073,18 @@ export async function executeRewindSession(params: {
 		throw new HistoryActionError("There is no such message to go back to.", "invalid_mode");
 	}
 	const effectiveItems = readEffectiveTranscriptItems(sessionDir, agent);
-	const shown = askedMessages(sessionDir);
+	const resolved = resolveAskedMessages(sessionDir);
+	const shown = resolved.asked.map((entry) => entry.message);
 	const currentSha = readTranscriptSha(sessionDir);
 	const target = validateSelection(shown, n, "There is no such message to go back to.", options, currentSha);
-	const records = readMessageRecords(sessionDir);
-	const offset = shown.length - records.length;
-	const cut = computeCutPoint(
-		effectiveItems,
-		target.record,
-		target.text,
-		nthMatchingFirstLine(shown, n),
-		target.imagesCount > 0,
-	);
+	const resolvedTarget = resolved.asked[n]!;
+	const cut = transcriptCutPoints(effectiveItems, resolved)[n] ?? null;
 
 	const code = what === "code" || what === "both";
 	const talk = what === "conversation" || what === "both";
 
+	const keepRecords = talk ? keptRecordPrefixLength(resolved.alignment, n) : 0;
+	if (keepRecords === null) throw new HistoryActionError(UNCERTAIN_HISTORY_MESSAGE, "snapshot_error");
 	if (talk && cut === null) {
 		throw new HistoryActionError(
 			"A context edit took this message out of the transcript; only the files can go back.",
@@ -833,7 +1099,7 @@ export async function executeRewindSession(params: {
 		throw new HistoryActionError("An image of that message is no longer there.", "image_missing");
 	}
 
-	const commit = target.record?.commit ?? null;
+	const commit = resolvedTarget.ambiguous ? null : (target.record?.commit ?? null);
 	const requireEnd = options?.requireEnd ?? true;
 	let changes: ReadonlyArray<readonly [string, string]> = [];
 	let fileStats: readonly SnapshotRestoreFileStat[] = [];
@@ -842,6 +1108,9 @@ export async function executeRewindSession(params: {
 	if (code) {
 		if (snapshots.disabledReason && !talk) {
 			throw new HistoryActionError(snapshots.disabledReason, "snapshot_error");
+		}
+		if (resolvedTarget.ambiguous && !snapshots.disabledReason) {
+			throw new HistoryActionError(AMBIGUOUS_CHECKPOINT_MESSAGE, "snapshot_error");
 		}
 		if (commit && !snapshots.disabledReason) {
 			try {
@@ -903,10 +1172,15 @@ export async function executeRewindSession(params: {
 				throw error;
 			}
 		} else if (!talk) {
-			throw new HistoryActionError("The files have not changed since this message.", "no_file_changes");
+			throw new HistoryActionError(
+				target.record === null
+					? "No saved file checkpoint for this message."
+					: "The files have not changed since this message.",
+				"no_file_changes",
+			);
 		}
 	} else if (commit && !snapshots.disabledReason) {
-		// Read-only diff purely to decide whether the upstream kept-files note applies.
+		// Read-only diff purely to decide whether the kept-files note applies.
 		try {
 			const diff = await snapshots.diff(commit, { maxChars: 0 });
 			changes = diff.files.map((file) => [file.status, file.path] as const);
@@ -933,7 +1207,7 @@ export async function executeRewindSession(params: {
 		agent.saveTranscript(true);
 		agent.journal("rewind", { users: n });
 		agent.saveMeta();
-		saveMessageRecords(sessionDir, records.slice(0, Math.max(n - offset, 0)));
+		saveMessageRecords(sessionDir, resolved.records.slice(0, keepRecords));
 		if (!code && changes.length > 0) {
 			const note = `[harness] the user rewound the conversation to before one of their messages; the files kept the changes made after it: ${listing}.`;
 			agent.notes.push(note);
@@ -966,26 +1240,27 @@ export function executeBranchSession(params: {
 }): BranchResult {
 	const { sessionDir, homeDir, agent, n, options } = params;
 	const effectiveItems = readEffectiveTranscriptItems(sessionDir, agent);
-	const shown = askedMessages(sessionDir);
+	const resolved = resolveAskedMessages(sessionDir);
+	const shown = resolved.asked.map((entry) => entry.message);
 	const currentSha = readTranscriptSha(sessionDir);
 	validateSelection(shown, n, "There is no such reply to branch from.", options, currentSha);
-	const records = readMessageRecords(sessionDir);
-	const offset = shown.length - records.length;
 
+	const cuts = transcriptCutPoints(effectiveItems, resolved);
+	if (cuts[n] == null) {
+		throw new HistoryActionError(
+			"Cannot locate the selected message in the transcript to branch from its reply.",
+			"transcript_missing",
+		);
+	}
 	let items = [...effectiveItems];
-	const keptRecords = records.slice(0, Math.max(n + 1 - offset, 0));
+	const keepRecords = keptRecordPrefixLength(resolved.alignment, n + 1);
+	if (keepRecords === null) throw new HistoryActionError(UNCERTAIN_HISTORY_MESSAGE, "snapshot_error");
+	const keptRecords = resolved.records.slice(0, keepRecords);
 	let rewindUsers: number | undefined;
 
 	if (n + 1 < shown.length) {
 		const nxt = n + 1;
-		const nextRecord = nxt - offset >= 0 && nxt - offset < records.length ? records[nxt - offset]! : null;
-		const cut = computeCutPoint(
-			effectiveItems,
-			nextRecord,
-			shown[nxt]!.text,
-			nthMatchingFirstLine(shown, nxt),
-			shown[nxt]!.imagesCount > 0,
-		);
+		const cut = cuts[nxt] ?? null;
 		if (cut === null) {
 			throw new HistoryActionError(
 				"A context edit took the next message out of the transcript, so the conversation cannot be cut after this reply.",

@@ -265,6 +265,8 @@ test("active owner rules restrict mutations while allowing read/search/export, a
 				{ ts: 1_700_000_010, turn: 2, kind: "user", text: "Second turn to rewind", images: 0 },
 				{ ts: 1_700_000_011, turn: 2, kind: "assistant", text: "REWOUND_PHRASE_MUST_NOT_APPEAR" },
 				{ ts: 1_700_000_012, turn: 2, kind: "rewind", users: 1 },
+				{ ts: 1_700_000_013, kind: "tool_call", tool: "bash", args: JSON.stringify({ command: "sleep 10" }) },
+				{ ts: 1_700_000_014, kind: "interrupt" },
 			],
 		});
 		// Patch first user event in journal to have images: 1 so HTML embeds 0001.png
@@ -323,6 +325,7 @@ test("active owner rules restrict mutations while allowing read/search/export, a
 		const mdExport = renderSessionExport({ homeDir, sessionId: s.id, format: "md" });
 		assert.ok(mdExport.content.includes("First kept turn"));
 		assert.ok(mdExport.content.includes("echo kept-output"));
+		assert.ok(mdExport.content.includes("$ sleep 10\n[interrupted]"));
 		assert.ok(mdExport.content.includes("kept-output"));
 		assert.equal(mdExport.content.includes("REWOUND_PHRASE_MUST_NOT_APPEAR"), false);
 		assert.equal(mdExport.content.includes("<environment>"), false);
