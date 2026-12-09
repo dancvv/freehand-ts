@@ -564,6 +564,33 @@ test("PR#155 & PR#215: HTML export preserves image pairing across rewind and lab
 			["Local photo", ["0001.png"]],
 		]);
 
+		// Follow-up SDK turns captioned with unclosed <context> or >4000-char <context>...</context> must still attach their PNG after a URL-only turn.
+		for (const caption of ["<context>", `<context>${"included source text\n".repeat(210)}</context>Review the screenshot`]) {
+			const follow = createSession({ cwd: project, homeDir, interactive: true });
+			mkdirSync(join(follow.dir, "images"), { recursive: true });
+			writeFileSync(join(follow.dir, "images", "0001.png"), secondPng);
+			mkdirSync(join(follow.dir, "log"), { recursive: true });
+			writeFileSync(
+				join(follow.dir, "log", "journal.jsonl"),
+				[
+					{ ts: 1, turn: 1, kind: "user", text: "<context>\ncwd: /tmp\n</context>\n\nReference image", images: 1 },
+					{ ts: 2, turn: 2, kind: "user", text: caption, images: 1 },
+				].map((e) => JSON.stringify(e)).join("\n") + "\n",
+				"utf8",
+			);
+			writeJson(join(follow.dir, "messages.json"), [
+				{ items: 0, commit: null, text: "Reference image", time: 1 },
+				{ items: 2, commit: null, text: caption.slice(0, 4000), time: 2, pictures: ["0001.png"] },
+			]);
+			const followAlts = Array.from(
+				renderSessionExport({ homeDir, sessionId: follow.id, format: "html" }).content.matchAll(
+					/<div class="you">[\s\S]*?<\/div>((?:<img[^>]*>)*)/g,
+				),
+				(m) => [...m[1].matchAll(/alt="([^"]+)"/g)].map((x) => x[1]),
+			);
+			assert.deepEqual(followAlts, [[], ["0001.png"]]);
+		}
+
 		// Missing journal falls back to transcript.json (undefined image counts) and still emits recorded PNGs.
 		const noJournal = createSession({ cwd: project, homeDir, interactive: true });
 		mkdirSync(join(noJournal.dir, "images"), { recursive: true });
