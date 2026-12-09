@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Usage questions and community discussion
+    url: https://github.com/dancvv/freehand-ts/discussions
+    about: Get help, share experiments, and discuss ideas.
