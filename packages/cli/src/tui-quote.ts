@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { isJsonObject } from "@freehandts/core";
+import { isJsonObject, withoutContextPrefix } from "@freehandts/core";
 import type { FreehandSession } from "@freehandts/sdk";
 import {
 	SubpromptCancelledError,
@@ -76,7 +76,7 @@ export function readQuotableMessages(sessionDir: string): QuotableMessage[] {
 		if (ev["kind"] === "user" && !ev["context_only"]) {
 			role = "user";
 			const text = String(ev["text"] ?? "");
-			body = text.includes("</context>") ? (text.split("</context>").at(-1) ?? text).trim() : text;
+			body = withoutContextPrefix(text);
 		} else if (ev["kind"] === "assistant" && typeof ev["text"] === "string") {
 			role = "assistant";
 			body = ev["text"];

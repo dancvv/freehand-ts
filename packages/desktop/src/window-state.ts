@@ -12,7 +12,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { isJsonObject, isProcessAlive, type SessionId } from "@freehandts/core";
+import { isJsonObject, isProcessAlive, withoutContextPrefix, type SessionId } from "@freehandts/core";
 import type { ComposerContent } from "./composer-types.js";
 import type { WindowDraftPromoteMode } from "./composer-store.js";
 import { desktopSessionId } from "./paths.js";
@@ -496,12 +496,6 @@ export function journalByteSize(sessionDir: string): number {
 	}
 }
 
-function stripContextPrefix(text: string): string {
-	return text.startsWith("<context>") && text.includes("</context>")
-		? text.slice(text.indexOf("</context>") + "</context>".length).trimStart()
-		: text;
-}
-
 export type JournalDeliveryOutcome = "absent" | "started" | "settled";
 
 export function journalOutcomeAfter(
@@ -551,7 +545,7 @@ export function journalOutcomeAfter(
 		if (!sawMessage) {
 			if (parsed["kind"] !== "user" || parsed["context_only"] === true) continue;
 			const rawText = typeof parsed["text"] === "string" ? parsed["text"] : "";
-			const visible = stripContextPrefix(rawText).trim();
+			const visible = withoutContextPrefix(rawText).trim();
 			const images = typeof parsed["images"] === "number" && Number.isInteger(parsed["images"]) ? parsed["images"] : 0;
 			if (visible === normalizedExpected && images === expectedImages) {
 				sawMessage = true;
@@ -633,7 +627,7 @@ function scanJournalDeliveryEvidence(sessionDir: string, startOffsetBytes: numbe
 		if (!isJsonObject(parsed)) continue;
 		if (parsed["kind"] === "user" && parsed["context_only"] !== true) {
 			const rawText = typeof parsed["text"] === "string" ? parsed["text"] : "";
-			const visible = stripContextPrefix(rawText).trim();
+			const visible = withoutContextPrefix(rawText).trim();
 			const images = typeof parsed["images"] === "number" && Number.isInteger(parsed["images"]) ? parsed["images"] : 0;
 			entries.push({ byteOffset: lineOffset, visible, images, settled: false, consumed: false });
 		} else if (parsed["kind"] === "turn_end" || parsed["kind"] === "interrupt") {

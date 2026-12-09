@@ -1852,10 +1852,11 @@ export class Agent {
 			return false;
 		}
 		let prepared = prepareCompaction(this.items, effective.keep_recent_tokens);
-		if (force && !opts.enabled) {
+		if (!opts.enabled) {
 			const discarded = (c: ReturnType<typeof prepareCompaction>): number =>
 				c ? estimateTokensForValue([...c.history, ...c.prefix]) : 0;
 			if (discarded(prepared) <= 256) {
+				if (!force) return false;
 				const hadCut = prepared !== null;
 				prepared = null;
 				const itemTokens = estimateTokensForValue(this.items);
