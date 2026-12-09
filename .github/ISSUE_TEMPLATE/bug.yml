@@ -1,0 +1,58 @@
+name: Bug report / 问题反馈
+description: Report a reproducible problem with FreeHandTS
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve FreeHandTS. For setup questions or usage discussions, use [Discussions](https://github.com/dancvv/freehand-ts/discussions). Remove credentials, sensitive prompts and private paths from logs.
+  - type: input
+    id: version
+    attributes:
+      label: FreeHandTS version
+      placeholder: "fht --version, or the desktop About version"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and architecture
+      placeholder: "macOS arm64 / Windows x64 / Linux x64"
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Client
+      options:
+        - Terminal (TUI / CLI)
+        - Desktop
+        - Browser workspace
+        - ACP / SDK / RPC
+        - Packaging or installation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Provider and model (if relevant)
+      description: Model identifier only; never include credentials.
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Use the smallest safe example you can share.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Redacted output or screenshots (optional)
+      description: Review attachments for personal or confidential information.

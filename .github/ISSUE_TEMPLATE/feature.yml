@@ -1,0 +1,25 @@
+name: Feature request / 功能建议
+description: Suggest a concrete improvement to the runtime or workbench
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: For early ideas or open-ended design feedback, try [Discussions](https://github.com/dancvv/freehand-ts/discussions) first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the user workflow and what is missing.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Include the desired behavior and relevant interface or platform.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and additional context (optional)
