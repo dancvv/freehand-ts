@@ -1,178 +1,159 @@
-# <img src="packages/desktop/assets/app-mark.png" width="40" height="40" align="absmiddle" alt=""> FreeHandTS
+<p align="center">
+  <img src="packages/desktop/assets/app-mark.png" width="64" height="64" alt="FreeHandTS app mark">
+</p>
 
-FreeHandTS is an unofficial, community-maintained TypeScript port of **Microsoft FreeHand**. It implements the upstream minimal agent harness (single `bash` tool, ~200-word descriptive prompt, provider-native model-editable `transcript.json`, and per-turn token/cost meter) on a zero-dependency Node.js runtime, with an interactive terminal UI, local browser workspace, Electron desktop client, native ACP v1 stdio server, JSONL RPC server, and ESM SDK.
+<h1 align="center">FreeHandTS</h1>
 
-Microsoft maintains the original Python project and does not sponsor or endorse this port. [Upstream repository](https://github.com/microsoft/FreeHand) · [Original paper](https://arxiv.org/abs/2612.02442)
+<p align="center"><strong>A TypeScript-native agent harness with a cross-platform developer workspace.</strong></p>
 
-## Requirements
+<p align="center">One Bash tool, a minimal system prompt, model-managed context and per-turn usage. Use the same runtime from your terminal, browser, desktop app, editor integration or TypeScript code.</p>
 
-- Node.js `>= 22.12.0`
-- `git`
+<p align="center">
+  <a href="https://www.npmjs.com/package/freehandts"><img src="https://img.shields.io/npm/v/freehandts" alt="npm version"></a>
+  <a href="https://github.com/dancvv/freehand-ts/releases/latest"><img src="https://img.shields.io/github/v/release/dancvv/freehand-ts" alt="Latest desktop release"></a>
+  <a href="https://github.com/dancvv/freehand-ts/actions/workflows/verify.yml"><img src="https://github.com/dancvv/freehand-ts/actions/workflows/verify.yml/badge.svg" alt="Runtime and clients CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+</p>
 
-## Installation
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="#quick-start">Quick start</a> · <a href="docs/compatibility.md">Compatibility</a> · <a href="https://github.com/dancvv/freehand-ts/discussions">Discussions</a> · <a href="CONTRIBUTING.md">Contribute</a>
+</p>
 
-### From npm
+<p align="center">
+  <code>npm install -g freehandts</code> · <strong><a href="https://github.com/dancvv/freehand-ts/releases/latest">Download desktop</a></strong>
+</p>
+
+FreeHandTS is an independent, community-maintained TypeScript port of [Microsoft FreeHand](https://github.com/microsoft/FreeHand), the research harness described in [*Freehand: The Bitter Lesson Comes to Agent Harnesses*](https://arxiv.org/abs/2612.02442). The runtime follows the upstream minimal model interface. The workspace adds tools for people to organize, inspect and continue agent work. Microsoft maintains the original project and does not sponsor or endorse this port.
+
+![FreeHandTS desktop workspace with project sessions, conversation and review controls](docs/assets/workbench.webp)
+
+*FreeHandTS desktop, captured with an isolated sample project and a local fixture model provider.*
+
+[Watch the 7.5-second workflow](docs/assets/demo.webp) · [Demo details](docs/assets/README.md) · [Technical introduction](docs/introducing-freehandts.md).
+
+## Why FreeHandTS?
+
+- **Native Windows, with real release checks.** Use the npm CLI or portable Windows x64 desktop app with Git Bash. The pinned upstream release lists native Windows support as planned; FreeHandTS also ships both macOS architectures and a Linux x64 DEB.
+- **The FreeHand approach in TypeScript.** One Bash tool, a roughly 200-word upstream system prompt, provider-native editable context and per-turn token/cost monitoring. The model decides how to work.
+- **A workspace built around projects and sessions.** Organize conversations by folder, switch tabs while other tasks continue, quote earlier messages, queue follow-ups, review changes and use Git or a local terminal.
+- **Choose your client.** Start in the terminal, continue a session in the local browser workspace or desktop app, or integrate with an editor through ACP.
+- **Use it as a library.** The npm package exposes the ESM SDK, a native ACP v1 stdio server and JSONL RPC. The Node.js runtime has zero required third-party runtime dependencies, with optional prebuilt PTY support for the web workspace.
+- **Choose your execution environment.** Fresh installs use Host Bash. macOS Seatbelt, Linux Bubblewrap and Docker are available as optional execution modes.
+
+## Quick start
+
+### Install
+
+Requires Node.js 22.12 or later and Git. Windows users also need Git for Windows for Host Bash, or a configured Docker environment.
 
 ```sh
 npm install -g freehandts
+fht --version
 ```
 
-This installs the `fht` and `freehandts` executables with zero required runtime dependencies, providing the interactive TUI, headless runner, local web workspace (`fht web`), ACP v1 server (`fht acp`), JSONL RPC server (`fht --rpc`), and ESM SDK. On supported platforms (`darwin`, `linux`, `win32` on `arm64`/`x64`), npm also installs prebuilt `@lydell/node-pty` binaries as an optional dependency (no native compiler required) for the interactive terminal drawer in `fht web`. Pass `--omit=optional` for a pure zero-dependency CLI/ACP/SDK/web install (use `!<command>` in chat when the native PTY is omitted).
+The short command `fht` and full command `freehandts` are equivalent. You can also [download the packaged desktop app](#desktop-downloads), which includes its own runtime and terminal launcher.
 
-### From source
+### Connect a model
+
+Choose one connection. Complete the interactive sign-in or key entry in your terminal.
 
 ```sh
-npm ci
-npm run build
+# ChatGPT sign-in, subject to account access and plan permissions
+fht login
+
+# Or save an API key and make this provider the default for new sessions
+fht login openai --default
+# Alternatives: fht login anthropic --default
+#               fht login gemini-native --default
 ```
 
-| Surface | Command (installed) | Command (from checkout) |
-| :--- | :--- | :--- |
-| Interactive terminal (TUI) | `fht` | `npm exec --offline -- fht` |
-| Headless run | `fht -p "Run tests"` | `npm exec --offline -- fht -p "Run tests"` |
-| Browser workspace | `fht web` | `npm exec --offline -- fht web` |
-| ACP v1 stdio server | `fht acp` | `npm exec --offline -- fht acp` |
-| Electron desktop app | [Packaged installers](packages/desktop/PACKAGING.md) | `npm run desktop` |
+FreeHandTS supports OpenAI Responses, Anthropic Messages, native Gemini and OpenAI-compatible Chat Completions. You can select a model available to your account with `/model` in the TUI or the desktop model picker. For a custom endpoint, use desktop **Settings** or the CLI options documented in the [reference](docs/reference.md).
 
-On macOS, the packaged app bundles `"/Applications/FreeHandTS.app/Contents/MacOS/fht"`. On Debian/Ubuntu, the `.deb` package installs `/usr/bin/fht`. On Windows, run `.\fht.cmd` from the extracted application folder. See the [desktop guide](packages/desktop/README.md) and [packaging guide](packages/desktop/PACKAGING.md).
+The upstream research recommends capable frontier models for this minimal harness. Model performance, pricing, availability and sign-in access depend on your provider and account. The paper's benchmark results are for the original FreeHand, and FreeHandTS has not independently reproduced those benchmark scores.
 
-### Updating
+### Start your first session
+
+**Execution and trust:** Host Bash runs commands with your user account's permissions and is the default for new installations. Choose trusted projects, inspect shell output, and use an appropriate isolated execution environment for untrusted files or tasks. Keep the local web workspace bound to loopback unless you have explicitly designed a suitable access-control boundary. See the [desktop guide](packages/desktop/README.md) and [runtime reference](docs/reference.md).
+
+Open a local project you trust, start the agent and ask a small question about the repository.
 
 ```sh
-fht update --check
-fht update
-```
-
-`fht update` checks the `latest` dist-tag by default, detects how FreeHandTS is installed, and runs the matching global upgrade command for `npm`, `pnpm`, `bun`, or `yarn`. The short alias `fht` and full command `freehandts` behave identically. On supported platforms, `fht update` preserves `--omit=optional` when `@lydell/node-pty` is absent. Pass a dist-tag or exact semver version as `[target]`, for example `fht update next` or `fht update 0.2.0`.
-
-For local project installs, ephemeral runs (`npx`, `pnpm dlx`, and `bunx`), source checkouts, and unsigned desktop app bundles, `fht update` leaves files unchanged and prints the manual upgrade command or the GitHub Releases URL. Desktop installs verify published assets against GitHub Releases and do not fabricate missing installer links unless `--registry` is passed. In the desktop app, select `Help > Check for Updates...` (or the app menu on macOS) or click `Check for updates` in `About FreeHandTS`, which also works in `fht web`.
-
-Supported flags: `--check`, `--dry-run`, `--json`, `--force`, and `--registry <URL>`. When `--registry` is omitted, `fht update` reads `FREEHANDTS_NPM_REGISTRY`, then `npm_config_registry`, and falls back to `https://registry.npmjs.org`. Registry lookups honor `HTTP_PROXY` and `HTTPS_PROXY`.
-
-## Architecture
-
-| Path | Package | Responsibility |
-| :--- | :--- | :--- |
-| `packages/core` | `@freehandts/core` | Zero-dependency ReAct agent loop, native providers (`openai-responses` HTTP SSE and WebSocket `response.steer`, `anthropic`, `gemini`, `openai-chat`), PKCE auth, optional compaction, and content-addressed `CallTrace` |
-| `packages/host` | `@freehandts/host` | Session store (`~/.freehandts`), OS and container sandboxes (`SeatbeltBashExecutor`, `BubblewrapBashExecutor`, `DockerBashExecutor`), read-only Git index `Snapshots`, persistent Unix-socket `McpClient` daemon, hooks, user commands, and skill discovery |
-| `packages/sdk` | `@freehandts/sdk` | `FreehandSession` programmatic controller, live event stream (`observeSession`), and `runJsonlRpcServer` |
-| `packages/cli` | `@freehandts/cli` | `fht` / `freehandts` CLI, `CSI ?2026h` differential TUI, headless `-p` / `--json` modes, `fht acp`, `fht web`, and management subcommands |
-| `packages/desktop` | `@freehandts/desktop` | Cross-platform Electron workbench and standalone HTTP/WebSocket browser server |
-| `dist/freehandts-runtime.mjs` | — | Self-contained single-file container runtime built by `scripts/bundle-container.mjs` |
-| `dist/npm-package` | `freehandts` | Standalone npm distribution (zero required dependencies; optional prebuilt `@lydell/node-pty` for `fht web` terminal) built by `scripts/build-npm-package.mjs` |
-
-## Runtime Contract & Upstream Compatibility
-
-The compatibility baseline is Microsoft FreeHand at [`a60d2bf0`](https://github.com/microsoft/FreeHand/tree/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9).
-
-- **Minimal model surface:** A headless run starts with the verbatim upstream prompt and a single `bash` tool. The model selects its own commands, per-call `timeout_s`, background jobs, and context pruning. MCP tools are invoked through the shell.
-- **Model-managed context:** Before each request, the runtime checks `transcript.json` for model edits and adopts valid changes. If the provider API rejects an edited transcript, the runtime restores the last accepted transcript and appends an error note.
-- **Per-turn meter:** After each turn, the runtime appends token usage (including cached share), cost when known, context size, and elapsed time. A completed text reply without tool calls ends the turn; a reply truncated by `max_output_tokens` continues automatically.
-- **Opt-in compaction and trust:** Automatic compaction is disabled by default. Interactive sessions append the upstream progress instructions and include project `AGENTS.md` and skills in the first user message only when the workspace directory is trusted.
-
-Intentional differences from upstream:
-
-- **Isolated state directory:** Sessions, credentials, traces, and snapshots live in `~/.freehandts` (overridable via `FREEHANDTS_HOME`), keeping state separate from the upstream Python CLI.
-- **Turn-preserving rollback:** When an API rejects an edited `transcript.json`, rollback preserves the current turn's completed tool calls and outputs instead of discarding them.
-- **Between-turn config reload:** Between turns, the runtime reloads `config.json` (and `prompt.md` when configuration changes) so model or effort switches made from another client process take effect immediately.
-- **Queue-first GUI:** In the browser and desktop workspace, sending a message during a running turn queues a separate follow-up. Use the explicit steering action to change the running turn. The terminal keymap retains upstream FreeHand behavior.
-- **Rewind context recovery:** Rewinding past the initial message that carried the `<context>` block clears `context_sent`, even if a pre-turn `!command` entry precedes it.
-- **Optional sandboxes:** Host Bash is the default (`host`). Sessions can opt into OS-level isolation (`native`: macOS Seatbelt or Linux Bubblewrap) or container isolation (`docker`, reusing a session container across Bash calls).
-
-## CLI Reference
-
-```sh
-# Interactive TUI in the current directory
+cd path/to/your/project
 fht
-
-# Continue the latest session or resume by ID
-fht -c
-fht --resume SESSION_ID
-
-# Headless task (activity on stderr, final answer on stdout)
-fht -p "Fix the failing parser test"
-
-# Headless structured NDJSON event stream (schema v1)
-fht -p "Inspect test failures" --json
-
-# Local browser workbench
-fht web
-
-# Native Agent Client Protocol (ACP v1) server over stdio
-fht acp
-
-# Stdin/stdout JSONL RPC server
-fht --rpc
-
-# Follow a live or recent interactive turn from another process
-fht sessions follow SESSION_ID --json
-
-# Register and call an MCP server
-fht mcp add files --persistent -- npx -y @modelcontextprotocol/server-filesystem .
-fht mcp tools files
-fht mcp call files list_allowed_directories '{}'
-
-# Diagnostics, trace verification, and storage cleanup
-fht doctor
-fht trace --verify
-fht gc --dry-run
 ```
 
-Interactive TUI shortcuts and slash commands:
+For example, enter:
 
-- **During a reply:** `Enter` steers the running turn; `/queue <text>` queues the next turn; `/retract` withdraws pending input; `Esc` / `Ctrl+C` interrupts.
-- **Inspection & files:** `/files` browses project files; `/instructions` views or edits `AGENTS.md`; `/quote` quotes an earlier message; `Ctrl+O` expands Bash output.
-- **Shell & history:** `!cmd` runs a shell command and shares output with the model; `!!cmd` runs locally only; `/diff` inspects turn changes; `/undo` reverts the last turn's file changes.
+> Explain how this project runs its tests. Summarize the relevant files without changing them.
 
-## SDK Usage
+Use `/model` to choose your model if needed. Use `/help` to explore commands and `Esc` or `Ctrl+C` to stop a running turn. Provider API requests may incur costs.
 
-Install `freehandts` in your project (pass `--omit=optional` if you do not need the optional web PTY). JavaScript consumers need no extra packages; TypeScript projects compiling against the published ESM declarations (`strict` / `NodeNext`) also need Node's ambient types (`@types/node >= 22`, declared as an optional peer dependency so runtime and CLI installs remain dependency-free):
+![FreeHandTS interactive terminal showing a sample conversation](docs/assets/terminal.webp)
+
+*Interactive terminal demonstration captured against a local fixture provider.*
+
+Continue or view the session whenever you need it.
 
 ```sh
-npm install freehandts
-# TypeScript projects:
-npm install -D @types/node
+fht -c                              # Continue the latest session in this folder
+fht web                             # Open the local browser workspace
+fht -p "Explain this project's tests" # Run a task headlessly
 ```
 
-```ts
-import { FreehandSession } from "freehandts";
+All FreeHandTS clients use `~/.freehandts` by default. Sessions and credentials are stored separately from the upstream Python application. Use `FREEHANDTS_HOME` to choose a separate FreeHandTS state directory.
 
-const session = FreehandSession.open({ cwd: process.cwd() });
+## Desktop downloads
 
-for await (const event of session.submitStream("Run the unit tests and summarize failures")) {
-	if (event.type === "text_delta") {
-		process.stdout.write(event.delta);
-	}
-}
-```
+[**See the latest release and checksums**](https://github.com/dancvv/freehand-ts/releases/latest). Version 0.1.5 desktop packages bundle the Electron runtime and terminal client.
 
-## Build, Test & Verification
+| Platform | v0.1.5 installer |
+| :--- | :--- |
+| macOS Apple silicon | [Download DMG](https://github.com/dancvv/freehand-ts/releases/download/v0.1.5/freehandts-0.1.5-darwin-arm64.dmg) |
+| macOS Intel | [Download DMG](https://github.com/dancvv/freehand-ts/releases/download/v0.1.5/freehandts-0.1.5-darwin-x64.dmg) |
+| Windows x64 | [Download ZIP](https://github.com/dancvv/freehand-ts/releases/download/v0.1.5/freehandts-0.1.5-win32-x64.zip) |
+| Debian / Ubuntu x64 | [Download DEB](https://github.com/dancvv/freehand-ts/releases/download/v0.1.5/freehandts-0.1.5-linux-x64.deb) |
+
+Open the app and choose your provider, endpoint and model in **Settings**. Open a project folder, then create a session. The **Changes**, **Files**, **Tools** and **Actions** controls make code changes and session details accessible beside the conversation.
+
+These preview builds have no publisher signature or macOS notarization. Verify the published SHA256 before installation and follow the [platform-specific install instructions](packages/desktop/PACKAGING.md). Windows Host Bash requires Git for Windows.
+
+## Integrate with your tools
+
+| Interface | Entry point |
+| :--- | :--- |
+| Interactive TUI | `fht` |
+| Headless / structured events | `fht -p "Summarize the test configuration" --json` |
+| Local browser workspace | `fht web` |
+| Desktop workspace | [GitHub Releases](https://github.com/dancvv/freehand-ts/releases/latest) |
+| Agent Client Protocol (stdio) | `fht acp` |
+| JSONL RPC (stdio) | `fht --rpc` |
+| JavaScript / TypeScript SDK | [`FreehandSession`](docs/reference.md#sdk-usage) |
+
+Update an npm installation with `fht update`, or use `fht update --check` to check the available version. Desktop users can choose **Help → Check for Updates** (or the app menu on macOS). [Update behavior and configuration](docs/reference.md#updating).
+
+## Upstream compatibility
+
+The compatibility baseline is [Microsoft FreeHand at `a60d2bf0`](https://github.com/microsoft/FreeHand/tree/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9). TypeScript tests cover the upstream prompt/tool contract, provider-native requests, context edits, usage and session behavior. FreeHandTS also maintains explicit differences such as its separate home directory, optional sandboxes, between-turn configuration reload and queue-first GUI interaction.
+
+Release v0.1.5 passed its [runtime CI](https://github.com/dancvv/freehand-ts/actions/runs/47772968434), including fixed upstream replay, and its [four-platform installation smoke workflow](https://github.com/dancvv/freehand-ts/actions/runs/47772752107).
+
+See the [compatibility matrix](docs/compatibility.md) for feature-level evidence, differences and verification limits. [Runtime and CLI reference](docs/reference.md) contains the full engineering details.
+
+## Develop & contribute
 
 ```sh
-# Build all workspaces, container runtime bundle, and desktop assets
-npm run build
-
-# Typecheck, prompt/schema SHA256 invariants, and zero-dependency core check
+git clone https://github.com/dancvv/freehand-ts.git
+cd freehand-ts
+npm ci
 npm run check
-
-# Run core, host, SDK, CLI, and ACP test suites
+npm run build
 npm test
-
-# Run desktop unit tests
-npm run test:desktop
-
-# Build and smoke-test the standalone npm package (omitted-optional and staged PTY paths)
-npm run build:npm
-npm run verify:npm
-
-# Replay fixed responses against upstream Python FreeHand on loopback (no API key required)
-npm run check:reference -- ../FreeHand
 ```
 
-Set `FREEHANDTS_TEST_DOCKER_IMAGE` (for example `node:25-slim`, with `bash` and `setsid` available) when running `npm test` to include live Docker executor tests.
+See [Contributing](CONTRIBUTING.md) for the project scope, verification commands and how to report a problem. Ask questions and share your experience in [GitHub Discussions](https://github.com/dancvv/freehand-ts/discussions). Questions and reproducible feedback help guide the next release. Follow [releases](https://github.com/dancvv/freehand-ts/releases) or star the repository if the project is useful to you.
 
-## Attribution & License
+## Attribution & license
 
-The agent architecture, prompt, Bash interface, and model-managed transcript design originate from **“Freehand: The Bitter Lesson Comes to Agent Harnesses” (2026)** by Zezi Zeng, Yuke Zhao, Muzhao Tian, Yifan Yang, Qi Dai, Bei Liu, Kai Qiu, Bohan Zhuang, Jihua Zhu, and Chong Luo ([arXiv:2612.02442](https://arxiv.org/abs/2612.02442) · [Upstream BibTeX](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/README.md#citation)). Optional context compaction derives from [pi-mono](https://github.com/badlogic/pi-mono) via FreeHand.
+The agent architecture, prompt, Bash interface and model-managed transcript design originate from **“Freehand: The Bitter Lesson Comes to Agent Harnesses”** (2026), by Zezi Zeng, Yuke Zhao, Muzhao Tian, Yifan Yang, Qi Dai, Bei Liu, Kai Qiu, Bohan Zhuang, Jihua Zhu and Chong Luo ([paper](https://arxiv.org/abs/2612.02442) · [upstream citation](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/README.md#citation)). Optional context compaction derives from [pi-mono](https://github.com/badlogic/pi-mono) via FreeHand.
 
-Released under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party notices.
+[MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
