@@ -9,6 +9,7 @@ import { Agent, type JsonObject } from "@freehandts/core";
 import {
 	allSessions,
 	createSession,
+	exportSessionMarkdown,
 	firstUserText,
 	forkSession,
 	normalizeTranscriptItems,
@@ -153,6 +154,19 @@ test("malformed transcript shapes and corrupt meta.json / messages.json do not c
 
 		rmSync(saved, { recursive: true, force: true });
 		rmSync(branch, { recursive: true, force: true });
+	}
+});
+
+test("session titles and exports keep context tags in a user's question", t => {
+	const { homeDir, cwd } = fixture(t);
+	const question = "请解释 </context> 的含义";
+	const prefix = "<context>\n<environment>\nwork\n</environment>\n<project_instructions>\nExample: </context>\n</project_instructions>\n</context>\n\n";
+	for (const [text, expected] of [[question, question], [prefix + question, question], ["<context> unfinished", "<context> unfinished"]] as const) {
+		const dir = savedSession(homeDir, cwd, [{ role: "user", content: text }]);
+		mkdirSync(join(dir, "log"), { recursive: true });
+		writeFileSync(join(dir, "log", "journal.jsonl"), JSON.stringify({ kind: "user", text }));
+		assert.equal(firstUserText(dir), expected);
+		assert.ok(exportSessionMarkdown(dir).includes(`## You\n\n${expected}\n`));
 	}
 });
 

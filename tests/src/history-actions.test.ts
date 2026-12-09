@@ -8,10 +8,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
-import { imagePart, isJsonObject, SessionBusyError, type JsonObject, type ProviderName } from "@freehandts/core";
-import { createSession, saveSetting, setFolderTrust, setSessionTitle } from "@freehandts/host";
+import { Agent, IMAGE_REMOVED_NOTE, imagePart, isJsonObject, SessionBusyError, type JsonObject, type ProviderName } from "@freehandts/core";
+import {
+	alignMessageRecords,
+	createBashExecutor,
+	createSession,
+	keptRecordPrefixLength,
+	readTranscriptItems,
+	recordMatchesUser,
+	saveSetting,
+	sessionSandboxConfig,
+	setFolderTrust,
+	setSessionTitle,
+} from "@freehandts/host";
 import {
 	askedMessages,
+	computeCutPoint,
 	FreehandSession,
 	HistoryActionError,
 	listStoredImages,
@@ -974,4 +986,851 @@ test("SDK and JSONL RPC support line-aware disjoint preservation, conflict refus
 
 	rpcIn.end();
 	await serverDone;
+});
+
+const PNG_ALT = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WX4tQAAAABJRU5ErkJggg==",
+	"base64",
+);
+const PNG_SHA = createHash("sha256").update(PNG).digest("hex");
+const PNG_ALT_SHA = createHash("sha256").update(PNG_ALT).digest("hex");
+
+function sha256(bytes: Uint8Array): string {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function startScriptedResponsesServer(
+	t: TestContext,
+	steps: readonly (
+		| { readonly kind: "tool"; readonly command: string; readonly description: string }
+		| { readonly kind: "text"; readonly text: string }
+	)[],
+) {
+	const requests: JsonObject[] = [];
+	const server = createServer(async (req, res) => {
+		const body = await readBody(req);
+		const stepIndex = requests.length;
+		requests.push(body);
+		const step = steps[stepIndex] ?? { kind: "text", text: `Reply-${stepIndex}` };
+		const output: JsonObject =
+			step.kind === "tool"
+				? {
+						type: "function_call",
+						call_id: `call_mixed_${stepIndex}`,
+						name: "bash",
+						arguments: JSON.stringify({ command: step.command, description: step.description, timeout_s: 10 }),
+				  }
+				: {
+						type: "message",
+						role: "assistant",
+						content: [{ type: "output_text", text: step.text }],
+				  };
+		sendResponsesSse(res, {
+			id: `resp_mixed_${stepIndex}`,
+			model: "fake",
+			status: "completed",
+			output: [output],
+			usage: { input_tokens: 40, output_tokens: 4 },
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+	const port = (server.address() as AddressInfo).port;
+	return { url: `http://127.0.0.1:${port}`, requests };
+}
+
+async function runHeadlessTurn(
+	sessionDir: string,
+	homeDir: string,
+	text: string,
+	images: readonly NonNullable<ReturnType<typeof imagePart>>[] = [],
+) {
+	const sandboxCfg = sessionSandboxConfig(sessionDir, homeDir);
+	const agent = new Agent({
+		sessionDir,
+		homeDir,
+		bashExecutor: createBashExecutor(sandboxCfg),
+		logToStderr: false,
+		steerable: false,
+	});
+	agent.start();
+	return await agent.submit(text, images, true, { headless: true });
+}
+
+test("mixed interactive and headless turns align snapshots, images, rewind, and branch per turn", async (t) => {
+	const { cwd, homeDir } = makeFixtureEnv(t);
+	const fake = await startScriptedResponsesServer(t, [
+		{ kind: "tool", command: "printf 'v1\\n' > a.txt", description: "Create a.txt v1" },
+		{ kind: "text", text: "Created a.txt v1." },
+		{ kind: "tool", command: "printf 'v2\\n' > a.txt", description: "Update a.txt v2" },
+		{ kind: "text", text: "Updated a.txt v2." },
+		{ kind: "tool", command: "printf 'v3\\n' > b.txt", description: "Create b.txt v3" },
+		{ kind: "text", text: "Created b.txt v3." },
+	]);
+	const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url: fake.url });
+	const pic0 = imagePart(PNG);
+	const pic1 = imagePart(PNG_ALT);
+	assert.ok(pic0 && pic1);
+
+	assert.equal((await session.submit("Turn 0 interactive", [pic0])).status, "replied");
+	assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "v1\n");
+
+	assert.equal((await session.submit("Turn 1 interactive", [pic1])).status, "replied");
+	assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "v2\n");
+
+	const recordsBeforeHeadless = readMessageRecords(session.sessionDir);
+	assert.equal(recordsBeforeHeadless.length, 2);
+	const [rec0, rec1] = recordsBeforeHeadless;
+	assert.ok(rec0?.commit && rec1?.commit && rec0.commit !== rec1.commit);
+	assert.ok(rec0.time > 0 && rec1.time > 0);
+
+	// Resume the same session through headless Agent.submit, which appends to journal without writing messages.json.
+	assert.equal((await runHeadlessTurn(session.sessionDir, homeDir, "Turn 2 headless")).status, "replied");
+	assert.equal(readFileSync(join(cwd, "b.txt"), "utf8"), "v3\n");
+	assert.equal(readMessageRecords(session.sessionDir).length, 2);
+
+	const resumed = FreehandSession.open({ sessionDir: session.sessionDir, homeDir, surface: "graphical", hooks: false });
+	const asked = resumed.askedMessages();
+	assert.deepEqual(asked.map((m) => m.text), ["Turn 0 interactive", "Turn 1 interactive", "Turn 2 headless"]);
+	assert.equal(asked[0]!.record?.commit, rec0.commit);
+	assert.equal(asked[0]!.record?.time, rec0.time);
+	assert.deepEqual(asked[0]!.pictures, ["0001.png"]);
+	assert.equal(asked[1]!.record?.commit, rec1.commit);
+	assert.equal(asked[1]!.record?.time, rec1.time);
+	assert.deepEqual(asked[1]!.pictures, ["0002.png"]);
+	assert.equal(asked[2]!.record, null);
+	assert.deepEqual(asked[2]!.pictures, []);
+
+	// Unrecorded headless turn reports no saved checkpoint and refuses file-only rewind without touching earlier snapshots.
+	const headlessPreview = await resumed.rewindPreview(2);
+	assert.equal(headlessPreview.canRevertConversation, true);
+	assert.equal(headlessPreview.canRevertFiles, false);
+	assert.match(headlessPreview.off ?? "", /No saved file checkpoint/);
+
+	await assert.rejects(
+		() => resumed.rewind(2, "code"),
+		(err: unknown) => err instanceof HistoryActionError && err.code === "no_file_changes",
+	);
+	assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "v2\n");
+	assert.equal(readFileSync(join(cwd, "b.txt"), "utf8"), "v3\n");
+
+	// Branching before the headless turn preserves both interactive records and their valid timestamps/commits.
+	const branchAfterTurn1 = await resumed.branch(1);
+	assert.deepEqual(askedMessages(branchAfterTurn1.sessionDir).map((m) => m.text), ["Turn 0 interactive", "Turn 1 interactive"]);
+	const branch1Records = readMessageRecords(branchAfterTurn1.sessionDir);
+	assert.equal(branch1Records.length, 2);
+	assert.equal(branch1Records[0]!.commit, rec0.commit);
+	assert.equal(branch1Records[0]!.time, rec0.time);
+	assert.equal(branch1Records[1]!.commit, rec1.commit);
+	assert.equal(branch1Records[1]!.time, rec1.time);
+
+	// Branching after turn 0 retains turn 0's record instead of dropping it due to the trailing headless turn.
+	const branchAfterTurn0 = await resumed.branch(0);
+	assert.deepEqual(askedMessages(branchAfterTurn0.sessionDir).map((m) => m.text), ["Turn 0 interactive"]);
+	const branch0Records = readMessageRecords(branchAfterTurn0.sessionDir);
+	assert.equal(branch0Records.length, 1);
+	assert.equal(branch0Records[0]!.commit, rec0.commit);
+	assert.equal(branch0Records[0]!.time, rec0.time);
+
+	// Rewinding turn 1 in "both" mode restores turn 1's pre-turn file state (a.txt = v1), restores turn 1's image (PNG_ALT),
+	// and preserves turn 0's message record and checkpoint.
+	const turn1Preview = await resumed.rewindPreview(1);
+	assert.equal(turn1Preview.canRevertConversation, true);
+	assert.equal(turn1Preview.canRevertFiles, true);
+	assert.deepEqual(turn1Preview.pictures, ["0002.png"]);
+
+	const rewound1 = await resumed.rewind(1, "both");
+	assert.equal(rewound1.text, "Turn 1 interactive");
+	assert.equal(rewound1.pictures.length, 1);
+	assert.equal(sha256(rewound1.pictures[0]!.bytes), PNG_ALT_SHA);
+	assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "v1\n");
+	assert.equal(readFileSync(join(cwd, "b.txt"), "utf8"), "v3\n");
+	assert.deepEqual(resumed.askedMessages().map((m) => m.text), ["Turn 0 interactive"]);
+	const keptRecords = readMessageRecords(session.sessionDir);
+	assert.equal(keptRecords.length, 1);
+	assert.equal(keptRecords[0]!.commit, rec0.commit);
+	assert.equal(keptRecords[0]!.time, rec0.time);
+	assert.deepEqual(keptRecords[0]!.pictures, ["0001.png"]);
+
+	// Turn 0's checkpoint and image remain usable for a subsequent rewind.
+	const rewound0 = await resumed.rewind(0, "both");
+	assert.equal(rewound0.text, "Turn 0 interactive");
+	assert.equal(rewound0.pictures.length, 1);
+	assert.equal(sha256(rewound0.pictures[0]!.bytes), PNG_SHA);
+	assert.equal(existsSync(join(cwd, "a.txt")), false);
+	assert.equal(readMessageRecords(session.sessionDir).length, 0);
+});
+
+test("mixed leading/interleaved headless turns, inline images, 4000-char prompts, and try-again stay aligned", async (t) => {
+	const { cwd, homeDir } = makeFixtureEnv(t);
+	const longPrompt = `${"prefix-line ".repeat(360)}tail after 4000 chars and </context> marker`;
+	assert.ok(longPrompt.length > 4000);
+	const fake = await startScriptedResponsesServer(t, [
+		{ kind: "text", text: "Headless first reply." },
+		{ kind: "text", text: "Interactive second reply." },
+		{ kind: "text", text: "Headless middle reply." },
+		{ kind: "text", text: "Long prompt reply." },
+		{ kind: "text", text: "Retried interactive reply." },
+	]);
+	const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url: fake.url });
+	const picHeadless = imagePart(PNG);
+	const picInteractive = imagePart(PNG_ALT);
+	assert.ok(picHeadless && picInteractive);
+
+	// Turn 0: leading headless turn with an inline image (not stored in images/, no messages.json record).
+	assert.equal((await runHeadlessTurn(session.sessionDir, homeDir, "Headless with inline pic", [picHeadless])).status, "replied");
+	assert.equal(readMessageRecords(session.sessionDir).length, 0);
+	assert.deepEqual(listStoredImages(session.sessionDir), []);
+
+	// Turn 1: interactive turn with stored image, plus shared context_only shell output.
+	const resumed = FreehandSession.open({ sessionDir: session.sessionDir, homeDir, surface: "graphical", hooks: false });
+	assert.equal((await resumed.submit("Interactive with stored pic", [picInteractive])).status, "replied");
+	await resumed.addSharedShellOutput("echo hi", "hi\n", 0);
+
+	// Turn 2: middle headless turn.
+	assert.equal((await runHeadlessTurn(session.sessionDir, homeDir, "Headless middle")).status, "replied");
+
+	// Turn 3: interactive turn with >4000-char prompt containing literal </context> and stored image.
+	const resumed2 = FreehandSession.open({ sessionDir: session.sessionDir, homeDir, surface: "graphical", hooks: false });
+	assert.equal((await resumed2.submit(longPrompt, [picHeadless])).status, "replied");
+
+	const asked = resumed2.askedMessages();
+	assert.deepEqual(asked.map((m) => m.text), [
+		"Headless with inline pic",
+		"Interactive with stored pic",
+		"Headless middle",
+		longPrompt,
+	]);
+	assert.equal(asked[0]!.record, null);
+	assert.deepEqual(asked[0]!.pictures, []);
+	assert.equal(asked[0]!.imagesCount, 1);
+	assert.ok(asked[1]!.record !== null);
+	assert.deepEqual(asked[1]!.pictures, ["0001.png"]);
+	assert.equal(asked[2]!.record, null);
+	assert.deepEqual(asked[2]!.pictures, []);
+	assert.ok(asked[3]!.record !== null);
+	assert.equal(asked[3]!.record!.text.length, 4000);
+	assert.deepEqual(asked[3]!.pictures, ["0002.png"]);
+
+	// Rewinding turn 3 keeps turn 1's record and restores turn 3's full untruncated prompt and image.
+	const rewoundLong = await resumed2.rewind(3, "conversation");
+	assert.equal(rewoundLong.text, longPrompt);
+	assert.equal(rewoundLong.pictures.length, 1);
+	assert.equal(sha256(rewoundLong.pictures[0]!.bytes), PNG_SHA);
+	assert.equal(readMessageRecords(session.sessionDir).length, 1);
+	assert.equal(readMessageRecords(session.sessionDir)[0]!.text, "Interactive with stored pic");
+
+	// Try-again on turn 1 restores turn 1's stored PNG_ALT and resends it cleanly.
+	const retried = await resumed2.tryAgain(1);
+	assert.equal(retried.rewound.text, "Interactive with stored pic");
+	assert.equal(retried.rewound.pictures.length, 1);
+	assert.equal(sha256(retried.rewound.pictures[0]!.bytes), PNG_ALT_SHA);
+	assert.equal(retried.result.status, "replied");
+	assert.equal(retried.result.summary, "Retried interactive reply.");
+
+	// Rewinding turn 0 (leading headless turn) extracts its own inline PNG from transcript.json rather than stealing 0001.png.
+	const rewoundHeadless = await resumed2.rewind(0, "conversation");
+	assert.equal(rewoundHeadless.text, "Headless with inline pic");
+	assert.equal(rewoundHeadless.pictures.length, 1);
+	assert.equal(sha256(rewoundHeadless.pictures[0]!.bytes), PNG_SHA);
+	assert.equal(readMessageRecords(session.sessionDir).length, 0);
+});
+
+test("ambiguous repeated turns fail closed on destructive restores while distinct timestamps disambiguate", async (t) => {
+	// Case A: distinct timestamps disambiguate identical prompts across interactive and headless turns.
+	{
+		const { cwd, homeDir } = makeFixtureEnv(t);
+		const fake = await startScriptedResponsesServer(t, [
+			{ kind: "tool", command: "printf 'first\\n' > target.txt", description: "Write first" },
+			{ kind: "text", text: "Done 1." },
+			{ kind: "tool", command: "printf 'second\\n' > extra.txt", description: "Write extra" },
+			{ kind: "text", text: "Done 2." },
+		]);
+		const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url: fake.url });
+		assert.equal((await session.submit("repeat work")).status, "replied");
+		await new Promise((r) => setTimeout(r, 25));
+		assert.equal((await runHeadlessTurn(session.sessionDir, homeDir, "repeat work")).status, "replied");
+
+		const resumed = FreehandSession.open({ sessionDir: session.sessionDir, homeDir, surface: "graphical", hooks: false });
+		const asked = resumed.askedMessages();
+		assert.equal(asked.length, 2);
+		assert.ok(asked[0]!.record?.commit);
+		assert.equal(asked[1]!.record, null);
+
+		const preview0 = await resumed.rewindPreview(0);
+		assert.equal(preview0.canRevertFiles, true);
+		const preview1 = await resumed.rewindPreview(1);
+		assert.equal(preview1.canRevertFiles, false);
+		assert.match(preview1.off ?? "", /No saved file checkpoint/);
+	}
+
+	// Case B: missing/tied timestamps on repeated prompts fail closed on code and both rewind without mutating state.
+	{
+		const { cwd, homeDir } = makeFixtureEnv(t);
+		const fake = await startScriptedResponsesServer(t, [
+			{ kind: "tool", command: "printf 'v1\\n' > target.txt", description: "Write target v1" },
+			{ kind: "text", text: "Done 1." },
+			{ kind: "tool", command: "printf 'v2\\n' > target.txt", description: "Write target v2" },
+			{ kind: "text", text: "Done 2." },
+		]);
+		const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url: fake.url });
+		assert.equal((await session.submit("repeat work")).status, "replied");
+		assert.equal((await runHeadlessTurn(session.sessionDir, homeDir, "repeat work")).status, "replied");
+
+		// Remove timestamps from messages.json so the single record cannot be safely attributed to turn 0 vs turn 1.
+		const origRecords = readMessageRecords(session.sessionDir);
+		assert.equal(origRecords.length, 1);
+		assert.ok(origRecords[0]!.commit);
+		writeFileSync(
+			join(session.sessionDir, "messages.json"),
+			`${JSON.stringify([{ items: origRecords[0]!.items, commit: origRecords[0]!.commit, text: origRecords[0]!.text, time: 0 }], null, 1)}\n`,
+			"utf8",
+		);
+
+		const resumed = FreehandSession.open({ sessionDir: session.sessionDir, homeDir, surface: "graphical", hooks: false });
+		const asked = resumed.askedMessages();
+		assert.equal(asked.length, 2);
+		assert.equal(asked[0]!.record, null);
+		assert.equal(asked[1]!.record, null);
+
+		const transcriptBefore = readFileSync(join(session.sessionDir, "transcript.json"));
+		const messagesBefore = readFileSync(join(session.sessionDir, "messages.json"));
+
+		for (const idx of [0, 1]) {
+			const preview = await resumed.rewindPreview(idx);
+			assert.equal(preview.canRevertFiles, false);
+			assert.match(preview.off ?? "", /Cannot determine which saved file checkpoint/);
+
+			for (const mode of ["code", "both"] as const) {
+				await assert.rejects(
+					() => resumed.rewind(idx, mode),
+					(err: unknown) => err instanceof HistoryActionError && err.code === "snapshot_error",
+				);
+			}
+		}
+
+		// Failed destructive restores must leave workspace files, transcript, and messages.json untouched.
+		assert.equal(readFileSync(join(cwd, "target.txt"), "utf8"), "v2\n");
+		assert.deepEqual(readFileSync(join(session.sessionDir, "transcript.json")), transcriptBefore);
+		assert.deepEqual(readFileSync(join(session.sessionDir, "messages.json")), messagesBefore);
+
+		// Conversation-only rewind at turn 1 remains allowed and drops the ambiguous record so it cannot attach to turn 0.
+		const talkOnly = await resumed.rewind(1, "conversation");
+		assert.equal(talkOnly.conversation, true);
+		assert.equal(readFileSync(join(cwd, "target.txt"), "utf8"), "v2\n");
+		assert.equal(resumed.askedMessages().length, 1);
+		assert.equal(readMessageRecords(session.sessionDir).length, 0);
+	}
+});
+
+test("shared message record matcher handles context prefixes, 4000-char truncation, excess records, and prefix cuts", () => {
+	const wrappedWithNestedClose =
+		"<context>\n<environment>\ncwd: /tmp\n</environment>\n<project_instructions>\nNote about </context> tag\n</project_instructions>\n</context>\n\n  Explain </context> behavior";
+	assert.equal(
+		recordMatchesUser(
+			{ rawText: wrappedWithNestedClose, text: "Explain </context> behavior" },
+			{ text: "  Explain </context> behavior", time: 10 },
+		),
+		true,
+	);
+
+	const longBody = `${"x".repeat(4050)}`;
+	assert.equal(
+		recordMatchesUser(
+			{ rawText: `<context>\n<environment>\ncwd: /tmp\n</environment>\n</context>\n\n${longBody}`, text: longBody },
+			{ text: longBody.slice(0, 4000), time: 20 },
+		),
+		true,
+	);
+
+	// Ambiguous interior pair preserves unambiguous surrounding records and drops boundary-crossing records on cut.
+	const alignment = alignMessageRecords(
+		[
+			{ text: "first", ts: 10 },
+			{ text: "same", ts: 20 },
+			{ text: "same", ts: 30 },
+			{ text: "last", ts: 40 },
+		],
+		[
+			{ text: "first", time: 10, commit: "c0" },
+			{ text: "same", time: 0, commit: "c1" },
+			{ text: "last", time: 40, commit: "c2" },
+		],
+	);
+	assert.equal(alignment.users[0]!.recordIndex, 0);
+	assert.equal(alignment.users[0]!.ambiguous, false);
+	assert.equal(alignment.users[1]!.ambiguous, true);
+	assert.equal(alignment.users[1]!.recordIndex, null);
+	assert.equal(alignment.users[2]!.ambiguous, true);
+	assert.equal(alignment.users[2]!.recordIndex, null);
+	assert.equal(alignment.users[3]!.recordIndex, 2);
+	assert.equal(alignment.users[3]!.ambiguous, false);
+
+	assert.equal(keptRecordPrefixLength(alignment, 0), 0);
+	assert.equal(keptRecordPrefixLength(alignment, 1), 1);
+	assert.equal(keptRecordPrefixLength(alignment, 2), 1);
+	assert.equal(keptRecordPrefixLength(alignment, 3), 2);
+	assert.equal(keptRecordPrefixLength(alignment, 4), 3);
+
+	// Excess unmatched records (m > n) align uniquely when text differs.
+	const excess = alignMessageRecords(
+		[
+			{ text: "alpha", ts: 10 },
+			{ text: "beta", ts: 20 },
+		],
+		[
+			{ text: "alpha", time: 10, commit: "c0" },
+			{ text: "beta", time: 20, commit: "c1" },
+			{ text: "trailing", time: 30, commit: "c2" },
+		],
+	);
+	assert.equal(excess.users[0]!.recordIndex, 0);
+	assert.equal(excess.users[1]!.recordIndex, 1);
+	assert.equal(keptRecordPrefixLength(excess, 1), 1);
+	assert.equal(keptRecordPrefixLength(excess, 2), 3);
+});
+
+test("large mixed histories retain uniquely located checkpoints and reject uncertain cuts", () => {
+	const users = Array.from({ length: 3000 }, (_, i) => ({ text: `turn ${i}` }));
+	const records = users.filter((_, i) => i % 3 === 0);
+	const unique = alignMessageRecords(users, records);
+	assert.equal(unique.users[1500]?.record, records[500]);
+	assert.equal(keptRecordPrefixLength(unique, 1500), 500);
+
+	const duplicates = users.map(() => ({ text: "again" }));
+	const uncertain = alignMessageRecords(duplicates, duplicates.slice(0, 1000));
+	assert.equal(keptRecordPrefixLength(uncertain, 1500), null);
+	assert.equal(keptRecordPrefixLength(uncertain, 0), 0);
+	assert.equal(keptRecordPrefixLength(uncertain, duplicates.length), 1000);
+});
+
+test("edited transcripts keep preceding turns when a saved item index has shifted", () => {
+	const saved = { text: "check", time: 1, items: 0 };
+	const previous = { role: "user", content: "earlier work" };
+	const target = { role: "user", content: saved.text };
+	const note = { role: "user", content: "[harness] context updated" };
+	assert.equal(computeCutPoint([previous, target], saved, saved.text, 0), 1);
+	assert.equal(computeCutPoint([note, target], saved, saved.text, 0), 0);
+	assert.equal(computeCutPoint([target], null, saved.text, 1), null);
+});
+
+test("rewind and branch preserve shared shell outputs, identical-text queued follow-ups, attachments, and provider-native harness notes", async (t) => {
+	// Shared shell output containing the next prompt as a substring stays intact on rewind and branch.
+	{
+		const { cwd, homeDir } = makeFixtureEnv(t);
+		const fake = await startScriptedResponsesServer(t, [
+			{ kind: "text", text: "Initial reply." },
+			{ kind: "text", text: "Second reply." },
+		]);
+		const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url: fake.url });
+		assert.equal((await session.submit("Investigate test failure")).status, "replied");
+		await session.addSharedShellOutput("pytest -q", "FAILED tests/auth.py::test_login\n", 1);
+		const beforeTurn1 = readTranscriptItems(session.sessionDir).length;
+
+		assert.equal((await session.submit("tests/auth.py::test_login")).status, "replied");
+
+		const branched = await session.branch(0);
+		const branchedItems = readTranscriptItems(branched.sessionDir);
+		assert.equal(branchedItems.length, beforeTurn1);
+		assert.ok(JSON.stringify(branchedItems).includes("I ran this command myself"));
+
+		await session.rewind(1, "conversation");
+		const afterRewind = readTranscriptItems(session.sessionDir);
+		assert.equal(afterRewind.length, beforeTurn1);
+		assert.ok(JSON.stringify(afterRewind).includes("I ran this command myself"));
+	}
+
+	// Mid-turn queued follow-up with the exact same text as the next accepted turn stays intact on rewind and branch.
+	{
+		const { cwd, homeDir } = makeFixtureEnv(t);
+		const pic = imagePart(PNG);
+		assert.ok(pic);
+		let queuedDelivered = false;
+		const server = createServer(async (req, res) => {
+			await readBody(req);
+			const call = step++;
+			const output: JsonObject =
+				call === 0
+					? {
+							type: "function_call",
+							call_id: "call_q_0",
+							name: "bash",
+							arguments: JSON.stringify({ command: "printf 'step0\\n' > step0.txt", description: "Step 0", timeout_s: 5 }),
+					  }
+					: {
+							type: "message",
+							role: "assistant",
+							content: [{ type: "output_text", text: `Reply-${call}` }],
+					  };
+			sendResponsesSse(res, {
+				id: `resp_q_${call}`,
+				model: "fake",
+				status: "completed",
+				output: [output],
+				usage: { input_tokens: 20, output_tokens: 4 },
+			});
+		});
+		let step = 0;
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url });
+
+		for await (const ev of session.submitStream("Start work")) {
+			if (ev.type === "tool_start" && !queuedDelivered) {
+				session.queueFollowUp("retry now");
+			}
+			if (ev.type === "delivered" && ev.text === "retry now") {
+				queuedDelivered = true;
+			}
+		}
+		assert.equal(queuedDelivered, true);
+		const itemsBeforeTurn1 = readTranscriptItems(session.sessionDir).length;
+		assert.equal((await session.submit("retry now", [pic])).status, "replied");
+
+		const branched = await session.branch(0);
+		const branchedItems = readTranscriptItems(branched.sessionDir);
+		assert.equal(branchedItems.length, itemsBeforeTurn1);
+		assert.ok(JSON.stringify(branchedItems).includes("retry now"));
+		assert.ok(JSON.stringify(branchedItems).includes("Reply-1"));
+		assert.ok(!JSON.stringify(branchedItems).includes("Reply-2"));
+
+		const rewound = await session.rewind(1, "conversation");
+		assert.equal(rewound.text, "retry now");
+		assert.equal(rewound.pictures.length, 1);
+		assert.equal(sha256(rewound.pictures[0]!.bytes), PNG_SHA);
+		const afterRewind = readTranscriptItems(session.sessionDir);
+		assert.equal(afterRewind.length, itemsBeforeTurn1);
+		assert.ok(JSON.stringify(afterRewind).includes("retry now"));
+		assert.ok(JSON.stringify(afterRewind).includes("Reply-1"));
+	}
+
+	// Native transcript shapes across all four providers keep tool responses and remove leading harness notes.
+	{
+		const responsesItems: JsonObject[] = [
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "I ran this command myself:\n$ test\ntarget\n[exit 1]" }] },
+			{ type: "message", role: "developer", content: [{ type: "input_text", text: "[harness] files restored" }] },
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "target" }] },
+		];
+		assert.equal(computeCutPoint(responsesItems, { text: "target", time: 1, items: 1 }, "target", 0), 1);
+
+		const chatItems: JsonObject[] = [
+			{ role: "user", content: "I ran this command myself:\n$ test\ntarget\n[exit 1]" },
+			{ role: "user", content: "[harness] files restored" },
+			{ role: "user", content: [{ type: "text", text: "target" }, { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_BASE64}` } }] },
+		];
+		assert.equal(computeCutPoint(chatItems, { text: "target", time: 1, items: 1 }, "target", 0, true), 1);
+
+		const anthropicItems: JsonObject[] = [
+			{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] },
+			{ role: "system", content: "[harness] files restored" },
+			{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG_BASE64 } }] },
+		];
+		assert.equal(computeCutPoint(anthropicItems, { text: "", time: 1, items: 1 }, "", 0, true), 1);
+
+		const geminiItems: JsonObject[] = [
+			{ role: "user", parts: [{ functionResponse: { id: "fn_1", name: "bash", response: { output: "ok" } } }] },
+			{ role: "user", parts: [{ text: "[harness] files restored" }] },
+			{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: PNG_BASE64 } }] },
+		];
+		assert.equal(computeCutPoint(geminiItems, { text: "", time: 1, items: 1 }, "", 0, true), 1);
+	}
+});
+
+test("edited transcripts allow rewinding a unique surviving duplicate turn and reject removed or ambiguous turns before mutating state", async (t) => {
+	// Removing an earlier duplicate turn separated by another turn leaves the later duplicate uniquely rewindable
+	// and rejects rewind/branch targeting the removed turn before changing files, history, or creating a branch.
+	{
+		const { cwd, homeDir } = makeFixtureEnv(t);
+		const fake = await startScriptedResponsesServer(t, [
+			{ kind: "tool", command: "printf 'ok\\n' > setup.txt", description: "Write setup" },
+			{ kind: "text", text: "Setup done." },
+			{ kind: "tool", command: "printf 'fail\\n' > test.log", description: "Write fail" },
+			{ kind: "text", text: "Tests failed." },
+			{ kind: "tool", command: "printf 'patched\\n' > app.ts", description: "Write app" },
+			{ kind: "text", text: "Patch applied." },
+			{ kind: "tool", command: "printf 'pass\\n' > test.log", description: "Write pass" },
+			{ kind: "text", text: "Tests passed." },
+		]);
+		const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url: fake.url });
+		assert.equal((await session.submit("fix setup")).status, "replied");
+		assert.equal((await session.submit("run tests")).status, "replied");
+		assert.equal((await session.submit("apply patch")).status, "replied");
+		assert.equal((await session.submit("run tests")).status, "replied");
+
+		const recs = session.askedMessages().map((m) => m.record);
+		assert.ok(recs[1]?.items !== undefined && recs[2]?.items !== undefined);
+		const fullItems = readTranscriptItems(session.sessionDir);
+		const editedItems = [...fullItems.slice(0, recs[1].items), ...fullItems.slice(recs[2].items)];
+		writeFileSync(join(session.sessionDir, "transcript.json"), `${JSON.stringify({ items: editedItems }, null, 1)}\n`, "utf8");
+
+		const transcriptBefore = readFileSync(join(session.sessionDir, "transcript.json"));
+		const journalBefore = readFileSync(join(session.sessionDir, "log", "journal.jsonl"));
+		const messagesBefore = readFileSync(join(session.sessionDir, "messages.json"));
+		const sessionsBefore = readdirSync(join(homeDir, "sessions")).sort();
+
+		// Removed turn 1 cannot revert conversation, and both-mode rewind and branch(0) reject before mutating disk or creating a branch.
+		const preview1 = await session.rewindPreview(1);
+		assert.equal(preview1.canRevertConversation, false);
+		assert.equal(preview1.canRevertFiles, true);
+
+		for (const index of [0, 1]) {
+			await assert.rejects(
+				() => session.branch(index),
+				(err: unknown) => err instanceof HistoryActionError && err.code === "transcript_missing",
+			);
+		}
+		await assert.rejects(
+			() => session.rewind(1, "both"),
+			(err: unknown) => err instanceof HistoryActionError && err.code === "transcript_missing",
+		);
+		await assert.rejects(
+			() => session.rewind(1, "conversation"),
+			(err: unknown) => err instanceof HistoryActionError && err.code === "transcript_missing",
+		);
+
+		assert.equal(readFileSync(join(cwd, "app.ts"), "utf8"), "patched\n");
+		assert.deepEqual(readFileSync(join(session.sessionDir, "transcript.json")), transcriptBefore);
+		assert.deepEqual(readFileSync(join(session.sessionDir, "log", "journal.jsonl")), journalBefore);
+		assert.deepEqual(readFileSync(join(session.sessionDir, "messages.json")), messagesBefore);
+		assert.deepEqual(readdirSync(join(homeDir, "sessions")).sort(), sessionsBefore);
+
+		// Surviving duplicate turn 3 remains uniquely rewindable.
+		const preview3 = await session.rewindPreview(3);
+		assert.equal(preview3.canRevertConversation, true);
+		const rewound3 = await session.rewind(3, "conversation");
+		assert.equal(rewound3.text, "run tests");
+		assert.deepEqual(session.askedMessages().map((m) => m.text), ["fix setup", "run tests", "apply patch"]);
+		const afterRewind3 = JSON.stringify(readTranscriptItems(session.sessionDir));
+		assert.ok(afterRewind3.includes("fix setup"));
+		assert.ok(afterRewind3.includes("apply patch"));
+		assert.ok(!afterRewind3.includes("Tests passed."));
+	}
+
+	// Removing one of two adjacent identical turns leaves both turns indistinguishable and fails closed without guessing.
+	{
+		const { cwd, homeDir } = makeFixtureEnv(t);
+		const fake = await startScriptedResponsesServer(t, [
+			{ kind: "tool", command: "printf 'one\\n' > dup.txt", description: "Write one" },
+			{ kind: "text", text: "First run." },
+			{ kind: "tool", command: "printf 'two\\n' > dup.txt", description: "Write two" },
+			{ kind: "text", text: "Second run." },
+		]);
+		const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url: fake.url });
+		assert.equal((await session.submit("run tests")).status, "replied");
+		assert.equal((await session.submit("run tests")).status, "replied");
+
+		const recs = session.askedMessages().map((m) => m.record);
+		assert.ok(recs[1]?.items !== undefined);
+		const onlyFirst = readTranscriptItems(session.sessionDir).slice(0, recs[1].items);
+		writeFileSync(join(session.sessionDir, "transcript.json"), `${JSON.stringify({ items: onlyFirst }, null, 1)}\n`, "utf8");
+
+		const transcriptBefore = readFileSync(join(session.sessionDir, "transcript.json"));
+		const messagesBefore = readFileSync(join(session.sessionDir, "messages.json"));
+		const sessionsBefore = readdirSync(join(homeDir, "sessions")).sort();
+
+		for (const idx of [0, 1]) {
+			const preview = await session.rewindPreview(idx);
+			assert.equal(preview.canRevertConversation, false);
+			for (const mode of ["conversation", "both"] as const) {
+				await assert.rejects(
+					() => session.rewind(idx, mode),
+					(err: unknown) => err instanceof HistoryActionError && err.code === "transcript_missing",
+				);
+			}
+		}
+		for (const index of [0, 1]) {
+			await assert.rejects(
+				() => session.branch(index),
+				(err: unknown) => err instanceof HistoryActionError && err.code === "transcript_missing",
+			);
+		}
+
+		assert.equal(readFileSync(join(cwd, "dup.txt"), "utf8"), "two\n");
+		assert.deepEqual(readFileSync(join(session.sessionDir, "transcript.json")), transcriptBefore);
+		assert.deepEqual(readFileSync(join(session.sessionDir, "messages.json")), messagesBefore);
+		assert.deepEqual(readdirSync(join(homeDir, "sessions")).sort(), sessionsBefore);
+	}
+});
+
+test("text-only model image stripping still allows rewind with original image, tryAgain with image, and branch", async (t) => {
+	const { cwd, homeDir } = makeFixtureEnv(t);
+	let allowImages = false;
+	const requests: JsonObject[] = [];
+	const server = createServer(async (req, res) => {
+		const body = await readBody(req);
+		requests.push(body);
+		const bodyText = JSON.stringify(body);
+		if (!allowImages && bodyText.includes('"type":"input_image"')) {
+			res.writeHead(400, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: { message: "This model does not support image input." } }));
+			return;
+		}
+		sendResponsesSse(res, {
+			id: `resp_strip_${requests.length}`,
+			model: "fake",
+			status: "completed",
+			output: [
+				{
+					type: "message",
+					role: "assistant",
+					content: [{ type: "output_text", text: `Reply-${requests.length}` }],
+				},
+			],
+			usage: { input_tokens: 20, output_tokens: 4 },
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+	const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url });
+	const pic = imagePart(PNG);
+	assert.ok(pic);
+
+	assert.equal((await session.submit("Explain this UI bug", [pic])).status, "replied");
+	assert.equal((await session.submit("Follow up text turn")).status, "replied");
+
+	// Verify stripImages actually replaced the image block with IMAGE_REMOVED_NOTE in native transcript format.
+	const persistedItems = readTranscriptItems(session.sessionDir);
+	assert.ok(JSON.stringify(persistedItems[0]).includes(IMAGE_REMOVED_NOTE));
+	assert.equal(countImages(persistedItems[0]), 0);
+
+	// Preview and branch from the stripped turn keep native transcript format and stored image.
+	const preview0 = await session.rewindPreview(0);
+	assert.equal(preview0.canRevertConversation, true);
+	assert.deepEqual(preview0.pictures, ["0001.png"]);
+
+	const branched = await session.branch(0);
+	const branchedItems = readTranscriptItems(branched.sessionDir);
+	assert.equal(askedMessages(branched.sessionDir).map((m) => m.text).join("|"), "Explain this UI bug");
+	assert.ok(JSON.stringify(branchedItems[0]).includes(IMAGE_REMOVED_NOTE));
+	assert.ok(!JSON.stringify(branchedItems).includes("Follow up text turn"));
+	assert.deepEqual(listStoredImages(branched.sessionDir), ["0001.png"]);
+
+	// Rewind on the branched session recovers the original prompt and stored PNG bytes.
+	const child = FreehandSession.open({ sessionDir: branched.sessionDir, homeDir, surface: "graphical", hooks: false });
+	const rewoundChild = await child.rewind(0, "conversation");
+	assert.equal(rewoundChild.text, "Explain this UI bug");
+	assert.equal(rewoundChild.pictures.length, 1);
+	assert.equal(sha256(rewoundChild.pictures[0]!.bytes), PNG_SHA);
+
+	// Try-again on the original session (after vision becomes available) resends the original PNG on the wire.
+	allowImages = true;
+	const retried = await session.tryAgain(0);
+	assert.equal(retried.rewound.text, "Explain this UI bug");
+	assert.equal(retried.rewound.pictures.length, 1);
+	assert.equal(sha256(retried.rewound.pictures[0]!.bytes), PNG_SHA);
+	assert.equal(retried.result.status, "replied");
+	const retryWire = JSON.stringify(responseItems(requests.at(-1)!));
+	assert.ok(retryWire.includes("Explain this UI bug"));
+	assert.ok(retryWire.includes(PNG_BASE64));
+	assert.equal(countImages(responseItems(requests.at(-1)!)), 1);
+});
+
+test("stripped image turns across all providers, stripped image-only turns, and literal note text stay distinct", async (t) => {
+	// 1. User literally typing IMAGE_REMOVED_NOTE (with 0 images) rewinds and branches cleanly without being treated as a stripped image or harness note.
+	for (const provider of PROVIDERS) {
+		const { cwd, homeDir } = makeFixtureEnv(t);
+		const fake = await startOfficialFixtureServer(t, provider, ["text", "last"], cwd);
+		const session = await openConfiguredSession({ cwd, homeDir, provider, url: fake.url });
+
+		assert.equal((await session.submit(IMAGE_REMOVED_NOTE)).status, "replied");
+		assert.equal((await session.submit("next turn")).status, "replied");
+
+		const preview0 = await session.rewindPreview(0);
+		assert.equal(preview0.canRevertConversation, true);
+		const branched = await session.branch(0);
+		assert.deepEqual(askedMessages(branched.sessionDir).map((m) => m.text), [IMAGE_REMOVED_NOTE]);
+		const rewound = await session.rewind(0, "conversation");
+		assert.equal(rewound.text, IMAGE_REMOVED_NOTE);
+		assert.equal(rewound.pictures.length, 0);
+	}
+
+	// 2. Headless image-only turn (empty text + image) stripped by a text-only model stays rewindable and branchable.
+	{
+		const { cwd, homeDir } = makeFixtureEnv(t);
+		let calls = 0;
+		const server = createServer(async (req, res) => {
+			const body = await readBody(req);
+			calls += 1;
+			if (JSON.stringify(body).includes('"type":"input_image"')) {
+				res.writeHead(400, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "Vision not supported." } }));
+				return;
+			}
+			sendResponsesSse(res, {
+				id: `resp_empty_${calls}`,
+				model: "fake",
+				status: "completed",
+				output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: `Done-${calls}` }] }],
+				usage: { input_tokens: 10, output_tokens: 4 },
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+		const session = await openConfiguredSession({ cwd, homeDir, provider: "openai-responses", url });
+		const pic = imagePart(PNG);
+		assert.ok(pic);
+
+		assert.equal((await runHeadlessTurn(session.sessionDir, homeDir, "", [pic])).status, "replied");
+		const resumed = FreehandSession.open({ sessionDir: session.sessionDir, homeDir, surface: "graphical", hooks: false });
+		assert.equal((await resumed.submit("follow up")).status, "replied");
+
+		assert.equal((await resumed.rewindPreview(0)).canRevertConversation, true);
+		const branched = await resumed.branch(0);
+		assert.equal(askedMessages(branched.sessionDir).length, 1);
+		assert.ok(JSON.stringify(readTranscriptItems(branched.sessionDir)[0]).includes(IMAGE_REMOVED_NOTE));
+		const rewound = await resumed.rewind(0, "conversation");
+		assert.equal(rewound.conversation, true);
+		assert.equal(rewound.text, "");
+
+		// User literally typing IMAGE_REMOVED_NOTE with an attached image on a later turn (no <context> prefix)
+		// still rewinds with the original PNG after stripImages replaces the image block.
+		assert.equal((await resumed.submit("setup turn")).status, "replied");
+		assert.equal((await resumed.submit(IMAGE_REMOVED_NOTE, [pic])).status, "replied");
+		assert.equal((await resumed.rewindPreview(1)).canRevertConversation, true);
+		const rewoundLiteralWithPic = await resumed.rewind(1, "conversation");
+		assert.equal(rewoundLiteralWithPic.text, IMAGE_REMOVED_NOTE);
+		assert.equal(rewoundLiteralWithPic.pictures.length, 1);
+		assert.equal(sha256(rewoundLiteralWithPic.pictures[0]!.bytes), PNG_SHA);
+	}
+
+	// 3. All four provider native shapes for stripped text+image, stripped image-only, and literal IMAGE_REMOVED_NOTE.
+	{
+		const responsesStripped: JsonObject[] = [
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "Explain this" }, { type: "input_text", text: IMAGE_REMOVED_NOTE }] },
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "" }, { type: "input_text", text: IMAGE_REMOVED_NOTE }] },
+		];
+		assert.equal(computeCutPoint(responsesStripped, null, "Explain this", 0, true), 0);
+		assert.equal(computeCutPoint(responsesStripped, null, "", 0, true), 1);
+
+		const chatStripped: JsonObject[] = [
+			{ role: "user", content: IMAGE_REMOVED_NOTE },
+			{ role: "user", content: [{ type: "text", text: "Explain this" }, { type: "text", text: IMAGE_REMOVED_NOTE }] },
+			{ role: "user", content: [{ type: "text", text: "" }, { type: "text", text: IMAGE_REMOVED_NOTE }] },
+		];
+		// Plain-string literal IMAGE_REMOVED_NOTE on openai-chat must not match an empty image-only lookup.
+		assert.equal(computeCutPoint(chatStripped, null, IMAGE_REMOVED_NOTE, 0, false), 0);
+		assert.equal(computeCutPoint(chatStripped, null, "Explain this", 0, true), 1);
+		assert.equal(computeCutPoint(chatStripped, null, "", 0, true), 2);
+
+		const anthropicStripped: JsonObject[] = [
+			{ role: "user", content: [{ type: "text", text: "Explain this" }, { type: "text", text: IMAGE_REMOVED_NOTE }] },
+			{ role: "user", content: [{ type: "text", text: IMAGE_REMOVED_NOTE }] },
+		];
+		assert.equal(computeCutPoint(anthropicStripped, null, "Explain this", 0, true), 0);
+		assert.equal(computeCutPoint(anthropicStripped, null, "", 0, true), 1);
+		assert.equal(computeCutPoint(anthropicStripped, null, "", 0, false), null);
+
+		const geminiStripped: JsonObject[] = [
+			{ role: "user", parts: [{ text: "Explain this" }, { text: IMAGE_REMOVED_NOTE }] },
+			{ role: "user", parts: [{ text: IMAGE_REMOVED_NOTE }] },
+		];
+		assert.equal(computeCutPoint(geminiStripped, null, "Explain this", 0, true), 0);
+		assert.equal(computeCutPoint(geminiStripped, null, "", 0, true), 1);
+		assert.equal(computeCutPoint(geminiStripped, null, "", 0, false), null);
+	}
 });
