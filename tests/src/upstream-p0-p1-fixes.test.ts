@@ -137,6 +137,33 @@ test("#263 HTTP 422 missing non-content message field triggers edited-transcript
 		rejectsTranscriptEdit(
 			new ModelError(
 				422,
+				JSON.stringify({ detail: [{ loc: ["body", "messages", 3, "tool_call_id"], msg: "Input should be a valid string", type: "string_type" }] }),
+			),
+		),
+		true,
+	);
+	assert.equal(
+		rejectsTranscriptEdit(
+			new ModelError(
+				422,
+				JSON.stringify({ detail: [{ loc: ["body", "messages", 2], msg: "Extra inputs are not permitted", type: "extra_forbidden" }] }),
+			),
+		),
+		true,
+	);
+	assert.equal(
+		rejectsTranscriptEdit(
+			new ModelError(
+				422,
+				JSON.stringify({ detail: [{ loc: ["body", "messages", 1, "content"], msg: "Blocked by safety filter", type: "content_policy_violation" }] }),
+			),
+		),
+		false,
+	);
+	assert.equal(
+		rejectsTranscriptEdit(
+			new ModelError(
+				422,
 				JSON.stringify({ detail: [{ loc: ["body", "tools", 0, "name"], msg: "Field required", type: "missing" }] }),
 			),
 		),
@@ -363,6 +390,44 @@ test("PR#209 syncConnection drops saved models when service changes and keeps th
 	};
 	syncConnection(gateway as JsonObject);
 	assert.deepEqual((gateway["connections"] as Record<string, JsonObject>)["gw"]?.["models"], ["gpt-6", "claude-opus-5-5"]);
+
+	const equivGwBase: JsonObject = {
+		api_base: "https://gw.example.test/v1",
+		api_key_env: "GW_KEY",
+		accounts: { "claude-": "A", "gemini-": "B" },
+	};
+	for (const editedGw of [
+		{ ...equivGwBase, anthropic_api_base: "https://gw.example.test" },
+		{ ...equivGwBase, accounts: { "gemini-": "B", "claude-": "A" } },
+	]) {
+		const eq: Record<string, unknown> = {
+			active_connection: "gw",
+			gateway: editedGw,
+			model: "claude-opus-5-5",
+			connections: {
+				gw: { name: "GW", config: { gateway: equivGwBase, model: "claude-opus-5-5" }, models: ["claude-opus-5-5", "gemini-4"] },
+			},
+		};
+		syncConnection(eq as JsonObject);
+		assert.deepEqual((eq["connections"] as Record<string, JsonObject>)["gw"]?.["models"], ["claude-opus-5-5", "gemini-4"]);
+	}
+	const reorderedOverlap: Record<string, unknown> = {
+		active_connection: "gw",
+		gateway: { api_base: "https://gw.example.test/v1", accounts: { "claude-": "B", "claude-3-": "A" } },
+		model: "claude-3-opus",
+		connections: {
+			gw: {
+				name: "GW",
+				config: {
+					gateway: { api_base: "https://gw.example.test/v1", accounts: { "claude-3-": "A", "claude-": "B" } },
+					model: "claude-3-opus",
+				},
+				models: ["claude-3-opus"],
+			},
+		},
+	};
+	syncConnection(reorderedOverlap as JsonObject);
+	assert.equal("models" in ((reorderedOverlap["connections"] as Record<string, JsonObject>)["gw"] ?? {}), false);
 });
 
 test("PR#209 TUI /model conn:<gateway> followed by /thinking keeps gateway config and saved models", async (t) => {
@@ -420,6 +485,75 @@ test("PR#209 TUI /model conn:<gateway> followed by /thinking keeps gateway confi
 	assert.deepEqual(conns["gwB"]["models"], ["claude-opus-5-5", "gpt-6"]);
 	assert.ok(isJsonObject(conns["gwB"]["config"]));
 	assert.deepEqual(conns["gwB"]["config"]["gateway"], { api_base: "https://gw.example.test/v1", api_key_env: "GW_API_KEY" });
+
+	// Full live wire parity across direct <-> gateway Anthropic, gateway-only gemini openai-chat, and atomic invalid switch.
+	const prevKey = process.env["TEST_GW_PARITY_KEY"];
+	process.env["TEST_GW_PARITY_KEY"] = "sk-test";
+	t.after(() => {
+		if (prevKey === undefined) delete process.env["TEST_GW_PARITY_KEY"];
+		else process.env["TEST_GW_PARITY_KEY"] = prevKey;
+	});
+	const wireSrv = await startServer(t, (_body, _req, res) => {
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ id: "m", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+	});
+	const anthropicRoot = wireSrv.baseUrl.replace(/\/v1$/, "");
+	const home2 = join(root, "home2");
+	mkdirSync(home2, { recursive: true });
+	const directCfg: JsonObject = { provider: "anthropic", model: "claude-direct", auth: "none", api_base: anthropicRoot, max_output_tokens: 2048 };
+	const gwAnthropicCfg: JsonObject = {
+		gateway: { api_base: wireSrv.baseUrl, api_key_env: "TEST_GW_PARITY_KEY", accounts: { "claude-": "team-B" } },
+		model: "claude-gw",
+		max_output_tokens: 777,
+	};
+	const gwGeminiCfg: JsonObject = {
+		gateway: { api_base: wireSrv.baseUrl, api_key_env: "TEST_GW_PARITY_KEY" },
+		model: "gemini-gw",
+	};
+	const invalidChatCfg: JsonObject = { provider: "openai-chat", model: "broken-chat" };
+	writeSettings(
+		{
+			...directCfg,
+			active_connection: "A",
+			connections: {
+				A: { name: "Direct", config: directCfg, models: ["claude-direct"] },
+				B: { name: "GW Claude", config: gwAnthropicCfg, models: ["claude-gw"] },
+				G: { name: "GW Gemini", config: gwGeminiCfg, models: ["gemini-gw"] },
+				BAD: { name: "Broken", config: invalidChatCfg },
+			},
+		},
+		home2,
+	);
+	const s2 = FreehandSession.open({ cwd, homeDir: home2, hooks: false, sandbox: "host", overrides: { stream: false, request_max_retries: 0, unbounded_connection_retries: false } });
+	const runCmd = async (cmds: string) => {
+		const i = new PassThrough();
+		const o = new PassThrough();
+		const p = runInteractiveTui({ session: s2, input: i, output: o });
+		i.end(cmds);
+		return await p;
+	};
+	assert.equal(await runCmd("y\n/model conn:B\n/quit\n"), 0);
+	assert.equal((await s2.submit("check B")).status, "replied");
+	const reqB = wireSrv.requests.at(-1);
+	assert.equal(reqB?.["model"], "claude/gw@team-B");
+	assert.equal(reqB?.["max_tokens"], 777);
+	assert.equal(reqB?.["cache_control"], undefined);
+
+	assert.equal(await runCmd("/model conn:A\n/quit\n"), 0);
+	assert.equal((await s2.submit("check A")).status, "replied");
+	const reqA = wireSrv.requests.at(-1);
+	assert.equal(reqA?.["model"], "claude-direct");
+	assert.equal(reqA?.["max_tokens"], 2048);
+	assert.notEqual(reqA?.["cache_control"], undefined);
+
+	assert.equal(await runCmd("/model conn:G\n/quit\n"), 0);
+	assert.equal(s2.agent.cfg.provider, "openai-chat");
+	assert.equal(s2.agent.cfg.api_base, wireSrv.baseUrl);
+	assert.equal(readSettings(home2)["active_connection"], "G");
+
+	await runCmd("/model conn:BAD\n/quit\n").catch(() => {});
+	assert.equal(readSettings(home2)["active_connection"], "G", "failed activation must not change default active_connection");
+	assert.equal(s2.agent.cfg.model, "gemini-gw", "failed activation must leave live session intact");
 });
 
 test("PR#248 AnthropicProvider uses user notes on block-cache gateways and remembers auto fallback only after parsed success", async (t) => {
@@ -522,6 +656,44 @@ test("#242 system prompt uses $FREEHANDTS_SESSION/transcript.json, stays identic
 	const resumed = await up.agent.retryFailedRequest("legacy-req-1");
 	assert.equal(resumed.status, "replied");
 	assert.equal(resumed.summary, "Resumed.");
+
+	// Custom prompt containing both {transcript_path} and literal $FREEHANDTS_SESSION/transcript.json must resume baseline failures.
+	const custom = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6", api_base: srv.baseUrl });
+	const customTemplate = 'File: {transcript_path}. Example: cat "$FREEHANDTS_SESSION/transcript.json"';
+	writeFileSync(join(custom.sessionDir, "prompt.md"), customTemplate, "utf8");
+	custom.agent.loadPrompt();
+	custom.agent.items = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Retry custom." }] }];
+	custom.agent.saveTranscript();
+	const baselineRendered = customTemplate.replaceAll("{transcript_path}", join(custom.sessionDir, "transcript.json"));
+	custom.agent.meta.status = "error";
+	custom.agent.meta.turn = 1;
+	custom.agent.meta.failed_request = {
+		id: "custom-req-1",
+		turn: 1,
+		transcript_sha: custom.agent.transcriptSha,
+		request: createHash("sha256").update(JSON.stringify([custom.agent.cfg, baselineRendered])).digest("hex"),
+	};
+	custom.agent.saveMeta();
+	assert.equal((await custom.agent.retryFailedRequest("custom-req-1")).status, "replied");
+
+	// Editing a literal absolute-path prompt (without {transcript_path}) to literal $FREEHANDTS_SESSION/transcript.json must fail.
+	const edited = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6", api_base: srv.baseUrl });
+	const absLiteral = `Reference ${join(edited.sessionDir, "transcript.json")}`;
+	writeFileSync(join(edited.sessionDir, "prompt.md"), absLiteral, "utf8");
+	edited.agent.loadPrompt();
+	edited.agent.items = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Retry edited." }] }];
+	edited.agent.saveTranscript();
+	edited.agent.meta.status = "error";
+	edited.agent.meta.turn = 1;
+	edited.agent.meta.failed_request = {
+		id: "edited-req-1",
+		turn: 1,
+		transcript_sha: edited.agent.transcriptSha,
+		request: createHash("sha256").update(JSON.stringify([edited.agent.cfg, absLiteral])).digest("hex"),
+	};
+	edited.agent.saveMeta();
+	writeFileSync(join(edited.sessionDir, "prompt.md"), "Reference $FREEHANDTS_SESSION/transcript.json", "utf8");
+	await assert.rejects(() => edited.agent.retryFailedRequest("edited-req-1"), /can no longer be resumed/);
 });
 
 test("PR#215 preserves valid edits on enabled overflow, retains compacted baseline across submits, and ignores threshold_tokens when disabled", async (t) => {
@@ -859,6 +1031,36 @@ test("PR#215 real default compaction settings recover across 4K, 8K, 16K, and 32
 		assert.equal(second.status, "replied", `window=${windowTokens} follow-up`);
 		assert.equal(summaries, afterFirst, `window=${windowTokens} should retain headroom and not re-compact immediately`);
 	}
+
+	// Unknown context_window forced overflow skips an undersized half-history cut and falls through to keep_recent=0.
+	let unknownSummaries = 0;
+	const unknownSrv = await startServer(t, (body, _req, res) => {
+		const total = estimateTokensForValue([body["input"] ?? [], body["instructions"] ?? "", body["tools"] ?? []]) + 512;
+		const isSummary = Array.isArray(body["tools"]) && body["tools"].length === 0;
+		if (total > 4_096) {
+			res.writeHead(400, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
+			return;
+		}
+		if (isSummary) unknownSummaries += 1;
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ id: "ok", model: "gpt-6", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] }));
+	});
+	const fxUnknown = makeTempAgent(t, {
+		provider: "openai-responses",
+		model: "gpt-6",
+		api_base: unknownSrv.baseUrl,
+		context_window: null,
+		max_output_tokens: 512,
+	});
+	fxUnknown.agent.items = [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "word".repeat(40) }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "word".repeat(2100) }] },
+	];
+	fxUnknown.agent.saveTranscript();
+	fxUnknown.agent.saveMeta();
+	assert.equal((await fxUnknown.agent.submit("word".repeat(1500))).status, "replied");
+	assert.equal(unknownSummaries, 1);
 });
 
 test("#232 append-only mid-turn image edit follows current turn reasoning and tool results", async (t) => {
