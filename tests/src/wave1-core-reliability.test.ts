@@ -366,7 +366,13 @@ test("#207 preserves editedPending rollback on HTTP 400 while failing immediatel
 });
 
 test("#207 overflow triggers bounded compaction once and counts summary calls separately", async (t) => {
-	for (const stillOverflows of [false, true]) {
+	for (const { enabled, status, stillOverflows } of [
+		{ enabled: true, status: 500, stillOverflows: false },
+		{ enabled: true, status: 500, stillOverflows: true },
+		{ enabled: false, status: 400, stillOverflows: false },
+		{ enabled: false, status: 400, stillOverflows: true },
+	]) {
+		const label = `enabled=${enabled} status=${status} stillOverflows=${stillOverflows}`;
 		let turnCalls = 0;
 		let summaryCalls = 0;
 		const server = await startLoopback(t, (req, res) => {
@@ -388,7 +394,7 @@ test("#207 overflow triggers bounded compaction once and counts summary calls se
 			}
 			turnCalls += 1;
 			if (turnCalls === 1 || stillOverflows) {
-				res.writeHead(500, { "Content-Type": "application/json", "Retry-After": "5" });
+				res.writeHead(status, { "Content-Type": "application/json", "Retry-After": "5" });
 				res.end(JSON.stringify({ error: { message: "Request exceeded the model's context size" } }));
 				return;
 			}
@@ -404,13 +410,14 @@ test("#207 overflow triggers bounded compaction once and counts summary calls se
 			);
 		});
 
-		const { agent } = makeAgent(t, {
+		const { agent, sessionDir } = makeAgent(t, {
 			provider: "openai-responses",
 			model: "gpt-6-astra",
 			api_base: server.baseUrl,
+			context_window: null,
 			request_max_retries: 2,
 			stream_max_retries: 2,
-			compaction: { enabled: true, threshold_tokens: null, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
+			compaction: { enabled, threshold_tokens: null, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
 		});
 		agent.items = [
 			{ type: "message", role: "user", content: [{ type: "input_text", text: "Earlier long context. ".repeat(80) }] },
@@ -420,11 +427,13 @@ test("#207 overflow triggers bounded compaction once and counts summary calls se
 		agent.saveMeta();
 
 		const res = await agent.submit("Continue.");
-		assert.equal(turnCalls, 2, `stillOverflows=${stillOverflows}: initial overflow + 1 post-compaction turn`);
-		assert.equal(summaryCalls, 1, `stillOverflows=${stillOverflows}: bounded to exactly 1 summary call`);
-		assert.equal(server.requests.length, 3);
-		assert.equal(res.status, stillOverflows ? "context_full" : "replied");
-		if (!stillOverflows) assert.equal(res.summary, "Compacted reply.");
+		assert.equal(turnCalls, 2, `${label}: initial overflow + 1 post-compaction turn`);
+		assert.equal(summaryCalls, 1, `${label}: bounded to exactly 1 summary call`);
+		assert.equal(server.requests.length, 3, label);
+		assert.equal(res.status, stillOverflows ? "context_full" : "replied", label);
+		if (!stillOverflows) assert.equal(res.summary, "Compacted reply.", label);
+		const journal = readFileSync(join(sessionDir, "log", "journal.jsonl"), "utf8");
+		assert.match(journal, new RegExp(`"kind":"compaction".*"reason":"overflow".*"fallback":${String(!enabled)}`), label);
 	}
 });
 

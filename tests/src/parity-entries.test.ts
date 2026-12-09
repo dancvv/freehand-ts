@@ -90,10 +90,9 @@ test("headless CLI sends the base prompt and preserves a large result at the JSO
 	assert.equal(result.code, 0, result.stderr);
 	const rows = events(result.stdout);
 	assert.equal(rows.at(-1)?.["summary"], answer);
-	const sessionDir = String(rows[0]?.["path"]);
 	assert.equal(body["instructions"], renderPrompt({
 		rawPrompt: VERBATIM_PROMPT,
-		transcriptPath: join(sessionDir, "transcript.json"),
+		transcriptPath: "$FREEHANDTS_SESSION/transcript.json",
 		imagePartLabel: "an input_image part",
 	}));
 	assert.match(JSON.stringify(body["input"]), /<environment>/);

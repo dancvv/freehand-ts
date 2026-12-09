@@ -432,19 +432,42 @@ export function writeSettings(data: JsonObject, homeDir: string = freehandHome()
 	atomicWriteJson(settingsPath(homeDir), data);
 }
 
+export function applyProfileToTopLevel(data: MutableJsonObject, config: JsonObject): void {
+	for (const key of CONNECTION_SETTINGS_KEYS) {
+		delete data[key];
+	}
+	for (const key of CONNECTION_SETTINGS_KEYS) {
+		if (Object.hasOwn(config, key) && config[key] !== undefined) {
+			data[key] = structuredClone(config[key]);
+		}
+	}
+	if (!gatewaySetting(data) && !isProviderName(data["provider"])) {
+		data["provider"] = "openai-responses";
+	}
+}
+
 export function syncConnection(data: MutableJsonObject): void {
 	const cid = data["active_connection"];
 	const profiles = data["connections"];
 	if (typeof cid === "string" && cid && isJsonObject(profiles) && isJsonObject(profiles[cid])) {
+		const profile = profiles[cid];
 		const config: MutableJsonObject = {};
 		for (const key of CONNECTION_SETTINGS_KEYS) {
 			if (Object.hasOwn(data, key) && data[key] !== undefined) {
 				config[key] = data[key];
 			}
 		}
+		const nextProfile: MutableJsonObject = { ...profile, config };
+		const oldConfig = profile["config"];
+		if (
+			Object.hasOwn(nextProfile, "models") &&
+			(!isJsonObject(oldConfig) || !sameConnectionService(oldConfig, config))
+		) {
+			delete nextProfile["models"];
+		}
 		data["connections"] = {
 			...profiles,
-			[cid]: { ...profiles[cid], config },
+			[cid]: nextProfile,
 		};
 	}
 }
@@ -558,6 +581,17 @@ export function sameConnectionIdentity(sessionCfg: JsonObject, profileConfig: Js
 		sEnv === pEnv &&
 		effectiveAuthMode(sessionCfg) === effectiveAuthMode(profileConfig)
 	);
+}
+
+export function sameConnectionService(left: JsonObject, right: JsonObject): boolean {
+	const leftGw = gatewaySetting(left);
+	const rightGw = gatewaySetting(right);
+	if ((leftGw !== null) !== (rightGw !== null)) return false;
+	if (leftGw !== null && rightGw !== null) return sameGatewayIdentity(leftGw, rightGw);
+	const leftProvider = left["provider"] === undefined ? "openai-responses" : left["provider"];
+	const rightProvider = right["provider"] === undefined ? "openai-responses" : right["provider"];
+	if (leftProvider !== rightProvider) return false;
+	return sameConnectionIdentity(left, right);
 }
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -2152,6 +2186,7 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 
 	const fence = "````";
 	let openConsole = false;
+	const userStarts: number[] = [];
 	const journalPath = join(sessionDir, "log", "journal.jsonl");
 	const lines = existsSync(journalPath) ? readFileSync(journalPath, "utf8").split(/\r?\n/) : [];
 
@@ -2175,6 +2210,9 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 		) {
 			out.push(fence, "");
 			openConsole = false;
+		}
+		if (kind === "user" && !ev["context_only"] && !ev["queued"]) {
+			userStarts.push(out.length);
 		}
 		if (kind === "user" && !ev["context_only"]) {
 			const text = stripContextFromUserText(String(ev["text"] ?? ""));
@@ -2222,6 +2260,13 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 			out.push(`> ↺ ${who} the context (${String(ev["items_before"] ?? 0)} → ${String(ev["items_after"] ?? 0)} items)`, "");
 		} else if (kind === "interrupt") {
 			out.push("> ⏹ interrupted", "");
+		} else if (kind === "rewind") {
+			const users = ev["users"];
+			if (typeof users === "number" && Number.isInteger(users) && users >= 0 && users < userStarts.length) {
+				out.length = userStarts[users]!;
+				userStarts.length = users;
+				openConsole = false;
+			}
 		}
 	}
 	if (openConsole) {

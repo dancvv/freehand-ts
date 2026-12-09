@@ -516,6 +516,8 @@ export type StreamEvent =
 	| { readonly kind: "response.completed" }
 	| { readonly kind: "other"; readonly eventType: string; readonly raw: JsonObject };
 
+export type CompactionReason = "threshold" | "overflow" | "fallback";
+
 export type ObserverEvent =
 	| { readonly kind: "log"; readonly message: string }
 	| { readonly kind: "model_call"; readonly turn: number }
@@ -560,7 +562,7 @@ export type ObserverEvent =
 	  }
 	| { readonly kind: "transport_fallback"; readonly message: string; readonly detail: string }
 	| { readonly kind: "delivered"; readonly text: string; readonly id?: string; readonly steered?: boolean; readonly images?: number }
-	| { readonly kind: "compaction_start"; readonly tokensBefore: number; readonly reason: "threshold" | "overflow" }
+	| { readonly kind: "compaction_start"; readonly tokensBefore: number; readonly reason: CompactionReason }
 	| {
 			readonly kind: "compaction";
 			readonly tokensBefore: number;
@@ -568,7 +570,7 @@ export type ObserverEvent =
 			readonly oldItems: number;
 			readonly newItems: number;
 			readonly archive: string;
-			readonly reason: "threshold" | "overflow";
+			readonly reason: CompactionReason;
 	  }
 	| { readonly kind: "compaction_failed"; readonly error: string };
 

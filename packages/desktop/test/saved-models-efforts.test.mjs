@@ -101,7 +101,17 @@ test("#113 operation=models validates bounds, cleans/dedups, resets on [], never
 	assert.deepEqual(desktopSettings.connections.find((c) => c.id === "prof-a")?.models, ["one", "two", "three"]);
 	assert.deepEqual(desktopSettings.connections.find((c) => c.id === "prof-b")?.models, ["one", "b-only"]);
 
-	// Editing prof-a's endpoint keeps prof-a's saved list on prof-a, but old session falls back to discovery (sessionModels === null)!
+	// Renaming or changing model on the same service keeps prof-a's saved list
+	await saveDefaults(home, parseSettingsChange({
+		scope: "defaults",
+		connectionId: "prof-a",
+		connectionName: "Endpoint A Renamed",
+		model: "two",
+	}));
+	raw = readSettings(home);
+	assert.deepEqual(raw.connections["prof-a"].models, ["one", "two", "three"]);
+
+	// PR#209: moving prof-a to another endpoint drops its stale saved list so discovery runs for the new service
 	await saveDefaults(home, parseSettingsChange({
 		scope: "defaults",
 		connectionId: "prof-a",
@@ -110,12 +120,37 @@ test("#113 operation=models validates bounds, cleans/dedups, resets on [], never
 		endpoint: "http://127.0.0.1:9199/v1",
 	}));
 	raw = readSettings(home);
-	assert.deepEqual(raw.connections["prof-a"].models, ["one", "two", "three"]);
+	assert.equal("models" in raw.connections["prof-a"], false, "changing endpoint must drop saved model list");
 	desktopSettings = ws.settings();
 	assert.equal(desktopSettings.sessionModels, null, "old session after endpoint edit must fall back to discovery");
-	assert.deepEqual(desktopSettings.defaultModels, ["one", "two", "three"], "new sessions on edited profile keep saved list");
+	assert.equal(desktopSettings.defaultModels, null, "new sessions on moved profile must not inherit old endpoint models");
 
-	// Reset with models: [] removes key cleanly
+	// Re-save models on the new endpoint, hand-edit flat api_base to another host, and verify rename drops stale models
+	await saveDefaults(home, parseSettingsChange({
+		scope: "defaults",
+		operation: "models",
+		connectionId: "prof-a",
+		models: ["one", "new-two"],
+	}));
+	assert.deepEqual(readSettings(home).connections["prof-a"].models, ["one", "new-two"]);
+	const handEdited = readSettings(home);
+	handEdited.api_base = "http://127.0.0.1:9200/v1";
+	writeSettings(handEdited, home);
+	await saveDefaults(home, parseSettingsChange({
+		scope: "defaults",
+		connectionId: "prof-a",
+		connectionName: "Renamed After Hand Edit",
+		model: "one",
+	}));
+	assert.equal("models" in readSettings(home).connections["prof-a"], false, "rename after hand-edited top-level endpoint must drop stale models");
+
+	// Re-save models on the hand-edited endpoint, then verify reset with models: [] removes key cleanly
+	await saveDefaults(home, parseSettingsChange({
+		scope: "defaults",
+		operation: "models",
+		connectionId: "prof-a",
+		models: ["one", "new-two"],
+	}));
 	await saveDefaults(home, parseSettingsChange({
 		scope: "defaults",
 		operation: "models",

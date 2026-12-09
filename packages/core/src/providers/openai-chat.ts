@@ -256,16 +256,40 @@ function markOpenRouterAnthropicCache(messages: readonly JsonObject[]): JsonObje
 	return out;
 }
 
-function extractChatText(content: JsonValue | undefined): string {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	let out = "";
+function pickReasoningText(obj: JsonObject, fallback: string): string {
+	for (const key of ["reasoning_content", "reasoning"] as const) {
+		const value = obj[key];
+		if (typeof value === "string" && value.length > 0) return value;
+	}
+	return fallback;
+}
+
+function splitChatContent(content: JsonValue | undefined): { readonly text: string; readonly thinking: string } {
+	if (typeof content === "string") return { text: content, thinking: "" };
+	if (!Array.isArray(content)) return { text: "", thinking: "" };
+	let text = "";
+	let thinking = "";
 	for (const p of content) {
-		if (isJsonObject(p) && (p["type"] === "text" || p["type"] === "output_text") && typeof p["text"] === "string") {
-			out += p["text"];
+		if (typeof p === "string") {
+			text += p;
+		} else if (isJsonObject(p) && p["type"] === "thinking") {
+			const inner = p["thinking"];
+			if (typeof inner === "string") {
+				thinking += inner;
+			} else if (Array.isArray(inner)) {
+				for (const item of inner) {
+					if (isJsonObject(item) && typeof item["text"] === "string") thinking += item["text"];
+				}
+			}
+		} else if (
+			isJsonObject(p) &&
+			(p["type"] === undefined || p["type"] === "text" || p["type"] === "output_text") &&
+			typeof p["text"] === "string"
+		) {
+			text += p["text"];
 		}
 	}
-	return out;
+	return { text, thinking };
 }
 
 export class OpenAIChatProvider implements ModelProvider {
@@ -373,7 +397,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		return {
 			items: [baseMsg],
 			calls,
-			reply: extractChatText(baseMsg["content"]),
+			reply: splitChatContent(baseMsg["content"]).text,
 		};
 	}
 
@@ -596,13 +620,15 @@ export class OpenAIChatProvider implements ModelProvider {
 			throw new StreamInterrupted("Chat API returned an unfinished response");
 		}
 		const msg = choice["message"];
+		const { text, thinking } = splitChatContent(msg["content"]);
 		const outMsg: Record<string, JsonValue> = {
 			role: "assistant",
-			content: typeof msg["content"] === "string" ? msg["content"] : "",
+			content: text,
 		};
 		if (Array.isArray(msg["tool_calls"])) outMsg["tool_calls"] = msg["tool_calls"];
-		if (typeof msg["reasoning_content"] === "string" || typeof msg["reasoning"] === "string") {
-			outMsg["reasoning_content"] = String(msg["reasoning_content"] ?? msg["reasoning"]);
+		const reasoningText = pickReasoningText(msg, thinking);
+		if (reasoningText || typeof msg["reasoning_content"] === "string" || typeof msg["reasoning"] === "string") {
+			outMsg["reasoning_content"] = reasoningText;
 		}
 		if (Array.isArray(msg["reasoning_details"])) {
 			outMsg["reasoning_details"] = msg["reasoning_details"];
@@ -673,8 +699,9 @@ export class OpenAIChatProvider implements ModelProvider {
 				if (Array.isArray(delta["reasoning_details"])) {
 					mergeReasoningDetails(reasoningDetails, delta["reasoning_details"]);
 				}
-				const rPiece = delta["reasoning_content"] ?? delta["reasoning"];
-				if (typeof rPiece === "string" && rPiece.length > 0) {
+				const { text: cText, thinking: cThinking } = splitChatContent(delta["content"]);
+				const rPiece = pickReasoningText(delta, cThinking);
+				if (rPiece.length > 0) {
 					if (!startedReasoning) {
 						startedReasoning = true;
 						ctx.onStream({ kind: "response.reasoning_summary_part.added" });
@@ -682,9 +709,9 @@ export class OpenAIChatProvider implements ModelProvider {
 					reasoning += rPiece;
 					ctx.onStream({ kind: "response.reasoning_summary_text.delta", delta: rPiece });
 				}
-				if (typeof delta["content"] === "string" && delta["content"].length > 0) {
-					content += delta["content"];
-					ctx.onStream({ kind: "response.output_text.delta", delta: delta["content"] });
+				if (cText.length > 0) {
+					content += cText;
+					ctx.onStream({ kind: "response.output_text.delta", delta: cText });
 				}
 				if (Array.isArray(delta["tool_calls"])) {
 					for (const tc of delta["tool_calls"]) {
