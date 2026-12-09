@@ -345,14 +345,12 @@ async function compareServiceTier() {
 
 function stageVerifiedArchive(sourceDir, githubTreePath, destination) {
 	const tree = JSON.parse(readFileSync(githubTreePath, "utf8"));
-	// Pin the selected paths, modes and blob IDs from Git tree 6b52a935.
-	// GitHub accepts both commit and tree identifiers for the recursive listing.
 	const blobs = tree.tree.filter(entry => entry.type === "blob" && referencePaths.some(
 		prefix => entry.path === prefix || entry.path.startsWith(prefix + "/"),
 	));
 	const manifest = blobs.map(entry => [entry.path, entry.mode, entry.sha].join(" ")).sort().join("\n");
 	assert.equal(createHash("sha256").update(manifest).digest("hex"),
-		"b1b0df791b9bbb4f262863e14d437cdb861215c9cb53ece411f53daef89ce4e6",
+		"5441899f31dbac2ac5acc6cb78f6e495300f53a47ccc14744fcd49bcf855fcaf",
 		"The source manifest must match the selected files at the pinned FreeHand revision");
 	for (const { path: relPath, sha: expectedSha } of blobs) {
 		const data = readFileSync(join(sourceDir, relPath));

@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { saveSetting, setFolderTrust } from "@freehandts/host";
-import { withFileLock } from "@freehandts/core";
-import { listStoredImages } from "@freehandts/sdk";
+import { createBashExecutor, readTranscriptItems, saveSetting, sessionSandboxConfig, setFolderTrust } from "@freehandts/host";
+import { Agent, withFileLock } from "@freehandts/core";
+import { listStoredImages, readMessageRecords } from "@freehandts/sdk";
 import { attachedImages, readDraft, saveDraft, storeImage } from "../dist/composer-store.js";
 import { readHistory, readHistoryReplay } from "../dist/history.js";
 import { HistoryActionsService } from "../dist/history-actions-main.js";
@@ -548,4 +548,264 @@ test("HistoryActionsService line-aware rewind preserves disjoint edits, guards s
 
 	// Repeated putBack rejects cleanly.
 	await assert.rejects(() => service.putBack({ sessionId }), /no overwritten changes/i);
+});
+
+test("HistoryActionsService keeps inspect, preview, rewind, and branch aligned after a headless turn", async (t) => {
+	const env = makeEnv(t);
+	const PNG_SECOND = Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WX4tQAAAABJRU5ErkJggg==",
+		"base64",
+	);
+	const PNG_SECOND_SHA = createHash("sha256").update(PNG_SECOND).digest("hex");
+
+	const steps = [
+		{ kind: "tool", command: "printf 'v1\\n' > app.txt", description: "Write v1" },
+		{ kind: "text", text: "Turn 0 done." },
+		{ kind: "tool", command: "printf 'v2\\n' > app.txt", description: "Write v2" },
+		{ kind: "text", text: "Turn 1 done." },
+		{ kind: "tool", command: "printf 'v3\\n' > cli.txt", description: "Write headless file" },
+		{ kind: "text", text: "Turn 2 headless done." },
+	];
+	let stepIdx = 0;
+	const server = createServer(async (req, res) => {
+		for await (const _chunk of req) { /* drain */ }
+		const step = steps[stepIdx++] ?? { kind: "text", text: "Done." };
+		const output = step.kind === "tool"
+			? {
+					type: "function_call",
+					call_id: `call_desk_mix_${stepIdx}`,
+					name: "bash",
+					arguments: JSON.stringify({ command: step.command, description: step.description, timeout_s: 10 }),
+			  }
+			: {
+					type: "message",
+					role: "assistant",
+					content: [{ type: "output_text", text: step.text }],
+			  };
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.write(
+			`event: response.completed\ndata: ${JSON.stringify({
+				type: "response.completed",
+				response: { id: `resp_desk_mix_${stepIdx}`, model: "fake", status: "completed", output: [output], usage: { input_tokens: 40, output_tokens: 4 } },
+			})}\n\n`,
+		);
+		res.end();
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => new Promise((resolve) => server.close(() => resolve())));
+	const url = `http://127.0.0.1:${server.address().port}`;
+
+	const { workspace, sessionId, waitSettled } = await setupWorkspace(t, env, url);
+	const service = new HistoryActionsService(createHostForWorkspace(workspace, env.home));
+	const sessionDir = join(env.home, "sessions", sessionId);
+
+	const ref0 = storeImage(sessionDir, "first.png", PNG, env.home);
+	let done = waitSettled();
+	workspace.submit({ sessionId, content: { text: "Desktop turn 0", images: [ref0], comments: [] } });
+	await done;
+	assert.equal(readFileSync(join(env.cwd, "app.txt"), "utf8"), "v1\n");
+
+	const ref1 = storeImage(sessionDir, "second.png", PNG_SECOND, env.home);
+	done = waitSettled();
+	workspace.submit({ sessionId, content: { text: "Desktop turn 1", images: [ref1], comments: [] } });
+	await done;
+	assert.equal(readFileSync(join(env.cwd, "app.txt"), "utf8"), "v2\n");
+
+	// Continue the session with a headless turn that writes journal.jsonl without messages.json.
+	const headlessAgent = new Agent({
+		sessionDir,
+		homeDir: env.home,
+		bashExecutor: createBashExecutor(sessionSandboxConfig(sessionDir, env.home)),
+		logToStderr: false,
+		steerable: false,
+	});
+	headlessAgent.start();
+	const headlessResult = await headlessAgent.submit("Headless turn 2", [], true, { headless: true });
+	assert.equal(headlessResult.status, "replied");
+	assert.equal(readFileSync(join(env.cwd, "cli.txt"), "utf8"), "v3\n");
+
+	const inspected = service.inspect({ sessionId });
+	assert.equal(inspected.asked.length, 3);
+	assert.equal(inspected.asked[0].hasCheckpoint, true);
+	assert.deepEqual(inspected.asked[0].pictures, ["0001.png"]);
+	assert.equal(inspected.asked[1].hasCheckpoint, true);
+	assert.deepEqual(inspected.asked[1].pictures, ["0002.png"]);
+	assert.equal(inspected.asked[2].hasCheckpoint, false);
+	assert.deepEqual(inspected.asked[2].pictures, []);
+
+	const previewHeadless = await service.rewindPreview({ sessionId, n: 2 });
+	assert.equal(previewHeadless.canRevertConversation, true);
+	assert.equal(previewHeadless.canRevertFiles, false);
+	assert.match(previewHeadless.off, /No saved file checkpoint/);
+
+	const branched = await service.branch({ sessionId, n: 1 });
+	const branchedDir = join(env.home, "sessions", branched.sessionId);
+	assert.equal(readMessageRecords(branchedDir).length, 2);
+
+	workspace.openSession(sessionId);
+	const rewound = await service.rewind({ sessionId, n: 1, what: "both" });
+	assert.equal(rewound.conversation, true);
+	assert.equal(readFileSync(join(env.cwd, "app.txt"), "utf8"), "v1\n");
+	assert.equal(readFileSync(join(env.cwd, "cli.txt"), "utf8"), "v3\n");
+	assert.ok(rewound.draft);
+	assert.equal(rewound.draft.text, "Desktop turn 1");
+	assert.equal(rewound.draft.images.length, 1);
+	assert.equal(rewound.draft.images[0].hash, PNG_SECOND_SHA);
+	assert.equal(readMessageRecords(sessionDir).length, 1);
+});
+
+test("HistoryActionsService preserves shared shell and identical-text queued follow-up, and rejects removed edited turns before mutating", async (t) => {
+	// Part 1: shared shell substring and identical-text queued follow-up stay intact across rewind and branch.
+	{
+		const env = makeEnv(t);
+		const steps = [
+			{ kind: "tool", command: "printf 'step0\\n' > step0.txt", description: "Step 0" },
+			{ kind: "text", text: "Turn 0 reply after queued follow-up." },
+			{ kind: "text", text: "Turn 1 reply." },
+		];
+		let stepIdx = 0;
+		const server = createServer(async (req, res) => {
+			for await (const _chunk of req) { /* drain */ }
+			const step = steps[stepIdx++] ?? { kind: "text", text: "Done." };
+			const output = step.kind === "tool"
+				? {
+						type: "function_call",
+						call_id: `call_desk_q_${stepIdx}`,
+						name: "bash",
+						arguments: JSON.stringify({ command: step.command, description: step.description, timeout_s: 10 }),
+				  }
+				: {
+						type: "message",
+						role: "assistant",
+						content: [{ type: "output_text", text: step.text }],
+				  };
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write(
+				`event: response.completed\ndata: ${JSON.stringify({
+					type: "response.completed",
+					response: { id: `resp_desk_q_${stepIdx}`, model: "fake", status: "completed", output: [output], usage: { input_tokens: 40, output_tokens: 4 } },
+				})}\n\n`,
+			);
+			res.end();
+		});
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		t.after(() => new Promise((resolve) => server.close(() => resolve())));
+		const url = `http://127.0.0.1:${server.address().port}`;
+
+		const { workspace, sessionId, waitSettled } = await setupWorkspace(t, env, url);
+		const service = new HistoryActionsService(createHostForWorkspace(workspace, env.home));
+		const sessionDir = join(env.home, "sessions", sessionId);
+
+		const openSession = workspace.workbenchSession(sessionId).open();
+		let queuedDelivered = false;
+		for await (const ev of openSession.submitStream("Investigate failure")) {
+			if (ev.type === "tool_start" && !queuedDelivered) {
+				openSession.queueFollowUp("tests/auth.py::test_login");
+			}
+			if (ev.type === "delivered") queuedDelivered = true;
+		}
+		assert.equal(queuedDelivered, true);
+		await openSession.addSharedShellOutput("pytest -q", "FAILED tests/auth.py::test_login\n", 1);
+		const beforeTurn1 = readTranscriptItems(sessionDir).length;
+
+		let done = waitSettled();
+		workspace.submit({ sessionId, content: { text: "tests/auth.py::test_login", images: [], comments: [] } });
+		await done;
+
+		const branched = await service.branch({ sessionId, n: 0 });
+		const branchedItems = readTranscriptItems(join(env.home, "sessions", branched.sessionId));
+		assert.equal(branchedItems.length, beforeTurn1);
+		assert.ok(JSON.stringify(branchedItems).includes("I ran this command myself"));
+		assert.ok(JSON.stringify(branchedItems).includes("Turn 0 reply after queued follow-up."));
+
+		workspace.openSession(sessionId);
+		const rewound = await service.rewind({ sessionId, n: 1, what: "conversation" });
+		assert.equal(rewound.conversation, true);
+		assert.equal(rewound.draft?.text, "tests/auth.py::test_login");
+		const afterRewind = readTranscriptItems(sessionDir);
+		assert.equal(afterRewind.length, beforeTurn1);
+		assert.ok(JSON.stringify(afterRewind).includes("I ran this command myself"));
+		assert.ok(JSON.stringify(afterRewind).includes("Turn 0 reply after queued follow-up."));
+	}
+
+	// Part 2: edited transcript pruning an earlier duplicate turn rejects removed turn before mutating files,
+	// history, or creating a branch, while allowing rewind of the unique surviving duplicate turn.
+	{
+		const env = makeEnv(t);
+		const steps = [
+			{ kind: "tool", command: "printf 'ok\\n' > setup.txt", description: "Setup" },
+			{ kind: "text", text: "Setup done." },
+			{ kind: "tool", command: "printf 'fail\\n' > test.log", description: "Fail" },
+			{ kind: "text", text: "Tests failed." },
+			{ kind: "tool", command: "printf 'patched\\n' > app.ts", description: "Patch" },
+			{ kind: "text", text: "Patch applied." },
+			{ kind: "tool", command: "printf 'pass\\n' > test.log", description: "Pass" },
+			{ kind: "text", text: "Tests passed." },
+		];
+		let stepIdx = 0;
+		const server = createServer(async (req, res) => {
+			for await (const _chunk of req) { /* drain */ }
+			const step = steps[stepIdx++] ?? { kind: "text", text: "Done." };
+			const output = step.kind === "tool"
+				? {
+						type: "function_call",
+						call_id: `call_desk_edit_${stepIdx}`,
+						name: "bash",
+						arguments: JSON.stringify({ command: step.command, description: step.description, timeout_s: 10 }),
+				  }
+				: {
+						type: "message",
+						role: "assistant",
+						content: [{ type: "output_text", text: step.text }],
+				  };
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write(
+				`event: response.completed\ndata: ${JSON.stringify({
+					type: "response.completed",
+					response: { id: `resp_desk_edit_${stepIdx}`, model: "fake", status: "completed", output: [output], usage: { input_tokens: 40, output_tokens: 4 } },
+				})}\n\n`,
+			);
+			res.end();
+		});
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		t.after(() => new Promise((resolve) => server.close(() => resolve())));
+		const url = `http://127.0.0.1:${server.address().port}`;
+
+		const { workspace, sessionId, waitSettled } = await setupWorkspace(t, env, url);
+		const service = new HistoryActionsService(createHostForWorkspace(workspace, env.home));
+		const sessionDir = join(env.home, "sessions", sessionId);
+
+		for (const prompt of ["fix setup", "run tests", "apply patch", "run tests"]) {
+			const done = waitSettled();
+			workspace.submit({ sessionId, content: { text: prompt, images: [], comments: [] } });
+			await done;
+		}
+
+		const recs = readMessageRecords(sessionDir);
+		const fullItems = readTranscriptItems(sessionDir);
+		const editedItems = [...fullItems.slice(0, recs[1].items), ...fullItems.slice(recs[2].items)];
+		writeFileSync(join(sessionDir, "transcript.json"), `${JSON.stringify({ items: editedItems }, null, 1)}\n`, "utf8");
+
+		const transcriptBefore = readFileSync(join(sessionDir, "transcript.json"));
+		const messagesBefore = readFileSync(join(sessionDir, "messages.json"));
+		const sessionsBefore = readdirSync(join(env.home, "sessions")).sort();
+
+		const preview1 = await service.rewindPreview({ sessionId, n: 1 });
+		assert.equal(preview1.canRevertConversation, false);
+
+		await assert.rejects(() => service.branch({ sessionId, n: 0 }), /took the next message out of the transcript/);
+		await assert.rejects(() => service.rewind({ sessionId, n: 1, what: "both" }), /took this message out of the transcript/);
+		assert.equal(readFileSync(join(env.cwd, "app.ts"), "utf8"), "patched\n");
+		assert.deepEqual(readFileSync(join(sessionDir, "transcript.json")), transcriptBefore);
+		assert.deepEqual(readFileSync(join(sessionDir, "messages.json")), messagesBefore);
+		assert.deepEqual(readdirSync(join(env.home, "sessions")).sort(), sessionsBefore);
+
+		const preview3 = await service.rewindPreview({ sessionId, n: 3 });
+		assert.equal(preview3.canRevertConversation, true);
+		const rewound3 = await service.rewind({ sessionId, n: 3, what: "conversation" });
+		assert.equal(rewound3.conversation, true);
+		assert.equal(rewound3.draft?.text, "run tests");
+		assert.ok(JSON.stringify(readTranscriptItems(sessionDir)).includes("apply patch"));
+		assert.ok(!JSON.stringify(readTranscriptItems(sessionDir)).includes("Tests passed."));
+	}
 });

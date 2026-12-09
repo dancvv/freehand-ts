@@ -624,6 +624,35 @@ test("PR#209 TUI /model conn:<gateway> followed by /thinking keeps gateway confi
 	assert.equal(s3Fresh.agent.cfg.max_output_tokens, 900);
 });
 
+test("Anthropic sends the results of one tool batch together when continuing a saved conversation", async (t) => {
+	const server = await startServer(t, (_body, _req, res) => {
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] }));
+	});
+	const provider = new AnthropicProvider();
+	const calls = ["a", "b"].map(id => ({ type: "tool_use", name: "bash", id, input: { command: "pwd" } }));
+	const items = [
+		{ role: "assistant", content: calls },
+		provider.toolResult("a", "first"),
+		provider.toolResult("b", "second"),
+		provider.note("Next question"),
+	];
+	const saved = structuredClone(items);
+	const ends: number[] = [];
+	await provider.send({
+		...providerCtx({ api_base: server.baseUrl, model: "claude-sonnet-4-5" }, items),
+		updateRequestEnds: count => ends.push(count),
+	});
+	assert.deepEqual(server.requests[0]?.["messages"], [
+		items[0], { role: "user", content: [
+			{ type: "tool_result", tool_use_id: "a", content: "first" },
+			{ type: "tool_result", tool_use_id: "b", content: "second" },
+		] }, items[3],
+	]);
+	assert.deepEqual(ends, [3]);
+	assert.deepEqual(items, saved);
+});
+
 test("PR#248 AnthropicProvider uses user notes on block-cache gateways and remembers auto fallback only after parsed success", async (t) => {
 	const blockServer = await startServer(t, (_body, _req, res) => {
 		res.writeHead(200, { "Content-Type": "application/json" });
@@ -1038,6 +1067,17 @@ test("PR#215 preserves valid edits on enabled overflow, retains compacted baseli
 	fBelow.agent.saveMeta();
 	assert.equal((await fBelow.agent.submit("Below edge.")).status, "replied");
 	assert.equal(edgeSummaries, 0, "disabled compaction must ignore threshold_tokens below window - reserve_tokens");
+
+	const shortHistory = makeTempAgent(t, {
+		provider: "openai-responses", model: "gpt-6", api_base: edgeServer.baseUrl, context_window: 4000,
+	});
+	shortHistory.agent.items = [
+		{ role: "user", content: "Hi" },
+		{ role: "assistant", content: "Hello" },
+	];
+	shortHistory.agent.saveTranscript();
+	assert.equal((await shortHistory.agent.submit("logs ".repeat(2400))).status, "replied");
+	assert.equal(edgeSummaries, 0, "keep a short opening exchange when most tokens belong to the current question");
 
 	const fAbove = makeTempAgent(t, {
 		provider: "openai-responses",

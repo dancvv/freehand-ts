@@ -1053,18 +1053,21 @@ test("bundled headless runtime preserves completed results and valid wire histor
 			const messages = (req2["messages"] as JsonObject[]).filter(isJsonObject);
 			const assistantIdx = messages.findIndex((m) => m["role"] === "assistant");
 			assert.ok(assistantIdx >= 0);
-			const r1 = messages[assistantIdx + 1];
-			const r2 = messages[assistantIdx + 2];
-			assert.equal(r1?.["role"], "user");
-			assert.equal(r2?.["role"], "user");
-			const b1 = Array.isArray(r1?.["content"]) ? r1["content"][0] : null;
-			const b2 = Array.isArray(r2?.["content"]) ? r2["content"][0] : null;
+			const reply = messages[assistantIdx + 1];
+			assert.equal(reply?.["role"], "user");
+			const blocks = reply?.["content"];
+			assert.ok(Array.isArray(blocks));
+			assert.equal(blocks.length, 2);
+			const [b1, b2] = blocks;
 			assert.ok(isJsonObject(b1) && isJsonObject(b2));
 			assert.equal(b1["tool_use_id"], "toolu_1");
 			assert.match(String(b1["content"]), /DONE_anthropic/);
 			assert.equal(b2["tool_use_id"], "toolu_2");
 			assert.equal(b2["content"], INTERRUPTED_TOOL_RESULT);
 			assert.equal(b2["is_error"], true);
+			const savedResults = transcript.items.filter(m => Array.isArray(m["content"]) &&
+				m["content"].some(part => isJsonObject(part) && part["type"] === "tool_result"));
+			assert.deepEqual(savedResults.map(m => m["content"]), [[b1], [b2]]);
 			assert.deepEqual(new AnthropicProvider().openCalls(messages), []);
 		} else {
 			const contents = (req2["contents"] as JsonObject[]).filter(isJsonObject);

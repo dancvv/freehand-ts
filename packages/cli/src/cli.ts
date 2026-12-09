@@ -41,6 +41,7 @@ import {
 	createBashExecutor,
 	createSession,
 	credentialsProblem,
+	DEFAULT_SESSION_MODEL,
 	discoverSkills,
 	exportSessionHtml,
 	exportSessionMarkdown,
@@ -64,6 +65,7 @@ import {
 	nativeSandbox,
 	newSessionConfig,
 	normalizeEffortInput,
+	planSwitchProviderProfile,
 	readSessionConfig,
 	readSettings,
 	refreshModelsCache,
@@ -82,6 +84,8 @@ import {
 	syncModelCatalog,
 	TRASHED_AT,
 	trashSession,
+	withSettingsLock,
+	writeSettings,
 	type McpServerSpec,
 	type SandboxMode,
 	type SessionMcpServerSpec,
@@ -785,12 +789,33 @@ async function handleLoginCommand(
 		configuredSandboxMode(io.homeDir);
 		await store.setApiKey(targetEnv, key);
 		io.stdout.write(`Saved ${targetEnv} in ${store.path} (mode 0600).\n`);
-		if (preset && (makeDefault || Object.keys(loadSettings(io.homeDir)).length === 0)) {
-			await saveSetting("provider", preset.provider, io.homeDir);
-			await saveSetting("api_key_env", preset.api_key_env, io.homeDir);
-			if (preset.api_base) await saveSetting("api_base", preset.api_base, io.homeDir);
-			if (preset.model) await saveSetting("model", preset.model, io.homeDir);
-			io.stdout.write(`New sessions now default to ${preset.label}.\n`);
+		if (preset) {
+			let switched = false;
+			try {
+				await withSettingsLock(() => {
+					const data = readSettings(io.homeDir);
+					if (!makeDefault && Object.keys(data).length > 0) return;
+					const plan = planSwitchProviderProfile(data, {
+						provider: preset.provider,
+						apiBase: preset.api_base ?? null,
+						apiKeyEnv: targetEnv,
+						auth: "api_key",
+						model: preset.model ?? null,
+						label: keyEnv ? `${preset.label} (${targetEnv})` : preset.label,
+					});
+					writeSettings(plan.nextSettings, io.homeDir);
+					switched = true;
+				}, io.homeDir);
+			} catch (err) {
+				if (err instanceof SettingsError) {
+					io.stderr.write(`${err.message}\n`);
+					return 2;
+				}
+				throw err;
+			}
+			if (switched) {
+				io.stdout.write(`New sessions now default to ${preset.label}.\n`);
+			}
 		}
 		return 0;
 	}
@@ -814,6 +839,29 @@ async function handleLoginCommand(
 			return 1;
 		}
 		io.stdout.write(`Using ChatGPT plan · Manage usage: ${USAGE_URL}\n`);
+		if (makeDefault) {
+			try {
+				await withSettingsLock(() => {
+					const data = readSettings(io.homeDir);
+					const plan = planSwitchProviderProfile(data, {
+						provider: "openai-responses",
+						apiBase: null,
+						apiKeyEnv: "OPENAI_API_KEY",
+						auth: "chatgpt",
+						model: DEFAULT_SESSION_MODEL,
+						label: "ChatGPT",
+					});
+					writeSettings(plan.nextSettings, io.homeDir);
+				}, io.homeDir);
+			} catch (err) {
+				if (err instanceof SettingsError) {
+					io.stderr.write(`${err.message}\n`);
+					return 2;
+				}
+				throw err;
+			}
+			io.stdout.write("New sessions now default to ChatGPT.\n");
+		}
 		return 0;
 	} catch (err) {
 		io.stderr.write(`Sign-in failed: ${err instanceof AuthError ? err.message : String(err)}\n`);

@@ -1,6 +1,15 @@
 // Prompt text and Bash schema from Microsoft FreeHand (prompt.md, session.py, runtime/agent.py).
 // Copyright (c) Microsoft Corporation. SPDX-License-Identifier: MIT
 
+export function withoutContextPrefix(text: string): string {
+	if (!text.startsWith("<context>")) return text;
+	const end = /^<context>\r?\n<environment>/.test(text)
+		? /<\/(?:environment|user_instructions|project_instructions|skills|mcp_servers)>\r?\n<\/context>(?:\r?\n){0,2}/
+		: /<\/context>(?:\r?\n){0,2}/;
+	const match = end.exec(text);
+	return match ? text.slice(match.index + match[0].length) : text;
+}
+
 export const VERBATIM_PROMPT = [
 	"You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.",
 	"",

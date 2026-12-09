@@ -43,6 +43,7 @@ import {
 	proxyFetch,
 	VERBATIM_PROMPT,
 	withDefaultUserAgent,
+	withoutContextPrefix,
 	withFileLock,
 	type AgentConfig,
 	type AuthMode,
@@ -77,6 +78,7 @@ import {
 export const DEFAULT_SESSION_MODEL = "gpt-6.1-sol";
 export const DEFAULT_CATALOG_URL = "https://models.dev/api.json";
 export const TRASHED_AT = ".trashed-at";
+export const MAX_SAVED_CONNECTIONS = 100;
 const MODELS_TTL_S = 24 * 3600;
 
 export { DISPLAY_NOTE, INTERACTIVE_NOTE };
@@ -87,6 +89,10 @@ const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<ProviderName, string | null>> 
 	gemini: "gemini-4-neon",
 	"openai-chat": null,
 };
+
+export function defaultModelForProvider(provider: ProviderName): string | null {
+	return DEFAULT_MODELS_BY_PROVIDER[provider];
+}
 
 const USER_SETTINGS_KEYS = new Set([
 	"model",
@@ -470,6 +476,252 @@ export function syncConnection(data: MutableJsonObject): void {
 			[cid]: nextProfile,
 		};
 	}
+}
+
+interface StoredConnectionProfile extends JsonObject {
+	readonly name: string;
+	readonly config: JsonObject;
+}
+
+export interface ConnectionSwitchPlan {
+	readonly connectionId: string | null;
+	readonly profileConfig: MutableJsonObject;
+	readonly nextSettings: MutableJsonObject;
+}
+
+export interface SwitchProviderTarget {
+	readonly provider: ProviderName;
+	readonly apiBase?: string | null;
+	readonly apiKeyEnv?: string | null;
+	readonly auth?: AuthMode;
+	readonly model?: string | null;
+	readonly overrideExistingModel?: boolean;
+	readonly label?: string;
+}
+
+const FLAT_CONNECTION_IDENTITY_KEYS = [
+	"provider",
+	"gateway",
+	"model",
+	"api_base",
+	"auth",
+	"api_key_env",
+	"request_extra",
+	"model_options",
+	"service_tier",
+	"cache_control_mode",
+] as const;
+
+function extractConnectionConfig(settings: JsonObject): MutableJsonObject {
+	const out: MutableJsonObject = {};
+	for (const key of CONNECTION_SETTINGS_KEYS) {
+		if (Object.hasOwn(settings, key) && settings[key] !== undefined) {
+			out[key] = structuredClone(settings[key]);
+		}
+	}
+	return out;
+}
+
+function hasConfiguredFlatConnection(flat: JsonObject): boolean {
+	return FLAT_CONNECTION_IDENTITY_KEYS.some((key) => Object.hasOwn(flat, key) && flat[key] !== undefined);
+}
+
+function profileLabelForConfig(config: JsonObject): string {
+	if (gatewaySetting(config)) return "Gateway";
+	const [prov, base, env] = connectionIdentityBase(config);
+	for (const spec of Object.values(SERVICES)) {
+		const specBase = normalizeEndpointUrl(spec.api_base ?? getProvider(spec.provider).defaultApiBase);
+		if (spec.provider === prov && specBase === base && spec.api_key_env === env) {
+			return spec.label;
+		}
+	}
+	return "Current connection";
+}
+
+function generateProfileId(profiles: ReadonlyMap<string, StoredConnectionProfile>): string {
+	let cid: string;
+	do {
+		cid = randomUUID().replaceAll("-", "").slice(0, 12);
+	} while (profiles.has(cid));
+	return cid;
+}
+
+function materializeConnectionProfiles(settings: JsonObject) {
+	const profiles = new Map<string, StoredConnectionProfile>();
+	const rawProfiles = settings["connections"];
+	if (rawProfiles !== undefined) {
+		if (!isJsonObject(rawProfiles) || Object.keys(rawProfiles).length > MAX_SAVED_CONNECTIONS) {
+			throw new SettingsError("Invalid connection profiles.");
+		}
+		for (const [cid, entry] of Object.entries(rawProfiles)) {
+			if (!isJsonObject(entry) || typeof entry["name"] !== "string" || !isJsonObject(entry["config"])) {
+				throw new SettingsError("Each saved connection needs an ID, a name and a configuration object.");
+			}
+			profiles.set(cid, { ...entry, name: entry["name"], config: entry["config"] });
+		}
+	}
+	let active = typeof settings["active_connection"] === "string" ? settings["active_connection"] : "";
+	const existing = active ? profiles.get(active) : undefined;
+	const flat = extractConnectionConfig(settings);
+	if (!existing) {
+		if (profiles.size >= MAX_SAVED_CONNECTIONS) {
+			throw new SettingsError("Choose an active connection in config.json before adding another.");
+		}
+		active = profiles.has("current") ? generateProfileId(profiles) : "current";
+		profiles.set(active, { name: profileLabelForConfig(flat), config: flat });
+	} else if (Object.keys(flat).length > 0) {
+		const config = { ...existing.config };
+		for (const key of CONNECTION_SETTINGS_KEYS) delete config[key];
+		const profile: StoredConnectionProfile & MutableJsonObject = { ...existing, config: { ...config, ...flat } };
+		if (!sameConnectionService(existing.config, flat)) delete profile["models"];
+		profiles.set(active, profile);
+	}
+	return { active, profiles };
+}
+
+function validateTargetProfileConfig(profileConfig: JsonObject): void {
+	const gw = gatewaySetting(profileConfig);
+	if (profileConfig["auth"] !== undefined && !isAuthMode(profileConfig["auth"])) {
+		throw new SettingsError(`Unsupported auth mode: ${String(profileConfig["auth"])}`);
+	}
+	if (gw !== null) {
+		const model =
+			typeof profileConfig["model"] === "string" && profileConfig["model"].trim()
+				? profileConfig["model"].trim()
+				: DEFAULT_SESSION_MODEL;
+		const route = gatewayRoute(model, gw);
+		try {
+			parseAgentConfig({
+				...structuredClone(profileConfig),
+				...route,
+				model,
+				gateway: gw,
+			});
+		} catch (err) {
+			throw err instanceof SettingsError ? err : new SettingsError(err instanceof Error ? err.message : String(err));
+		}
+		return;
+	}
+	if (profileConfig["provider"] !== undefined && !isProviderName(profileConfig["provider"])) {
+		throw new SettingsError(`Unsupported provider: ${String(profileConfig["provider"])}`);
+	}
+	const provName: ProviderName = isProviderName(profileConfig["provider"]) ? profileConfig["provider"] : "openai-responses";
+	const prov = getProvider(provName);
+	const apiBase =
+		typeof profileConfig["api_base"] === "string" && profileConfig["api_base"].trim()
+			? profileConfig["api_base"].trim()
+			: prov.defaultApiBase;
+	if (!apiBase) {
+		throw new SettingsError(`Provide an API base for ${provName} in a new session or use a configured gateway.`);
+	}
+	const model =
+		(typeof profileConfig["model"] === "string" && profileConfig["model"].trim()
+			? profileConfig["model"].trim()
+			: null) ?? DEFAULT_MODELS_BY_PROVIDER[provName];
+	if (!model) {
+		throw new SettingsError("Choose a default model before using this connection.");
+	}
+	try {
+		parseAgentConfig({
+			...structuredClone(profileConfig),
+			provider: provName,
+			api_base: apiBase,
+			model,
+		});
+	} catch (err) {
+		throw err instanceof SettingsError ? err : new SettingsError(err instanceof Error ? err.message : String(err));
+	}
+}
+
+function connectionSwitchPlan(
+	data: JsonObject,
+	config: JsonObject,
+	connectionId: string | null,
+	profiles?: ReadonlyMap<string, StoredConnectionProfile>,
+): ConnectionSwitchPlan {
+	validateTargetProfileConfig(config);
+	const nextSettings = structuredClone(data) as MutableJsonObject;
+	applyProfileToTopLevel(nextSettings, config);
+	if (connectionId !== null && profiles) {
+		nextSettings["active_connection"] = connectionId;
+		nextSettings["connections"] = structuredClone(Object.fromEntries(profiles));
+	} else {
+		delete nextSettings["active_connection"];
+	}
+	return { connectionId, profileConfig: structuredClone(config), nextSettings };
+}
+
+export function planActivateConnection(data: JsonObject, connectionId: string): ConnectionSwitchPlan {
+	const rawProfiles = data["connections"];
+	if (!connectionId || !isJsonObject(rawProfiles) || !Object.hasOwn(rawProfiles, connectionId)) {
+		throw new SettingsError(`Connection ${connectionId || "(empty)"} not found.`);
+	}
+	const { profiles } = materializeConnectionProfiles(data);
+	return connectionSwitchPlan(data, profiles.get(connectionId)!.config, connectionId, profiles);
+}
+
+export function planSwitchProviderProfile(data: JsonObject, target: SwitchProviderTarget): ConnectionSwitchPlan {
+	if (!isProviderName(target.provider)) {
+		throw new SettingsError(`Unsupported provider: ${String(target.provider)}`);
+	}
+	if (target.auth !== undefined && !isAuthMode(target.auth)) {
+		throw new SettingsError(`Unsupported auth mode: ${String(target.auth)}`);
+	}
+	const provider = getProvider(target.provider);
+	const apiBase = target.apiBase?.trim() || provider.defaultApiBase;
+	const apiKeyEnv = target.apiKeyEnv?.trim() || provider.defaultApiKeyEnv;
+	const identity: JsonObject = {
+		provider: target.provider,
+		...(apiBase ? { api_base: apiBase } : {}),
+		...(apiKeyEnv ? { api_key_env: apiKeyEnv } : {}),
+		auth: target.auth ?? "api_key",
+	};
+	const requestedModel = target.model?.trim() || null;
+	const flat = extractConnectionConfig(data);
+	const named = data["connections"] !== undefined;
+	const flatMatches = sameConnectionService(flat, identity);
+	const inherited: MutableJsonObject = {};
+	if (!named) {
+		for (const key of ["context_window", "max_output_tokens", "reasoning_effort"]) {
+			if (flat[key] !== undefined) inherited[key] = flat[key];
+		}
+	}
+
+	let profiles: Map<string, StoredConnectionProfile> | undefined;
+	let connectionId: string | null = null;
+	let existing: StoredConnectionProfile | undefined;
+	let config: MutableJsonObject = { ...inherited, ...identity };
+	if (named || (hasConfiguredFlatConnection(flat) && !flatMatches)) {
+		const materialized = materializeConnectionProfiles(data);
+		profiles = materialized.profiles;
+		const { active } = materialized;
+		const matchedId = sameConnectionService(profiles.get(active)!.config, identity)
+			? active
+			: Array.from(profiles).find(([, profile]) => sameConnectionService(profile.config, identity))?.[0];
+		if (matchedId !== undefined) {
+			connectionId = matchedId;
+			existing = profiles.get(matchedId)!;
+			config = { ...existing.config };
+		} else {
+			if (profiles.size >= MAX_SAVED_CONNECTIONS) {
+				throw new SettingsError(`At most ${MAX_SAVED_CONNECTIONS} connections may be saved.`);
+			}
+			connectionId = generateProfileId(profiles);
+		}
+	} else if (flatMatches) {
+		config = { ...flat, ...identity };
+		delete config["gateway"];
+	}
+
+	const existingModel = typeof config["model"] === "string" ? config["model"].trim() || null : null;
+	const model = (target.overrideExistingModel ? requestedModel : null)
+		?? existingModel ?? requestedModel ?? DEFAULT_MODELS_BY_PROVIDER[target.provider];
+	if (model) config["model"] = model;
+	if (profiles && connectionId !== null) {
+		const name = existing?.name ?? target.label ?? profileLabelForConfig(config);
+		profiles.set(connectionId, { ...existing, name, config });
+	}
+	return connectionSwitchPlan(data, config, connectionId, profiles);
 }
 
 export async function saveSetting(
@@ -1655,7 +1907,9 @@ export function newSessionConfig(
 	}
 	config["gateway"] = gw;
 	config["connection_id"] =
-		typeof settings["active_connection"] === "string" ? settings["active_connection"] : "current";
+		typeof settings["active_connection"] === "string" && settings["active_connection"]
+			? settings["active_connection"]
+			: "current";
 
 	const defaults: MutableJsonObject = {};
 	for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"]) {
@@ -1956,8 +2210,7 @@ export function firstUserText(sessionDir: string): string {
 				.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
 				.join("");
 		}
-		const afterCtx = text.includes("</context>") ? (text.split("</context>").at(-1) ?? "") : text;
-		const trimmed = afterCtx.trim();
+		const trimmed = withoutContextPrefix(text).trim();
 		return trimmed ? clipTitle(trimmed.split(/\r?\n/, 1)[0] ?? "") : "";
 	}
 	return "";
@@ -2182,10 +2435,6 @@ export async function trashSession(sessionDir: string, homeDir: string = freehan
 	}, { nonBlocking: true });
 }
 
-function stripContextFromUserText(raw: string): string {
-	return raw.includes("</context>") ? (raw.split("</context>").at(-1) ?? raw).trim() : raw;
-}
-
 export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number = 60): string {
 	const info = sessionInfo(sessionDir);
 	const meta = info?.meta ?? {};
@@ -2234,7 +2483,7 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 			userStarts.push(out.length);
 		}
 		if (kind === "user" && !ev["context_only"]) {
-			const text = stripContextFromUserText(String(ev["text"] ?? ""));
+			const text = withoutContextPrefix(String(ev["text"] ?? ""));
 			out.push(`## You${ev["queued"] ? " (queued while the model worked)" : ""}`, "", text, "");
 		} else if (kind === "user") {
 			out.push("## You (shared)", "", `${fence}text`, String(ev["text"] ?? ""), fence, "");

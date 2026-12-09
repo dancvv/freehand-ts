@@ -23,6 +23,8 @@ import {
 	configuredMcpServers,
 	CONTEXT_WINDOWS,
 	credentialsProblem,
+	DEFAULT_SESSION_MODEL,
+	defaultModelForProvider,
 	discoverSkills,
 	discoverSlashCommands,
 	effortLabel,
@@ -38,6 +40,8 @@ import {
 	modelChanges,
 	modelEfforts,
 	normalizeEffortInput,
+	planActivateConnection,
+	planSwitchProviderProfile,
 	readModelsCache,
 	readSessionConfig,
 	readSettings,
@@ -50,7 +54,7 @@ import {
 	SnapshotConflict,
 	SnapshotError,
 	SnapshotStalePreviewError,
-	syncConnection,
+	type SwitchProviderTarget,
 	withSettingsLock,
 	writeSessionConfig,
 	writeSettings,
@@ -425,14 +429,26 @@ export function availableModelItems(session: FreehandSession): OverlayPickerItem
 		for (const [cid, entry] of Object.entries(rawConnections)) {
 			if (!isJsonObject(entry) || !isJsonObject(entry["config"])) continue;
 			const cfg = entry["config"];
-			const model = typeof cfg["model"] === "string" ? cfg["model"] : "";
+			const gw = gatewaySetting(cfg);
+			const model =
+				typeof cfg["model"] === "string" && cfg["model"].trim()
+					? cfg["model"].trim()
+					: gw
+						? DEFAULT_SESSION_MODEL
+						: isProviderName(cfg["provider"])
+							? (defaultModelForProvider(cfg["provider"]) ?? "")
+							: DEFAULT_SESSION_MODEL;
 			if (!model) continue;
 			const name = typeof entry["name"] === "string" && entry["name"] ? entry["name"] : cid;
-			const prov = typeof cfg["provider"] === "string" ? cfg["provider"] : "openai-responses";
+			const prov = gw
+				? String(gatewayRoute(model, gw)["provider"] ?? "openai-responses")
+				: typeof cfg["provider"] === "string"
+					? cfg["provider"]
+					: "openai-responses";
 			items.push({
 				id: `conn:${cid}`,
 				label: `${model} [${name}]`,
-				detail: `${prov} · saved connection`,
+				detail: `${gw ? "gateway" : prov} · saved connection`,
 				active: cid === activeCid && model === current && prov === session.agent.cfg.provider,
 			});
 		}
@@ -455,65 +471,38 @@ export function availableModelItems(session: FreehandSession): OverlayPickerItem
 	return items;
 }
 
-function readConnectionProfileConfig(data: JsonObject, cid: string): JsonObject | null {
-	const profiles = isJsonObject(data["connections"]) ? data["connections"] : null;
-	const rawEntry = profiles ? profiles[cid] : undefined;
-	const entry = isJsonObject(rawEntry) ? rawEntry : null;
-	return entry && isJsonObject(entry["config"]) ? entry["config"] : null;
-}
+type ConnectionApplyPatch =
+	| { readonly kind: "activate"; readonly connectionId: string }
+	| ({ readonly kind: "service" } & SwitchProviderTarget);
 
 async function applyConnectionToSessionAndDefaults(
 	session: FreehandSession,
-	patch: {
-		readonly model: string;
-		readonly provider?: ProviderName;
-		readonly apiBase?: string | null;
-		readonly apiKeyEnv?: string | null;
-		readonly auth?: "auto" | "api_key" | "chatgpt" | "none";
-		readonly activeConnectionId?: string;
-	},
+	patch: ConnectionApplyPatch,
 ): Promise<void> {
-	const fallbackProvider = patch.provider ?? "openai-responses";
-	const fallbackProv = getProvider(fallbackProvider);
-	const fallbackApiBase = patch.apiBase === undefined ? fallbackProv.defaultApiBase : (patch.apiBase || fallbackProv.defaultApiBase);
-	const fallbackApiKeyEnv = patch.apiKeyEnv === undefined ? fallbackProv.defaultApiKeyEnv : (patch.apiKeyEnv || fallbackProv.defaultApiKeyEnv);
-	const fallbackAuth = patch.auth ?? "api_key";
-
 	await withSettingsLock(async () => {
-		const data: MutableJsonObject = { ...readSettings(session.homeDir) };
-		let targetCfg: JsonObject | null = null;
-		if (patch.activeConnectionId) {
-			syncConnection(data);
-			targetCfg = readConnectionProfileConfig(data, patch.activeConnectionId);
-			if (!targetCfg) {
-				throw new Error(`Connection ${patch.activeConnectionId} not found.`);
-			}
-		}
-		const profileCfg: JsonObject = targetCfg ?? {
-			...(data["context_window"] !== undefined ? { context_window: data["context_window"] } : {}),
-			...(data["max_output_tokens"] !== undefined ? { max_output_tokens: data["max_output_tokens"] } : {}),
-			...(data["reasoning_effort"] !== undefined ? { reasoning_effort: data["reasoning_effort"] } : {}),
-			model: patch.model,
-			provider: fallbackProvider,
-			api_base: fallbackApiBase,
-			api_key_env: fallbackApiKeyEnv,
-			auth: fallbackAuth,
-		};
+		const data = readSettings(session.homeDir);
+		const plan =
+			patch.kind === "activate"
+				? planActivateConnection(data, patch.connectionId)
+				: planSwitchProviderProfile(data, patch);
 
 		await session.editSession(() => {
 			const saved: MutableJsonObject = { ...readSessionConfig(session.sessionDir) };
 			delete saved["accounts"];
 			delete saved["model_defaults"];
-			applyProfileToTopLevel(saved, profileCfg);
+			applyProfileToTopLevel(saved, plan.profileConfig);
 			const gw = gatewaySetting(saved);
-			const model = typeof saved["model"] === "string" && saved["model"] ? saved["model"] : patch.model;
+			const rawModel = typeof saved["model"] === "string" && saved["model"].trim() ? saved["model"].trim() : null;
+			const provCandidate: ProviderName = isProviderName(saved["provider"]) ? saved["provider"] : "openai-responses";
+			const model = rawModel ?? (gw ? DEFAULT_SESSION_MODEL : defaultModelForProvider(provCandidate));
+			if (!model) {
+				throw new Error("Choose a default model before using this connection.");
+			}
 			const route = gw ? gatewayRoute(model, gw) : null;
 			const provName: ProviderName =
 				route && isProviderName(route["provider"])
 					? route["provider"]
-					: isProviderName(saved["provider"])
-						? saved["provider"]
-						: fallbackProvider;
+					: provCandidate;
 			const prov = getProvider(provName);
 			saved["provider"] = provName;
 			saved["model"] = model;
@@ -529,15 +518,11 @@ async function applyConnectionToSessionAndDefaults(
 				saved["api_base"] = prov.defaultApiBase;
 			}
 			saved["gateway"] = gw;
-			if (patch.activeConnectionId) {
-				saved["connection_id"] = patch.activeConnectionId;
-			}
+			saved["connection_id"] = plan.connectionId ?? "current";
 			saved["reasoning_effort"] =
 				typeof saved["reasoning_effort"] === "string"
 					? saved["reasoning_effort"]
-					: patch.activeConnectionId
-						? DEFAULT_CONFIG.reasoning_effort
-						: session.agent.cfg.reasoning_effort;
+					: DEFAULT_CONFIG.reasoning_effort;
 			const defaults: MutableJsonObject = {};
 			for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"]) {
 				defaults[key] = saved[key] ?? null;
@@ -560,13 +545,7 @@ async function applyConnectionToSessionAndDefaults(
 			writeSessionConfig(session.sessionDir, saved);
 		});
 
-		applyProfileToTopLevel(data, profileCfg);
-		if (patch.activeConnectionId) {
-			data["active_connection"] = patch.activeConnectionId;
-		} else {
-			syncConnection(data);
-		}
-		writeSettings(data, session.homeDir);
+		writeSettings(plan.nextSettings, session.homeDir);
 	}, session.homeDir);
 }
 
@@ -1218,31 +1197,34 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		const beforeEffort = session.agent.cfg.reasoning_effort;
 		if (rawChoice.startsWith("conn:")) {
 			const cid = rawChoice.slice(5);
-			const cfg = readConnectionProfileConfig(loadSettings(session.homeDir), cid);
-			if (cfg && typeof cfg["model"] === "string" && cfg["model"]) {
-				await applyConnectionToSessionAndDefaults(session, {
-					model: cfg["model"],
-					activeConnectionId: cid,
-				});
-				const afterOffered = modelEfforts(readSessionConfig(session.sessionDir), session.agent.cfg.model, session.homeDir);
-				if (session.agent.cfg.reasoning_effort !== beforeEffort && afterOffered.length > 0) {
-					printRaw(`  ${styleText(`Reasoning effort: ${effortLabel(beforeEffort, afterOffered)} → ${effortLabel(session.agent.cfg.reasoning_effort, afterOffered)} (${session.agent.cfg.model} takes ${effortsText(afterOffered)})`, { fg: palette.dim })}`);
-				}
-				return;
+			await applyConnectionToSessionAndDefaults(session, {
+				kind: "activate",
+				connectionId: cid,
+			});
+			const afterOffered = modelEfforts(readSessionConfig(session.sessionDir), session.agent.cfg.model, session.homeDir);
+			if (session.agent.cfg.reasoning_effort !== beforeEffort && afterOffered.length > 0) {
+				printRaw(`  ${styleText(`Reasoning effort: ${effortLabel(beforeEffort, afterOffered)} → ${effortLabel(session.agent.cfg.reasoning_effort, afterOffered)} (${session.agent.cfg.model} takes ${effortsText(afterOffered)})`, { fg: palette.dim })}`);
 			}
+			return;
 		}
 		const sessionCfgBefore = readSessionConfig(session.sessionDir);
 		const hasSavedList = savedModelsForConfig(sessionCfgBefore, session.homeDir) !== null;
-		const matchedService = !hasSavedList ? Object.values(SERVICES).find((s) => s.model === rawChoice) : undefined;
+		const matchedService =
+			!hasSavedList && !gatewaySetting(sessionCfgBefore)
+				? Object.values(SERVICES).find((s) => s.model === rawChoice)
+				: undefined;
 		if (matchedService && matchedService.provider !== session.agent.cfg.provider) {
 			const store = new AuthStore(session.homeDir);
 			if (store.resolveApiKey(matchedService.api_key_env)) {
 				await applyConnectionToSessionAndDefaults(session, {
-					model: rawChoice,
+					kind: "service",
 					provider: matchedService.provider,
 					apiBase: matchedService.api_base ?? null,
 					apiKeyEnv: matchedService.api_key_env,
 					auth: "api_key",
+					model: rawChoice,
+					overrideExistingModel: true,
+					label: matchedService.label,
 				});
 				const afterOffered = modelEfforts(readSessionConfig(session.sessionDir), session.agent.cfg.model, session.homeDir);
 				if (session.agent.cfg.reasoning_effort !== beforeEffort && afterOffered.length > 0) {
@@ -1286,7 +1268,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		const serviceItems: OverlayPickerItem[] = Object.entries(SERVICES).map(([id, spec]) => ({
 			id,
 			label: spec.label,
-			detail: `${spec.api_key_env} · ${spec.model}`,
+			detail: `${spec.api_key_env} · ${spec.model ?? defaultModelForProvider(spec.provider) ?? "custom"}`,
 		}));
 		const chosen = await terminal.pickOverlay({
 			title: "Connect a model provider (shared with Desktop via ~/.freehandts)",
@@ -1306,13 +1288,23 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		}
 		const store = new AuthStore(session.homeDir);
 		await store.setApiKey(spec.api_key_env, key.trim());
-		await applyConnectionToSessionAndDefaults(session, {
-			model: spec.model ?? session.agent.cfg.model,
-			provider: spec.provider,
-			apiBase: spec.api_base ?? null,
-			apiKeyEnv: spec.api_key_env,
-			auth: "api_key",
-		});
+		try {
+			await applyConnectionToSessionAndDefaults(session, {
+				kind: "service",
+				provider: spec.provider,
+				apiBase: spec.api_base ?? null,
+				apiKeyEnv: spec.api_key_env,
+				auth: "api_key",
+				model: spec.model ?? null,
+				overrideExistingModel: false,
+				label: spec.label,
+			});
+		} catch (err) {
+			const detail = err instanceof Error ? err.message : String(err);
+			printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} Saved ${spec.api_key_env}, but could not switch connection: ${detail}`);
+			refresh();
+			return;
+		}
 		printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Saved ${spec.api_key_env} and switched to ${styleText(spec.label, { fg: palette.accent, bold: true })} (${session.agent.cfg.model}).`);
 		refresh();
 	};

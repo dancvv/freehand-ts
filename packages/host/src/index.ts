@@ -2,6 +2,7 @@ export * from "./acp-mcp.js";
 export * from "./hooks.js";
 export * from "./linked-worktree.js";
 export * from "./mcp.js";
+export * from "./message-records.js";
 export * from "./model-metadata.js";
 export * from "./project-files.js";
 export * from "./releases.js";

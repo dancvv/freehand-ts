@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { convertTranscript, isProcessAlive, isJsonObject, type JsonObject, type ProviderName } from "@freehandts/core";
+import { convertTranscript, isProcessAlive, isJsonObject, withoutContextPrefix, type JsonObject, type ProviderName } from "@freehandts/core";
 import type { Entry, ToolState } from "./protocol.js";
 
 const journalLimit = 2 * 1024 * 1024;
@@ -130,7 +130,7 @@ export function readHistoryReplay(options: {
 						n: anchors.length,
 						entryIndex: entries.length,
 						replyEntryIndex: null,
-						text: stripContext(rawText).trim(),
+						text: withoutContextPrefix(rawText).trim(),
 						imagesCount,
 						ts: typeof event["ts"] === "number" && Number.isFinite(event["ts"]) ? event["ts"] : null,
 					});
@@ -324,7 +324,7 @@ function readNativeReplay(items: readonly JsonObject[], provider: ProviderName):
 						n: anchors.length,
 						entryIndex: result.length,
 						replyEntryIndex: null,
-						text: stripContext(text).trim(),
+						text: withoutContextPrefix(text).trim(),
 						imagesCount: images,
 						ts: null,
 					});
@@ -364,13 +364,8 @@ function readNativeReplay(items: readonly JsonObject[], provider: ProviderName):
 	return { entries: result, anchors, latestFailureIndex: null, interrupted: false };
 }
 
-function stripContext(text: string): string {
-	return text.startsWith("<context>") && text.includes("</context>")
-		? text.slice(text.indexOf("</context>") + "</context>".length).trimStart() : text;
-}
-
 function userText(text: string, images: unknown): string {
-	const visible = stripContext(text);
+	const visible = withoutContextPrefix(text);
 	if (typeof images !== "number" || images < 1) return visible;
 	return [visible, images === 1 ? "[1 image]" : `[${images} images]`].filter(Boolean).join("\n");
 }
