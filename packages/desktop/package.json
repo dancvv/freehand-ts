@@ -1,6 +1,6 @@
 {
 	"name": "@freehandts/desktop",
-	"version": "0.1.5",
+	"version": "0.1.6",
 	"license": "MIT",
 	"private": true,
 	"type": "module",
@@ -14,10 +14,10 @@
 		"smoke:markdown": "node test/message-content-smoke.mjs"
 	},
 	"dependencies": {
-		"@freehandts/cli": "0.1.5",
-		"@freehandts/core": "0.1.5",
-		"@freehandts/host": "0.1.5",
-		"@freehandts/sdk": "0.1.5",
+		"@freehandts/cli": "0.1.6",
+		"@freehandts/core": "0.1.6",
+		"@freehandts/host": "0.1.6",
+		"@freehandts/sdk": "0.1.6",
 		"@lydell/node-pty": "1.2.0-beta.18"
 	},
 	"devDependencies": {
