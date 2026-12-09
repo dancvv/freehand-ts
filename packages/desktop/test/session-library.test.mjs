@@ -434,3 +434,262 @@ test("trash, restore, purge, and empty trash isolate data directories and preser
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("PR#155 & PR#215: HTML export preserves image pairing across rewind and labels fallback compaction", () => {
+	const root = makeTempRoot("fht-export-rewind-img-");
+	try {
+		const homeDir = join(root, "home");
+		const project = join(root, "project");
+		mkdirSync(homeDir, { recursive: true });
+		mkdirSync(project, { recursive: true });
+		const { id, dir } = createSession({ cwd: project, homeDir, interactive: true });
+		const secondPng = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9p8AAAAASUVORK5CYII=",
+			"base64",
+		);
+		mkdirSync(join(dir, "images"), { recursive: true });
+		writeFileSync(join(dir, "images", "001-abandoned.png"), TINY_PNG);
+		writeFileSync(join(dir, "images", "002-kept.png"), secondPng);
+		mkdirSync(join(dir, "log"), { recursive: true });
+		const journal = [
+			{ ts: 1, turn: 1, kind: "user", text: "Abandoned with first image", images: 1 },
+			{ ts: 1.5, turn: 1, kind: "user", text: "Queued image before rewind", queued: true, images: 1 },
+			{ ts: 2, turn: 1, kind: "assistant", text: "Old answer" },
+			{ ts: 3, turn: 1, kind: "rewind", users: 0 },
+			{ ts: 3.5, turn: 2, kind: "user", text: "Surviving queued image", queued: true, images: 1 },
+			{ ts: 4, turn: 2, kind: "user", text: "Replacement with second image", images: 1 },
+			{ ts: 5, turn: 2, kind: "compaction", tokens_before: 5000, estimated_tokens_after: 900, fallback: true },
+			{ ts: 6, turn: 2, kind: "assistant", text: "New answer" },
+		];
+		writeFileSync(join(dir, "log", "journal.jsonl"), `${journal.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8");
+		writeJson(join(dir, ".state", "meta.json"), { turn: 2, status: "idle", model_calls: 2, tool_calls: 0, input_tokens: 100, cached_tokens: 0, output_tokens: 20, cost_usd: 0, cost_known: true });
+
+		const rendered = renderSessionExport({ homeDir, sessionId: id, format: "html" });
+		assert.equal(rendered.content.includes("Abandoned with first image"), false);
+		assert.ok(rendered.content.includes("Replacement with second image"));
+		assert.equal(rendered.content.includes(TINY_PNG.toString("base64")), false, "must not attach rewound message's image");
+		assert.ok(rendered.content.includes(secondPng.toString("base64")), "must attach replacement message's own image");
+		const replacementIdx = rendered.content.indexOf("Replacement with second image");
+		const imgIdx = rendered.content.indexOf(secondPng.toString("base64"));
+		assert.ok(imgIdx > replacementIdx, "surviving queued message must not steal replacement message's image");
+		assert.ok(rendered.content.includes("Context nearly full, compacted as a fallback"));
+
+		// Records-aware session: a URL-only image message (omitted pictures) followed by a local PNG must keep the PNG on the second message.
+		const recSession = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(recSession.dir, "images"), { recursive: true });
+		writeFileSync(join(recSession.dir, "images", "0001.png"), secondPng);
+		mkdirSync(join(recSession.dir, "log"), { recursive: true });
+		writeFileSync(
+			join(recSession.dir, "log", "journal.jsonl"),
+			[
+				{ ts: 1, turn: 1, kind: "user", text: "Remote URL picture", images: 1 },
+				{ ts: 2, turn: 1, kind: "assistant", text: "First reply" },
+				{ ts: 3, turn: 2, kind: "user", text: "Local PNG picture", images: 1 },
+				{ ts: 4, turn: 2, kind: "assistant", text: "Second reply" },
+			].map((e) => JSON.stringify(e)).join("\n") + "\n",
+			"utf8",
+		);
+		writeJson(join(recSession.dir, "messages.json"), [
+			{ items: 0, commit: null, text: "Remote URL picture", time: 1 },
+			{ items: 2, commit: null, text: "Local PNG picture", time: 3, pictures: ["0001.png"] },
+		]);
+		writeJson(join(recSession.dir, ".state", "meta.json"), { turn: 2, status: "idle", model_calls: 2, tool_calls: 0, input_tokens: 50, cached_tokens: 0, output_tokens: 10, cost_usd: 0, cost_known: true });
+		const recHtml = renderSessionExport({ homeDir, sessionId: recSession.id, format: "html" }).content;
+		const localIdx = recHtml.indexOf("Local PNG picture");
+		const pngIdx = recHtml.indexOf(secondPng.toString("base64"));
+		assert.ok(pngIdx > localIdx, "local PNG must render under the second message, not the earlier URL-only message");
+
+		// Mixed SDK + unrecorded headless CLI resume turns must keep each recorded PNG on its own turn.
+		const mixedSession = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(mixedSession.dir, "images"), { recursive: true });
+		writeFileSync(join(mixedSession.dir, "images", "0001.png"), TINY_PNG);
+		writeFileSync(join(mixedSession.dir, "images", "0002.png"), secondPng);
+		mkdirSync(join(mixedSession.dir, "log"), { recursive: true });
+		writeFileSync(
+			join(mixedSession.dir, "log", "journal.jsonl"),
+			[
+				{ ts: 10, turn: 1, kind: "user", text: "SDK first", images: 1 },
+				{ ts: 11, turn: 1, kind: "assistant", text: "R1" },
+				{ ts: 20, turn: 2, kind: "user", text: "CLI middle text", images: 0 },
+				{ ts: 21, turn: 2, kind: "assistant", text: "R2" },
+				{ ts: 30, turn: 3, kind: "user", text: "SDK second", images: 1 },
+				{ ts: 31, turn: 3, kind: "assistant", text: "R3" },
+				{ ts: 40, turn: 4, kind: "user", text: "CLI trailing text", images: 0 },
+				{ ts: 41, turn: 4, kind: "assistant", text: "R4" },
+			].map((e) => JSON.stringify(e)).join("\n") + "\n",
+			"utf8",
+		);
+		writeJson(join(mixedSession.dir, "messages.json"), [
+			{ items: 0, commit: null, text: "SDK first", time: 10, pictures: ["0001.png"] },
+			{ items: 4, commit: null, text: "SDK second", time: 30, pictures: ["0002.png"] },
+		]);
+		writeJson(join(mixedSession.dir, ".state", "meta.json"), { turn: 4, status: "idle", model_calls: 4, tool_calls: 0, input_tokens: 50, cached_tokens: 0, output_tokens: 10, cost_usd: 0, cost_known: true });
+		const mixedHtml = renderSessionExport({ homeDir, sessionId: mixedSession.id, format: "html" }).content;
+		const mixedPairs = Array.from(
+			mixedHtml.matchAll(/<div class="you">([^<]*)<\/div>((?:<img[^>]*>)*)/g),
+			(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+		);
+		assert.deepEqual(mixedPairs, [
+			["SDK first", ["0001.png"]],
+			["CLI middle text", []],
+			["SDK second", ["0002.png"]],
+			["CLI trailing text", []],
+		]);
+
+		// Literal <context>...</context> in user turn 1 must still match messages.json without double-stripping.
+		const ctxSession = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(ctxSession.dir, "images"), { recursive: true });
+		writeFileSync(join(ctxSession.dir, "images", "0001.png"), secondPng);
+		mkdirSync(join(ctxSession.dir, "log"), { recursive: true });
+		writeFileSync(
+			join(ctxSession.dir, "log", "journal.jsonl"),
+			[
+				{ ts: 1, turn: 1, kind: "user", text: "<context>cwd: /tmp</context>\n\n<context>Reference</context>Describe", images: 1 },
+				{ ts: 2, turn: 2, kind: "user", text: "Local photo", images: 1 },
+			].map((e) => JSON.stringify(e)).join("\n") + "\n",
+			"utf8",
+		);
+		writeJson(join(ctxSession.dir, "messages.json"), [
+			{ items: 0, commit: null, text: "<context>Reference</context>Describe", time: 1 },
+			{ items: 2, commit: null, text: "Local photo", time: 2, pictures: ["0001.png"] },
+		]);
+		const ctxPairs = Array.from(
+			renderSessionExport({ homeDir, sessionId: ctxSession.id, format: "html" }).content.matchAll(
+				/<div class="you">([\s\S]*?)<\/div>((?:<img[^>]*>)*)/g,
+			),
+			(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+		);
+		assert.deepEqual(ctxPairs, [
+			["&lt;context&gt;Reference&lt;/context&gt;Describe", []],
+			["Local photo", ["0001.png"]],
+		]);
+
+		// Follow-up SDK turns captioned with unclosed <context> or >4000-char <context>...</context> must still attach their PNG after a URL-only turn.
+		for (const caption of ["<context>", `<context>${"included source text\n".repeat(210)}</context>Review the screenshot`]) {
+			const follow = createSession({ cwd: project, homeDir, interactive: true });
+			mkdirSync(join(follow.dir, "images"), { recursive: true });
+			writeFileSync(join(follow.dir, "images", "0001.png"), secondPng);
+			mkdirSync(join(follow.dir, "log"), { recursive: true });
+			writeFileSync(
+				join(follow.dir, "log", "journal.jsonl"),
+				[
+					{ ts: 1, turn: 1, kind: "user", text: "<context>\ncwd: /tmp\n</context>\n\nReference image", images: 1 },
+					{ ts: 2, turn: 2, kind: "user", text: caption, images: 1 },
+				].map((e) => JSON.stringify(e)).join("\n") + "\n",
+				"utf8",
+			);
+			writeJson(join(follow.dir, "messages.json"), [
+				{ items: 0, commit: null, text: "Reference image", time: 1 },
+				{ items: 2, commit: null, text: caption.slice(0, 4000), time: 2, pictures: ["0001.png"] },
+			]);
+			const followAlts = Array.from(
+				renderSessionExport({ homeDir, sessionId: follow.id, format: "html" }).content.matchAll(
+					/<div class="you">[\s\S]*?<\/div>((?:<img[^>]*>)*)/g,
+				),
+				(m) => [...m[1].matchAll(/alt="([^"]+)"/g)].map((x) => x[1]),
+			);
+			assert.deepEqual(followAlts, [[], ["0001.png"]]);
+		}
+
+		// Missing journal falls back to transcript.json (undefined image counts) and still emits recorded PNGs.
+		const noJournal = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(noJournal.dir, "images"), { recursive: true });
+		writeFileSync(join(noJournal.dir, "images", "0001.png"), TINY_PNG);
+		writeFileSync(join(noJournal.dir, "images", "0002.png"), secondPng);
+		writeJson(join(noJournal.dir, "transcript.json"), {
+			items: [
+				{ type: "message", role: "user", content: [{ type: "input_text", text: "First photo" }] },
+				{ type: "message", role: "user", content: [{ type: "input_text", text: "Second photo" }] },
+			],
+		});
+		writeJson(join(noJournal.dir, "messages.json"), [
+			{ items: 0, commit: null, text: "First photo", time: 1, pictures: ["0001.png"] },
+			{ items: 2, commit: null, text: "Second photo", time: 2, pictures: ["0002.png"] },
+		]);
+		const noJournalPairs = Array.from(
+			renderSessionExport({ homeDir, sessionId: noJournal.id, format: "html" }).content.matchAll(
+				/<div class="you">([^<]*)<\/div>((?:<img[^>]*>)*)/g,
+			),
+			(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+		);
+		assert.deepEqual(noJournalPairs, [
+			["First photo", ["0001.png"]],
+			["Second photo", ["0002.png"]],
+		]);
+
+		// Large session (> 500 turns) with identical text uses timestamps to avoid consuming CLI turn for SDK URL-only record.
+		const largeSession = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(largeSession.dir, "images"), { recursive: true });
+		writeFileSync(join(largeSession.dir, "images", "0001.png"), secondPng);
+		mkdirSync(join(largeSession.dir, "log"), { recursive: true });
+		const largeRows = [
+			{ ts: 1, turn: 1, kind: "user", text: "same", images: 0 },
+			{ ts: 2, turn: 2, kind: "user", text: "same", images: 1 },
+			{ ts: 3, turn: 3, kind: "user", text: "local PNG", images: 1 },
+		];
+		const largeRecs = [
+			{ items: 2, commit: null, text: "same", time: 2 },
+			{ items: 4, commit: null, text: "local PNG", time: 3, pictures: ["0001.png"] },
+		];
+		for (let i = 0; i < 499; i++) {
+			largeRows.push({ ts: i + 4, turn: i + 4, kind: "user", text: `regular ${i}`, images: 0 });
+			largeRecs.push({ items: (i + 3) * 2, commit: null, text: `regular ${i}`, time: i + 4 });
+		}
+		writeFileSync(join(largeSession.dir, "log", "journal.jsonl"), largeRows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+		writeJson(join(largeSession.dir, "messages.json"), largeRecs);
+		const largePairs = Array.from(
+			renderSessionExport({ homeDir, sessionId: largeSession.id, format: "html" }).content.matchAll(
+				/<div class="you">([^<]*)<\/div>((?:<img[^>]*>)*)/g,
+			),
+			(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+		).slice(0, 3);
+		assert.deepEqual(largePairs, [
+			["same", []],
+			["same", []],
+			["local PNG", ["0001.png"]],
+		]);
+
+		// Excess trailing messages.json records (e.g. 16 MiB journal cap) keep 0001.png on turn 2 on both sides of 2M cells and on greedy fallback.
+		for (const { users: userCount, forceGreedy } of [
+			{ users: 1400, forceGreedy: false },
+			{ users: 1415, forceGreedy: false },
+			{ users: 1420, forceGreedy: true },
+		]) {
+			const trunc = createSession({ cwd: project, homeDir, interactive: true });
+			mkdirSync(join(trunc.dir, "images"), { recursive: true });
+			writeFileSync(join(trunc.dir, "images", "0001.png"), secondPng);
+			mkdirSync(join(trunc.dir, "log"), { recursive: true });
+			const tRows = [
+				{ ts: 1, turn: 1, kind: "user", text: "remote pic", images: 1 },
+				{ ts: 2, turn: 2, kind: "user", text: "local pic", images: 1 },
+			];
+			const tRecs = [
+				{ items: 0, commit: null, text: "remote pic", time: 1 },
+				{ items: 2, commit: null, text: "local pic", time: 2, pictures: ["0001.png"] },
+			];
+			for (let i = 2; i < userCount; i++) {
+				tRows.push({ ts: i + 1, turn: i + 1, kind: "user", text: forceGreedy && i === 10 ? "cli unrecorded" : `t${i}`, images: 0 });
+				tRecs.push({ items: i * 2, commit: null, text: `t${i}`, time: i + 1 });
+			}
+			tRecs.push({ items: userCount * 2, commit: null, text: "truncated trailing", time: userCount + 1 });
+			writeFileSync(join(trunc.dir, "log", "journal.jsonl"), tRows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+			writeJson(join(trunc.dir, "messages.json"), tRecs);
+			const tPairs = Array.from(
+				renderSessionExport({ homeDir, sessionId: trunc.id, format: "html" }).content.matchAll(
+					/<div class="you">([^<]*)<\/div>((?:<img[^>]*>)*)/g,
+				),
+				(m) => [m[1], [...m[2].matchAll(/alt="([^"]+)"/g)].map((x) => x[1])],
+			).slice(0, 2);
+			assert.deepEqual(
+				tPairs,
+				[
+					["remote pic", []],
+					["local pic", ["0001.png"]],
+				],
+				`users=${userCount} forceGreedy=${forceGreedy}`,
+			);
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

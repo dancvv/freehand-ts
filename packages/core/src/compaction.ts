@@ -59,6 +59,28 @@ export function resolvedCompactionSettings(cfg: AgentConfig): CompactionSettings
 	};
 }
 
+export function fallbackCompactionSettings(
+	cfg: AgentConfig,
+	resolved: CompactionSettings,
+	overheadTokens: number,
+): CompactionSettings {
+	if (resolved.enabled) return resolved;
+	const windowTokens = cfg.context_window;
+	if (typeof windowTokens !== "number" || windowTokens <= 0) {
+		return { ...resolved, threshold_tokens: null };
+	}
+	const reserve = Math.min(resolved.reserve_tokens, Math.max(256, Math.floor(windowTokens * 0.25)));
+	const limit = Math.max(1, windowTokens - reserve);
+	const available = Math.max(0, limit - Math.max(0, overheadTokens));
+	const keepRecent = Math.min(resolved.keep_recent_tokens, Math.floor(available * 0.5));
+	return {
+		...resolved,
+		threshold_tokens: null,
+		reserve_tokens: reserve,
+		keep_recent_tokens: keepRecent,
+	};
+}
+
 export function compactionThreshold(cfg: AgentConfig, resolved: CompactionSettings): number | null {
 	const fixed = resolved.threshold_tokens;
 	const windowTokens = cfg.context_window;

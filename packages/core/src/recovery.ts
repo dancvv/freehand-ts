@@ -116,7 +116,13 @@ export function readFailedRequest(meta: unknown): AgentMeta["failed_request"] {
 		typeof transcript_sha !== "string" || transcript_sha !== meta["transcript_sha"] || typeof request !== "string") {
 		return undefined;
 	}
-	return { id, turn, transcript_sha, request };
+	return {
+		id,
+		turn,
+		transcript_sha,
+		request,
+		...(entry["prompt_path_env"] === true ? { prompt_path_env: true } : {}),
+	};
 }
 
 export function recordedCallIds(provider: ProviderName, items: readonly JsonObject[]): Set<string> {
