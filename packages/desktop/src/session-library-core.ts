@@ -25,6 +25,7 @@ import {
 	type SessionId,
 } from "@freehandts/core";
 import { normalizeTranscriptItems, sessionInfo, sessionsRootDir, trashSession } from "@freehandts/host";
+import { readMessageRecords } from "@freehandts/sdk";
 import { atomicWrite } from "./composer-store.js";
 import { liveOwner } from "./history.js";
 import { desktopSessionId } from "./paths.js";
@@ -90,6 +91,7 @@ interface ExportTimelineEntry {
 	readonly text?: string;
 	readonly queued?: boolean;
 	readonly images?: number;
+	readonly imageStart?: number;
 	readonly command?: string;
 	readonly description?: string;
 	readonly exitCode?: number | null;
@@ -102,6 +104,7 @@ interface ExportTimelineEntry {
 	readonly itemsAfter?: number;
 	readonly tokensBefore?: number;
 	readonly tokensAfterEst?: number;
+	readonly fallback?: boolean;
 }
 
 export interface RenderedSessionExport {
@@ -589,6 +592,7 @@ function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntry[] {
 	const raw = readBoundedText(journalPath, MAX_JOURNAL_SEARCH_BYTES);
 	const out: ExportTimelineEntry[] = [];
 	const userStartIndices: number[] = [];
+	let imageCursor = 0;
 	let pendingBash: {
 		command: string;
 		description: string;
@@ -632,12 +636,18 @@ function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntry[] {
 				} else {
 					const queued = Boolean(ev["queued"]);
 					if (!queued) userStartIndices.push(out.length);
-					const images = typeof ev["images"] === "number" && Number.isInteger(ev["images"]) && ev["images"] > 0 ? ev["images"] : 0;
+					const images =
+						!queued && typeof ev["images"] === "number" && Number.isInteger(ev["images"]) && ev["images"] > 0
+							? ev["images"]
+							: 0;
+					const imageStart = imageCursor;
+					imageCursor += images;
 					out.push({
 						kind: "user",
 						text: stripLeadingContext(rawText),
 						queued,
 						images,
+						imageStart,
 					});
 				}
 			} else if (kind === "assistant" && typeof ev["text"] === "string" && ev["text"]) {
@@ -678,6 +688,7 @@ function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntry[] {
 					kind,
 					tokensBefore: typeof ev["tokens_before"] === "number" ? ev["tokens_before"] : undefined,
 					tokensAfterEst: typeof ev["estimated_tokens_after"] === "number" ? ev["estimated_tokens_after"] : undefined,
+					fallback: ev["fallback"] === true ? true : undefined,
 					error: typeof ev["error"] === "string" ? ev["error"] : undefined,
 				});
 			} else if (kind === "interrupt") {
@@ -1248,15 +1259,31 @@ export function renderSessionExport(options: {
 	}
 
 	const storedImages = readStoredImages(dir);
-	let imageCursor = 0;
+	const storedSet = new Set(storedImages);
+	const records = readMessageRecords(dir);
+	const acceptedUserCount = timeline.reduce((n, entry) => n + (entry.kind === "user" && !entry.queued ? 1 : 0), 0);
+	const recordOffset = acceptedUserCount - records.length;
+	let acceptedIndex = 0;
 	const parts: string[] = [];
 	for (const entry of timeline) {
 		if (entry.kind === "user") {
-			const count = entry.images ?? 0;
 			let pics = "";
-			for (let k = 0; k < count; k++) {
-				const imgPath = storedImages[imageCursor++];
-				if (imgPath) pics += renderEmbeddedImage(imgPath);
+			if (!entry.queued) {
+				const recIndex = acceptedIndex++ - recordOffset;
+				const record = recIndex >= 0 && recIndex < records.length ? records[recIndex]! : null;
+				if (record && (record.pictures !== undefined || record.items !== undefined)) {
+					for (const name of record.pictures ?? []) {
+						const imgPath = join(dir, "images", name);
+						if (storedSet.has(imgPath)) pics += renderEmbeddedImage(imgPath);
+					}
+				} else {
+					const count = entry.images ?? 0;
+					const start = entry.imageStart ?? 0;
+					for (let k = 0; k < count; k++) {
+						const imgPath = storedImages[start + k];
+						if (imgPath) pics += renderEmbeddedImage(imgPath);
+					}
+				}
 			}
 			const label = `You${entry.queued ? " · sent while the model worked" : ""}`;
 			parts.push(`<div class="entry"><div class="label">${label}</div><div class="you">${escapeHtml(entry.text ?? "")}</div>${pics}</div>`);
@@ -1282,7 +1309,8 @@ export function renderSessionExport(options: {
 			const who = entry.you ? "You edited the context" : "The model edited its context";
 			parts.push(`<div class="note">✂ ${escapeHtml(who)}: ${entry.itemsBefore ?? 0} → ${entry.itemsAfter ?? 0} items</div>`);
 		} else if (entry.kind === "compaction") {
-			parts.push(`<div class="note">Context compacted (${entry.tokensBefore ?? 0} → ${entry.tokensAfterEst ?? 0} est. tokens)</div>`);
+			const head = entry.fallback ? "Context nearly full, compacted as a fallback" : "Context compacted";
+			parts.push(`<div class="note">${head} (${entry.tokensBefore ?? 0} → ${entry.tokensAfterEst ?? 0} est. tokens)</div>`);
 		} else if (entry.kind === "compaction_failed") {
 			parts.push(`<div class="note">Context compaction failed${entry.error ? `: ${escapeHtml(entry.error)}` : ""}</div>`);
 		} else if (entry.kind === "interrupt") {

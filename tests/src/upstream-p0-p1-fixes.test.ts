@@ -1,0 +1,947 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import test from "node:test";
+import { runInteractiveTui } from "@freehandts/cli";
+import {
+	Agent,
+	AnthropicProvider,
+	estimateTokensForValue,
+	isJsonObject,
+	ModelError,
+	OpenAIChatProvider,
+	parseAgentConfig,
+	rejectsTranscriptEdit,
+	toolSpecs,
+	type JsonObject,
+	type ObserverEvent,
+	type ProviderSendContext,
+	type StreamEvent,
+} from "@freehandts/core";
+import { createSession, exportSessionHtml, exportSessionMarkdown, readSettings, syncConnection, writeSettings } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
+
+const TINY_PNG_DATA_URL =
+	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9p8AAAAASUVORK5CYII=";
+
+async function startServer(
+	t: test.TestContext,
+	handler: (body: JsonObject, req: IncomingMessage, res: ServerResponse, index: number) => void,
+): Promise<{ readonly baseUrl: string; readonly requests: JsonObject[] }> {
+	const requests: JsonObject[] = [];
+	const server = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+			const body: JsonObject = isJsonObject(parsed) ? parsed : {};
+			const index = requests.length;
+			requests.push(body);
+			handler(body, req, res, index);
+		});
+	});
+	await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+	t.after(async () => {
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	});
+	const address = server.address();
+	assert.ok(address && typeof address !== "string");
+	return { baseUrl: `http://127.0.0.1:${address.port}/v1`, requests };
+}
+
+function makeTempAgent(
+	t: test.TestContext,
+	config: JsonObject,
+): { readonly agent: Agent; readonly sessionDir: string; readonly workdir: string } {
+	const root = mkdtempSync(join(tmpdir(), "fht-p0p1-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const homeDir = join(root, "home");
+	const workdir = join(root, "work");
+	const sessionDir = join(root, "session");
+	mkdirSync(homeDir, { recursive: true });
+	mkdirSync(workdir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	writeFileSync(
+		join(sessionDir, "config.json"),
+		JSON.stringify({
+			auth: "none",
+			stream: false,
+			workdir,
+			request_max_retries: 0,
+			stream_max_retries: 0,
+			unbounded_connection_retries: false,
+			...config,
+		}),
+	);
+	const agent = new Agent({ sessionDir, homeDir, logToStderr: false });
+	agent.start();
+	return { agent, sessionDir, workdir };
+}
+
+function providerCtx(
+	raw: JsonObject,
+	items: readonly JsonObject[],
+	onStream: (ev: StreamEvent) => void = () => {},
+): ProviderSendContext {
+	return {
+		cfg: parseAgentConfig({ stream: false, ...raw }),
+		prompt: "Fixture prompt.",
+		items,
+		requestEnds: [],
+		tools: toolSpecs(),
+		sessionId: "1234567890abcdef1234567890abcdef",
+		token: "fixture",
+		credentialKind: "api_key",
+		signal: AbortSignal.timeout(10_000),
+		steerable: false,
+		wsDisabled: false,
+		noStreamOptions: false,
+		setNoStreamOptions() {},
+		updateRequestEnds() {},
+		registerSteer() {},
+		fallbackHttp() {},
+		recordSending() {},
+		recordAttemptFailure() {},
+		accountIntermediate() {},
+		onStream,
+	};
+}
+
+test("#263 HTTP 422 missing non-content message field triggers edited-transcript rollback", async (t) => {
+	assert.equal(
+		rejectsTranscriptEdit(
+			new ModelError(
+				422,
+				'{"error":{"message":"Failed to deserialize the JSON body into the target type: messages[121]: missing field `tool_call_id` at line 1 column 153954"}}',
+			),
+		),
+		true,
+	);
+	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"input.0.call_id: invalid type"}}')), true);
+	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"messages[121]:\\nmissing field `tool_call_id`"}}')), true);
+	assert.equal(
+		rejectsTranscriptEdit(
+			new ModelError(
+				422,
+				JSON.stringify({ detail: [{ loc: ["body", "messages", 1, "tool_call_id"], msg: "Field required", type: "missing" }] }),
+			),
+		),
+		true,
+	);
+	assert.equal(
+		rejectsTranscriptEdit(
+			new ModelError(
+				422,
+				JSON.stringify({ detail: [{ loc: ["body", "tools", 0, "name"], msg: "Field required", type: "missing" }] }),
+			),
+		),
+		false,
+	);
+	assert.equal(
+		rejectsTranscriptEdit(
+			new ModelError(422, '{"error":{"message":"messages[0] checked; tools[0]: missing field `name`"}}'),
+		),
+		false,
+	);
+	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"tools[0]: missing field `name`"}}')), false);
+	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"messages.12foo: missing field `x`"}}')), false);
+	assert.equal(rejectsTranscriptEdit(new ModelError(422, '{"error":{"message":"messages[1]: exceeds size limit"}}')), false);
+
+	const server = await startServer(t, (_body, _req, res, index) => {
+		if (index === 1) {
+			res.writeHead(422, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					error: {
+						message: "Failed to deserialize the JSON body into the target type: messages[1]: missing field `tool_call_id`",
+					},
+				}),
+			);
+			return;
+		}
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(
+			JSON.stringify({
+				model: "deepseek-chat",
+				choices: [{ finish_reason: "stop", message: { role: "assistant", content: `ok-${index}` } }],
+			}),
+		);
+	});
+	const { agent, sessionDir } = makeTempAgent(t, {
+		provider: "openai-chat",
+		model: "deepseek-chat",
+		api_base: server.baseUrl,
+	});
+	assert.equal((await agent.submit("first turn")).status, "replied");
+	writeFileSync(
+		join(sessionDir, "transcript.json"),
+		JSON.stringify({ items: [{ role: "user", content: "first turn" }, { role: "tool", content: "broken" }] }),
+	);
+	const res = await agent.submit("second turn");
+	assert.equal(res.status, "replied");
+	assert.equal(res.summary, "ok-2");
+	assert.equal(server.requests.length, 3);
+	const retriedMessages = server.requests[2]?.["messages"];
+	assert.ok(Array.isArray(retriedMessages));
+	assert.equal(
+		retriedMessages.some((m) => isJsonObject(m) && m["role"] === "tool"),
+		false,
+		"broken edited tool message must be reverted from last_good",
+	);
+});
+
+test("#259 Markdown and HTML exports omit rewound messages and ignore queued/shared entries as landmarks", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "fht-export-rewind-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	const cwd = join(root, "proj");
+	mkdirSync(home);
+	mkdirSync(cwd);
+	const created = createSession({ cwd, homeDir: home, interactive: true });
+	mkdirSync(join(created.dir, "log"), { recursive: true });
+	const events: JsonObject[] = [
+		{ kind: "user", text: "Keep question" },
+		{ kind: "user", text: "Queued follow-up", queued: true },
+		{ kind: "user", text: "Shared snippet", context_only: true },
+		{ kind: "assistant", text: "Keep answer" },
+		{ kind: "user", text: "Abandoned question" },
+		{ kind: "tool_call", tool: "bash", args: JSON.stringify({ command: "echo abandoned" }) },
+		{ kind: "rewind", users: 1 },
+		{ kind: "user", text: "Replacement question" },
+		{ kind: "rewind", users: "bad" },
+		{ kind: "assistant", text: "Replacement answer" },
+	];
+	writeFileSync(join(created.dir, "log", "journal.jsonl"), `${events.map((e) => JSON.stringify(e)).join("\n")}\n`);
+
+	const md = exportSessionMarkdown(created.dir);
+	assert.ok(md.includes("Keep question"));
+	assert.ok(md.includes("Queued follow-up"));
+	assert.ok(md.includes("Shared snippet"));
+	assert.ok(md.includes("Keep answer"));
+	assert.ok(md.includes("Replacement question"));
+	assert.ok(md.includes("Replacement answer"));
+	assert.equal(md.includes("Abandoned question"), false);
+	assert.equal(md.includes("echo abandoned"), false);
+	assert.equal((md.match(/^````/gm) ?? []).length % 2, 0);
+
+	const html = exportSessionHtml(created.dir);
+	assert.ok(html.includes("Replacement answer"));
+	assert.equal(html.includes("Abandoned question"), false);
+});
+
+test("PR#204 OpenAIChatProvider reads list-shaped thinking and text content in JSON and SSE responses", async (t) => {
+	const provider = new OpenAIChatProvider();
+	const user = [provider.user([{ type: "input_text", text: "Solve it." }])];
+	const sseChunks = [
+		{ choices: [{ index: 0, delta: { reasoning_content: "plan ", content: [{ type: "thinking", thinking: [{ type: "text", text: "plan " }] }] } }] },
+		{ choices: [{ index: 0, delta: { reasoning_content: "", reasoning: "alias ", content: [{ type: "thinking", thinking: "ignored" }] } }] },
+		{ choices: [{ index: 0, delta: { content: [{ type: "thinking", thinking: "more" }, { type: "text", text: "hello " }] } }] },
+		{ choices: [{ index: 0, delta: { content: [{ type: "text", text: "world" }] }, finish_reason: "stop" }] },
+	];
+	const server = await startServer(t, (body, _req, res) => {
+		if (body["stream"] === true) {
+			res.writeHead(200, { "Content-Type": "text/event-stream" });
+			res.end(`${sseChunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`);
+			return;
+		}
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(
+			JSON.stringify({
+				model: "mistral-large-4",
+				choices: [
+					{
+						finish_reason: "stop",
+						message: {
+							role: "assistant",
+							content: [
+								{ type: "thinking", thinking: [{ type: "text", text: "step 1. " }, { type: "text", text: "step 2." }] },
+								{ type: "text", text: "Final answer." },
+							],
+						},
+					},
+				],
+			}),
+		);
+	});
+
+	const jsonResp = await provider.send(providerCtx({ provider: "openai-chat", api_base: server.baseUrl, model: "mistral-large-4" }, user));
+	assert.ok(isJsonObject(jsonResp.output));
+	assert.equal(jsonResp.output["content"], "Final answer.");
+	assert.equal(jsonResp.output["reasoning_content"], "step 1. step 2.");
+
+	const streamEvents: StreamEvent[] = [];
+	const streamResp = await provider.send(
+		providerCtx(
+			{ provider: "openai-chat", api_base: server.baseUrl, model: "mistral-large-4", stream: true },
+			user,
+			(ev) => streamEvents.push(ev),
+		),
+	);
+	assert.ok(isJsonObject(streamResp.output));
+	assert.equal(streamResp.output["content"], "hello world");
+	assert.equal(streamResp.output["reasoning_content"], "plan alias more");
+	assert.equal(streamEvents.filter((e) => e.kind === "response.reasoning_summary_part.added").length, 1);
+	assert.deepEqual(
+		streamEvents.filter((e) => e.kind === "response.reasoning_summary_text.delta").map((e) => e.delta),
+		["plan ", "alias ", "more"],
+	);
+	assert.deepEqual(
+		streamEvents.filter((e) => e.kind === "response.output_text.delta").map((e) => e.delta),
+		["hello ", "world"],
+	);
+});
+
+test("PR#209 syncConnection drops saved models when service changes and keeps them on same service or gateway model flip", () => {
+	const direct: Record<string, unknown> = {
+		active_connection: "c1",
+		provider: "openai-chat",
+		api_base: "https://api.example.test/v1",
+		model: "model-b",
+		connections: {
+			c1: {
+				name: "Primary",
+				config: { provider: "openai-chat", api_base: "https://api.example.test/v1", model: "model-a" },
+				models: ["model-a", "model-b"],
+			},
+		},
+	};
+	syncConnection(direct as JsonObject);
+	assert.deepEqual((direct["connections"] as Record<string, JsonObject>)["c1"]?.["models"], ["model-a", "model-b"]);
+
+	direct["api_base"] = "https://other.example.test/v1";
+	syncConnection(direct as JsonObject);
+	assert.equal("models" in ((direct["connections"] as Record<string, JsonObject>)["c1"] ?? {}), false);
+
+	const unknownProv: Record<string, unknown> = {
+		active_connection: "c1",
+		provider: "not-a-provider",
+		model: "x",
+		connections: {
+			c1: {
+				name: "Primary",
+				config: { provider: "openai-responses", model: "gpt-6" },
+				models: ["gpt-6"],
+			},
+		},
+	};
+	syncConnection(unknownProv as JsonObject);
+	assert.equal("models" in ((unknownProv["connections"] as Record<string, JsonObject>)["c1"] ?? {}), false);
+
+	const unchangedUnknown: Record<string, unknown> = {
+		active_connection: "c1",
+		provider: "custom-unknown",
+		api_base: "https://custom.example.test/v1",
+		model: "y",
+		connections: {
+			c1: {
+				name: "Custom",
+				config: { provider: "custom-unknown", api_base: "https://custom.example.test/v1", model: "x" },
+				models: ["x", "y"],
+			},
+		},
+	};
+	syncConnection(unchangedUnknown as JsonObject);
+	assert.deepEqual((unchangedUnknown["connections"] as Record<string, JsonObject>)["c1"]?.["models"], ["x", "y"]);
+
+	const gateway: Record<string, unknown> = {
+		active_connection: "gw",
+		gateway: { api_base: "https://gw.example.test/v1" },
+		provider: "openai-responses",
+		model: "gpt-6",
+		connections: {
+			gw: {
+				name: "Corp GW",
+				config: { gateway: { api_base: "https://gw.example.test/v1" }, provider: "openai-responses", model: "claude-opus-5-5" },
+				models: ["gpt-6", "claude-opus-5-5"],
+			},
+		},
+	};
+	syncConnection(gateway as JsonObject);
+	assert.deepEqual((gateway["connections"] as Record<string, JsonObject>)["gw"]?.["models"], ["gpt-6", "claude-opus-5-5"]);
+});
+
+test("PR#209 TUI /model conn:<gateway> followed by /thinking keeps gateway config and saved models", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "fht-tui-gw-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const homeDir = join(root, "home");
+	const cwd = join(root, "work");
+	mkdirSync(homeDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	writeSettings(
+		{
+			active_connection: "directA",
+			provider: "openai-responses",
+			api_base: "https://api.openai.com/v1",
+			api_key_env: "OPENAI_API_KEY",
+			auth: "api_key",
+			model: "gpt-6",
+			connections: {
+				directA: {
+					name: "Direct A",
+					config: {
+						provider: "openai-responses",
+						api_base: "https://api.openai.com/v1",
+						api_key_env: "OPENAI_API_KEY",
+						auth: "api_key",
+						model: "gpt-6",
+					},
+					models: ["gpt-6"],
+				},
+				gwB: {
+					name: "Gateway B",
+					config: {
+						gateway: { api_base: "https://gw.example.test/v1", api_key_env: "GW_API_KEY" },
+						model: "claude-opus-5-5",
+					},
+					models: ["claude-opus-5-5", "gpt-6"],
+				},
+			},
+		},
+		homeDir,
+	);
+	const session = FreehandSession.open({ cwd, homeDir, sandbox: "host" });
+	const input = new PassThrough();
+	const output = new PassThrough();
+	const runPromise = runInteractiveTui({ session, input, output });
+	input.write("y\n/model conn:gwB\n/thinking off\n/quit\n");
+	input.end();
+	assert.equal(await runPromise, 0);
+
+	const after = readSettings(homeDir);
+	assert.equal(after["active_connection"], "gwB");
+	assert.deepEqual(after["gateway"], { api_base: "https://gw.example.test/v1", api_key_env: "GW_API_KEY" });
+	const conns = after["connections"];
+	assert.ok(isJsonObject(conns) && isJsonObject(conns["gwB"]));
+	assert.deepEqual(conns["gwB"]["models"], ["claude-opus-5-5", "gpt-6"]);
+	assert.ok(isJsonObject(conns["gwB"]["config"]));
+	assert.deepEqual(conns["gwB"]["config"]["gateway"], { api_base: "https://gw.example.test/v1", api_key_env: "GW_API_KEY" });
+});
+
+test("PR#248 AnthropicProvider uses user notes on block-cache gateways and remembers auto fallback only after parsed success", async (t) => {
+	const blockServer = await startServer(t, (_body, _req, res) => {
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] }));
+	});
+	const blockProvider = new AnthropicProvider();
+	for (const rawCfg of [
+		{ provider: "anthropic", api_base: blockServer.baseUrl, model: "claude-opus-5-5", cache_control_mode: "blocks" },
+		{ provider: "anthropic", api_base: blockServer.baseUrl, model: "claude-opus-5-5", gateway: { api_base: blockServer.baseUrl } },
+	] satisfies JsonObject[]) {
+		const blockItems = [blockProvider.user([{ type: "input_text", text: "hi" }])];
+		blockProvider.addNote(blockItems, parseAgentConfig(rawCfg), "meter");
+		assert.equal(blockItems.at(-1)?.["role"], "user");
+		await blockProvider.send(
+			providerCtx(rawCfg, [blockProvider.user([{ type: "input_text", text: "hi" }]), { role: "system", content: "legacy meter" }]),
+		);
+		const sentMsgs = blockServer.requests.at(-1)?.["messages"];
+		assert.ok(Array.isArray(sentMsgs));
+		assert.equal(sentMsgs.some((m) => isJsonObject(m) && m["role"] === "system"), false);
+	}
+
+	// Gateway rejecting top-level cache_control switches retry to block cache AND user notes.
+	const adaptiveServer = await startServer(t, (body, _req, res, index) => {
+		const msgs = body["messages"];
+		assert.ok(Array.isArray(msgs));
+		if (index === 0) {
+			assert.equal((msgs.at(-1) as JsonObject)["role"], "system");
+			res.writeHead(400, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: { message: "cache_control: Extra inputs are not permitted" } }));
+			return;
+		}
+		assert.equal(body["cache_control"], undefined);
+		assert.equal((msgs.at(-1) as JsonObject)["role"], "user");
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] }));
+	});
+	const adaptive = new AnthropicProvider();
+	const autoRaw: JsonObject = { provider: "anthropic", api_base: adaptiveServer.baseUrl, model: "claude-opus-5-5" };
+	await adaptive.send(providerCtx(autoRaw, [adaptive.user([{ type: "input_text", text: "hi" }]), { role: "system", content: "meter" }]));
+	assert.equal(adaptiveServer.requests.length, 2);
+	const nextItems = [adaptive.user([{ type: "input_text", text: "next" }])];
+	adaptive.addNote(nextItems, parseAgentConfig(autoRaw), "next meter");
+	assert.equal(nextItems.at(-1)?.["role"], "user");
+
+	// Retry returning an HTTP 200 JSON error envelope must not remember block-cache fallback.
+	const http200ErrServer = await startServer(t, (_body, _req, res, index) => {
+		if (index === 0) {
+			res.writeHead(400, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: { message: "cache_control: Extra inputs are not permitted" } }));
+			return;
+		}
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "retry failed" } }));
+	});
+	const http200ErrProvider = new AnthropicProvider();
+	const http200ErrRaw: JsonObject = { provider: "anthropic", api_base: http200ErrServer.baseUrl, model: "claude-opus-5-5" };
+	await assert.rejects(() =>
+		http200ErrProvider.send(
+			providerCtx(http200ErrRaw, [http200ErrProvider.user([{ type: "input_text", text: "hi" }]), { role: "system", content: "meter" }]),
+		),
+	);
+	assert.equal(http200ErrServer.requests.length, 2);
+	const after200Err = [http200ErrProvider.user([{ type: "input_text", text: "next" }])];
+	http200ErrProvider.addNote(after200Err, parseAgentConfig(http200ErrRaw), "still system");
+	assert.equal(after200Err.at(-1)?.["role"], "system");
+});
+
+test("#242 system prompt uses $FREEHANDTS_SESSION/transcript.json, stays identical across sessions, and resumes legacy failed_request", async (t) => {
+	const a = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6" });
+	const b = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6" });
+	assert.notEqual(a.sessionDir, b.sessionDir);
+	assert.equal(a.agent.prompt, b.agent.prompt);
+	assert.ok(a.agent.prompt.includes("$FREEHANDTS_SESSION/transcript.json"));
+	assert.equal(a.agent.prompt.includes(a.sessionDir), false);
+
+	const srv = await startServer(t, (_body, _req, res) => {
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ id: "r1", model: "gpt-6", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Resumed." }] }] }));
+	});
+	const up = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6", api_base: srv.baseUrl });
+	up.agent.items = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Retry me." }] }];
+	up.agent.saveTranscript();
+	const legacyPrompt = up.agent.prompt.replaceAll("$FREEHANDTS_SESSION/transcript.json", join(up.sessionDir, "transcript.json"));
+	up.agent.meta.status = "error";
+	up.agent.meta.turn = 1;
+	up.agent.meta.failed_request = {
+		id: "legacy-req-1",
+		turn: 1,
+		transcript_sha: up.agent.transcriptSha,
+		request: createHash("sha256").update(JSON.stringify([up.agent.cfg, legacyPrompt])).digest("hex"),
+	};
+	up.agent.saveMeta();
+	// Real config changes must still be rejected.
+	const origModel = up.agent.cfg.model;
+	up.agent.cfg.model = "other-model";
+	await assert.rejects(() => up.agent.retryFailedRequest("legacy-req-1"), /can no longer be resumed/);
+	up.agent.cfg.model = origModel;
+	const resumed = await up.agent.retryFailedRequest("legacy-req-1");
+	assert.equal(resumed.status, "replied");
+	assert.equal(resumed.summary, "Resumed.");
+});
+
+test("PR#215 preserves valid edits on enabled overflow, retains compacted baseline across submits, and ignores threshold_tokens when disabled", async (t) => {
+	// 1. Enabled compaction compacts a valid edited transcript on HTTP 400 overflow instead of reverting the edit.
+	let enabledTurnCalls = 0;
+	const summaryBodies: string[] = [];
+	const enabledServer = await startServer(t, (body, _req, res) => {
+		const isSummary = Array.isArray(body["tools"]) && body["tools"].length === 0;
+		if (isSummary) {
+			summaryBodies.push(JSON.stringify(body));
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					id: "sum_edit",
+					model: "gpt-6",
+					status: "completed",
+					usage: { input_tokens: 40, output_tokens: 10 },
+					output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Summary with SPEC_TOKEN_42." }] }],
+				}),
+			);
+			return;
+		}
+		enabledTurnCalls += 1;
+		if (enabledTurnCalls === 1) {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ id: "t0", model: "gpt-6", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Initial." }] }] }));
+			return;
+		}
+		if (enabledTurnCalls === 2) {
+			res.writeHead(400, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+			return;
+		}
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ id: "t2", model: "gpt-6", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Kept edit." }] }] }));
+	});
+	const fEdit = makeTempAgent(t, {
+		provider: "openai-responses",
+		model: "gpt-6",
+		api_base: enabledServer.baseUrl,
+		context_window: null,
+		compaction: { enabled: true, threshold_tokens: null, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
+	});
+	assert.equal((await fEdit.agent.submit("Start.")).status, "replied");
+	writeFileSync(
+		join(fEdit.sessionDir, "transcript.json"),
+		JSON.stringify({
+			items: [
+				{ type: "message", role: "user", content: [{ type: "input_text", text: `SPEC_TOKEN_42 ${"detail ".repeat(120)}` }] },
+				{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Noted. ".repeat(100) }] },
+			],
+		}),
+	);
+	const editRes = await fEdit.agent.submit("Apply spec.");
+	assert.equal(editRes.status, "replied");
+	assert.equal(editRes.summary, "Kept edit.");
+	assert.equal(summaryBodies.length, 1);
+	assert.ok(summaryBodies[0]?.includes("SPEC_TOKEN_42"), "summary request must include the edited text");
+
+	// 2. After terminal fallback context_full, a subsequent submit keeps the compacted baseline (no transcript_revert).
+	let persistTurnBodies: string[] = [];
+	let persistSummaries = 0;
+	const persistServer = await startServer(t, (body, _req, res) => {
+		const isSummary = Array.isArray(body["tools"]) && body["tools"].length === 0;
+		if (isSummary) {
+			persistSummaries += 1;
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					id: `sum_${persistSummaries}`,
+					model: "gpt-6",
+					status: "completed",
+					usage: { input_tokens: 30, output_tokens: 8 },
+					output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "COMPACTED_BASELINE" }] }],
+				}),
+			);
+			return;
+		}
+		persistTurnBodies.push(JSON.stringify(body));
+		res.writeHead(400, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+	});
+	const fPersist = makeTempAgent(t, {
+		provider: "openai-responses",
+		model: "gpt-6",
+		api_base: persistServer.baseUrl,
+		context_window: null,
+		compaction: { enabled: false, threshold_tokens: null, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
+	});
+	fPersist.agent.items = [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: `ORIGINAL_BLOAT ${"history ".repeat(80)}` }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply. ".repeat(80) }] },
+	];
+	fPersist.agent.saveTranscript();
+	fPersist.agent.saveMeta();
+	assert.equal((await fPersist.agent.submit("First overflow.")).status, "context_full");
+	assert.equal((await fPersist.agent.submit("Second submit.")).status, "context_full");
+	const persistJournal = readFileSync(join(fPersist.sessionDir, "log", "journal.jsonl"), "utf8");
+	assert.equal(persistJournal.includes('"kind":"transcript_revert"'), false, "next submit must not revert fallback compaction");
+	assert.equal(persistTurnBodies.at(-1)?.includes("ORIGINAL_BLOAT"), false, "next submit must not resurrect pre-compaction history");
+	assert.ok(persistTurnBodies.at(-1)?.includes("COMPACTED_BASELINE"));
+
+	// 2b. Concurrent disk edit made while compacted request is in flight survives terminal overflow (both enabled+edited and disabled).
+	for (const enabled of [false, true]) {
+		let turnReq = 0;
+		let concurrentPath = "";
+		const concServer = await startServer(t, (body, _req, res) => {
+			if (Array.isArray(body["tools"]) && body["tools"].length === 0) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ id: "s", model: "gpt-6", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "SHORT_SUM" }] }] }));
+				return;
+			}
+			turnReq += 1;
+			if (turnReq === 2) {
+				const disk = JSON.parse(readFileSync(concurrentPath, "utf8")) as { items: JsonObject[] };
+				disk.items.push({ type: "message", role: "user", content: [{ type: "input_text", text: "CONCURRENT_REQ_99" }] });
+				writeFileSync(concurrentPath, JSON.stringify(disk));
+			}
+			res.writeHead(400, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+		});
+		const fc = makeTempAgent(t, {
+			provider: "openai-responses",
+			model: "gpt-6",
+			api_base: concServer.baseUrl,
+			context_window: null,
+			compaction: { enabled, threshold_tokens: null, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
+		});
+		concurrentPath = join(fc.sessionDir, "transcript.json");
+		fc.agent.items = [
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "Old. ".repeat(80) }] },
+			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Ans. ".repeat(80) }] },
+		];
+		fc.agent.saveTranscript();
+		fc.agent.saveMeta();
+		if (enabled) {
+			writeFileSync(
+				concurrentPath,
+				JSON.stringify({ items: [...fc.agent.items, { type: "message", role: "user", content: [{ type: "input_text", text: "INITIAL_EDIT" }] }] }),
+			);
+		}
+		assert.equal((await fc.agent.submit("Go.")).status, "context_full");
+		assert.ok(readFileSync(concurrentPath, "utf8").includes("CONCURRENT_REQ_99"), `enabled=${enabled}: concurrent edit lost`);
+	}
+
+	// 2d. User edit loaded right before the compacted retry stays pending and rolls back to compacted last_good on validation error.
+	for (const enabled of [false, true]) {
+		let turnReq = 0;
+		let editedPath = "";
+		let sawSummary = false;
+		const preRetryServer = await startServer(t, (body, _req, res) => {
+			if (Array.isArray(body["tools"]) && body["tools"].length === 0) {
+				sawSummary = true;
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ id: "s", model: "gpt-6", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "GOOD_COMPACTED" }] }] }));
+				return;
+			}
+			turnReq += 1;
+			if (turnReq <= 2) {
+				res.writeHead(400, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+				return;
+			}
+			if (JSON.stringify(body).includes("UNSUPPORTED_PART")) {
+				res.writeHead(400, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "invalid input part" } }));
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ id: "ok", model: "gpt-6", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Rolled back cleanly." }] }] }));
+		});
+		const fp = makeTempAgent(t, {
+			provider: "openai-responses",
+			model: "gpt-6",
+			api_base: preRetryServer.baseUrl,
+			context_window: null,
+			compaction: { enabled, threshold_tokens: null, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
+		});
+		editedPath = join(fp.sessionDir, "transcript.json");
+		fp.agent.observer = (ev) => {
+			if (ev.kind === "compaction" && sawSummary) {
+				const disk = JSON.parse(readFileSync(editedPath, "utf8")) as { items: JsonObject[] };
+				disk.items.push({ type: "message", role: "user", content: [{ type: "bad_part", text: "UNSUPPORTED_PART" }] });
+				writeFileSync(editedPath, JSON.stringify(disk));
+			}
+		};
+		fp.agent.items = [
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "Old. ".repeat(80) }] },
+			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Ans. ".repeat(80) }] },
+		];
+		fp.agent.saveTranscript();
+		fp.agent.saveMeta();
+		assert.equal((await fp.agent.submit("First.")).status, "context_full", `enabled=${enabled}`);
+		const recovered = await fp.agent.submit("Second.");
+		assert.equal(recovered.status, "replied", `enabled=${enabled}: bad edit loaded before retry must roll back to compacted baseline`);
+		assert.equal(recovered.summary, "Rolled back cleanly.");
+	}
+
+	// 2c. max_turns: 1 exit right after fallback compaction still keeps compacted baseline on next submit.
+	const maxTurnBodies: string[] = [];
+	const maxTurnServer = await startServer(t, (body, _req, res) => {
+		if (Array.isArray(body["tools"]) && body["tools"].length === 0) {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ id: "s", model: "gpt-6", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "TURN_LIMIT_COMPACTED" }] }] }));
+			return;
+		}
+		maxTurnBodies.push(JSON.stringify(body));
+		res.writeHead(400, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+	});
+	const fm = makeTempAgent(t, {
+		provider: "openai-responses",
+		model: "gpt-6",
+		api_base: maxTurnServer.baseUrl,
+		max_turns: 1,
+		context_window: null,
+		compaction: { enabled: false, threshold_tokens: null, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
+	});
+	fm.agent.items = [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: `PRE_LIMIT_BLOAT ${"history ".repeat(80)}` }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Reply. ".repeat(80) }] },
+	];
+	fm.agent.saveTranscript();
+	fm.agent.saveMeta();
+	assert.equal((await fm.agent.submit("Turn 1.")).status, "stopped_max_turns");
+	await fm.agent.submit("Turn 2.");
+	const fmJournal = readFileSync(join(fm.sessionDir, "log", "journal.jsonl"), "utf8");
+	assert.equal(fmJournal.includes('"kind":"transcript_revert"'), false, "max_turns stop must not allow rollback of fallback compaction");
+	assert.equal(maxTurnBodies.at(-1)?.includes("PRE_LIMIT_BLOAT"), false);
+	assert.ok(maxTurnBodies.at(-1)?.includes("TURN_LIMIT_COMPACTED"));
+
+	// 3. Pre-call fallback ignores threshold_tokens below window - reserve_tokens and triggers with reason "fallback" above it.
+	let edgeSummaries = 0;
+	const edgeServer = await startServer(t, (body, _req, res) => {
+		const isSummary = Array.isArray(body["tools"]) && body["tools"].length === 0;
+		if (isSummary) edgeSummaries += 1;
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(
+			JSON.stringify({
+				id: isSummary ? "sum" : "turn",
+				model: "gpt-6",
+				status: "completed",
+				usage: { input_tokens: 40, output_tokens: 10 },
+				output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: isSummary ? "Short." : "Done." }] }],
+			}),
+		);
+	});
+	const fBelow = makeTempAgent(t, {
+		provider: "openai-responses",
+		model: "gpt-6",
+		api_base: edgeServer.baseUrl,
+		context_window: 50_000,
+		compaction: { enabled: false, threshold_tokens: 10, reserve_tokens: 1000, keep_recent_tokens: 20, model_overrides: {} },
+	});
+	fBelow.agent.items = [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "Edge history. ".repeat(80) }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Edge reply. ".repeat(80) }] },
+	];
+	fBelow.agent.saveTranscript();
+	fBelow.agent.saveMeta();
+	assert.equal((await fBelow.agent.submit("Below edge.")).status, "replied");
+	assert.equal(edgeSummaries, 0, "disabled compaction must ignore threshold_tokens below window - reserve_tokens");
+
+	const fAbove = makeTempAgent(t, {
+		provider: "openai-responses",
+		model: "gpt-6",
+		api_base: edgeServer.baseUrl,
+		context_window: 2400,
+		compaction: { enabled: false, threshold_tokens: 10, reserve_tokens: 600, keep_recent_tokens: 20, model_overrides: {} },
+	});
+	const events: ObserverEvent[] = [];
+	fAbove.agent.observer = (ev) => events.push(ev);
+	fAbove.agent.items = [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "Edge history. ".repeat(260) }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Edge reply. ".repeat(260) }] },
+	];
+	fAbove.agent.saveTranscript();
+	fAbove.agent.saveMeta();
+	assert.equal((await fAbove.agent.submit("Check edge.")).status, "replied");
+	assert.equal(edgeSummaries, 1);
+	assert.ok(events.some((ev) => ev.kind === "compaction_start" && ev.reason === "fallback"));
+});
+
+test("PR#215 real default compaction settings recover across 4K, 8K, 16K, and 32K windows without repeat-compacting", async (t) => {
+	for (const windowTokens of [4_096, 8_192, 16_384, 32_768]) {
+		let summaries = 0;
+		const srv = await startServer(t, (body, _req, res) => {
+			const inputTokens =
+				estimateTokensForValue(body["instructions"] ?? "") +
+				estimateTokensForValue(body["tools"] ?? []) +
+				estimateTokensForValue(body["input"] ?? []);
+			const isSummary = Array.isArray(body["tools"]) && body["tools"].length === 0;
+			if (inputTokens + 512 > windowTokens) {
+				res.writeHead(400, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+				return;
+			}
+			if (isSummary) summaries += 1;
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					id: isSummary ? `sum_${summaries}` : "turn",
+					model: "gpt-6",
+					status: "completed",
+					usage: { input_tokens: inputTokens, output_tokens: 40 },
+					output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: isSummary ? "Concise summary." : "Recovered." }] }],
+				}),
+			);
+		});
+		const fx = makeTempAgent(t, {
+			provider: "openai-responses",
+			model: "gpt-6",
+			api_base: srv.baseUrl,
+			context_window: windowTokens,
+			// Intentionally omit compaction overrides to exercise DEFAULT_COMPACTION (reserve 16384, keep 20000).
+		});
+		const seeded: JsonObject[] = [];
+		const repeatCount = Math.floor(windowTokens / 40);
+		for (let i = 0; i < 40; i += 1) {
+			seeded.push(
+				i % 2 === 0
+					? { type: "message", role: "user", content: [{ type: "input_text", text: "word".repeat(repeatCount) }] }
+					: { type: "message", role: "assistant", content: [{ type: "output_text", text: "word".repeat(repeatCount) }] },
+			);
+		}
+		fx.agent.items = seeded;
+		fx.agent.saveTranscript();
+		fx.agent.saveMeta();
+
+		const first = await fx.agent.submit("Continue.");
+		assert.equal(first.status, "replied", `window=${windowTokens} should recover under real defaults`);
+		assert.ok(summaries >= 1, `window=${windowTokens} should have compacted`);
+		const afterFirst = summaries;
+		const second = await fx.agent.submit("Quick follow-up.");
+		assert.equal(second.status, "replied", `window=${windowTokens} follow-up`);
+		assert.equal(summaries, afterFirst, `window=${windowTokens} should retain headroom and not re-compact immediately`);
+	}
+});
+
+test("#232 append-only mid-turn image edit follows current turn reasoning and tool results", async (t) => {
+	const server = await startServer(t, (_body, _req, res, index) => {
+		res.writeHead(200, { "Content-Type": "application/json" });
+		if (index === 0) {
+			const cmd = [
+				"node -e '",
+				"const fs=require(\"fs\");",
+				"const p=process.env.FREEHANDTS_SESSION+\"/transcript.json\";",
+				"const d=JSON.parse(fs.readFileSync(p,\"utf8\"));",
+				// Reverse key order on existing item to confirm structural equality.
+				"const first=d.items[0];",
+				"d.items[0]={content:first.content,role:first.role,type:first.type};",
+				`d.items.push({type:"message",role:"user",content:[{type:"input_text",text:"c".repeat(401)},{type:"input_image",image_url:"${TINY_PNG_DATA_URL}",detail:"auto"}]});`,
+				"fs.writeFileSync(p,JSON.stringify(d));",
+				"'",
+			].join("");
+			res.end(
+				JSON.stringify({
+					id: "r0",
+					model: "gpt-6.2-astra",
+					status: "completed",
+					output: [
+						{ type: "reasoning", id: "rs_1", encrypted_content: "enc_payload", summary: [] },
+						{
+							type: "function_call",
+							id: "fc_1",
+							call_id: "call_img",
+							name: "bash",
+							arguments: JSON.stringify({ command: cmd, description: "Attach image" }),
+						},
+					],
+				}),
+			);
+			return;
+		}
+		res.end(
+			JSON.stringify({
+				id: "r1",
+				model: "gpt-6.2-astra",
+				status: "completed",
+				output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Saw screenshot." }] }],
+			}),
+		);
+	});
+
+	const { agent } = makeTempAgent(t, {
+		provider: "openai-responses",
+		model: "gpt-6.2-astra",
+		api_base: server.baseUrl,
+		status_line: false,
+	});
+	const res = await agent.submit("View the screenshot.");
+	assert.equal(res.status, "replied");
+	assert.equal(server.requests.length, 2);
+	const input = server.requests[1]?.["input"];
+	assert.ok(Array.isArray(input));
+	const types = input.map((item) => (isJsonObject(item) ? String(item["type"] ?? "") : ""));
+	assert.deepEqual(types.slice(0, 5), ["message", "reasoning", "function_call", "function_call_output", "message"]);
+	const appended = input[4];
+	assert.ok(isJsonObject(appended) && Array.isArray(appended["content"]));
+	assert.equal((appended["content"][1] as JsonObject)["type"], "input_image");
+	const notice = JSON.stringify(input[5]);
+	assert.ok(notice.includes("loaded your edited transcript.json (1 -> 2 items)."));
+	assert.equal(notice.includes("were appended after them"), false);
+
+	// Pre-call ("before the call") image edit with an unsaved queued tail keeps disk-prefix alignment [IMAGE, QUEUED].
+	const pre = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6.2-astra", status_line: false });
+	pre.agent.items = [{ type: "message", role: "user", content: [{ type: "input_text", text: "FIRST" }] }];
+	pre.agent.saveTranscript();
+	pre.agent.items.push({ type: "message", role: "user", content: [{ type: "input_text", text: "QUEUED_MSG" }] });
+	writeFileSync(
+		join(pre.sessionDir, "transcript.json"),
+		JSON.stringify({
+			items: [
+				{ type: "message", role: "user", content: [{ type: "input_text", text: "FIRST" }] },
+				{ type: "message", role: "user", content: [{ type: "input_image", image_url: TINY_PNG_DATA_URL, detail: "auto" }] },
+			],
+		}),
+	);
+	pre.agent.loadTranscriptIfEdited("before the call");
+	assert.equal(pre.agent.items.length, 3);
+	assert.match(JSON.stringify(pre.agent.items[1]), /input_image/);
+	assert.match(JSON.stringify(pre.agent.items[2]), /QUEUED_MSG/);
+});

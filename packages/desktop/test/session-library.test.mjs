@@ -434,3 +434,71 @@ test("trash, restore, purge, and empty trash isolate data directories and preser
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("PR#155 & PR#215: HTML export preserves image pairing across rewind and labels fallback compaction", () => {
+	const root = makeTempRoot("fht-export-rewind-img-");
+	try {
+		const homeDir = join(root, "home");
+		const project = join(root, "project");
+		mkdirSync(homeDir, { recursive: true });
+		mkdirSync(project, { recursive: true });
+		const { id, dir } = createSession({ cwd: project, homeDir, interactive: true });
+		const secondPng = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9p8AAAAASUVORK5CYII=",
+			"base64",
+		);
+		mkdirSync(join(dir, "images"), { recursive: true });
+		writeFileSync(join(dir, "images", "001-abandoned.png"), TINY_PNG);
+		writeFileSync(join(dir, "images", "002-kept.png"), secondPng);
+		mkdirSync(join(dir, "log"), { recursive: true });
+		const journal = [
+			{ ts: 1, turn: 1, kind: "user", text: "Abandoned with first image", images: 1 },
+			{ ts: 1.5, turn: 1, kind: "user", text: "Queued image before rewind", queued: true, images: 1 },
+			{ ts: 2, turn: 1, kind: "assistant", text: "Old answer" },
+			{ ts: 3, turn: 1, kind: "rewind", users: 0 },
+			{ ts: 3.5, turn: 2, kind: "user", text: "Surviving queued image", queued: true, images: 1 },
+			{ ts: 4, turn: 2, kind: "user", text: "Replacement with second image", images: 1 },
+			{ ts: 5, turn: 2, kind: "compaction", tokens_before: 5000, estimated_tokens_after: 900, fallback: true },
+			{ ts: 6, turn: 2, kind: "assistant", text: "New answer" },
+		];
+		writeFileSync(join(dir, "log", "journal.jsonl"), `${journal.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8");
+		writeJson(join(dir, ".state", "meta.json"), { turn: 2, status: "idle", model_calls: 2, tool_calls: 0, input_tokens: 100, cached_tokens: 0, output_tokens: 20, cost_usd: 0, cost_known: true });
+
+		const rendered = renderSessionExport({ homeDir, sessionId: id, format: "html" });
+		assert.equal(rendered.content.includes("Abandoned with first image"), false);
+		assert.ok(rendered.content.includes("Replacement with second image"));
+		assert.equal(rendered.content.includes(TINY_PNG.toString("base64")), false, "must not attach rewound message's image");
+		assert.ok(rendered.content.includes(secondPng.toString("base64")), "must attach replacement message's own image");
+		const replacementIdx = rendered.content.indexOf("Replacement with second image");
+		const imgIdx = rendered.content.indexOf(secondPng.toString("base64"));
+		assert.ok(imgIdx > replacementIdx, "surviving queued message must not steal replacement message's image");
+		assert.ok(rendered.content.includes("Context nearly full, compacted as a fallback"));
+
+		// Records-aware session: a URL-only image message (omitted pictures) followed by a local PNG must keep the PNG on the second message.
+		const recSession = createSession({ cwd: project, homeDir, interactive: true });
+		mkdirSync(join(recSession.dir, "images"), { recursive: true });
+		writeFileSync(join(recSession.dir, "images", "0001.png"), secondPng);
+		mkdirSync(join(recSession.dir, "log"), { recursive: true });
+		writeFileSync(
+			join(recSession.dir, "log", "journal.jsonl"),
+			[
+				{ ts: 1, turn: 1, kind: "user", text: "Remote URL picture", images: 1 },
+				{ ts: 2, turn: 1, kind: "assistant", text: "First reply" },
+				{ ts: 3, turn: 2, kind: "user", text: "Local PNG picture", images: 1 },
+				{ ts: 4, turn: 2, kind: "assistant", text: "Second reply" },
+			].map((e) => JSON.stringify(e)).join("\n") + "\n",
+			"utf8",
+		);
+		writeJson(join(recSession.dir, "messages.json"), [
+			{ items: 0, commit: null, text: "Remote URL picture", time: 1 },
+			{ items: 2, commit: null, text: "Local PNG picture", time: 3, pictures: ["0001.png"] },
+		]);
+		writeJson(join(recSession.dir, ".state", "meta.json"), { turn: 2, status: "idle", model_calls: 2, tool_calls: 0, input_tokens: 50, cached_tokens: 0, output_tokens: 10, cost_usd: 0, cost_known: true });
+		const recHtml = renderSessionExport({ homeDir, sessionId: recSession.id, format: "html" }).content;
+		const localIdx = recHtml.indexOf("Local PNG picture");
+		const pngIdx = recHtml.indexOf(secondPng.toString("base64"));
+		assert.ok(pngIdx > localIdx, "local PNG must render under the second message, not the earlier URL-only message");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

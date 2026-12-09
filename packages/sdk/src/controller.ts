@@ -59,6 +59,7 @@ import {
 	isProviderName,
 	normalizePersistedCost,
 	parseAgentConfig,
+	type CompactionReason,
 	type JsonObject,
 	type JsonValue,
 	type ModelProvider,
@@ -144,7 +145,7 @@ export type SessionEvent =
 	  }
 	| { readonly type: "transport_fallback"; readonly message: string; readonly detail: string }
 	| { readonly type: "delivered"; readonly text: string; readonly id?: string; readonly steered?: boolean; readonly images?: number }
-	| { readonly type: "compaction_start"; readonly tokensBefore: number; readonly reason: "threshold" | "overflow" }
+	| { readonly type: "compaction_start"; readonly tokensBefore: number; readonly reason: CompactionReason }
 	| {
 			readonly type: "compaction";
 			readonly tokensBefore: number;
@@ -152,7 +153,7 @@ export type SessionEvent =
 			readonly oldItems: number;
 			readonly newItems: number;
 			readonly archive: string;
-			readonly reason: "threshold" | "overflow";
+			readonly reason: CompactionReason;
 	  }
 	| { readonly type: "compaction_failed"; readonly error: string }
 	| { readonly type: "turn_result"; readonly result: TurnResult };

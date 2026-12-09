@@ -23,6 +23,7 @@ import {
 	COMPACTION_SYSTEM,
 	compactionThreshold,
 	estimateTokensForValue,
+	fallbackCompactionSettings,
 	fingerprintJson,
 	isContextOverflowError,
 	matchesFingerprint,
@@ -185,10 +186,28 @@ function isImageInputError(body: string): boolean {
 export function rejectsTranscriptEdit(error: ModelError): boolean {
 	if (error.status === 400) return true;
 	if (error.status === 422) {
+		try {
+			const parsed: unknown = JSON.parse(error.body);
+			const detail = isJsonObject(parsed) ? parsed["detail"] : null;
+			if (Array.isArray(detail) && detail.length > 0) {
+				const isHistoryIssue = (entry: unknown): boolean => {
+					if (!isJsonObject(entry) || !Array.isArray(entry["loc"])) return false;
+					const loc = entry["loc"];
+					const start = loc[0] === "body" ? 1 : 0;
+					if ((loc[start] !== "messages" && loc[start] !== "input") || typeof loc[start + 1] !== "number") {
+						return false;
+					}
+					const kind = `${String(entry["type"] ?? "")} ${String(entry["msg"] ?? "")}`;
+					return /\b(?:missing|field required|type|enum|extra|literal|union|value_error|invalid)\b/i.test(kind);
+				};
+				return detail.some(isHistoryIssue);
+			}
+		} catch {
+			// Fall through to plain-text / Serde diagnostic matching.
+		}
 		const message = extractErrorDetail(error.body);
-		return (
-			/\b(?:messages|input)(?:\[\d+\]|\.\d+)\.content\b/i.test(message) &&
-			/\b(?:missing field|invalid type|unknown variant|unknown field)\b/i.test(message)
+		return /\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.[a-z0-9_]+|\[\d+\])*\s*:\s*(?:missing field|invalid type|unknown variant|unknown field)\b/i.test(
+			message,
 		);
 	}
 	if (error.status !== 200 || (error.code !== "validation_error" && error.code !== "invalid_request_error")) {
@@ -751,7 +770,7 @@ export class Agent {
 		}
 		this.prompt = renderPrompt({
 			rawPrompt,
-			transcriptPath: join(this.sessionDir, "transcript.json"),
+			transcriptPath: "$FREEHANDTS_SESSION/transcript.json",
 			imagePartLabel: this.provider.imagePart,
 			...(this.cfg.progress_updates ? { progressPrompt: PROGRESS_PROMPT } : {}),
 		});
@@ -880,19 +899,25 @@ export class Agent {
 
 		const beforeCount = this.savedLen;
 		const oldItems = this.items.slice(0, beforeCount);
+		const t0 = this.contextEst ?? this.meta.last_context_tokens;
+		const est = estimateTokensAfterEdit(t0, oldItems, parsedItems);
+		const appendView =
+			when === "mid-turn" &&
+			tail.length > 0 &&
+			parsedItems.length > beforeCount &&
+			est.imagesAfter > est.imagesBefore &&
+			fingerprintJson(parsedItems.slice(0, beforeCount)) === fingerprintJson(oldItems);
 		this.trace.edit(this.meta.turn, when, oldItems, parsedItems);
-		this.adoptEdit([...parsedItems, ...tail]);
+		this.adoptEdit(appendView ? [...this.items, ...parsedItems.slice(beforeCount)] : [...parsedItems, ...tail]);
 		this.transcriptSha = currentSha;
 		this.diskTranscriptLen = parsedItems.length;
 		this.meta.transcript_edits += 1;
 		const keptNote =
-			tail.length > 0 ? `; the ${tail.length} items of the current turn were appended after them` : "";
+			tail.length > 0 && !appendView ? `; the ${tail.length} items of the current turn were appended after them` : "";
 		this.notes.push(
 			`[harness] loaded your edited transcript.json (${beforeCount} -> ${parsedItems.length} items${keptNote}).`,
 		);
 
-		const t0 = this.contextEst ?? this.meta.last_context_tokens;
-		const est = estimateTokensAfterEdit(t0, oldItems, parsedItems);
 		this.contextEst = est.estimate;
 		const viewed = when !== "between turns" ? viewedImages(oldItems, parsedItems) : null;
 
@@ -1801,13 +1826,28 @@ export class Agent {
 
 	public async compactContext(force: boolean = false): Promise<boolean> {
 		const opts = resolvedCompactionSettings(this.cfg);
-		if (!opts.enabled) return false;
-		const before = this.currentContextTokensEstimate();
-		const limit = compactionThreshold(this.cfg, opts);
-		if (!force && (limit === null || before <= limit)) {
+		const overhead =
+			estimateTokensForValue(this.prompt) + estimateTokensForValue(this.tools as unknown as JsonValue);
+		const effective = fallbackCompactionSettings(this.cfg, opts, overhead);
+		const limit = compactionThreshold(this.cfg, effective);
+		if (!force && limit === null) {
 			return false;
 		}
-		const prepared = prepareCompaction(this.items, opts.keep_recent_tokens);
+		const before = this.currentContextTokensEstimate();
+		if (!force && limit !== null && before <= limit) {
+			return false;
+		}
+		let prepared = prepareCompaction(this.items, effective.keep_recent_tokens);
+		if (!prepared && force && !opts.enabled) {
+			const itemTokens = estimateTokensForValue(this.items);
+			if (itemTokens > 512) {
+				const candidate =
+					prepareCompaction(this.items, Math.floor(itemTokens * 0.5)) ?? prepareCompaction(this.items, 0);
+				if (candidate && estimateTokensForValue([...candidate.history, ...candidate.prefix]) > 256) {
+					prepared = candidate;
+				}
+			}
+		}
 		if (!prepared) return false;
 		this.checkCancel();
 
@@ -1815,7 +1855,7 @@ export class Agent {
 		const originalSha = this.transcriptSha;
 		const lastContext = this.meta.last_context_tokens;
 		const prevEst = this.contextEst;
-		const reason = force ? "overflow" : "threshold";
+		const reason = force ? "overflow" : opts.enabled ? "threshold" : "fallback";
 		this.observe({ kind: "compaction_start", tokensBefore: before, reason });
 
 		let summary = "";
@@ -1839,12 +1879,13 @@ export class Agent {
 				const summaryItems = [this.provider.user([{ type: "input_text", text: content }])];
 				let cap = this.cfg.max_output_tokens ?? 16_384;
 				if (typeof this.cfg.context_window === "number" && this.cfg.context_window > 0) {
+					const summaryMargin = Math.min(1024, Math.floor(this.cfg.context_window * 0.1));
 					cap = Math.min(
 						cap,
 						this.cfg.context_window -
 							estimateTokensForValue(summaryItems) -
 							estimateTokensForValue(COMPACTION_SYSTEM) -
-							1024,
+							summaryMargin,
 					);
 				}
 				if (cap < 256) {
@@ -1919,7 +1960,7 @@ export class Agent {
 		);
 		writeJsonAtomic(archive, { items: originalItems });
 		this.trace.edit(this.meta.turn, "compaction", originalItems, replacement);
-		this.adoptEdit(replacement);
+		this.items = replacement;
 		this.requestEnds = [];
 		delete this.meta.compaction_usage;
 		this.contextEst = this.currentContextTokensEstimate();
@@ -1932,6 +1973,7 @@ export class Agent {
 			new_items: replacement.length,
 			archive,
 			reason,
+			fallback: !opts.enabled,
 		});
 		this.observe({
 			kind: "compaction",
@@ -2141,8 +2183,9 @@ export class Agent {
 			}
 
 			this.meta.turn += 1;
+			let compactedThisTurn = false;
 			if (!overflowCompacted) {
-				await this.compactContext(false);
+				compactedThisTurn = await this.compactContext(false);
 				const costStop = this.costStop();
 				if (costStop) return costStop;
 			}
@@ -2158,7 +2201,10 @@ export class Agent {
 
 			this.observe({ kind: "model_call", turn: this.meta.turn });
 			const compactionEnabled = resolvedCompactionSettings(this.cfg).enabled;
-			const usageCheckpoint = compactionEnabled
+			const trackCompactionUsage =
+				compactionEnabled ||
+				(this.items.length >= 2 && typeof this.cfg.context_window === "number" && this.cfg.context_window > 0);
+			const usageCheckpoint = trackCompactionUsage
 				? {
 						count: this.items.length,
 						prefix: fingerprintJson(this.items),
@@ -2188,20 +2234,12 @@ export class Agent {
 				if (rejectedInput && /\beffort\b|\breasoning_effort\b/i.test(err.body)) {
 					return { status: "error", summary: this.failureText(err) };
 				}
-				if (compactionEnabled && isContextOverflowError(err.status, err.code, err.body)) {
-					if (!overflowCompacted && (await this.compactContext(true))) {
-						overflowCompacted = true;
-						continue;
-					}
-					const costStop = this.costStop();
-					if (costStop) return costStop;
-					const win = this.cfg.context_window ? ` of ${this.cfg.context_window.toLocaleString("en-US")}` : "";
-					return {
-						status: "context_full",
-						summary: `the context no longer fits the model's window${win} tokens (last request: ${this.meta.last_context_tokens.toLocaleString("en-US")} tokens before this turn)`,
-					};
-				}
-				if (this.editedPending && rejectsTranscriptEdit(err)) {
+				const isOverflow = isContextOverflowError(err.status, err.code, err.body);
+				if (
+					this.editedPending &&
+					!(isOverflow && (compactionEnabled || overflowCompacted || compactedThisTurn)) &&
+					rejectsTranscriptEdit(err)
+				) {
 					const good = this.readLastGood();
 					if (good) {
 						this.items = good;
@@ -2216,6 +2254,19 @@ export class Agent {
 						this.saveMeta();
 						continue;
 					}
+				}
+				if (isOverflow) {
+					if (!overflowCompacted && (await this.compactContext(true))) {
+						overflowCompacted = true;
+						continue;
+					}
+					const costStop = this.costStop();
+					if (costStop) return costStop;
+					const win = this.cfg.context_window ? ` of ${this.cfg.context_window.toLocaleString("en-US")}` : "";
+					return {
+						status: "context_full",
+						summary: `the context no longer fits the model's window${win} tokens (last request: ${this.meta.last_context_tokens.toLocaleString("en-US")} tokens before this turn)`,
+					};
 				}
 				if (err.status === 400 && UNPAIRED_TOOL_RE.test(err.body) && this.repairToolPairs() > 0) {
 					continue;
@@ -2253,13 +2304,6 @@ export class Agent {
 					return {
 						status: "stopped_usage_limit",
 						summary: `Usage limit reached on your ChatGPT plan (or on FreeHandTS's share of it). Manage usage: ${USAGE_URL}`,
-					};
-				}
-				if (isContextOverflowError(err.status, err.code, err.body)) {
-					const win = this.cfg.context_window ? ` of ${this.cfg.context_window.toLocaleString("en-US")}` : "";
-					return {
-						status: "context_full",
-						summary: `the context no longer fits the model's window${win} tokens (last request: ${this.meta.last_context_tokens.toLocaleString("en-US")} tokens before this turn)`,
 					};
 				}
 				return { status: "error", summary: this.failureText(err) };
@@ -2587,7 +2631,16 @@ export class Agent {
 			this.loadPrompt();
 			const failure = readFailedRequest(this.meta);
 			const transcript = join(this.sessionDir, "transcript.json");
-			if (!failure || failure.id !== id || failure.request !== this.requestIdentity() ||
+			const legacyPrompt = this.prompt.replaceAll(
+				"$FREEHANDTS_SESSION/transcript.json",
+				join(this.sessionDir, "transcript.json"),
+			);
+			const requestMatches =
+				failure !== undefined &&
+				failure !== null &&
+				(failure.request === this.requestIdentity() ||
+					(legacyPrompt !== this.prompt && failure.request === this.requestIdentity(legacyPrompt)));
+			if (!failure || failure.id !== id || !requestMatches ||
 				this.editedPending || !existsSync(transcript) ||
 				sha256Bytes(readFileSync(transcript)) !== failure.transcript_sha || this.provider.openCalls(this.items).length) {
 				throw new Error("This failed request can no longer be resumed. Review the session or send a new message.");
@@ -2596,8 +2649,8 @@ export class Agent {
 		});
 	}
 
-	private requestIdentity(): string {
-		return sha256Bytes(JSON.stringify([this.cfg, this.prompt]));
+	private requestIdentity(prompt: string = this.prompt): string {
+		return sha256Bytes(JSON.stringify([this.cfg, prompt]));
 	}
 
 	private async runInteractive(hooks?: InteractiveTurnHooks, knownCalls?: Set<string>): Promise<TurnResult> {
