@@ -377,6 +377,7 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 	handle(channels.settings, () => workspace.settings());
 	handle(channels.saveSettings, (change) => workspace.saveSettings(change));
 	handle(channels.probeConnection, (request) => workspace.probeConnection(request));
+	handle(channels.copilotAuth, (request) => workspace.copilotAuth(request));
 	handle(channels.suggest, (request) => workspace.suggest(request));
 	handle(channels.checkUpdates, async (): Promise<AppUpdateCheckResult> => {
 		if (!platform.checkUpdates) {

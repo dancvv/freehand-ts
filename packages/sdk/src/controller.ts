@@ -276,6 +276,7 @@ export function saidItem(provider: ProviderName, text: string): JsonObject | nul
 		case "openai-responses":
 			return { type: "message", role: "assistant", content: [{ type: "output_text", text }] };
 		case "openai-chat":
+		case "copilot":
 			return { role: "assistant", content: text };
 		case "anthropic":
 			return { role: "assistant", content: [{ type: "text", text }] };

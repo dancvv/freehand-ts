@@ -31,6 +31,10 @@ import {
 	CLOUD_PRESETS,
 	cloudEndpoint,
 	connectionApiKey,
+	COPILOT_ENDPOINT,
+	copilotAvailable,
+	copilotInstallHint,
+	copilotModels,
 	DEFAULT_CONFIG,
 	DISPLAY_NOTE,
 	INTERACTIVE_NOTE,
@@ -94,6 +98,7 @@ const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<ProviderName, string | null>> 
 	anthropic: "claude-opus-5-5",
 	gemini: "gemini-4-neon",
 	"openai-chat": null,
+	copilot: "auto",
 };
 
 export function defaultModelForProvider(provider: ProviderName): string | null {
@@ -1291,6 +1296,10 @@ export async function listRemoteModels(
 	timeoutMs: number = 15_000,
 	provider?: ProviderName,
 ): Promise<Array<{ readonly slug: string; readonly name: string; readonly context_window?: number }>> {
+	if (provider === "copilot") {
+		if (normalizeEndpointUrl(apiBase) !== COPILOT_ENDPOINT) throw new Error("GitHub Copilot uses its SDK endpoint.");
+		return copilotModels(freehandHome());
+	}
 	const route = provider ? cloudEndpoint(apiBase, provider) : null;
 	if (route && !hasCloudModelCatalog(route.service)) {
 		throw new Error(cloudCatalogMessage(route.spec.label));
@@ -1361,6 +1370,13 @@ export async function probeRemoteModels(options: {
 	readonly timeoutMs?: number;
 }): Promise<RemoteModelSummary[]> {
 	const provName = options.provider ?? "openai-responses";
+	if (provName === "copilot") {
+		if (normalizeEndpointUrl(options.apiBase) !== COPILOT_ENDPOINT) {
+			throw new Error("GitHub Copilot uses its SDK endpoint.");
+		}
+		const list = await copilotModels(options.homeDir ?? freehandHome());
+		return list.map(({ slug, name }) => ({ slug, display_name: name }));
+	}
 	const route = cloudEndpoint(options.apiBase, provName);
 	if (route && !hasCloudModelCatalog(route.service)) {
 		throw new Error(cloudCatalogMessage(route.spec.label));
@@ -1610,9 +1626,15 @@ export function credentialsProblem(cfg: JsonObject, homeDir: string = freehandHo
 	const provName: ProviderName = isProviderName(cfg["provider"]) ? cfg["provider"] : "openai-responses";
 	const prov = getProvider(provName);
 	const mode = typeof cfg["auth"] === "string" ? cfg["auth"] : "auto";
-	const parsed = parseAgentConfig(cfg);
 	try {
+		const parsed = parseAgentConfig(cfg);
 		validateCredentialTarget(parsed);
+		if (provName === "copilot") {
+			if (mode !== "auto" || (cfg["api_base"] && normalizeEndpointUrl(String(cfg["api_base"])) !== COPILOT_ENDPOINT)) {
+				return "GitHub Copilot uses its SDK account and endpoint.";
+			}
+			return copilotAvailable(homeDir) ? null : copilotInstallHint(homeDir);
+		}
 		const route = cloudEndpoint(parsed.api_base, provName);
 		if (mode === "google") return null;
 		if (route?.spec.key && mode === "api_key") {

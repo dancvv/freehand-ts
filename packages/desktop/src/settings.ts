@@ -4,14 +4,20 @@ import {
 	AuthStore,
 	cloudEndpoint,
 	connectionApiKey,
+	copilotAvailable,
+	copilotInstallHint,
+	copilotStorageNotice,
+	copilotStoragePath,
 	DEFAULT_COMPACTION,
 	getProvider,
 	hasCloudModelCatalog,
+	hasCopilotEnvToken,
 	isJsonObject,
 	isProviderName,
 	parseAgentConfig,
 	parseCompactionSettings,
 	parseServiceTier,
+	readCachedCopilotStatus,
 	validateCredentialTarget,
 	type AuthMode,
 	type CompactionSettings,
@@ -75,7 +81,7 @@ import type {
 	UiLanguage,
 } from "./protocol.js";
 
-const providers: readonly ProviderName[] = ["openai-responses", "openai-chat", "anthropic", "gemini"];
+const providers: readonly ProviderName[] = ["openai-responses", "openai-chat", "anthropic", "gemini", "copilot"];
 const keyNamePattern = /^[A-Za-z_][A-Za-z0-9_]{0,100}$/;
 const connectionIdPattern = /^[A-Za-z0-9_-]{1,80}$/;
 
@@ -101,6 +107,7 @@ const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<ProviderName, string | null>> 
 	anthropic: "claude-opus-5-5",
 	gemini: "gemini-4-neon",
 	"openai-chat": null,
+	copilot: "auto",
 };
 
 export class SettingsRequiredError extends Error {
@@ -412,6 +419,20 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 		nativeSandbox: nativeSandbox(),
 		windows: process.platform === "win32",
 		signedIn: store.hasLogin(),
+		copilot: (() => {
+			const available = copilotAvailable(home);
+			const cached = readCachedCopilotStatus(home);
+			const envToken = hasCopilotEnvToken();
+			return {
+				available,
+				authenticated: Boolean(cached?.authenticated) || (available && envToken),
+				login: cached?.login ?? "",
+				envToken,
+				storagePath: copilotStoragePath(home),
+				storageNotice: copilotStorageNotice(home),
+				installHint: copilotInstallHint(home),
+			};
+		})(),
 		knownModels,
 		persisted,
 		defaultModels,
@@ -1103,6 +1124,9 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 export async function saveKey(home: string, config: JsonObject, key: string | undefined): Promise<void> {
 	if (!key) return;
 	const connection = parseAgentConfig(config);
+	if (connection.provider === "copilot") {
+		throw new Error("GitHub Copilot uses its SDK sign-in or environment token, not a saved API key.");
+	}
 	const name = connection.api_key_env || getProvider(connection.provider).defaultApiKeyEnv;
 	if (!keyNamePattern.test(name)) throw new Error("This connection has an invalid key variable name.");
 	if (connection.auth === "none" || connection.auth === "google" || connection.auth === "chatgpt") {
@@ -1378,6 +1402,13 @@ export async function probeDesktopConnection(
 		});
 		if (!targetApiBase) {
 			return { ok: false, count: 0, error: "Enter the API address for this connection." };
+		}
+		if (targetProvider === "copilot") {
+			if (typedApiKey) {
+				return { ok: false, count: 0, error: "Sign in with GitHub Copilot or use a supported environment token instead of an API key." };
+			}
+			const list = await probeRemoteModels({ provider: targetProvider, apiBase: targetApiBase, token: null, homeDir: home, timeoutMs });
+			return { ok: true, count: list.length, models: list.map((item) => item.slug) };
 		}
 		const route = cloudEndpoint(targetApiBase, targetProvider);
 		if (route && !hasCloudModelCatalog(route.service)) {

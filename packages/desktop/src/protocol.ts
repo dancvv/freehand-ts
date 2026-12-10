@@ -66,6 +66,7 @@ export const channels = {
 	settings: "freehand:settings",
 	saveSettings: "freehand:save-settings",
 	probeConnection: "freehand:probe-connection",
+	copilotAuth: "freehand:copilot-auth",
 	suggest: "freehand:suggest",
 	checkUpdates: "freehand:check-updates",
 	openReleaseUrl: "freehand:open-release-url",
@@ -241,6 +242,41 @@ export interface ConnectionProbeResult {
 	readonly error?: string;
 }
 
+export type CopilotAuthRequest =
+	| { readonly action: "status" }
+	| { readonly action: "begin-login"; readonly allowPlaintext: boolean; readonly makeDefault?: boolean }
+	| { readonly action: "poll-login" }
+	| { readonly action: "cancel-login" }
+	| { readonly action: "logout" };
+
+export type CopilotAuthFlow =
+	| { readonly state: "idle" }
+	| { readonly state: "starting" }
+	| { readonly state: "device-code"; readonly url: string; readonly code: string }
+	| { readonly state: "completed"; readonly login: string }
+	| { readonly state: "error"; readonly message: string };
+
+export interface CopilotAuthState {
+	readonly available: boolean;
+	readonly authenticated: boolean;
+	readonly login: string;
+	readonly envToken: boolean;
+	readonly storagePath: string;
+	readonly storageNotice: string;
+	readonly installHint: string;
+	readonly flow: CopilotAuthFlow;
+}
+
+export interface CopilotSettingsSummary {
+	readonly available: boolean;
+	readonly authenticated: boolean;
+	readonly login: string;
+	readonly envToken: boolean;
+	readonly storagePath: string;
+	readonly storageNotice: string;
+	readonly installHint: string;
+}
+
 export interface ConnectionProfile {
 	readonly id: string;
 	readonly name: string;
@@ -311,6 +347,7 @@ export interface Settings {
 	readonly nativeSandbox: NativeSandbox | null;
 	readonly windows: boolean;
 	readonly signedIn: boolean;
+	readonly copilot?: CopilotSettingsSummary;
 	readonly providers: readonly {
 		readonly name: ProviderName;
 		readonly endpoint: string;
@@ -561,6 +598,7 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 	settings(): Promise<Reply<Settings>>;
 	saveSettings(change: SettingsChange): Promise<Reply<Workspace>>;
 	probeConnection(request?: ProbeConnectionRequest): Promise<Reply<ConnectionProbeResult>>;
+	copilotAuth(request: CopilotAuthRequest): Promise<Reply<CopilotAuthState>>;
 	suggest(request: SuggestionRequest): Promise<Reply<SuggestionResult>>;
 	checkUpdates(): Promise<Reply<AppUpdateCheckResult>>;
 	openReleaseUrl(url: string): Promise<Reply<void>>;
