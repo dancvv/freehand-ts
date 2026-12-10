@@ -12,7 +12,7 @@ import { registerHistoryActions } from "./history-actions-main.js";
 import { HTML_PREVIEW_EXTENSIONS, HtmlPreviewServer } from "./html-preview-server.js";
 import { requireNonEmptyString, validateCloneUrl } from "./ipc-schema.js";
 import { desktopSessionId, projectPath } from "./paths.js";
-import { readArtifactExportBytes, readArtifactImage, readArtifactPreview, resolveArtifactFile } from "./project-artifact.js";
+import { readArtifactExportBytes, readArtifactImage, readArtifactImageBytes, readArtifactPdfBytes, readArtifactPreview, resolveArtifactFile } from "./project-artifact.js";
 import { readProjectPreview } from "./project-file-preview.js";
 import { channels, type AppUpdateCheckResult, type ArtifactAction, type ArtifactActionResult, type Workspace } from "./protocol.js";
 import { renderSessionExport, type RenderedSessionExport } from "./session-library-core.js";
@@ -64,6 +64,7 @@ export interface HostPlatform<W extends HostWindowContext = HostWindowContext> {
 	readonly revealPath: (path: string) => void;
 	readonly openPath: (path: string) => Promise<string>;
 	readonly openExternal: (url: string) => Promise<void>;
+	readonly allowExternalEditor?: boolean;
 	readonly checkUpdates?: () => Promise<AppUpdateCheckResult>;
 	readonly isWindowDestroyed?: (win: W) => boolean;
 }
@@ -79,6 +80,8 @@ export interface RenderedDraftExport {
 export interface HostRuntime {
 	readonly htmlPreviews: HtmlPreviewServer;
 	readonly readBoundArtifactExport: (request: unknown) => Promise<Awaited<ReturnType<typeof readArtifactExportBytes>>>;
+	readonly readBoundArtifactImage: (request: unknown) => Promise<Awaited<ReturnType<typeof readArtifactImageBytes>>>;
+	readonly readBoundArtifactPdf: (request: unknown) => Promise<Awaited<ReturnType<typeof readArtifactPdfBytes>>>;
 	readonly renderSessionExport: (request: { readonly sessionId: unknown; readonly format: unknown }) => RenderedSessionExport;
 	readonly buildDraftExport: () => RenderedDraftExport;
 	readonly dispose: () => void;
@@ -372,6 +375,13 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 	handle(channels.workspaceInstructions, (request) => workspace.workspaceInstructions(request));
 	handle(channels.workspaceReadRule, (request) => workspace.workspaceReadRule(request));
 	handle(channels.workspaceSaveRule, (request) => workspace.workspaceSaveRule(request));
+	handle(channels.openInEditor, async (request) => {
+		if (platform.allowExternalEditor === false) {
+			throw new Error("Opening external editors is only available on the local machine.");
+		}
+		return await workspace.openInEditor(request, { protectedRoots: platform.protectedDirs });
+	});
+	handle(channels.planLimits, (request) => workspace.planLimits(request));
 	handle(channels.modelContext, (id) => workspace.modelContext(id));
 	handle(channels.toolOutput, (request) => workspace.readToolOutput(request));
 	handle(channels.settings, () => workspace.settings());
@@ -395,6 +405,8 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 	return {
 		htmlPreviews,
 		readBoundArtifactExport: (request) => withBoundArtifact(request, (roots, path) => readArtifactExportBytes(path, roots)),
+		readBoundArtifactImage: (request) => withBoundArtifact(request, (roots, path) => readArtifactImageBytes(path, roots)),
+		readBoundArtifactPdf: (request) => withBoundArtifact(request, (roots, path) => readArtifactPdfBytes(path, roots)),
 		renderSessionExport: (request) => {
 			const id = desktopSessionId(request.sessionId);
 			if (request.format !== "html" && request.format !== "md") {

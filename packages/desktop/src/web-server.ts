@@ -9,18 +9,19 @@ import { CORE_VERSION, freehandHome, isJsonObject } from "@freehandts/core";
 import { ExternalTurn } from "./external-turn.js";
 import { registerHostChannels, type HostTransport, type HostWindowContext } from "./host-runtime.js";
 import { projectPath } from "./paths.js";
-import { channels, type DesktopUpdate, type Reply, type Workspace } from "./protocol.js";
+import { channels, type ArtifactImage, type ArtifactPreview, type DesktopUpdate, type Reply, type Workspace } from "./protocol.js";
 import { decodeRpcValue, encodeRpcValue } from "./rpc-wire.js";
 import { SettingsRequiredError } from "./settings.js";
 import { createWebUpdates } from "./updates.js";
 import { webPreviewChannels, type WebPreviewConfig } from "./web-preview-protocol.js";
 import { parseBlockedPortsEnv, parseLocalPreviewUrl } from "./web-preview-url.js";
+import { WebTicketStore, type WebTicketScope, type WebTicketStoreOptions } from "./web-tickets.js";
 import { windowChannels } from "./window-protocol.js";
 import { assertSessionTargetField, assertWindowSelectedSession } from "./window-state.js";
 import { DesktopWorkspace, errorMessage } from "./workspace.js";
 
-const COOKIE_NAME = "freehand_web_token";
 const MAX_RPC_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_TICKET_BODY_BYTES = 16 * 1024;
 const CLIENT_WINDOW_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 export const SSE_RING_MAX_FRAMES = 256;
 export const SSE_RING_MAX_BYTES = 2 * 1024 * 1024;
@@ -55,6 +56,7 @@ export interface StartWebServerOptions {
 	readonly appVersion?: string;
 	readonly sseRingMaxFrames?: number;
 	readonly sseRingMaxBytes?: number;
+	readonly ticketOptions?: WebTicketStoreOptions;
 }
 
 export interface RunningWebServer {
@@ -106,17 +108,20 @@ function safeTokenEqual(candidate: string, expected: string): boolean {
 	return timingSafeEqual(a, b);
 }
 
-function parseCookies(header: string | undefined): Map<string, string> {
-	const out = new Map<string, string>();
-	if (!header) return out;
-	for (const part of header.split(";")) {
-		const idx = part.indexOf("=");
-		if (idx <= 0) continue;
-		const key = part.slice(0, idx).trim();
-		const value = part.slice(idx + 1).trim();
-		if (key) out.set(key, value);
-	}
-	return out;
+function normalizeClientKey(rawClientKey: string | undefined): string {
+	return rawClientKey && CLIENT_WINDOW_ID_RE.test(rawClientKey) ? rawClientKey : "web_default_window";
+}
+
+function isJsonContentType(header: string | undefined): boolean {
+	if (!header) return false;
+	const mediaType = header.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+	return mediaType === "application/json";
+}
+
+function isSameOriginHeader(req: IncomingMessage, hostHeader: string): boolean {
+	const origin = req.headers.origin;
+	if (!origin) return true;
+	return origin === `http://${hostHeader}` || origin === `https://${hostHeader}`;
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -163,10 +168,15 @@ function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<string> {
 
 function patchIndexHtmlForWeb(template: string): string {
 	let patched = template.replace(
-		/(<meta\s+http-equiv="Content-Security-Policy"\s+content="[^"]*?)(">)/i,
-		(match, prefix: string, suffix: string) => {
-			if (prefix.includes("connect-src")) return match;
-			return `${prefix}; connect-src 'self'${suffix}`;
+		/(<meta\s+http-equiv="Content-Security-Policy"\s+content=")([^"]*?)(")/i,
+		(_match, prefix: string, content: string, suffix: string) => {
+			let updated = content;
+			if (!updated.includes("connect-src")) {
+				updated = `${updated}; connect-src 'self'`;
+			}
+			updated = updated.replace(/\bimg-src\s+data:/i, "img-src 'self' data: blob:");
+			updated = updated.replace(/\bframe-src\s+(?!'self')/i, "frame-src 'self' ");
+			return `${prefix}${updated}${suffix}`;
 		},
 	);
 	patched = patched.replace(
@@ -199,6 +209,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 
 	const windowsByClientKey = new Map<string, WebClientWindow>();
 	const handlers = new Map<string, RpcHandler>();
+	const tickets = new WebTicketStore(options.ticketOptions);
 	const serverEpoch = randomBytes(8).toString("hex");
 	const ringMaxFrames = Math.max(0, Math.min(SSE_RING_MAX_FRAMES, options.sseRingMaxFrames ?? SSE_RING_MAX_FRAMES));
 	const ringMaxBytes = Math.max(0, Math.min(SSE_RING_MAX_BYTES, options.sseRingMaxBytes ?? SSE_RING_MAX_BYTES));
@@ -276,7 +287,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 	}
 
 	const ensureClientWindow = (rawClientKey: string | undefined): WebClientWindow => {
-		const clientKey = rawClientKey && CLIENT_WINDOW_ID_RE.test(rawClientKey) ? rawClientKey : "web_default_window";
+		const clientKey = normalizeClientKey(rawClientKey);
 		let existing = windowsByClientKey.get(clientKey);
 		if (existing) return existing;
 		const workspaceWindowId = workspace.registerWindow();
@@ -393,14 +404,70 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			openExternal: async () => {
 				// Browser opens validated external links directly in a new tab.
 			},
+			allowExternalEditor: loopback,
 			checkUpdates: createWebUpdates({ currentVersion: options.appVersion ?? CORE_VERSION }),
 		},
 	});
 
-	const isAuthenticated = (req: IncomingMessage): boolean => {
-		const cookies = parseCookies(req.headers.cookie);
-		const cookieToken = cookies.get(COOKIE_NAME);
-		if (cookieToken && safeTokenEqual(cookieToken, token)) return true;
+	const buildScopedArtifactUrl = (
+		endpoint: "/api/artifact-image" | "/api/artifact-pdf",
+		scopeKind: "artifact-image" | "artifact-pdf",
+		sessionId: string,
+		resolvedPath: string,
+		windowId: string,
+	): string => {
+		const { ticket } = tickets.issue({
+			kind: scopeKind,
+			sessionId,
+			path: resolvedPath,
+			windowId,
+		});
+		const params = new URLSearchParams({
+			sessionId,
+			path: resolvedPath,
+			windowId,
+			ticket,
+		});
+		return `${endpoint}?${params.toString()}`;
+	};
+
+	const baseArtifactImageHandler = handlers.get(channels.artifactImage);
+	if (baseArtifactImageHandler) {
+		handlers.set(channels.artifactImage, async (value, win) => {
+			const image = (await baseArtifactImageHandler(value, win)) as ArtifactImage;
+			const sessionId = isJsonObject(value) && typeof value["sessionId"] === "string" ? value["sessionId"] : "";
+			if (!sessionId || !image || image.kind !== "image") return image;
+			return {
+				...image,
+				dataUrl: buildScopedArtifactUrl("/api/artifact-image", "artifact-image", sessionId, image.path, win.clientKey),
+			};
+		});
+	}
+
+	const baseArtifactPreviewHandler = handlers.get(channels.artifactPreview);
+	if (baseArtifactPreviewHandler) {
+		handlers.set(channels.artifactPreview, async (value, win) => {
+			const preview = (await baseArtifactPreviewHandler(value, win)) as ArtifactPreview;
+			const sessionId = isJsonObject(value) && typeof value["sessionId"] === "string" ? value["sessionId"] : "";
+			if (!sessionId || !preview) return preview;
+			if (preview.kind === "image") {
+				return {
+					...preview,
+					dataUrl: buildScopedArtifactUrl("/api/artifact-image", "artifact-image", sessionId, preview.path, win.clientKey),
+				};
+			}
+			if (preview.kind === "pdf") {
+				return {
+					...preview,
+					bytes: new Uint8Array(0),
+					pdfUrl: buildScopedArtifactUrl("/api/artifact-pdf", "artifact-pdf", sessionId, preview.path, win.clientKey),
+				};
+			}
+			return preview;
+		});
+	}
+
+	const isMasterAuthenticated = (req: IncomingMessage): boolean => {
 		const auth = req.headers.authorization;
 		if (auth && auth.startsWith("Bearer ")) {
 			const bearer = auth.slice(7).trim();
@@ -421,6 +488,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			"Content-Length": String(payload.byteLength),
 			"Cache-Control": "no-store",
 			"X-Content-Type-Options": "nosniff",
+			"Referrer-Policy": "no-referrer",
 			...extraHeaders,
 		});
 		res.end(payload);
@@ -433,6 +501,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			"Content-Length": String(payload.byteLength),
 			"Cache-Control": "no-store",
 			"X-Content-Type-Options": "nosniff",
+			"Referrer-Policy": "no-referrer",
 		});
 		res.end(payload);
 	};
@@ -446,50 +515,111 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 		const url = new URL(req.url ?? "/", `http://${hostHeader}`);
 		const pathname = url.pathname;
 
-		// Token exchange endpoint: GET /?token=<tok> -> sets HttpOnly SameSite=Strict cookie & strips token from URL
+		// Never accept or propagate the master token in query parameters.
+		if (url.searchParams.has("token")) {
+			sendText(res, 400, "Pass the token in the URL fragment (#token=...), not the query string.");
+			return;
+		}
+
+		// Shell HTML page (master token arrives client-side via #token=... fragment into sessionStorage)
 		if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
-			const queryToken = url.searchParams.get("token");
-			if (queryToken !== null) {
-				if (!safeTokenEqual(queryToken, token)) {
-					sendText(res, 401, "Invalid FreeHandTS web token.");
-					return;
-				}
-				const redirectTarget = "/";
-				res.writeHead(302, {
-					Location: redirectTarget,
-					"Set-Cookie": `${COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/`,
-					"Cache-Control": "no-store",
-				});
-				res.end();
-				return;
-			}
-			if (!isAuthenticated(req)) {
-				sendText(
-					res,
-					401,
-					"<!doctype html><meta charset='utf-8'><title>FreeHandTS Web</title><body style='font-family:system-ui,sans-serif;padding:40px'><h2>Authentication required</h2><p>Open the tokenized URL printed by <code>fht web</code> to sign in to this local workspace.</p></body>",
-					"text/html; charset=utf-8",
-				);
-				return;
-			}
 			const payload = Buffer.from(indexHtml, "utf8");
 			res.writeHead(200, {
 				"Content-Type": "text/html; charset=utf-8",
 				"Content-Length": String(payload.byteLength),
 				"Cache-Control": "no-store",
 				"X-Content-Type-Options": "nosniff",
+				"Referrer-Policy": "no-referrer",
 			});
 			res.end(payload);
 			return;
 		}
 
-		// SSE event stream (per-window monotonic IDs, bounded ring replay, durable resync on gap/restart)
-		if (req.method === "GET" && pathname === "/api/events") {
-			if (!isAuthenticated(req)) {
+		// Issue narrow, short-lived, read-only scoped tickets (requires master Bearer token)
+		if (req.method === "POST" && pathname === "/api/ticket") {
+			if (!isMasterAuthenticated(req)) {
 				sendJson(res, 401, { ok: false, error: "Unauthorized." });
 				return;
 			}
-			const clientKey = url.searchParams.get("windowId") ?? undefined;
+			if (!isSameOriginHeader(req, hostHeader)) {
+				sendJson(res, 403, { ok: false, error: "Cross-origin request rejected." });
+				return;
+			}
+			if (!isJsonContentType(req.headers["content-type"])) {
+				sendJson(res, 415, { ok: false, error: "Content-Type must be application/json." });
+				return;
+			}
+			let rawBody: string;
+			try {
+				rawBody = await readJsonBody(req, MAX_TICKET_BODY_BYTES);
+			} catch (error) {
+				const status = typeof (error as { statusCode?: number }).statusCode === "number"
+					? (error as { statusCode: number }).statusCode
+					: 400;
+				sendJson(res, status, { ok: false, error: errorMessage(error) });
+				return;
+			}
+			let parsedBody: Record<string, unknown>;
+			try {
+				const parsed = JSON.parse(rawBody || "{}");
+				if (!isJsonObject(parsed)) {
+					sendJson(res, 400, { ok: false, error: "Invalid ticket request." });
+					return;
+				}
+				parsedBody = parsed;
+			} catch {
+				sendJson(res, 400, { ok: false, error: "Invalid JSON body." });
+				return;
+			}
+			const scopeName = parsedBody["scope"];
+			const windowHeader = typeof req.headers["x-freehand-window-id"] === "string"
+				? req.headers["x-freehand-window-id"]
+				: undefined;
+			const rawWindowId = typeof parsedBody["windowId"] === "string" ? parsedBody["windowId"] : windowHeader;
+			const windowId = normalizeClientKey(rawWindowId);
+			const held = typeof parsedBody["held"] === "string" ? parsedBody["held"] : undefined;
+
+			let ticketScope: WebTicketScope;
+			if (scopeName === "events") {
+				ticketScope = { kind: "events", windowId };
+			} else if (
+				scopeName === "artifact-download" ||
+				scopeName === "artifact-image" ||
+				scopeName === "artifact-pdf"
+			) {
+				const sessionId = typeof parsedBody["sessionId"] === "string" ? parsedBody["sessionId"].trim() : "";
+				const artifactPath = typeof parsedBody["path"] === "string" ? parsedBody["path"] : "";
+				if (!sessionId || sessionId.length > 256 || !artifactPath || artifactPath.length > 4096 || artifactPath.includes("\0")) {
+					sendJson(res, 400, { ok: false, error: "Invalid artifact ticket scope." });
+					return;
+				}
+				ticketScope = { kind: scopeName, sessionId, path: artifactPath, windowId };
+			} else {
+				sendJson(res, 400, { ok: false, error: "Unsupported ticket scope." });
+				return;
+			}
+
+			const issued = tickets.issue(ticketScope, held);
+			sendJson(res, 200, { ok: true, ticket: issued.ticket, expiresInMs: issued.expiresInMs });
+			return;
+		}
+
+		// SSE event stream (per-window monotonic IDs, bounded ring replay, durable resync on gap/restart)
+		if (req.method === "GET" && pathname === "/api/events") {
+			if (!isSameOriginHeader(req, hostHeader)) {
+				sendJson(res, 403, { ok: false, error: "Cross-origin request rejected." });
+				return;
+			}
+			const rawClientKey = url.searchParams.get("windowId") ?? undefined;
+			const clientKey = normalizeClientKey(rawClientKey);
+			const ticket = url.searchParams.get("ticket");
+			const allowed =
+				isMasterAuthenticated(req) ||
+				tickets.verify(ticket, { kind: "events", windowId: clientKey });
+			if (!allowed) {
+				sendJson(res, 401, { ok: false, error: "Unauthorized." });
+				return;
+			}
 			const win = ensureClientWindow(clientKey);
 			res.socket?.setNoDelay?.(true);
 			res.writeHead(200, {
@@ -568,15 +698,24 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			return;
 		}
 
-		// Authenticated artifact download for browser Save As
+		// Authenticated artifact download for browser Save As (short-lived single-use scoped ticket or master Bearer)
 		if (req.method === "GET" && pathname === "/api/artifact-download") {
-			if (!isAuthenticated(req)) {
-				sendText(res, 401, "Unauthorized.");
+			if (!isSameOriginHeader(req, hostHeader)) {
+				sendText(res, 403, "Cross-origin request rejected.");
 				return;
 			}
 			const sessionId = url.searchParams.get("sessionId") ?? "";
 			const artifactPath = url.searchParams.get("path") ?? "";
-			const win = ensureClientWindow(url.searchParams.get("windowId") ?? undefined);
+			const clientKey = normalizeClientKey(url.searchParams.get("windowId") ?? undefined);
+			const ticket = url.searchParams.get("ticket");
+			const allowed =
+				isMasterAuthenticated(req) ||
+				tickets.verify(ticket, { kind: "artifact-download", sessionId, path: artifactPath, windowId: clientKey });
+			if (!allowed) {
+				sendText(res, 401, "Unauthorized.");
+				return;
+			}
+			const win = ensureClientWindow(clientKey);
 			try {
 				const exported = await workspace.runInWindow(win.id, () =>
 					runtime.readBoundArtifactExport({ sessionId, path: artifactPath }),
@@ -588,6 +727,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 					"Content-Disposition": `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(exported.resolved.name)}`,
 					"Cache-Control": "no-store",
 					"X-Content-Type-Options": "nosniff",
+					"Referrer-Policy": "no-referrer",
 				});
 				res.end(exported.bytes);
 			} catch (error) {
@@ -596,14 +736,88 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			return;
 		}
 
-		// Authenticated session export (HTML / Markdown) for browser download
-		if (req.method === "GET" && pathname === "/api/session-export") {
-			if (!isAuthenticated(req)) {
+		// Read-only scoped artifact image endpoint (short-lived scoped ticket or master Bearer)
+		if (req.method === "GET" && pathname === "/api/artifact-image") {
+			if (!isSameOriginHeader(req, hostHeader)) {
+				sendText(res, 403, "Cross-origin request rejected.");
+				return;
+			}
+			const sessionId = url.searchParams.get("sessionId") ?? "";
+			const artifactPath = url.searchParams.get("path") ?? "";
+			const clientKey = normalizeClientKey(url.searchParams.get("windowId") ?? undefined);
+			const ticket = url.searchParams.get("ticket");
+			const allowed =
+				isMasterAuthenticated(req) ||
+				tickets.verify(ticket, { kind: "artifact-image", sessionId, path: artifactPath, windowId: clientKey });
+			if (!allowed) {
 				sendText(res, 401, "Unauthorized.");
 				return;
 			}
-			const origin = req.headers.origin;
-			if (origin && origin !== `http://${hostHeader}` && origin !== `https://${hostHeader}`) {
+			const win = ensureClientWindow(clientKey);
+			try {
+				const image = await workspace.runInWindow(win.id, () =>
+					runtime.readBoundArtifactImage({ sessionId, path: artifactPath }),
+				);
+				res.writeHead(200, {
+					"Content-Type": image.mime,
+					"Content-Length": String(image.bytes.byteLength),
+					"Cache-Control": "no-store",
+					"X-Content-Type-Options": "nosniff",
+					"Referrer-Policy": "no-referrer",
+					"Content-Security-Policy": "default-src 'none'; sandbox",
+				});
+				res.end(image.bytes);
+			} catch (error) {
+				sendText(res, 400, errorMessage(error));
+			}
+			return;
+		}
+
+		// Read-only scoped artifact PDF endpoint (short-lived scoped ticket or master Bearer)
+		if (req.method === "GET" && pathname === "/api/artifact-pdf") {
+			if (!isSameOriginHeader(req, hostHeader)) {
+				sendText(res, 403, "Cross-origin request rejected.");
+				return;
+			}
+			const sessionId = url.searchParams.get("sessionId") ?? "";
+			const artifactPath = url.searchParams.get("path") ?? "";
+			const clientKey = normalizeClientKey(url.searchParams.get("windowId") ?? undefined);
+			const ticket = url.searchParams.get("ticket");
+			const allowed =
+				isMasterAuthenticated(req) ||
+				tickets.verify(ticket, { kind: "artifact-pdf", sessionId, path: artifactPath, windowId: clientKey });
+			if (!allowed) {
+				sendText(res, 401, "Unauthorized.");
+				return;
+			}
+			const win = ensureClientWindow(clientKey);
+			try {
+				const pdf = await workspace.runInWindow(win.id, () =>
+					runtime.readBoundArtifactPdf({ sessionId, path: artifactPath }),
+				);
+				res.writeHead(200, {
+					"Content-Type": "application/pdf",
+					"Content-Length": String(pdf.bytes.byteLength),
+					"Content-Disposition": "inline",
+					"Cache-Control": "no-store",
+					"X-Content-Type-Options": "nosniff",
+					"Referrer-Policy": "no-referrer",
+					"Content-Security-Policy": "sandbox; frame-ancestors 'self'",
+				});
+				res.end(pdf.bytes);
+			} catch (error) {
+				sendText(res, 400, errorMessage(error));
+			}
+			return;
+		}
+
+		// Authenticated session export (HTML / Markdown) for browser download (master Bearer only)
+		if (req.method === "GET" && pathname === "/api/session-export") {
+			if (!isMasterAuthenticated(req)) {
+				sendText(res, 401, "Unauthorized.");
+				return;
+			}
+			if (!isSameOriginHeader(req, hostHeader)) {
 				sendText(res, 403, "Cross-origin request rejected.");
 				return;
 			}
@@ -626,6 +840,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 					"Content-Disposition": `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(rendered.defaultFilename)}`,
 					"Cache-Control": "no-store",
 					"X-Content-Type-Options": "nosniff",
+					"Referrer-Policy": "no-referrer",
 					...(rendered.format === "html" ? { "Content-Security-Policy": "sandbox" } : {}),
 					"X-Freehand-Export-Filename": encodeURIComponent(rendered.defaultFilename),
 					"X-Freehand-Export-Bytes": String(bytes.byteLength),
@@ -638,14 +853,13 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			return;
 		}
 
-		// Authenticated saved drafts export (JSON) for browser download
+		// Authenticated saved drafts export (JSON) for browser download (master Bearer only)
 		if (req.method === "GET" && pathname === "/api/drafts-export") {
-			if (!isAuthenticated(req)) {
+			if (!isMasterAuthenticated(req)) {
 				sendText(res, 401, "Unauthorized.");
 				return;
 			}
-			const origin = req.headers.origin;
-			if (origin && origin !== `http://${hostHeader}` && origin !== `https://${hostHeader}`) {
+			if (!isSameOriginHeader(req, hostHeader)) {
 				sendText(res, 403, "Cross-origin request rejected.");
 				return;
 			}
@@ -663,6 +877,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 					"Content-Disposition": `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
 					"Cache-Control": "no-store",
 					"X-Content-Type-Options": "nosniff",
+					"Referrer-Policy": "no-referrer",
 					"X-Freehand-Export-Filename": encodeURIComponent(exported.filename),
 					"X-Freehand-Drafts-Count": String(exported.draftsCount),
 					"X-Freehand-Unreadable-Count": String(exported.unreadableCount),
@@ -674,15 +889,18 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			return;
 		}
 
-		// RPC endpoint
+		// RPC endpoint (master Bearer token only; tickets and cookies are never accepted)
 		if (req.method === "POST" && pathname.startsWith("/api/rpc/")) {
-			if (!isAuthenticated(req)) {
+			if (!isMasterAuthenticated(req)) {
 				sendJson(res, 401, { ok: false, error: "Unauthorized." });
 				return;
 			}
-			const origin = req.headers.origin;
-			if (origin && origin !== `http://${hostHeader}` && origin !== `https://${hostHeader}`) {
+			if (!isSameOriginHeader(req, hostHeader)) {
 				sendJson(res, 403, { ok: false, error: "Cross-origin request rejected." });
+				return;
+			}
+			if (!isJsonContentType(req.headers["content-type"])) {
+				sendJson(res, 415, { ok: false, error: "Content-Type must be application/json." });
 				return;
 			}
 			let channel: string;
@@ -743,12 +961,8 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 			return;
 		}
 
-		// Static client assets (strictly allowlisted, auth-required)
+		// Static client shell assets (strictly allowlisted, Host-checked, no user data)
 		if (req.method === "GET" || req.method === "HEAD") {
-			if (!isAuthenticated(req)) {
-				sendText(res, 401, "Unauthorized.");
-				return;
-			}
 			const assetPath = pathname === "/favicon.ico" ? "app-icon.png" : pathname.replace(/^\/+/, "");
 			const isChunk = assetPath.startsWith("chunks/") && !assetPath.includes("..") && assetPath.endsWith(".js");
 			if (!ALLOWED_TOP_LEVEL_ASSETS.has(assetPath) && !isChunk) {
@@ -772,6 +986,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 					"Content-Length": String(bytes.byteLength),
 					"Cache-Control": isChunk ? "public, max-age=31536000, immutable" : "no-store",
 					"X-Content-Type-Options": "nosniff",
+					"Referrer-Policy": "no-referrer",
 				});
 				res.end(req.method === "HEAD" ? undefined : bytes);
 			} catch {
@@ -808,7 +1023,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 	});
 
 	const baseUrl = `http://${hostUrlPart(host)}:${boundPort}`;
-	const launchUrl = `${baseUrl}/?token=${encodeURIComponent(token)}`;
+	const launchUrl = `${baseUrl}/#token=${encodeURIComponent(token)}`;
 	let closed = false;
 
 	const closeSseClients = (clientKey?: string): number => {
@@ -851,6 +1066,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 				workspace.unregisterWindow(win.id);
 			}
 			windowsByClientKey.clear();
+			tickets.clear();
 			runtime.dispose();
 			workspace.stopAll();
 			server.closeAllConnections?.();

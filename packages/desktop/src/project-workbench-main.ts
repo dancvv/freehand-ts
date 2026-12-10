@@ -5,12 +5,17 @@ import {
 	folderTrust,
 	inspectWorkspaceInstructions,
 	listWorkspaceDirectory,
+	openInExternalEditor,
+	parseExternalEditorId,
 	previewWorkspaceFile,
 	readSessionConfig,
 	readWorkspaceRule,
 	saveWorkspaceRule,
 	searchWorkspaceFiles,
+	type ExternalEditorId,
+	type ExternalEditorLauncher,
 	type InstructionScope,
+	type OpenInExternalEditorResult,
 	type WorkspaceFileResults,
 } from "@freehandts/host";
 import { desktopSessionId, projectPath, sessionPath } from "./paths.js";
@@ -32,6 +37,7 @@ export interface WorkbenchStateSnapshot {
 	readonly home: string;
 	readonly root: string;
 	readonly project: string | null;
+	readonly registeredProjects?: readonly string[];
 	readonly selected: SessionId | null;
 	readonly selection: number;
 }
@@ -410,5 +416,64 @@ export async function runWorkspaceSaveRule(
 		const after = resolveWorkbenchTarget(getState(), target);
 		assertUnchanged(before, after, true);
 		return saved;
+	});
+}
+
+function parseOpenInEditorRequest(
+	request: unknown,
+	defaultEditor: ExternalEditorId,
+): {
+	readonly target: ProjectWorkbenchTarget;
+	readonly path: string | undefined;
+	readonly line: number | undefined;
+	readonly editor: unknown;
+} {
+	if (!isJsonObject(request)) throw new Error("Invalid open-in-editor request.");
+	const rawPath = request["path"];
+	if (rawPath !== undefined && (typeof rawPath !== "string" || rawPath.length > 4096 || rawPath.includes("\0"))) {
+		throw new Error("Invalid workspace file path.");
+	}
+	const rawLine = request["line"];
+	if (rawLine !== undefined && (typeof rawLine !== "number" || !Number.isSafeInteger(rawLine) || rawLine < 1)) {
+		throw new Error("Line number must be a positive integer.");
+	}
+	const editor = request["editor"] === undefined ? defaultEditor : request["editor"];
+	return {
+		target: parseWorkbenchTarget(request["target"]),
+		path: rawPath,
+		line: rawLine,
+		editor,
+	};
+}
+
+export async function runWorkspaceOpenInEditor(
+	getState: () => WorkbenchStateSnapshot,
+	request: unknown,
+	options: {
+		readonly defaultEditor?: unknown;
+		readonly protectedRoots?: readonly string[];
+		readonly launcher?: ExternalEditorLauncher;
+	} = {},
+): Promise<OpenInExternalEditorResult> {
+	const defaultEditor = parseExternalEditorId(options.defaultEditor, "code");
+	const parsed = parseOpenInEditorRequest(request, defaultEditor);
+	const state = getState();
+	const before = resolveWorkbenchTarget(state, parsed.target);
+	if (
+		parsed.target.kind === "folder" &&
+		state.registeredProjects &&
+		!state.registeredProjects.includes(before.cwd)
+	) {
+		throw new Error("Only registered workspace folders can be opened in an editor.");
+	}
+	assertUnchanged(before, resolveWorkbenchTarget(getState(), parsed.target));
+	return await openInExternalEditor({
+		editor: parsed.editor,
+		workspaceRoot: before.cwd,
+		...(parsed.path !== undefined ? { requestedPath: parsed.path } : {}),
+		...(parsed.line !== undefined ? { line: parsed.line } : {}),
+		protectedRoots: [state.home, ...(options.protectedRoots ?? [])],
+		allowSiblingWorktree: parsed.target.kind === "session",
+		...(options.launcher ? { launcher: options.launcher } : {}),
 	});
 }

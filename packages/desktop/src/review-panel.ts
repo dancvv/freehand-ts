@@ -1,4 +1,5 @@
 import { button, el as element } from "./dom.js";
+import { t } from "./i18n.js";
 import { parseReviewPatch, type ReviewHunk, type ReviewLine } from "./review-patch.js";
 import type { ReviewComment, ReviewTurn, TurnReview, WorkbenchBridge } from "./workbench-protocol.js";
 
@@ -86,7 +87,12 @@ export class ReviewPanel {
 	private anchor: RangeAnchor | null = null;
 	private highlighted: HTMLButtonElement[] = [];
 
-	public constructor(panel: HTMLElement, private readonly bridge: WorkbenchBridge, addComment: (comment: ReviewComment) => void) {
+	public constructor(
+		panel: HTMLElement,
+		private readonly bridge: WorkbenchBridge,
+		addComment: (comment: ReviewComment) => void,
+		private readonly onOpenInEditor?: (path: string, line: number) => void,
+	) {
 		this.select.setAttribute("aria-label", "Turn to review");
 		this.select.addEventListener("change", () => this.selectTurn(this.select.value || null));
 
@@ -308,6 +314,26 @@ export class ReviewPanel {
 			commentBadge.hidden = count === 0;
 			this.commentBadges.set(path, commentBadge);
 			summary.append(commentBadge);
+			if (this.onOpenInEditor) {
+				const openEditorBtn = element("button", t("Open in editor", "在编辑器中打开"), "quiet review-open-editor");
+				openEditorBtn.type = "button";
+				openEditorBtn.dataset.reviewOpenEditor = path;
+				openEditorBtn.addEventListener("click", (event) => {
+					event.preventDefault();
+					event.stopPropagation();
+					const selectedLine = this.selected?.path === path ? this.selected.startLine : null;
+					const allLines = hunks.flatMap((h) => h.lines);
+					const addedLine = allLines.find((l) => l.kind === "added");
+					const contextLine = allLines.find((l) => l.kind === "context");
+					const firstChangedLine = addedLine && addedLine.kind === "added"
+						? addedLine.number
+						: contextLine && contextLine.kind === "context"
+							? contextLine.newLine
+							: 1;
+					this.onOpenInEditor?.(path, selectedLine ?? firstChangedLine);
+				});
+				summary.append(openEditorBtn);
+			}
 			details.append(summary);
 			const lines = element("div", "", "review-lines");
 			const renderLines = () => {

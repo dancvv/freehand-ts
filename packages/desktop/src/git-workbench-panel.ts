@@ -1,4 +1,5 @@
 import { button as btn, el, ensureStylesheet, errorMessage } from "./dom.js";
+import { t } from "./i18n.js";
 import { scopeKey } from "./project-workbench.js";
 import { parseReviewPatch } from "./review-patch.js";
 import type {
@@ -32,6 +33,7 @@ export interface GitWorkbenchPanelOptions {
 	readonly onNewSession: () => void;
 	readonly onBackToDraft: () => void;
 	readonly onReviewChanges?: () => void;
+	readonly onOpenInEditor?: (target: ProjectWorkbenchTarget, path: string, line?: number) => void;
 	readonly onWorkspaceChanged: (workspace: Workspace) => void;
 }
 
@@ -66,6 +68,7 @@ export class GitWorkbenchPanel {
 	private readonly onNewSession: () => void;
 	private readonly onBackToDraft: () => void;
 	private readonly onReviewChanges?: () => void;
+	private readonly onOpenInEditor?: GitWorkbenchPanelOptions["onOpenInEditor"];
 	private readonly onWorkspaceChanged: (workspace: Workspace) => void;
 
 	private readonly root = el("div", undefined, "git-panel");
@@ -114,6 +117,7 @@ export class GitWorkbenchPanel {
 		this.onNewSession = options.onNewSession;
 		this.onBackToDraft = options.onBackToDraft;
 		this.onReviewChanges = options.onReviewChanges;
+		this.onOpenInEditor = options.onOpenInEditor;
 		this.onWorkspaceChanged = options.onWorkspaceChanged;
 
 		this.panel.tabIndex = -1;
@@ -715,6 +719,28 @@ export class GitWorkbenchPanel {
 					void this.loadFileDiff(currentEntry, !this.activeDiffFile?.staged);
 				});
 				diffActions.append(toggleBtn);
+			}
+			if (this.onOpenInEditor && this.state.context) {
+				const openEditorBtn = btn(t("Open in editor", "在编辑器中打开"), "git-mini-btn git-open-editor");
+				const filePath = this.activeDiffFile.path;
+				const target = this.state.context.target;
+				openEditorBtn.addEventListener("click", () => {
+					let line = 1;
+					if (this.activeDiffResult?.patch) {
+						const parsedFiles = parseReviewPatch(this.activeDiffResult.patch, this.activeDiffResult.cut);
+						const allLines = parsedFiles.flatMap((f) => f.hunks).flatMap((h) => h.lines);
+						const addedLine = allLines.find((l) => l.kind === "added");
+						const contextLine = allLines.find((l) => l.kind === "context");
+						const found = addedLine && addedLine.kind === "added"
+							? addedLine.number
+							: contextLine && contextLine.kind === "context"
+								? contextLine.newLine
+								: 1;
+						if (found >= 1) line = found;
+					}
+					this.onOpenInEditor?.(target, filePath, line);
+				});
+				diffActions.append(openEditorBtn);
 			}
 			if (this.state.canInsertDraft && this.state.context) {
 				const addPathBtn = btn("Add path to draft", "git-mini-btn");

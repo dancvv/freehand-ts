@@ -12,6 +12,7 @@ export function bindWorkbench(options: {
 	readonly shouldPassTerminalKey?: (event: KeyboardEvent) => boolean;
 	readonly onHideTerminal?: () => void;
 	readonly onTerminalCapabilityChange?: (capability: TerminalCapability) => void;
+	readonly onOpenInEditor?: (path: string, line: number) => void;
 }) {
 	ensureStylesheet("workbench-feature.css");
 	const terminal = new TerminalPanel(
@@ -22,7 +23,7 @@ export function bindWorkbench(options: {
 		options.onHideTerminal,
 		options.onTerminalCapabilityChange,
 	);
-	const review = new ReviewPanel(options.review, options.bridge, options.addComment);
+	const review = new ReviewPanel(options.review, options.bridge, options.addComment, options.onOpenInEditor);
 	return {
 		setContext(sessionId: string | null, running: boolean): void {
 			terminal.setSession(sessionId);

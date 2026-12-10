@@ -641,7 +641,7 @@ async function startInstalledWeb(fhtBin, workDir, env) {
 		let launchUrl = "";
 		const deadline = Date.now() + 10_000;
 		while (Date.now() < deadline) {
-			const match = /Open:\s+(http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/.exec(webOut);
+			const match = /Open:\s+(http:\/\/127\.0\.0\.1:\d+\/#token=[^\s]+)/.exec(webOut);
 			if (match) {
 				launchUrl = match[1];
 				break;
@@ -649,28 +649,48 @@ async function startInstalledWeb(fhtBin, workDir, env) {
 			if (web.exitCode !== null) throw new Error(`fht web exited early (${web.exitCode}): ${webErr}`);
 			await new Promise((r) => setTimeout(r, 25));
 		}
-		assert.ok(launchUrl, `Did not see fht web launch URL.\nstdout: ${webOut}\nstderr: ${webErr}`);
-		const pageResp = await fetch(launchUrl, { redirect: "manual" });
-		const setCookie = pageResp.headers.get("set-cookie");
-		const cookie = setCookie ? setCookie.split(";")[0] : "";
-		assert.ok(cookie, "Expected auth cookie from fht web launchUrl");
-		const authedPage = pageResp.status === 302 && pageResp.headers.get("location")
-			? await fetch(new URL(pageResp.headers.get("location"), launchUrl), { headers: { cookie } })
-			: pageResp;
-		assert.equal(authedPage.status, 200);
-		const html = await authedPage.text();
+		assert.ok(launchUrl, `Did not see fht web fragment launch URL.\nstdout: ${webOut}\nstderr: ${webErr}`);
+		const parsedLaunch = new URL(launchUrl);
+		const token = new URLSearchParams(parsedLaunch.hash.slice(1)).get("token") ?? "";
+		assert.ok(token.length >= 16, "Expected non-empty master token in launchUrl fragment");
+		const baseUrl = parsedLaunch.origin;
+
+		// Query ?token= must be rejected and never set a master cookie
+		const queryResp = await fetch(`${baseUrl}/?token=${encodeURIComponent(token)}`, { redirect: "manual" });
+		assert.equal(queryResp.status, 400, "Expected HTTP 400 for query ?token= propagation");
+		assert.equal(queryResp.headers.get("set-cookie"), null, "Must never issue master auth cookie");
+
+		// Shell HTML & static client assets load cleanly without cookies
+		const pageResp = await fetch(`${baseUrl}/`, { redirect: "manual" });
+		assert.equal(pageResp.status, 200);
+		assert.equal(pageResp.headers.get("set-cookie"), null, "Shell HTML must not set auth cookie");
+		const html = await pageResp.text();
 		assert.match(html, /<title>FreeHandTS<\/title>/);
-		const baseUrl = new URL(launchUrl).origin;
 		for (const asset of ["/renderer.bundle.js", "/web-bridge.js"]) {
-			const assetResp = await fetch(`${baseUrl}${asset}`, { headers: { cookie } });
+			const assetResp = await fetch(`${baseUrl}${asset}`);
 			assert.equal(assetResp.status, 200, `Expected HTTP 200 for ${asset}`);
 		}
+
+		// Privileged RPC rejects unauthenticated and cookie requests, accepts Authorization: Bearer
+		const unauthRpc = await fetch(`${baseUrl}/api/rpc/freehand%3Aview`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: "{}",
+		});
+		assert.equal(unauthRpc.status, 401, "Expected 401 for unauthenticated RPC");
+		const cookieRpc = await fetch(`${baseUrl}/api/rpc/freehand%3Aview`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", cookie: `freehand_web_token=${token}` },
+			body: "{}",
+		});
+		assert.equal(cookieRpc.status, 401, "Expected 401 for cookie-only RPC");
+
 		const rpc = async (channel, value, windowId = "web_verify_window") => {
 			const resp = await fetch(`${baseUrl}/api/rpc/${encodeURIComponent(channel)}`, {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
-					cookie,
+					Authorization: `Bearer ${token}`,
 					"X-Freehand-Window-Id": windowId,
 				},
 				body: JSON.stringify(value === undefined ? {} : { value }),
@@ -678,7 +698,23 @@ async function startInstalledWeb(fhtBin, workDir, env) {
 			assert.equal(resp.status, 200, `Expected HTTP 200 for RPC ${channel}`);
 			return await resp.json();
 		};
-		return { baseUrl, cookie, rpc, close };
+		const issueTicket = async (payload, windowId = "web_verify_window") => {
+			const resp = await fetch(`${baseUrl}/api/ticket`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${token}`,
+					"X-Freehand-Window-Id": windowId,
+				},
+				body: JSON.stringify({ windowId, ...payload }),
+			});
+			assert.equal(resp.status, 200, `Expected HTTP 200 for /api/ticket (${payload.scope})`);
+			const body = await resp.json();
+			assert.equal(body.ok, true);
+			assert.ok(typeof body.ticket === "string" && body.ticket.length > 0 && body.ticket !== token);
+			return body.ticket;
+		};
+		return { baseUrl, token, rpc, issueTicket, close };
 	} catch (error) {
 		await close();
 		throw error;
@@ -968,10 +1004,11 @@ try {
 			const cap = await ptyWeb.rpc("freehand:terminal-capability", undefined, windowId);
 			assert.deepEqual(cap, { ok: true, data: { available: true } });
 
-			const sseResp = await fetch(`${ptyWeb.baseUrl}/api/events?windowId=${encodeURIComponent(windowId)}`, {
-				headers: { cookie: ptyWeb.cookie },
-				signal: sseAbort.signal,
-			});
+			const sseTicket = await ptyWeb.issueTicket({ scope: "events" }, windowId);
+			const sseResp = await fetch(
+				`${ptyWeb.baseUrl}/api/events?windowId=${encodeURIComponent(windowId)}&ticket=${encodeURIComponent(sseTicket)}`,
+				{ signal: sseAbort.signal },
+			);
 			assert.equal(sseResp.status, 200);
 			assert.ok(sseResp.body, "Expected readable SSE stream");
 

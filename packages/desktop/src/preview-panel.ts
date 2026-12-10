@@ -1,4 +1,5 @@
 import { el } from "./dom.js";
+import { t } from "./i18n.js";
 import { openImageLightbox, renderSafeMarkdown, type MessageActions } from "./message-content.js";
 import type { ArtifactAction, ArtifactPreview, ArtifactRootKind, DesktopBridge } from "./protocol.js";
 
@@ -6,12 +7,14 @@ export interface PreviewPanelOptions {
 	readonly api: DesktopBridge;
 	readonly host: HTMLElement;
 	readonly onOpenChange: (open: boolean) => void;
+	readonly onOpenInEditor?: (path: string, line?: number) => Promise<string | void> | void;
 }
 
 interface PreviewTabState {
 	readonly key: string;
 	readonly sessionId: string;
 	readonly requestedPath: string;
+	requestedLine: number | null;
 	label: string;
 	mode: "rendered" | "source";
 	status: "loading" | "ready" | "error";
@@ -84,6 +87,7 @@ export class PreviewPanel {
 	private readonly api: DesktopBridge;
 	private readonly host: HTMLElement;
 	private readonly onOpenChange: (open: boolean) => void;
+	private readonly onOpenInEditor?: PreviewPanelOptions["onOpenInEditor"];
 	private readonly sessions = new Map<string, SessionPreviewStore>();
 
 	private readonly tabList: HTMLDivElement;
@@ -92,6 +96,7 @@ export class PreviewPanel {
 	private readonly pathLabel: HTMLElement;
 	private readonly toggleModeButton: HTMLButtonElement;
 	private readonly refreshButton: HTMLButtonElement;
+	private readonly openEditorButton: HTMLButtonElement;
 	private readonly saveAsButton: HTMLButtonElement;
 	private readonly openAppButton: HTMLButtonElement;
 	private readonly revealButton: HTMLButtonElement;
@@ -108,6 +113,7 @@ export class PreviewPanel {
 		this.api = options.api;
 		this.host = options.host;
 		this.onOpenChange = options.onOpenChange;
+		this.onOpenInEditor = options.onOpenInEditor;
 
 		const header = el("header", undefined, "preview-header");
 		this.tabList = el("div", undefined, "preview-tabs");
@@ -134,6 +140,8 @@ export class PreviewPanel {
 		this.toggleModeButton = this.actionButton("Source", "toggle-mode", () => this.toggleMode());
 		this.toggleModeButton.hidden = true;
 		this.refreshButton = this.actionButton("Refresh", "refresh", () => this.refreshActive());
+		this.openEditorButton = this.actionButton(t("Open in editor", "在编辑器中打开"), "open-editor", () => void this.runOpenInEditor());
+		this.openEditorButton.hidden = !this.onOpenInEditor;
 		this.saveAsButton = this.actionButton("Save As", "save-as", () => void this.runAction("save-as"));
 		this.openAppButton = this.actionButton("Open in app", "open", () => void this.runAction("open"));
 		this.revealButton = this.actionButton("Show in folder", "reveal", () => void this.runAction("reveal"));
@@ -141,6 +149,7 @@ export class PreviewPanel {
 		actions.append(
 			this.toggleModeButton,
 			this.refreshButton,
+			this.openEditorButton,
 			this.saveAsButton,
 			this.openAppButton,
 			this.revealButton,
@@ -177,7 +186,7 @@ export class PreviewPanel {
 		this.syncSessionDom();
 	}
 
-	public open(sessionId: string, path: string, label?: string): void {
+	public open(sessionId: string, path: string, label?: string, line?: number | null): void {
 		if (sessionId !== this.currentSessionId) {
 			this.setSession(sessionId);
 		}
@@ -185,6 +194,9 @@ export class PreviewPanel {
 		const store = this.ensureStore(sessionId);
 		const existing = store.tabs.find((tab) => tab.key === path || tab.data?.path === path);
 		if (existing) {
+			if (typeof line === "number" && Number.isSafeInteger(line) && line >= 1) {
+				existing.requestedLine = line;
+			}
 			this.activateTab(store, existing.key);
 			if (existing.status === "error") {
 				void this.loadTab(existing, false);
@@ -199,6 +211,7 @@ export class PreviewPanel {
 			key: path,
 			sessionId,
 			requestedPath: path,
+			requestedLine: typeof line === "number" && Number.isSafeInteger(line) && line >= 1 ? line : null,
 			label: label || tabBaseName(path, path),
 			mode: isHtmlFile(path) ? "source" : "rendered",
 			status: "loading",
@@ -433,6 +446,12 @@ export class PreviewPanel {
 			this.saveAsButton.disabled = false;
 			this.revealButton.disabled = false;
 			this.copyPathButton.disabled = false;
+			const canOpenEditor = Boolean(this.onOpenInEditor && data.rootKind === "project");
+			this.openEditorButton.hidden = !canOpenEditor;
+			this.openEditorButton.disabled = !canOpenEditor;
+			this.openEditorButton.textContent = tab.requestedLine
+				? t(`Open in editor (:${tab.requestedLine})`, `在编辑器中打开 (:${tab.requestedLine})`)
+				: t("Open in editor", "在编辑器中打开");
 		} else {
 			this.rootBadge.textContent = "";
 			this.rootBadge.hidden = true;
@@ -440,6 +459,8 @@ export class PreviewPanel {
 			this.pathLabel.title = tab.requestedPath;
 			this.openAppButton.hidden = true;
 			this.openAppButton.disabled = true;
+			this.openEditorButton.hidden = true;
+			this.openEditorButton.disabled = true;
 			this.saveAsButton.disabled = true;
 			this.revealButton.disabled = true;
 			this.copyPathButton.disabled = true;
@@ -555,7 +576,7 @@ export class PreviewPanel {
 						copy: (text) => this.api.copyCode(text),
 						preview: (sid, p) => this.api.projectPreview(sid, p),
 						loadImage: (sid, p) => this.api.artifactImage(sid, p),
-						openDocument: (sid, p, lbl) => this.open(sid, p, lbl),
+						openDocument: (sid, p, lbl, ln) => this.open(sid, p, lbl, ln),
 						isCurrentSession: (sid) => sid === this.currentSessionId,
 						session: tab.sessionId,
 					};
@@ -624,13 +645,17 @@ export class PreviewPanel {
 				return;
 			}
 			case "pdf": {
-				const bytesCopy = new Uint8Array(data.bytes.byteLength);
-				bytesCopy.set(data.bytes);
-				const url = URL.createObjectURL(new Blob([bytesCopy], { type: "application/pdf" }));
-				tab.blobUrl = url;
 				const frame = el("iframe", undefined, "preview-pdf");
 				frame.title = data.name;
-				frame.src = `${url}#toolbar=0&navpanes=0&pagemode=none&view=FitH`;
+				if (data.pdfUrl) {
+					frame.src = `${data.pdfUrl}#toolbar=0&navpanes=0&pagemode=none&view=FitH`;
+				} else {
+					const bytesCopy = new Uint8Array(data.bytes.byteLength);
+					bytesCopy.set(data.bytes);
+					const url = URL.createObjectURL(new Blob([bytesCopy], { type: "application/pdf" }));
+					tab.blobUrl = url;
+					frame.src = `${url}#toolbar=0&navpanes=0&pagemode=none&view=FitH`;
+				}
 				tab.panel.replaceChildren(frame);
 				return;
 			}
@@ -642,10 +667,16 @@ export class PreviewPanel {
 				const img = el("img", undefined, "preview-image");
 				img.alt = data.name;
 				img.src = data.dataUrl;
+				let retriedTicket = false;
+				img.addEventListener("error", () => {
+					if (retriedTicket || tab.closed || !data.dataUrl.startsWith("/api/artifact-image?")) return;
+					retriedTicket = true;
+					void this.loadTab(tab, true);
+				});
 				btn.append(img);
 				btn.addEventListener("click", () => {
 					openImageLightbox({
-						dataUrl: data.dataUrl,
+						dataUrl: img.src,
 						label: data.name,
 						displayPath: data.displayPath,
 						returnFocusTo: btn,
@@ -688,6 +719,25 @@ export class PreviewPanel {
 			tab.generation === tabGen &&
 			this.activeTab() === tab
 		);
+	}
+
+	private async runOpenInEditor(): Promise<void> {
+		if (!this.onOpenInEditor) return;
+		const tab = this.activeTab();
+		if (!tab || tab.closed || tab.status !== "ready" || !tab.data) return;
+		const sessionId = tab.sessionId;
+		const viewGen = this.viewGeneration;
+		const tabGen = tab.generation;
+		const targetPath = tab.data.path;
+		const line = tab.requestedLine ?? 1;
+		try {
+			const detail = await this.onOpenInEditor(targetPath, line);
+			if (!this.isActionTargetCurrent(tab, sessionId, viewGen, tabGen)) return;
+			if (typeof detail === "string" && detail) this.showStatus(detail);
+		} catch (error) {
+			if (!this.isActionTargetCurrent(tab, sessionId, viewGen, tabGen)) return;
+			this.showStatus(error instanceof Error ? error.message : t("Could not open in editor.", "无法在编辑器中打开。"));
+		}
 	}
 
 	private async runAction(action: ArtifactAction): Promise<void> {
