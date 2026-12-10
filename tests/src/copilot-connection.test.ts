@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
 	Agent,
@@ -17,14 +18,24 @@ import {
 	type JsonObject,
 } from "@freehandts/core";
 import {
+	createSession,
 	credentialsProblem,
 	defaultDeniedReadPaths,
 	loadSettings,
 	newSessionConfig,
+	readSessionConfig,
 	saveLoginConnection,
+	setFolderTrust,
+	writeSettings,
 } from "@freehandts/host";
 import { saidItem } from "@freehandts/sdk";
 import { runCli } from "../../packages/cli/dist/cli.js";
+
+const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const CLI_BIN = join(ROOT_DIR, "packages", "cli", "dist", "bin.js");
+const pythonAvailable =
+	process.platform !== "win32" &&
+	spawnSync("python3", ["-c", "import pty, select, termios"], { stdio: "ignore" }).status === 0;
 
 function installFixtureSdk(home: string, moduleSource: string): void {
 	const pkgDir = join(home, "integrations", "copilot", "node_modules", "@microsoft", "copilot-sdk");
@@ -443,3 +454,328 @@ export class CopilotClient {
 	assert.equal(rc6, 1);
 	assert.match(out6.text(), /GitHub Copilot: signed out/);
 });
+
+test("CLI fht login copilot reuses verified env token or existing account without re-asking consent, supports --new-account, and survives missing browser opener", async (t) => {
+	const home = mkdtempSync(join(tmpdir(), "fht-copilot-reuse-home-"));
+	const cwd = mkdtempSync(join(tmpdir(), "fht-copilot-reuse-cwd-"));
+	const stateKey = "__fhCopilotReuseState";
+	const prevToken = process.env["COPILOT_GITHUB_TOKEN"];
+	const prevPath = process.env["PATH"];
+	delete process.env["COPILOT_GITHUB_TOKEN"];
+	t.after(() => {
+		delete (globalThis as Record<string, unknown>)[stateKey];
+		if (prevToken === undefined) delete process.env["COPILOT_GITHUB_TOKEN"];
+		else process.env["COPILOT_GITHUB_TOKEN"] = prevToken;
+		if (prevPath === undefined) delete process.env["PATH"];
+		else process.env["PATH"] = prevPath;
+		rmSync(home, { recursive: true, force: true });
+		rmSync(cwd, { recursive: true, force: true });
+	});
+
+	installFixtureSdk(
+		home,
+		`
+const state = { savedAuthed: false, savedLogin: "", beginCalls: 0, accountIndex: 0 };
+globalThis[${JSON.stringify(stateKey)}] = state;
+export const RuntimeConnection = { forSpawnedStdio: (o) => ({ kind: "spawned-stdio", ...o }) };
+export class CopilotClient {
+	constructor(opts) { this.opts = opts; }
+	async start() {}
+	async getAuthStatus() {
+		const tok = this.opts.runtime.env.COPILOT_GITHUB_TOKEN || "";
+		if (tok === "ghu_valid_env") return { isAuthenticated: true, login: "env-octo" };
+		if (tok === "ghu_invalid_env") return { isAuthenticated: false, login: "" };
+		return { isAuthenticated: state.savedAuthed, login: state.savedLogin };
+	}
+	rpc = { account: { async logoutCurrent() { state.savedAuthed = false; state.savedLogin = ""; } } };
+	internalRpc = {
+		account: {
+			deviceCodeLogin: {
+				async begin() {
+					state.beginCalls += 1;
+					state.accountIndex += 1;
+					return {
+						flowId: "reuse-flow-" + state.beginCalls,
+						step: { kind: "device-code", verificationUri: "https://github.com/login/device", userCode: "OPNR-1234" },
+					};
+				},
+				async advance(req) {
+					if (req.allowPlaintext === true) {
+						state.savedAuthed = true;
+						state.savedLogin = "acct-" + state.accountIndex;
+						return { kind: "completed", result: { status: "completed" } };
+					}
+					return { kind: "completed", result: { status: "needs-plaintext-consent" } };
+				},
+				async cancel() {},
+			},
+		},
+	};
+	async stop() { return []; }
+	async forceStop() {}
+}
+`,
+	);
+
+	// 1. Valid env token: non-interactive `fht login copilot --default` (no --allow-plaintext) reuses it without creating copilot-sdk/ or calling begin().
+	process.env["COPILOT_GITHUB_TOKEN"] = "ghu_valid_env";
+	const out1 = captureStream();
+	const err1 = captureStream();
+	const rc1 = await runCli(["login", "copilot", "--default"], {
+		stdin: new PassThrough(),
+		stdout: out1.stream,
+		stderr: err1.stream,
+		cwd,
+		homeDir: home,
+	});
+	assert.equal(rc1, 0, err1.text());
+	assert.match(out1.text(), /Signed in with GitHub Copilot as env-octo/);
+	assert.equal(existsSync(join(home, "copilot-sdk")), false, "Env token reuse must not create copilot-sdk/");
+	const state = (globalThis as Record<string, unknown>)[stateKey] as { beginCalls: number; savedAuthed: boolean; savedLogin: string };
+	assert.equal(state.beginCalls, 0);
+	assert.equal(loadSettings(home)["provider"], "copilot");
+
+	// 2. Invalid env token: non-interactive `fht login copilot --default` (no --allow-plaintext) rejects and still does not create copilot-sdk/.
+	process.env["COPILOT_GITHUB_TOKEN"] = "ghu_invalid_env";
+	const out2 = captureStream();
+	const err2 = captureStream();
+	const rc2 = await runCli(["login", "copilot", "--default"], {
+		stdin: new PassThrough(),
+		stdout: out2.stream,
+		stderr: err2.stream,
+		cwd,
+		homeDir: home,
+	});
+	assert.equal(rc2, 1);
+	assert.match(err2.text(), /--allow-plaintext/);
+	assert.equal(existsSync(join(home, "copilot-sdk")), false);
+	assert.equal(state.beginCalls, 0);
+	delete process.env["COPILOT_GITHUB_TOKEN"];
+
+	// 3. First real device login WITHOUT --no-browser when PATH="" (missing browser opener): keeps URL/code on stderr and completes cleanly!
+	process.env["PATH"] = "";
+	const out3 = captureStream();
+	const err3 = captureStream();
+	const rc3 = await runCli(["login", "copilot", "--allow-plaintext", "--default"], {
+		stdin: new PassThrough(),
+		stdout: out3.stream,
+		stderr: err3.stream,
+		cwd,
+		homeDir: home,
+	});
+	if (prevPath === undefined) delete process.env["PATH"];
+	else process.env["PATH"] = prevPath;
+	assert.equal(rc3, 0, err3.text());
+	assert.match(err3.text(), /https:\/\/github\.com\/login\/device/);
+	assert.match(err3.text(), /OPNR-1234/);
+	assert.match(out3.text(), /Signed in with GitHub Copilot as acct-1/);
+	assert.equal(state.beginCalls, 1);
+	assert.equal(existsSync(join(home, "copilot-sdk")), true);
+
+	// 4. Repeat non-interactive `fht login copilot --default` (no --allow-plaintext) reuses existing verified account without consent or device auth.
+	const out4 = captureStream();
+	const err4 = captureStream();
+	const rc4 = await runCli(["login", "copilot", "--default"], {
+		stdin: new PassThrough(),
+		stdout: out4.stream,
+		stderr: err4.stream,
+		cwd,
+		homeDir: home,
+	});
+	assert.equal(rc4, 0, err4.text());
+	assert.match(out4.text(), /Signed in with GitHub Copilot as acct-1/);
+	assert.equal(state.beginCalls, 1, "Repeat login must not re-open device auth");
+
+	// 5. Explicit account switch `--new-account` still requires consent and starts a fresh device auth flow.
+	const out5 = captureStream();
+	const err5 = captureStream();
+	const rc5 = await runCli(["login", "copilot", "--new-account", "--no-browser"], {
+		stdin: new PassThrough(),
+		stdout: out5.stream,
+		stderr: err5.stream,
+		cwd,
+		homeDir: home,
+	});
+	assert.equal(rc5, 1);
+	assert.match(err5.text(), /--allow-plaintext/);
+	assert.equal(state.beginCalls, 1);
+
+	const out6 = captureStream();
+	const err6 = captureStream();
+	const rc6 = await runCli(["login", "copilot", "--new-account", "--allow-plaintext", "--no-browser"], {
+		stdin: new PassThrough(),
+		stdout: out6.stream,
+		stderr: err6.stream,
+		cwd,
+		homeDir: home,
+	});
+	assert.equal(rc6, 0, err6.text());
+	assert.match(out6.text(), /Signed in with GitHub Copilot as acct-2/);
+	assert.equal(state.beginCalls, 2);
+});
+
+function spawnPtyTui(t: TestContext, args: readonly string[], cwd: string, homeDir: string) {
+	const py = [
+		"import fcntl, os, pty, select, struct, sys, termios",
+		"pid, fd = pty.fork()",
+		"if pid == 0:",
+		"    os.execvpe(sys.argv[1], sys.argv[1:], os.environ)",
+		"fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 120, 0, 0))",
+		"while True:",
+		"    r, _, _ = select.select([fd, 0], [], [], 0.05)",
+		"    if fd in r:",
+		"        try:",
+		"            data = os.read(fd, 4096)",
+		"            if not data: break",
+		"            os.write(1, data)",
+		"        except OSError:",
+		"            break",
+		"    if 0 in r:",
+		"        data = os.read(0, 4096)",
+		"        if not data: break",
+		"        os.write(fd, data)",
+		"    done, status = os.waitpid(pid, os.WNOHANG)",
+		"    if done == pid:",
+		"        sys.exit(os.waitstatus_to_exitcode(status))",
+		"_, status = os.waitpid(pid, 0)",
+		"sys.exit(os.waitstatus_to_exitcode(status))",
+	].join("\n");
+	const child = spawn("python3", ["-u", "-c", py, process.execPath, CLI_BIN, ...args], {
+		cwd,
+		env: { ...process.env, FREEHANDTS_HOME: homeDir, FREEHANDTS_NO_SYSTEM_PROXY: "1", TERM: "xterm-256color" },
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	let buf = "";
+	child.stdout.on("data", (d: Buffer) => { buf += d.toString("utf8"); });
+	child.stderr.on("data", (d: Buffer) => { buf += d.toString("utf8"); });
+	const done = new Promise<number | null>((resolveDone) => child.once("close", (code) => resolveDone(code)));
+	t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+	return {
+		output: () => buf,
+		send: (text: string) => { child.stdin.write(text); },
+		see: async (needle: string, from = 0, timeoutMs = 10_000): Promise<void> => {
+			const deadline = Date.now() + timeoutMs;
+			while (Date.now() < deadline) {
+				if (buf.slice(from).includes(needle)) return;
+				await wait(25);
+			}
+			assert.fail(`Expected PTY output to contain ${JSON.stringify(needle)}; slice=${JSON.stringify(buf.slice(from).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""))}`);
+		},
+		done,
+	};
+}
+
+test(
+	"interactive PTY TUI /login GitHub Copilot enforces initial consent, reuses verified account without re-asking, and supports explicit switch",
+	{ skip: !pythonAvailable && "Python 3 and a POSIX PTY are required", timeout: 25_000 },
+	async (t) => {
+		const home = mkdtempSync(join(tmpdir(), "fht-copilot-tui-home-"));
+		const cwd = mkdtempSync(join(tmpdir(), "fht-copilot-tui-cwd-"));
+		t.after(() => {
+			rmSync(home, { recursive: true, force: true });
+			rmSync(cwd, { recursive: true, force: true });
+		});
+
+		const logFile = join(home, "sdk-events.log");
+		installFixtureSdk(
+			home,
+			`
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const logFile = ${JSON.stringify(logFile)};
+export const RuntimeConnection = { forSpawnedStdio: (o) => ({ kind: "spawned-stdio", ...o }) };
+export class CopilotClient {
+	constructor(o) {
+		this.authFile = join(o.runtime.baseDirectory, "tui-auth.json");
+		const authFile = this.authFile;
+		this.internalRpc = {
+			account: {
+				deviceCodeLogin: {
+					async begin() {
+						const count = existsSync(logFile) ? readFileSync(logFile, "utf8").trim().split("\\n").filter(Boolean).length + 1 : 1;
+						appendFileSync(logFile, "begin-" + count + "\\n");
+						return { flowId: "tui-flow-" + count, step: { kind: "device-code", verificationUri: "https://github.com/login/device", userCode: "TUI-000" + count } };
+					},
+					async advance(req) {
+						const count = existsSync(logFile) ? readFileSync(logFile, "utf8").trim().split("\\n").filter(Boolean).length : 1;
+						if (req.allowPlaintext === true) {
+							writeFileSync(authFile, JSON.stringify({ isAuthenticated: true, login: "tui-user-" + count }));
+							return { kind: "completed", result: { status: "completed" } };
+						}
+						return { kind: "completed", result: { status: "needs-plaintext-consent" } };
+					},
+					async cancel() {},
+				},
+			},
+		};
+	}
+	async start() {}
+	async getAuthStatus() {
+		return existsSync(this.authFile) ? JSON.parse(readFileSync(this.authFile, "utf8")) : { isAuthenticated: false, login: "" };
+	}
+	async stop() { return []; }
+	async forceStop() {}
+}
+`,
+		);
+
+		await setFolderTrust(cwd, true, home);
+		writeSettings(
+			{ provider: "openai-chat", model: "local", auth: "none", api_base: "http://127.0.0.1:4900/v1", sandbox: "host" },
+			home,
+		);
+		const created = createSession({ cwd, homeDir: home, surface: "tui", sandbox: "host" });
+		const live = spawnPtyTui(t, ["--resume", created.id], cwd, home);
+		await live.see("\x1b[?2004h");
+
+		// 1. Decline consent on first login -> nothing saved, copilot-sdk/ NOT created.
+		const m1 = live.output().length;
+		live.send("/login\r");
+		await live.see("Connect a model provider", m1);
+		live.send("GitHub Copilot\r");
+		await live.see("Keep the sign-in in that file?", m1);
+		live.send("n\r");
+		await live.see("Nothing was saved.", m1);
+		assert.equal(existsSync(join(home, "copilot-sdk")), false);
+		assert.equal(existsSync(logFile), false);
+
+		// 2. Accept consent on first login -> device code shown, completes as tui-user-1.
+		const m2 = live.output().length;
+		live.send("/login\r");
+		await live.see("Connect a model provider", m2);
+		live.send("GitHub Copilot\r");
+		await live.see("Keep the sign-in in that file?", m2);
+		live.send("y\r");
+		await live.see("TUI-0001", m2);
+		await live.see("Connected to", m2);
+		assert.equal(readSessionConfig(created.dir)["provider"], "copilot");
+		assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 1);
+
+		// 3. Repeat /login -> Copilot offers reuse; selecting "Use current GitHub Copilot account" skips consent & device auth!
+		const m3 = live.output().length;
+		live.send("/login\r");
+		await live.see("Connect a model provider", m3);
+		live.send("GitHub Copilot\r");
+		await live.see("GitHub Copilot is already authenticated", m3);
+		live.send("\r");
+		await live.see("Connected to", m3);
+		assert.equal(live.output().slice(m3).includes("Keep the sign-in in that file?"), false);
+		assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 1);
+
+		// 4. Explicit switch account -> asks consent again and runs begin-2!
+		const m4 = live.output().length;
+		live.send("/login\r");
+		await live.see("Connect a model provider", m4);
+		live.send("GitHub Copilot\r");
+		await live.see("GitHub Copilot is already authenticated", m4);
+		live.send("different\r");
+		await live.see("Keep the sign-in in that file?", m4);
+		live.send("y\r");
+		await live.see("TUI-0002", m4);
+		await live.see("Connected to", m4);
+		assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 2);
+
+		live.send("/quit\r");
+		assert.equal(await live.done, 0);
+	},
+);

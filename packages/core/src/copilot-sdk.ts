@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -42,6 +43,12 @@ const GENERIC_TURN_ERROR_MESSAGE =
 
 const GENERIC_OPERATION_ERROR_MESSAGE =
 	"The Copilot SDK could not complete this operation. Check its runtime installation, sign-in, model access and network.";
+
+const AUTH_REQUIRED_ERROR_MESSAGE =
+	"GitHub Copilot authentication failed or is missing. Run `fht login copilot` or check your GitHub token.";
+
+const PERMISSION_DENIED_ERROR_MESSAGE =
+	"GitHub Copilot denied access to this account or model. Check your Copilot subscription, organization policies, or switch accounts with `fht login copilot --new-account`.";
 
 const ENV_ALLOWLIST = new Set<string>([
 	// Core POSIX / user / temp / locale
@@ -412,6 +419,10 @@ export function copilotStoragePath(home: string = freehandHome()): string {
 	return join(resolve(home), "copilot-sdk");
 }
 
+export function copilotHasSavedState(home: string = freehandHome()): boolean {
+	return existsSync(copilotStoragePath(home));
+}
+
 export function copilotStorageNotice(home: string = freehandHome()): string {
 	return (
 		"FreeHand runs the official Copilot runtime with its system keychain turned off, so your GitHub sign-in " +
@@ -624,21 +635,60 @@ function prepareCopilotDirs(home: string): { readonly baseDirectory: string; rea
 	return { baseDirectory, workingDirectory };
 }
 
-function createIsolatedClient(sdk: LoadedCopilotSdk, home: string): {
+function createEphemeralCopilotDirs(): {
+	readonly baseDirectory: string;
+	readonly workingDirectory: string;
+	readonly cleanup: () => void;
+} {
+	const baseDirectory = mkdtempSync(join(tmpdir(), "fht-copilot-run-"));
+	const workingDirectory = join(baseDirectory, "cwd");
+	mkdirSync(workingDirectory, { recursive: true, mode: 0o700 });
+	if (process.platform !== "win32") {
+		try {
+			chmodSync(baseDirectory, 0o700);
+		} catch {
+			// Best effort on filesystems without POSIX mode bits.
+		}
+		try {
+			chmodSync(workingDirectory, 0o700);
+		} catch {
+			// Best effort on filesystems without POSIX mode bits.
+		}
+	}
+	return {
+		baseDirectory,
+		workingDirectory,
+		cleanup: () => {
+			try {
+				rmSync(baseDirectory, { recursive: true, force: true });
+			} catch {
+				// Ignore scratch cleanup errors.
+			}
+		},
+	};
+}
+
+function createIsolatedClient(
+	sdk: LoadedCopilotSdk,
+	home: string,
+	options?: { readonly createPersistentState?: boolean },
+): {
 	readonly client: SdkClientLike;
 	readonly workingDirectory: string;
+	readonly cleanup: () => void;
 } {
-	const { baseDirectory, workingDirectory } = prepareCopilotDirs(home);
+	const usePersistent = options?.createPersistentState === true || copilotHasSavedState(home);
+	const dirs = usePersistent ? { ...prepareCopilotDirs(home), cleanup: () => {} } : createEphemeralCopilotDirs();
 	const client = new sdk.CopilotClient({
 		mode: "empty",
 		runtime: sdk.RuntimeConnection.forSpawnedStdio({
-			baseDirectory,
-			workingDirectory,
+			baseDirectory: dirs.baseDirectory,
+			workingDirectory: dirs.workingDirectory,
 			env: buildCopilotEnv(process.env),
 		}),
 		observability: { logLevel: "none" },
 	});
-	return { client, workingDirectory };
+	return { client, workingDirectory: dirs.workingDirectory, cleanup: dirs.cleanup };
 }
 
 function denyAllPermissions(): SdkPermissionResult {
@@ -786,9 +836,46 @@ async function stopClientBounded(client: SdkClientLike): Promise<void> {
 	await settleBounded(() => client.forceStop(), CLEANUP_TIMEOUT_MS);
 }
 
+function extractAllowlistedHttpStatus(value: unknown): number | null {
+	const n = finiteNumber(value);
+	if (n === null || !Number.isInteger(n) || n < 400 || n > 599) return null;
+	return n;
+}
+
+function classifyCopilotErrorData(data: unknown, fallbackMessage: string): CopilotError {
+	if (!isRecord(data)) {
+		return new CopilotError(fallbackMessage, 400);
+	}
+	const statusCode = extractAllowlistedHttpStatus(data["statusCode"]);
+	const errorType = typeof data["errorType"] === "string" ? data["errorType"] : "";
+	const errorCode = typeof data["errorCode"] === "string" ? data["errorCode"] : "";
+	const remediation = typeof data["remediation"] === "string" ? data["remediation"] : "";
+
+	if (
+		statusCode === 401 ||
+		errorType === "authentication" ||
+		errorCode === "no_account" ||
+		remediation === "sign_in"
+	) {
+		return new CopilotError(AUTH_REQUIRED_ERROR_MESSAGE, 401);
+	}
+	if (
+		statusCode === 403 ||
+		errorType === "authorization" ||
+		errorType === "policy" ||
+		remediation === "switch_account"
+	) {
+		return new CopilotError(PERMISSION_DENIED_ERROR_MESSAGE, 403);
+	}
+	return new CopilotError(fallbackMessage, statusCode ?? 400);
+}
+
 function sanitizeError(err: unknown, fallbackMessage: string = GENERIC_OPERATION_ERROR_MESSAGE): Error {
 	if (err instanceof CancelledError || err instanceof CopilotError) {
 		return err;
+	}
+	if (isRecord(err) && isRecord(err["data"])) {
+		return classifyCopilotErrorData(err["data"], fallbackMessage);
 	}
 	return new CopilotError(fallbackMessage, 400);
 }
@@ -1138,8 +1225,7 @@ class CopilotTurnCollector {
 			if (errData.errorType === "max_tool_turns" && this.complete) {
 				return;
 			}
-			const status = finiteNumber(errData.statusCode) ?? 400;
-			this.error = new CopilotError(GENERIC_TURN_ERROR_MESSAGE, status);
+			this.error = classifyCopilotErrorData(data, GENERIC_TURN_ERROR_MESSAGE);
 			this.onDone();
 			return;
 		} else if (kind === "session.idle") {
@@ -1248,7 +1334,7 @@ function resolveDeviceCodeLoginApi(client: SdkClientLike): SdkDeviceCodeLoginApi
 
 export async function copilotStatus(home: string): Promise<CopilotStatus> {
 	const sdk = await loadTrustedCopilotSdk(home);
-	const { client } = createIsolatedClient(sdk, home);
+	const { client, cleanup } = createIsolatedClient(sdk, home, { createPersistentState: false });
 	try {
 		const status = await readAuthStatus(client);
 		writeCachedCopilotStatus(home, status);
@@ -1257,12 +1343,22 @@ export async function copilotStatus(home: string): Promise<CopilotStatus> {
 		throw sanitizeError(err);
 	} finally {
 		await stopClientBounded(client);
+		cleanup();
 	}
+}
+
+export async function copilotExistingStatus(
+	home: string = freehandHome(),
+	sourceEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<CopilotStatus | null> {
+	if (!copilotAvailable(home)) return null;
+	if (!copilotHasSavedState(home) && !hasCopilotEnvToken(sourceEnv)) return null;
+	return await copilotStatus(home);
 }
 
 export async function copilotLogout(home: string): Promise<CopilotStatus> {
 	const sdk = await loadTrustedCopilotSdk(home);
-	const { client } = createIsolatedClient(sdk, home);
+	const { client, cleanup } = createIsolatedClient(sdk, home, { createPersistentState: false });
 	try {
 		await withTimeout(
 			client.start(),
@@ -1281,12 +1377,13 @@ export async function copilotLogout(home: string): Promise<CopilotStatus> {
 		throw sanitizeError(err);
 	} finally {
 		await stopClientBounded(client);
+		cleanup();
 	}
 }
 
 export async function copilotModels(home: string): Promise<CopilotModelEntry[]> {
 	const sdk = await loadTrustedCopilotSdk(home);
-	const { client } = createIsolatedClient(sdk, home);
+	const { client, cleanup } = createIsolatedClient(sdk, home, { createPersistentState: false });
 	try {
 		const auth = await readAuthStatus(client);
 		writeCachedCopilotStatus(home, auth);
@@ -1303,6 +1400,7 @@ export async function copilotModels(home: string): Promise<CopilotModelEntry[]> 
 		throw sanitizeError(err);
 	} finally {
 		await stopClientBounded(client);
+		cleanup();
 	}
 }
 
@@ -1335,7 +1433,7 @@ export async function copilotLogin(
 	}
 
 	const sdk = await withAbortAndTimeout(loadTrustedCopilotSdk(home), signal, remaining(), timeoutMessage);
-	const { client } = createIsolatedClient(sdk, home);
+	const { client } = createIsolatedClient(sdk, home, { createPersistentState: true });
 	let api: SdkDeviceCodeLoginApi | null = null;
 	let flowId: string | null = null;
 	let completed = false;
@@ -1439,7 +1537,7 @@ export async function copilotTurn(ctx: ProviderSendContext): Promise<NormalizedM
 	}
 	const home = ctx.homeDir ?? freehandHome();
 	const sdk = await loadTrustedCopilotSdk(home);
-	const { client, workingDirectory } = createIsolatedClient(sdk, home);
+	const { client, workingDirectory, cleanup } = createIsolatedClient(sdk, home, { createPersistentState: true });
 	let session: SdkSessionLike | null = null;
 	let unsubscribe: (() => void) | null = null;
 
@@ -1570,5 +1668,6 @@ export async function copilotTurn(ctx: ProviderSendContext): Promise<NormalizedM
 			await settleBounded(() => client.deleteSession(activeSession.sessionId));
 		}
 		await stopClientBounded(client);
+		cleanup();
 	}
 }
