@@ -48,13 +48,26 @@ except ImportError:  # pragma: no cover - compatibility with older harbor releas
     ModelConnectionSpec = None  # type: ignore[assignment]
     ProviderAccess = None  # type: ignore[assignment]
 
+try:
+    from harbor.utils.env import is_sensitive_env_key as _harbor_is_sensitive_env_key
+except ImportError:  # pragma: no cover - compatibility with older harbor releases
+    _harbor_is_sensitive_env_key = None  # type: ignore[assignment]
+
 from .defaults import (
+    HARNESS_INTERNAL_ENV_KEYS,
     VERBATIM_PROMPT,
     build_benchmark_config,
     get_version,
+    is_sensitive_env_key as _default_is_sensitive_env_key,
     resolve_runtime_bundle,
     validate_safe_path_str,
 )
+
+
+def _is_sensitive_env_key(key: str) -> bool:
+    if _harbor_is_sensitive_env_key is not None:
+        return bool(_harbor_is_sensitive_env_key(key))
+    return _default_is_sensitive_env_key(key)
 
 log = logging.getLogger("freehandts.harbor")
 
@@ -79,30 +92,33 @@ exec node "$FREEHANDTS_SESSION/src/freehandts-runtime.mjs"
 
 _PROVISION_EXPLICIT_SCRIPT = """
 set -eu
-root="$1"
-mkdir -p "$root/src" "$root/log" "$root/.state"
-touch "$root/.state/.w" && rm -f "$root/.state/.w"
-chmod 700 "$root" 2>/dev/null || true
+base="$1"
+mkdir -p "$base"
+sess=$(mktemp -d "$base/fht-session.XXXXXX")
+if ! mkdir -p "$sess/src" "$sess/log" "$sess/.state" \
+    || ! touch "$sess/.state/.w" \
+    || ! rm -f "$sess/.state/.w"; then
+    rm -rf -- "$sess" 2>/dev/null || true
+    exit 1
+fi
+chmod 700 "$sess" 2>/dev/null || true
 
 home_dir=""
-for base in "${TMPDIR:-/tmp}" /var/tmp "${HOME:-}/.freehandts"; do
-    [ -n "$base" ] || continue
-    case "$base" in
-        /.freehandts) continue ;;
-    esac
-    if mkdir -p "$base" 2>/dev/null; then
-        if home_dir=$(mktemp -d "$base/fht-home.XXXXXX" 2>/dev/null); then
+for hbase in "${TMPDIR:-/tmp}" /var/tmp "$base"; do
+    [ -n "$hbase" ] || continue
+    if mkdir -p "$hbase" 2>/dev/null; then
+        if home_dir=$(mktemp -d "$hbase/fht-home.XXXXXX" 2>/dev/null); then
             chmod 700 "$home_dir" 2>/dev/null || true
             break
         fi
     fi
 done
 if [ -z "$home_dir" ]; then
-    home_dir="$root/.home"
-    mkdir -p "$home_dir"
-    chmod 700 "$home_dir" 2>/dev/null || true
+    rm -rf -- "$sess" 2>/dev/null || true
+    echo "could not create isolated home directory" >&2
+    exit 1
 fi
-printf 'FHT_SESSION=%s\\n' "$root"
+printf 'FHT_SESSION=%s\\n' "$sess"
 printf 'FHT_HOME=%s\\n' "$home_dir"
 """.strip()
 
@@ -127,7 +143,7 @@ for cand in "${HOME:-}/.freehandts/harbor" "${TMPDIR:-/tmp}" /var/tmp /freehandt
                 picked_base="$cand"
                 break
             fi
-            rm -rf "$sess" 2>/dev/null || true
+            rm -rf -- "$sess" 2>/dev/null || true
         fi
     fi
 done
@@ -135,7 +151,11 @@ if [ -z "$picked_base" ]; then
     echo "no writable harness base directory" >&2
     exit 1
 fi
-home_dir=$(mktemp -d "$picked_base/fht-home.XXXXXX")
+if ! home_dir=$(mktemp -d "$picked_base/fht-home.XXXXXX" 2>/dev/null); then
+    rm -rf -- "$sess" 2>/dev/null || true
+    echo "could not create isolated home directory" >&2
+    exit 1
+fi
 chmod 700 "$home_dir" 2>/dev/null || true
 printf 'FHT_SESSION=%s\\n' "$sess"
 printf 'FHT_HOME=%s\\n' "$home_dir"
@@ -210,6 +230,27 @@ def _redact_secrets(text: str, secrets: list[str]) -> str:
         if secret:
             result = result.replace(secret, "[REDACTED]")
     return result
+
+
+def _terminal_error_summary(exit_code: int | None, error_detail: str | None) -> str | None:
+    if error_detail:
+        return error_detail
+    if exit_code is None or exit_code == 0:
+        return None
+    sig_names = {
+        130: "SIGINT",
+        -2: "SIGINT",
+        137: "SIGKILL",
+        -9: "SIGKILL",
+        139: "SIGSEGV",
+        -11: "SIGSEGV",
+        143: "SIGTERM",
+        -15: "SIGTERM",
+    }
+    sig = sig_names.get(exit_code)
+    if sig:
+        return f"runtime terminated with exit code {exit_code} ({sig})"
+    return f"runtime exited with code {exit_code}"
 
 
 class FreehandTSAgent(BaseAgent):
@@ -332,7 +373,7 @@ class FreehandTSAgent(BaseAgent):
         self._poll_interval_s = poll_val
 
         self.overrides: dict[str, Any] = overrides
-        self.root: str = self._explicit_session_root or ""
+        self.root: str = ""
         self._home_dir: str = ""
         self._user: str = "root"
         self._container_node_version: str | None = None
@@ -349,6 +390,30 @@ class FreehandTSAgent(BaseAgent):
     def version(self) -> str | None:
         return get_version()
 
+    @property
+    def extra_env(self) -> dict[str, str]:
+        """Expose only non-sensitive agent env overlays to Harbor Trial's scoped_exec_env.
+
+        Harbor's Trial wraps ``setup()`` and ``run()`` in
+        ``environment.scoped_exec_env(agent.extra_env)``, which takes precedence over
+        per-exec ``env`` inside ``BaseEnvironment._merge_env``. Keeping credentials and
+        harness-internal vars out of this overlay prevents unused or ambient host tokens
+        from leaking into setup commands, ``auth=none`` runs, or the agent's bash tool,
+        while preserving legitimate non-sensitive task environment variables. The single
+        active runtime API key (when ``auth`` is ``api_key``/``auto``) is passed solely
+        to the runtime process via ``_resolve_run_env``.
+        """
+        cfg, _ = self._build_config()
+        blocked: set[str] = set(HARNESS_INTERNAL_ENV_KEYS)
+        for name in (cfg.get("api_key_env"), self._model_api_key_name):
+            if isinstance(name, str) and name:
+                blocked.add(name)
+        return {
+            key: value
+            for key, value in self._extra_env.items()
+            if key not in blocked and not _is_sensitive_env_key(key)
+        }
+
     def _build_config(self) -> tuple[dict[str, Any], list[str]]:
         return build_benchmark_config(
             model_name=self.model_name,
@@ -357,6 +422,7 @@ class FreehandTSAgent(BaseAgent):
             model_api_key_name=self._model_api_key_name,
             model_api_format=self._model_api_format,
             skip_model_parsing=self.skip_model_parsing,
+            extra_env=self._extra_env,
             logger=self.logger,
         )
 
@@ -461,89 +527,108 @@ class FreehandTSAgent(BaseAgent):
             )
         return stage
 
+    def _collect_redaction_secrets(self, forwarded_secrets: list[str]) -> list[str]:
+        secrets: list[str] = list(forwarded_secrets)
+        for key, value in self._extra_env.items():
+            if (
+                isinstance(value, str)
+                and value.strip()
+                and (_is_sensitive_env_key(key) or key == self._model_api_key_name)
+                and value.strip() not in secrets
+            ):
+                secrets.append(value.strip())
+        return secrets
+
     async def run(
         self,
         instruction: str,
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        if not self.root or not self._home_dir:
-            await self.setup(environment)
-
         self._context = context
         self._t0 = time.monotonic()
         self.logs_dir.mkdir(parents=True, exist_ok=True)
 
-        cfg, _shielded = self._build_config()
-        bundle_path = resolve_runtime_bundle(self._runtime_bundle_override)
-        prompt_text = self._load_prompt()
-        task_text = (
-            ENV_NOTE.format(workdir=cfg["workdir"], user=self._user)
-            + instruction.strip()
-            + "\n"
-        )
-
-        stage = await self._create_stage_dir(environment)
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            tmp_src = tmp / "src"
-            tmp_src.mkdir(mode=0o755)
-
-            runtime_dst = tmp_src / "freehandts-runtime.mjs"
-            shutil.copyfile(bundle_path, runtime_dst)
-            runtime_dst.chmod(0o644)
-
-            run_sh = tmp_src / "run.sh"
-            run_sh.write_text(_RUN_SH, encoding="utf-8")
-            run_sh.chmod(0o755)
-            tmp_src.chmod(0o755)
-
-            prompt_file = tmp / "prompt.md"
-            prompt_file.write_text(prompt_text, encoding="utf-8")
-            prompt_file.chmod(0o644)
-
-            config_file = tmp / "config.json"
-            config_file.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
-            config_file.chmod(0o644)
-
-            task_file = tmp / "task.md"
-            task_file.write_text(task_text, encoding="utf-8")
-            task_file.chmod(0o644)
-
-            await environment.upload_dir(tmp_src, f"{stage}/src")
-            await environment.upload_file(prompt_file, f"{stage}/prompt.md")
-            await environment.upload_file(config_file, f"{stage}/config.json")
-            await environment.upload_file(task_file, f"{stage}/task.md")
-
-        install_cmd = (
-            f"sh -c {shlex.quote(_INSTALL_STAGE_SCRIPT)} -- "
-            f"{shlex.quote(self.root)} {shlex.quote(stage)}"
-        )
-        install_res = await environment.exec(install_cmd)
-        if install_res.return_code != 0:
-            detail = ((install_res.stdout or "") + "\n" + (install_res.stderr or "")).strip()[-900:]
-            raise RuntimeError(
-                f"freehandts: could not install runtime into {self.root} "
-                f"(agent user {self._user}, exit {install_res.return_code}): {detail}"
-            )
-
-        log.info(
-            "freehandts: model=%s provider=%s effort=%s api=%s",
-            cfg["model"],
-            cfg["provider"],
-            cfg["reasoning_effort"],
-            cfg["api_base"],
-        )
-
-        run_env, forwarded_secrets = self._resolve_run_env(cfg)
-        run_cmd = f"sh {shlex.quote(f'{self.root}/src/run.sh')}"
-
-        poller = asyncio.create_task(self._poll_meta(environment))
+        stage: str | None = None
+        stage_cleaned = False
+        poller: asyncio.Task[None] | None = None
+        runtime_started = False
         exec_res: Any = None
         cancelled = False
         exec_exception: Exception | None = None
+        forwarded_secrets: list[str] = []
 
         try:
+            if not self.root or not self._home_dir:
+                await self.setup(environment)
+
+            cfg, _shielded = self._build_config()
+            bundle_path = resolve_runtime_bundle(self._runtime_bundle_override)
+            prompt_text = self._load_prompt()
+            task_text = (
+                ENV_NOTE.format(workdir=cfg["workdir"], user=self._user)
+                + instruction.strip()
+                + "\n"
+            )
+
+            stage = await self._create_stage_dir(environment)
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                tmp_src = tmp / "src"
+                tmp_src.mkdir(mode=0o755)
+
+                runtime_dst = tmp_src / "freehandts-runtime.mjs"
+                shutil.copyfile(bundle_path, runtime_dst)
+                runtime_dst.chmod(0o644)
+
+                run_sh = tmp_src / "run.sh"
+                run_sh.write_text(_RUN_SH, encoding="utf-8")
+                run_sh.chmod(0o755)
+                tmp_src.chmod(0o755)
+
+                prompt_file = tmp / "prompt.md"
+                prompt_file.write_text(prompt_text, encoding="utf-8")
+                prompt_file.chmod(0o644)
+
+                config_file = tmp / "config.json"
+                config_file.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
+                config_file.chmod(0o644)
+
+                task_file = tmp / "task.md"
+                task_file.write_text(task_text, encoding="utf-8")
+                task_file.chmod(0o644)
+
+                await environment.upload_dir(tmp_src, f"{stage}/src")
+                await environment.upload_file(prompt_file, f"{stage}/prompt.md")
+                await environment.upload_file(config_file, f"{stage}/config.json")
+                await environment.upload_file(task_file, f"{stage}/task.md")
+
+            install_cmd = (
+                f"sh -c {shlex.quote(_INSTALL_STAGE_SCRIPT)} -- "
+                f"{shlex.quote(self.root)} {shlex.quote(stage)}"
+            )
+            install_res = await environment.exec(install_cmd)
+            if install_res.return_code != 0:
+                detail = ((install_res.stdout or "") + "\n" + (install_res.stderr or "")).strip()[-900:]
+                raise RuntimeError(
+                    f"freehandts: could not install runtime into {self.root} "
+                    f"(agent user {self._user}, exit {install_res.return_code}): {detail}"
+                )
+            stage_cleaned = True
+
+            log.info(
+                "freehandts: model=%s provider=%s effort=%s api=%s",
+                cfg["model"],
+                cfg["provider"],
+                cfg["reasoning_effort"],
+                cfg["api_base"],
+            )
+
+            run_env, forwarded_secrets = self._resolve_run_env(cfg)
+            run_cmd = f"sh {shlex.quote(f'{self.root}/src/run.sh')}"
+
+            poller = asyncio.create_task(self._poll_meta(environment))
+            runtime_started = True
             exec_res = await environment.exec(run_cmd, cwd=self.root, env=run_env)
             log.info("freehandts: run.sh exited %s", exec_res.return_code)
         except asyncio.CancelledError:
@@ -553,22 +638,26 @@ class FreehandTSAgent(BaseAgent):
             exec_exception = exc
             raise
         finally:
-            poller.cancel()
-            try:
-                await poller
-            except (asyncio.CancelledError, Exception):
-                pass
+            if poller is not None:
+                poller.cancel()
+                try:
+                    await poller
+                except (asyncio.CancelledError, Exception):
+                    pass
 
+            redaction_secrets = self._collect_redaction_secrets(forwarded_secrets)
             await self._finalize_run(
                 environment=environment,
                 exec_res=exec_res,
                 cancelled=cancelled,
                 exec_exception=exec_exception,
-                forwarded_secrets=forwarded_secrets,
+                forwarded_secrets=redaction_secrets,
+                stage=None if stage_cleaned else stage,
+                runtime_started=runtime_started,
             )
 
         if exec_res is not None and exec_res.return_code != 0:
-            summary = self._error_summary(exec_res, forwarded_secrets)
+            summary = self._error_summary(exec_res, self._collect_redaction_secrets(forwarded_secrets))
             raise RuntimeError(
                 f"freehandts runtime exited with code {exec_res.return_code}: {summary}"
             )
@@ -581,9 +670,11 @@ class FreehandTSAgent(BaseAgent):
         cancelled: bool,
         exec_exception: Exception | None,
         forwarded_secrets: list[str],
+        stage: str | None = None,
+        runtime_started: bool = False,
     ) -> None:
         async def _cleanup() -> None:
-            if cancelled:
+            if cancelled and runtime_started and self.root:
                 try:
                     pid_file = f"{self.root}/.state/run.pid"
                     stop_cmd = (
@@ -592,6 +683,12 @@ class FreehandTSAgent(BaseAgent):
                     await environment.exec(stop_cmd)
                 except Exception:
                     log.debug("freehandts: could not stop container runtime on cancel", exc_info=True)
+
+            if stage:
+                try:
+                    await environment.exec(f"rm -rf -- {shlex.quote(stage)} 2>/dev/null || true")
+                except Exception:
+                    log.debug("freehandts: could not clean up staging dir", exc_info=True)
 
             self._write_exec_logs(exec_res, forwarded_secrets)
 
@@ -613,14 +710,17 @@ class FreehandTSAgent(BaseAgent):
             except Exception:
                 log.warning("freehandts: could not refresh meta.json", exc_info=True)
 
-            try:
-                await environment.download_dir(self.root, self.logs_dir / "harness")
-            except Exception:
-                log.warning("freehandts: could not download harness dir", exc_info=True)
+            if self.root:
+                try:
+                    await environment.download_dir(self.root, self.logs_dir / "harness")
+                except Exception:
+                    log.warning("freehandts: could not download harness dir", exc_info=True)
 
             if self._home_dir and self._home_dir != self.root:
+                home_to_remove = self._home_dir
+                self._home_dir = ""
                 try:
-                    await environment.exec(f"rm -rf -- {shlex.quote(self._home_dir)} 2>/dev/null || true")
+                    await environment.exec(f"rm -rf -- {shlex.quote(home_to_remove)} 2>/dev/null || true")
                 except Exception:
                     log.debug("freehandts: could not clean up isolated home dir", exc_info=True)
 
@@ -655,7 +755,8 @@ class FreehandTSAgent(BaseAgent):
         raw = ((exec_res.stderr or "") or (exec_res.stdout or "")).strip()
         if raw:
             return _redact_secrets(raw, forwarded_secrets)[-500:]
-        return "see harness logs for details"
+        fallback = _terminal_error_summary(getattr(exec_res, "return_code", None), None)
+        return fallback or "see harness logs for details"
 
     async def _poll_meta(self, environment: BaseEnvironment) -> None:
         while True:
@@ -674,16 +775,17 @@ class FreehandTSAgent(BaseAgent):
         error_detail: str | None = None,
         finalizing: bool = False,
     ) -> None:
-        meta_path = f"{self.root}/.state/meta.json"
-        res = await environment.exec(f"cat -- {shlex.quote(meta_path)} 2>/dev/null")
         meta: dict[str, Any] | None = None
-        if res.return_code == 0 and (res.stdout or "").strip():
-            try:
-                parsed = json.loads(res.stdout)
-                if isinstance(parsed, dict):
-                    meta = parsed
-            except ValueError:
-                log.debug("freehandts: ignoring invalid meta.json snapshot")
+        if self.root:
+            meta_path = f"{self.root}/.state/meta.json"
+            res = await environment.exec(f"cat -- {shlex.quote(meta_path)} 2>/dev/null")
+            if res.return_code == 0 and (res.stdout or "").strip():
+                try:
+                    parsed = json.loads(res.stdout)
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except ValueError:
+                    log.debug("freehandts: ignoring invalid meta.json snapshot")
 
         ctx = self._context
         if ctx is None:
@@ -696,21 +798,27 @@ class FreehandTSAgent(BaseAgent):
                 exit_code=exit_code,
                 cancelled=cancelled,
                 error_detail=error_detail,
+                finalizing=finalizing,
             )
         elif finalizing:
+            is_signal_interrupt = exit_code in (130, 143, -2, -15)
+            terminal_status = (
+                "interrupted" if (cancelled or is_signal_interrupt) else "error"
+            )
+            summary = _terminal_error_summary(exit_code, error_detail)
             metadata: dict[str, Any] = {
                 "harness": self.name(),
                 "version": self.version(),
-                "status": "interrupted" if cancelled else "error",
+                "status": terminal_status,
                 "run_elapsed_s": round(time.monotonic() - self._t0, 1),
                 "logs": str(self.logs_dir / "harness"),
             }
-            if cancelled:
+            if cancelled or is_signal_interrupt:
                 metadata["cancelled"] = True
             if exit_code is not None:
                 metadata["exit_code"] = exit_code
-            if error_detail:
-                metadata["finish_summary"] = error_detail
+            if summary:
+                metadata["finish_summary"] = summary
             ctx.metadata = metadata
 
     def _apply_meta(
@@ -721,6 +829,7 @@ class FreehandTSAgent(BaseAgent):
         exit_code: int | None = None,
         cancelled: bool = False,
         error_detail: str | None = None,
+        finalizing: bool = False,
     ) -> None:
         ctx.n_input_tokens = int(meta.get("input_tokens") or 0)
         ctx.n_cache_tokens = int(meta.get("cached_tokens") or 0)
@@ -741,14 +850,20 @@ class FreehandTSAgent(BaseAgent):
             "run_elapsed_s": round(time.monotonic() - self._t0, 1),
             "logs": str(self.logs_dir / "harness"),
         }
-        if cancelled:
+        is_running_like = metadata.get("status") in (None, "", "running")
+        is_signal_interrupt = exit_code in (130, 143, -2, -15)
+        if cancelled or (finalizing and is_signal_interrupt):
             metadata["cancelled"] = True
-            if metadata.get("status") in (None, "running"):
+            if is_running_like:
                 metadata["status"] = "interrupted"
+        elif finalizing and ((exit_code is not None and exit_code != 0) or error_detail is not None):
+            if is_running_like:
+                metadata["status"] = "error"
         if exit_code is not None:
             metadata["exit_code"] = exit_code
-        if error_detail and not metadata.get("finish_summary"):
-            metadata["finish_summary"] = error_detail
+        summary = _terminal_error_summary(exit_code, error_detail) if finalizing else error_detail
+        if summary and not metadata.get("finish_summary"):
+            metadata["finish_summary"] = summary
         ctx.metadata = metadata
 
     def populate_context_post_run(self, context: AgentContext) -> None:
