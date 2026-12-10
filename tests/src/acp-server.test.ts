@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { isJsonObject, type JsonObject, type JsonValue } from "@freehandts/core";
+import { CORE_VERSION, isJsonObject, type JsonObject, type JsonValue } from "@freehandts/core";
 
 const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
 
@@ -310,4 +310,24 @@ test("ACP cold initialize latency and help", { timeout: 30000 }, async (t) => {
 	t.diagnostic(`cold initialize samples: ${samples.map((n) => n.toFixed(1)).join(", ")} ms; median ${median.toFixed(1)} ms`);
 	assert.ok(median <= 250);
 	assert.match(execFileSync(process.execPath, [cli, "acp", "--help"], { encoding: "utf8", env: f.env }), /Usage: fht acp/);
+	assert.match(execFileSync(process.execPath, [cli, "--sandbox", "host", "acp", "--help"], { encoding: "utf8", env: f.env }), /Usage: fht acp/);
+
+	// Verify exact CORE_VERSION, invalid ACP option exit code, and concurrent first-session runtime load
+	const badFlag = spawn(process.execPath, [cli, "acp", "--bogus", "1"], { cwd: f.cwd, env: f.env, stdio: ["ignore", "pipe", "pipe"] });
+	let badStderr = "";
+	badFlag.stderr.setEncoding("utf8").on("data", (d: string) => { badStderr += d; });
+	const [badCode] = await once(badFlag, "close");
+	assert.equal(badCode, 2);
+	assert.match(badStderr, /Invalid ACP option: --bogus/);
+
+	const c = f.start();
+	const initResp = await c.initialize();
+	assert.equal(object(object(initResp.result).agentInfo).version, CORE_VERSION);
+	// Fire concurrent session/new and session/list before runtime is loaded
+	const pNew = c.send("session/new", { cwd: f.cwd, mcpServers: [] });
+	const pList = c.send("session/list", { cwd: f.cwd });
+	const [rNew, rList] = await Promise.all([pNew.result, pList.result]);
+	assert.ok(sessionId(rNew));
+	assert.ok(Array.isArray(object(rList.result).sessions));
+	await c.stop();
 });
