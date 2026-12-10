@@ -618,6 +618,7 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 	copyCode(text: string): Promise<Reply<void>>;
 	projectPreview(sessionId: string, path: string): Promise<Reply<ProjectPreview>>;
 	artifactImage(sessionId: string, path: string): Promise<Reply<ArtifactImage>>;
+	renewArtifactImage?(sessionId: string, url: string): Promise<string>;
 	artifactPreview(sessionId: string, path: string): Promise<Reply<ArtifactPreview>>;
 	artifactAction(sessionId: string, path: string, action: ArtifactAction): Promise<Reply<ArtifactActionResult>>;
 	workspaceList(target: ProjectWorkbenchTarget, directory: string): Promise<Reply<WorkspaceFileResults>>;

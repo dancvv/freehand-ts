@@ -689,6 +689,19 @@ function installWebBridge(): void {
 		},
 		projectPreview: (sessionId, path) => ipc.invoke(channels.projectPreview, { sessionId, path }),
 		artifactImage: (sessionId, path) => ipc.invoke(channels.artifactImage, { sessionId, path }),
+		renewArtifactImage: async (sessionId, url) => {
+			const windowId = await httpIpc.getWindowId();
+			const previous = new URL(url, location.origin);
+			const path = previous.searchParams.get("path");
+			if (previous.origin !== location.origin || previous.pathname !== "/api/artifact-image" || !path ||
+				previous.searchParams.get("sessionId") !== sessionId || previous.searchParams.get("windowId") !== windowId) {
+				throw new Error("Image does not belong to this session and window.");
+			}
+			const reply = await httpIpc.requestTicket({ scope: "artifact-image", sessionId, path, windowId });
+			if (!reply.ok) throw new Error(reply.error);
+			previous.searchParams.set("ticket", reply.ticket);
+			return previous.pathname + previous.search;
+		},
 		artifactPreview: (sessionId, path) => ipc.invoke(channels.artifactPreview, { sessionId, path }),
 		artifactAction: async (sessionId, path, action) => {
 			if (action === "save-as") {

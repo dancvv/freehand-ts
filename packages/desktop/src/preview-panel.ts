@@ -1,5 +1,6 @@
 import { el } from "./dom.js";
 import { t } from "./i18n.js";
+import { createImageLoader, loadMessageImage } from "./message-image-loader.js";
 import { openImageLightbox, renderSafeMarkdown, type MessageActions } from "./message-content.js";
 import type { ArtifactAction, ArtifactPreview, ArtifactRootKind, DesktopBridge } from "./protocol.js";
 
@@ -610,6 +611,7 @@ export class PreviewPanel {
 						copy: (text) => this.api.copyCode(text),
 						preview: (sid, p) => this.api.projectPreview(sid, p),
 						loadImage: (sid, p) => this.api.artifactImage(sid, p),
+						...(this.api.renewArtifactImage ? { renewImage: this.api.renewArtifactImage } : {}),
 						openDocument: (sid, p, lbl, ln) => this.open(sid, p, lbl, ln),
 						isCurrentSession: (sid) => sid === this.currentSessionId,
 						session: tab.sessionId,
@@ -700,19 +702,19 @@ export class PreviewPanel {
 				btn.setAttribute("aria-label", `Open image: ${data.name}`);
 				const img = el("img", undefined, "preview-image");
 				img.alt = data.name;
-				img.src = data.dataUrl;
-				let retriedTicket = false;
-				img.addEventListener("error", () => {
-					if (retriedTicket || tab.closed || !data.dataUrl.startsWith("/api/artifact-image?")) return;
-					retriedTicket = true;
-					void this.loadTab(tab, true);
+				const current = () => !tab.closed && tab.sessionId === this.currentSessionId && tab.data === data;
+				const load = createImageLoader(async (failedUrl) => {
+					if (!current()) throw new Error("Session changed.");
+					if (failedUrl && this.api.renewArtifactImage) return this.api.renewArtifactImage(tab.sessionId, failedUrl);
+					return data.dataUrl;
+				}, data.dataUrl);
+				void loadMessageImage(img, load, current).catch(() => {
+					if (current()) btn.title = t("Could not load this image. Click to retry.", "图片加载失败，点击重试。");
 				});
 				btn.append(img);
 				btn.addEventListener("click", () => {
 					openImageLightbox({
-						dataUrl: img.src,
-						label: data.name,
-						displayPath: data.displayPath,
+						images: [{ load, label: data.name, displayPath: data.displayPath }],
 						returnFocusTo: btn,
 					});
 				});
