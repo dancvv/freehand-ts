@@ -2269,6 +2269,7 @@ async function handleWebCommand(
 	const cliDir = dirname(fileURLToPath(import.meta.url));
 	const candidates = [
 		resolve(cliDir, "web/web-server.mjs"),
+		resolve(cliDir, "../web/web-server.mjs"),
 		resolve(cliDir, "../../desktop/dist/web-server.js"),
 		resolve(cliDir, "../../../../dist/web-server.js"),
 	];
@@ -2349,18 +2350,13 @@ async function handleAcpCommand(
 	overrides: JsonObject,
 	sandbox?: SandboxMode,
 ): Promise<number> {
+	const { ACP_USAGE, parseAcpSubArgs } = await import("./acp-entry.js");
 	if (args.includes("--help") || args.includes("-h")) {
-		io.stdout.write("Usage: fht acp [--sandbox MODE] [--model SLUG] [--effort LEVEL] [--provider NAME] [--api-base URL] [--api-key-env VAR]\nRun Agent Client Protocol v1 over stdin/stdout.\n");
+		io.stdout.write(ACP_USAGE);
 		return 0;
 	}
-	const allowed = new Set(["--sandbox", "--model", "--effort", "--provider", "--api-base", "--api-key-env"]);
 	try {
-		for (let i = 0; i < args.length; i += 2) {
-			const flag = args[i];
-			const value = args[i + 1];
-			if (!flag || !allowed.has(flag) || !value || value.startsWith("-")) throw new Error(`Invalid ACP option: ${flag}`);
-		}
-		const parsed = parseRootArgs(args);
+		const parsed = parseAcpSubArgs(args);
 		const { runAcpServer } = await import("./acp.js");
 		return await runAcpServer({ ...io, overrides: { ...overrides, ...parsed.overrides }, sandbox: parsed.sandbox ?? sandbox });
 	} catch (error) {
