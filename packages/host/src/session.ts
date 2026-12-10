@@ -33,6 +33,7 @@ import {
 	connectionApiKey,
 	DEFAULT_CONFIG,
 	DISPLAY_NOTE,
+	ensurePrivateHome,
 	INTERACTIVE_NOTE,
 	freehandHome,
 	getProvider,
@@ -466,11 +467,12 @@ export async function withSettingsLock<T>(
 	fn: () => Promise<T> | T,
 	homeDir: string = freehandHome(),
 ): Promise<T> {
-	mkdirSync(homeDir, { recursive: true });
+	ensurePrivateHome(homeDir);
 	return await withFileLock(join(homeDir, "config.lock"), async () => await fn());
 }
 
 export function writeSettings(data: JsonObject, homeDir: string = freehandHome()): void {
+	ensurePrivateHome(homeDir);
 	atomicWriteJson(settingsPath(homeDir), data);
 }
 
@@ -2196,7 +2198,7 @@ export function createSession(options: {
 	readonly web?: boolean;
 	readonly homeDir?: string;
 }): { readonly id: SessionId; readonly dir: string; readonly cwd: string } {
-	const homeDir = options.homeDir ?? freehandHome();
+	const homeDir = ensurePrivateHome(options.homeDir ?? freehandHome());
 	const defaultMode = configuredSandboxMode(homeDir);
 	const surface = options.surface ?? (options.web ? "graphical" : options.interactive ? "tui" : "headless");
 	const interactive = surface !== "headless";

@@ -2007,32 +2007,35 @@ async function handleAcpCommand(
 }
 
 export async function runCli(argv: readonly string[], customIo?: CliIo): Promise<number> {
-	const io = {
-		stdin: customIo?.stdin ?? process.stdin,
-		stdout: customIo?.stdout ?? process.stdout,
-		stderr: customIo?.stderr ?? process.stderr,
-		cwd: resolve(customIo?.cwd ?? process.cwd()),
-		homeDir: resolve(customIo?.homeDir ?? freehandHome()),
-		providerFactory: customIo?.providerFactory,
-		cliEntryPath: customIo?.cliEntryPath ?? process.argv[1],
-	};
+	const stdout = customIo?.stdout ?? process.stdout;
+	const stderr = customIo?.stderr ?? process.stderr;
 
 	let parsed: ParsedRootFlags;
 	try {
 		parsed = parseRootArgs(argv);
 	} catch (err) {
-		io.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+		stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
 		return 2;
 	}
 
 	if (parsed.help) {
-		printHelp(io.stdout);
+		printHelp(stdout);
 		return 0;
 	}
 	if (parsed.version) {
-		io.stdout.write(`freehandts ${CORE_VERSION}\n`);
+		stdout.write(`freehandts ${CORE_VERSION}\n`);
 		return 0;
 	}
+
+	const io = {
+		stdin: customIo?.stdin ?? process.stdin,
+		stdout,
+		stderr,
+		cwd: resolve(customIo?.cwd ?? process.cwd()),
+		homeDir: resolve(customIo?.homeDir ?? freehandHome()),
+		providerFactory: customIo?.providerFactory,
+		cliEntryPath: customIo?.cliEntryPath ?? process.argv[1],
+	};
 
 	if (parsed.subcommand === "mcp") {
 		return await handleMcpCommand(parsed.subArgs, io);
