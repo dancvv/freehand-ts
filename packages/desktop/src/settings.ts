@@ -54,6 +54,7 @@ import {
 	readSavedModelsArray,
 	readSessionConfig,
 	readSettings,
+	resolveActiveConnectionSettings,
 	safeProbeError,
 	applyProfileToTopLevel,
 	sameConnectionIdentity,
@@ -123,6 +124,62 @@ export class SettingsRequiredError extends Error {
 
 function cloneJsonObject(value: JsonObject): MutableJsonObject {
 	return structuredClone(value) as MutableJsonObject;
+}
+
+const FLAT_CONNECTION_IDENTITY_KEYS = [
+	"provider",
+	"gateway",
+	"model",
+	"api_base",
+	"auth",
+	"api_key_env",
+	"request_extra",
+	"model_options",
+	"service_tier",
+	"cache_control_mode",
+] as const;
+
+function hasFlatConnectionIdentity(flat: JsonObject): boolean {
+	return FLAT_CONNECTION_IDENTITY_KEYS.some((key) => Object.hasOwn(flat, key) && flat[key] !== undefined);
+}
+
+function allocateCloudProfileKey(
+	baseKeyName: string,
+	profileId: string,
+	profiles: Readonly<Record<string, StoredProfile>>,
+): string {
+	const used = new Set<string>();
+	for (const [otherId, entry] of Object.entries(profiles)) {
+		if (otherId === profileId) continue;
+		const existingKey = entry.config["api_key_env"];
+		if (typeof existingKey === "string" && existingKey) used.add(existingKey);
+	}
+	let candidate = cloudProfileKeyName(baseKeyName, profileId);
+	for (let attempt = 1; used.has(candidate); attempt += 1) {
+		candidate = cloudProfileKeyName(baseKeyName, `${profileId}#${attempt}`);
+	}
+	return candidate;
+}
+
+function allocateCustomProfileKey(
+	profileId: string,
+	profiles: Readonly<Record<string, StoredProfile>>,
+): string {
+	const used = new Set<string>();
+	for (const [otherId, entry] of Object.entries(profiles)) {
+		if (otherId === profileId) continue;
+		const existingKey = entry.config["api_key_env"];
+		if (typeof existingKey === "string" && existingKey) used.add(existingKey);
+	}
+	const hexTag = /^[a-f0-9]{12}$/.test(profileId)
+		? profileId.toUpperCase()
+		: createHash("sha256").update(profileId).digest("hex").slice(0, 12).toUpperCase();
+	let candidate = `FREEHANDTS_CONNECTION_${hexTag}_API_KEY`;
+	for (let attempt = 1; used.has(candidate); attempt += 1) {
+		const nextTag = createHash("sha256").update(`${profileId}#${attempt}`).digest("hex").slice(0, 12).toUpperCase();
+		candidate = `FREEHANDTS_CONNECTION_${nextTag}_API_KEY`;
+	}
+	return candidate;
 }
 
 function extractConnectionConfig(settings: JsonObject): MutableJsonObject {
@@ -281,13 +338,16 @@ function materializeProfiles(settings: JsonObject): {
 		const topLevel = extractConnectionConfig(settings);
 		if (Object.keys(topLevel).length > 0) {
 			const existingActive = profiles[active]!;
-			const keepActiveModels =
-				existingActive.models !== undefined && sameConnectionService(existingActive.config, topLevel);
 			const preserved = cloneJsonObject(existingActive.config);
-			for (const key of CONNECTION_CONFIG_KEYS) delete preserved[key];
+			if (hasFlatConnectionIdentity(topLevel)) {
+				for (const key of CONNECTION_CONFIG_KEYS) delete preserved[key];
+			}
+			const mergedConfig: MutableJsonObject = { ...preserved, ...topLevel };
+			const keepActiveModels =
+				existingActive.models !== undefined && sameConnectionService(existingActive.config, mergedConfig);
 			profiles[active] = {
 				name: existingActive.name,
-				config: { ...preserved, ...topLevel },
+				config: mergedConfig,
 				...(keepActiveModels ? { models: existingActive.models } : {}),
 			};
 		}
@@ -398,9 +458,10 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 	const rawLang = rawSettings["language"];
 	const language: UiLanguage = rawLang === "zh-CN" ? "zh-CN" : "en";
 	const editor: ExternalEditorId = parseExternalEditorId(rawSettings["editor"]);
+	const effectiveDefaults = resolveActiveConnectionSettings(rawSettings);
 	return {
 		defaults: {
-			...connectionView(defaultsConfig, store, rawSettings),
+			...connectionView(defaultsConfig, store, effectiveDefaults),
 			connectionId: active,
 			connectionName: activeProfile?.name ?? profileLabel(rawSettings),
 			connectionScope: active,
@@ -894,8 +955,9 @@ export async function applySessionSettings(
 	if (change.syncDefaults && (change.model || appliedEffort !== undefined)) {
 		const sessionCfg = readSessionConfig(session.sessionDir);
 		await withSettingsLock(() => {
-			const nextSettings: MutableJsonObject = { ...readSettings(home) };
-			if (!sessionMatchesActiveProfile(sessionCfg, nextSettings)) return;
+			const raw = readSettings(home);
+			if (!sessionMatchesActiveProfile(sessionCfg, raw)) return;
+			const nextSettings = resolveActiveConnectionSettings(raw);
 			if (change.model) nextSettings["model"] = change.model;
 			if (appliedEffort !== undefined) nextSettings["reasoning_effort"] = appliedEffort;
 			syncConnection(nextSettings);
@@ -917,7 +979,9 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 	await withSettingsLock(async () => {
 		const settings = readSettings(home);
 		if (!change.model && change.operation === undefined && (change.compaction !== undefined || change.nextQuestion !== undefined || change.reasoningEffort !== undefined || change.theme !== undefined || change.toolVisibility !== undefined || change.language !== undefined || change.editor !== undefined)) {
-			const nextSettings: MutableJsonObject = { ...settings };
+			const nextSettings: MutableJsonObject = change.reasoningEffort !== undefined
+				? resolveActiveConnectionSettings(settings)
+				: { ...settings };
 			let normalizedChange = change;
 			if (change.reasoningEffort !== undefined) {
 				const defaultsCfg = newSessionConfig(home, { interactive: true, homeDir: home });
@@ -1122,8 +1186,17 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		const effectiveAuth = auth ?? (isAuthentication(baseConfig["auth"]) ? baseConfig["auth"] : "auto");
 
 		if (!profileGateway) {
-			const isolatedCloudKey = nextCloud?.keyName ? cloudProfileKeyName(nextCloud.keyName, cid) : null;
-			const autoProfileKey = isolatedCloudKey ?? `FREEHANDTS_CONNECTION_${cid.toUpperCase()}_API_KEY`;
+			const isolatedCloudKey = nextCloud?.keyName ? allocateCloudProfileKey(nextCloud.keyName, cid, profiles) : null;
+			const autoProfileKey = isolatedCloudKey ?? allocateCustomProfileKey(cid, profiles);
+			const sharedLegacyCanonical =
+				!isNew
+				&& Boolean(change.apiKey)
+				&& Boolean(nextCloud?.keyName)
+				&& prevKeyName === nextCloud!.keyName
+				&& (keyName === undefined || keyName === prevKeyName)
+				&& Object.entries(profiles).some(
+					([otherId, entry]) => otherId !== cid && entry.config["api_key_env"] === prevKeyName,
+				);
 			if (effectiveAuth === "google") {
 				baseConfig["api_key_env"] = null;
 			} else if (isNew) {
@@ -1132,6 +1205,8 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 				} else {
 					baseConfig["api_key_env"] = keyName;
 				}
+			} else if (sharedLegacyCanonical) {
+				baseConfig["api_key_env"] = isolatedCloudKey!;
 			} else if (keyName !== undefined) {
 				if (keyName === "" || (nextCloud?.keyName && keyName === nextCloud.keyName && keyName !== prevKeyName)) {
 					baseConfig["api_key_env"] = autoProfileKey;
