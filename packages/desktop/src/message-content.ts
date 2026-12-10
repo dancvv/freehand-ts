@@ -1,4 +1,5 @@
 import { Marked, type MarkedToken, type Token } from "marked";
+import { bindImageThumbnail, createImageLoader } from "./message-image-loader.js";
 import { button } from "./dom.js";
 import { openImageLightbox, type LightboxImageItem, type OpenImageLightboxOptions } from "./image-lightbox.js";
 import {
@@ -16,6 +17,7 @@ export interface MessageActions {
 	readonly copy: DesktopBridge["copyCode"];
 	readonly preview: DesktopBridge["projectPreview"];
 	readonly loadImage?: (sessionId: string, path: string) => Promise<Reply<ArtifactImage>>;
+	readonly renewImage?: DesktopBridge["renewArtifactImage"];
 	readonly openDocument?: (sessionId: string, path: string, label: string, line?: number | null) => void;
 	readonly isCurrentSession?: (sessionId: string) => boolean;
 	readonly session: string | undefined;
@@ -26,18 +28,11 @@ interface MathRenderContext {
 	readonly placeholderRe: RegExp;
 }
 
-interface InlineImageHandle {
-	readonly label: string;
-	readonly path: string;
-	getLoaded: () => { readonly dataUrl: string; readonly displayPath: string } | null;
-	loadDataUrl: () => Promise<string>;
-}
-
 const markdown = new Marked({ gfm: true });
 const rendered = new WeakMap<HTMLElement, string>();
 const waitingForSelection = new WeakMap<HTMLElement, () => void>();
 const copyBoundElements = new WeakSet<HTMLElement>();
-const inlineImageHandles = new WeakMap<HTMLElement, InlineImageHandle>();
+const inlineImageHandles = new WeakMap<HTMLElement, LightboxImageItem>();
 
 const builtins = new Set<string>([
 	"blockquote", "br", "checkbox", "code", "codespan", "def", "del", "em", "escape",
@@ -439,15 +434,8 @@ function collectReplyLightboxGroup(
 	for (const candidate of figures) {
 		const handle = inlineImageHandles.get(candidate);
 		if (!handle) continue;
-		const loaded = handle.getLoaded();
-		if (candidate === figure) {
-			initialIndex = items.length;
-		}
-		items.push({
-			...(loaded ? { dataUrl: loaded.dataUrl } : { load: handle.loadDataUrl }),
-			label: handle.label,
-			displayPath: loaded?.displayPath ?? handle.path,
-		});
+		if (candidate === figure) initialIndex = items.length;
+		items.push(handle);
 	}
 	if (initialIndex < 0 || items.length === 0) {
 		return { images: [fallbackItem], initialIndex: 0 };
@@ -467,87 +455,31 @@ function inlineImage(actions: MessageActions, session: string, path: string, lab
 	trigger.setAttribute("aria-label", `Open image: ${label}`);
 	trigger.title = `Open image: ${path}`;
 
-	const placeholder = document.createElement("span");
-	placeholder.className = "markdown-image-status";
-	placeholder.textContent = `Loading image: ${label}…`;
-	trigger.append(placeholder);
 	figure.append(trigger);
-
-	let loaded: { readonly dataUrl: string; readonly displayPath: string } | null = null;
-	let loadPromise: Promise<{ readonly dataUrl: string; readonly displayPath: string }> | null = null;
-
-	const load = (): Promise<{ readonly dataUrl: string; readonly displayPath: string }> => {
-		if (loadPromise) return loadPromise;
-		loadPromise = (async () => {
-			if (actions.loadImage) {
-				const reply = await actions.loadImage(session, path);
-				if (!reply.ok) throw new Error(reply.error);
-				return { dataUrl: reply.data.dataUrl, displayPath: reply.data.displayPath };
-			}
-			const reply = await actions.preview(session, path);
+	const current = () => !actions.isCurrentSession || actions.isCurrentSession(session);
+	let displayPath = path;
+	const load = createImageLoader(async (failedUrl) => {
+		if (!current()) throw new Error("Session changed.");
+		if (failedUrl && actions.renewImage) return actions.renewImage(session, failedUrl);
+		if (actions.loadImage) {
+			const reply = await actions.loadImage(session, path);
 			if (!reply.ok) throw new Error(reply.error);
-			if (reply.data.kind !== "image") throw new Error("That file is not a supported raster image.");
-			return { dataUrl: reply.data.dataUrl, displayPath: path };
-		})();
-		return loadPromise;
-	};
-
-	const handle: InlineImageHandle = {
-		label,
-		path,
-		getLoaded: () => loaded,
-		loadDataUrl: async () => (await load()).dataUrl,
-	};
-	inlineImageHandles.set(figure, handle);
+			displayPath = reply.data.displayPath;
+			return reply.data.dataUrl;
+		}
+		const reply = await actions.preview(session, path);
+		if (!reply.ok) throw new Error(reply.error);
+		if (reply.data.kind !== "image") throw new Error("That file is not a supported raster image.");
+		return reply.data.dataUrl;
+	});
+	const item = { label, get displayPath() { return displayPath; }, load };
+	inlineImageHandles.set(figure, item);
+	bindImageThumbnail(trigger, label, "markdown", load, current);
 
 	trigger.addEventListener("click", () => {
-		if (!loaded) return;
-		const group = collectReplyLightboxGroup(figure, {
-			dataUrl: loaded.dataUrl,
-			label,
-			displayPath: loaded.displayPath,
-		});
-		openImageLightbox({
-			images: group.images,
-			initialIndex: group.initialIndex,
-			returnFocusTo: trigger,
-		});
+		if (!current()) return;
+		openImageLightbox({ ...collectReplyLightboxGroup(figure, item), returnFocusTo: trigger });
 	});
-
-	void load().then((result) => {
-		if (!figure.isConnected) return;
-		if (actions.isCurrentSession && !actions.isCurrentSession(session)) return;
-		loaded = result;
-		const img = document.createElement("img");
-		img.className = "markdown-inline-image";
-		img.alt = label;
-		img.src = result.dataUrl;
-		img.decoding = "async";
-		let retriedTicket = false;
-		img.addEventListener("error", () => {
-			if (retriedTicket || !figure.isConnected || !img.getAttribute("src")?.startsWith("/api/artifact-image?")) return;
-			retriedTicket = true;
-			void load().then((refreshed) => {
-				if (!figure.isConnected) return;
-				if (actions.isCurrentSession && !actions.isCurrentSession(session)) return;
-				loaded = refreshed;
-				img.src = refreshed.dataUrl;
-			}).catch(() => {
-				/* keep error state if refresh fails */
-			});
-		});
-		trigger.replaceChildren(img);
-	}).catch((error: unknown) => {
-		if (!figure.isConnected) return;
-		if (actions.isCurrentSession && !actions.isCurrentSession(session)) return;
-		const reason = error instanceof Error ? error.message : "Image unavailable.";
-		const fallback = document.createElement("span");
-		fallback.className = "markdown-image-error";
-		fallback.textContent = `Image unavailable: ${label}`;
-		fallback.title = reason;
-		figure.replaceChildren(fallback);
-	});
-
 	return figure;
 }
 

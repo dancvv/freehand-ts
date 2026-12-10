@@ -6,6 +6,7 @@ import {
 	parseToolMode,
 	TOOL_LABELS,
 } from "@freehandts/host/client-ux";
+import { bindImageThumbnail, createImageLoader } from "./message-image-loader.js";
 import type { ExternalEditorId } from "@freehandts/host";
 import { AttentionStore } from "./attention.js";
 import { activeUiLanguage, applyUiLanguage, localizePhrase, parseUiLanguage, t, type UiLanguage } from "./i18n.js";
@@ -70,7 +71,6 @@ import {
 	openImageLightbox,
 	renderMessageTimeline,
 	renderSafeMarkdown,
-	type LightboxImageItem,
 	type MessageActions,
 } from "./message-content.js";
 import { PreviewPanel } from "./preview-panel.js";
@@ -1942,7 +1942,10 @@ function render(next: Workspace) {
 	const changedSession = previousId !== nextId;
 	const changedFolder = view.project !== next.project;
 	const trustChanged = view.projectTrust !== next.projectTrust;
-	if (changedSession && previousId) captureCurrentSessionState();
+	if (changedSession && previousId) {
+		captureCurrentSessionState();
+		document.querySelector<HTMLDialogElement>("dialog#image-lightbox[open]")?.close();
+	}
 
 	view = next;
 	revision = Math.max(revision, next.revision);
@@ -2219,6 +2222,7 @@ function messageActions(): MessageActions {
 		copy: (text) => api.copyCode(text),
 		preview: (session, path) => api.projectPreview(session, path),
 		loadImage: (session, path) => api.artifactImage(session, path),
+		...(api.renewArtifactImage ? { renewImage: api.renewArtifactImage } : {}),
 		openDocument: (session, path, label, line) => previewPanel.open(session, path, label, line),
 		isCurrentSession: (session) => activeSessionId() === session,
 		session: activeSessionId() ?? undefined,
@@ -2286,76 +2290,27 @@ function renderUserImages(sessionId: string | undefined, images: readonly Sessio
 	strip.setAttribute("aria-label", t("Attached images", "附加的图片"));
 	if (!sessionId) return strip;
 
-	interface UserImageSlot {
-		readonly ref: SessionImageRef;
-		dataUrl: string | null;
-		loadPromise: Promise<string> | null;
-	}
-
-	const slots: UserImageSlot[] = images.map((ref) => {
-		const cached = ref.kind === "draft" ? editor.cachedImagePreview(ref.hash) ?? null : null;
-		return { ref, dataUrl: cached, loadPromise: null };
-	});
-
-	const loadSlot = (slot: UserImageSlot): Promise<string> => {
-		if (slot.dataUrl) return Promise.resolve(slot.dataUrl);
-		if (slot.loadPromise) return slot.loadPromise;
-		slot.loadPromise = api.sessionImage(sessionId, slot.ref).then((reply) => {
+	const current = () => activeSessionId() === sessionId;
+	const items = images.map((ref) => {
+		const cached = ref.kind === "draft" ? editor.cachedImagePreview(ref.hash) : undefined;
+		const load = createImageLoader(async () => {
+			if (!current()) throw new Error("Session changed.");
+			const reply = await api.sessionImage(sessionId, ref);
 			if (!reply.ok) throw new Error(reply.error);
-			slot.dataUrl = reply.data.dataUrl;
 			return reply.data.dataUrl;
-		});
-		return slot.loadPromise;
-	};
-
-	const toLightboxItems = (): readonly LightboxImageItem[] =>
-		slots.map((slot) => ({
-			...(slot.dataUrl ? { dataUrl: slot.dataUrl } : { load: () => loadSlot(slot) }),
-			label: slot.ref.name,
-			...(slot.ref.kind === "stored" ? { displayPath: slot.ref.file } : {}),
-		}));
-
-	slots.forEach((slot, index) => {
+		}, cached ?? undefined);
+		return { label: ref.name, ...(ref.kind === "stored" ? { displayPath: ref.file } : {}), load };
+	});
+	items.forEach((item, index) => {
 		const trigger = document.createElement("button");
 		trigger.type = "button";
 		trigger.className = "user-image-trigger";
-		trigger.setAttribute("aria-label", `Open image: ${slot.ref.name}`);
-		trigger.title = `Open image: ${slot.ref.name}`;
+		trigger.setAttribute("aria-label", `Open image: ${item.label}`);
+		trigger.title = `Open image: ${item.label}`;
+		bindImageThumbnail(trigger, item.label, "user", item.load, current);
 		trigger.addEventListener("click", () => {
-			openImageLightbox({
-				images: toLightboxItems(),
-				initialIndex: index,
-				returnFocusTo: trigger,
-			});
+			if (current()) openImageLightbox({ images: items, initialIndex: index, returnFocusTo: trigger });
 		});
-
-		const mountThumb = (url: string): void => {
-			const img = document.createElement("img");
-			img.className = "user-image-thumb";
-			img.alt = slot.ref.name;
-			img.src = url;
-			img.decoding = "async";
-			trigger.replaceChildren(img);
-		};
-
-		if (slot.dataUrl) {
-			mountThumb(slot.dataUrl);
-		} else {
-			const status = node("span", `Loading image: ${slot.ref.name}…`, "user-image-status");
-			trigger.append(status);
-			void loadSlot(slot)
-				.then((url) => {
-					if (!strip.isConnected || activeSessionId() !== sessionId) return;
-					mountThumb(url);
-				})
-				.catch((error: unknown) => {
-					if (!strip.isConnected || activeSessionId() !== sessionId) return;
-					const fallback = node("span", `Image unavailable: ${slot.ref.name}`, "user-image-error");
-					fallback.title = error instanceof Error ? error.message : "Image unavailable.";
-					trigger.replaceChildren(fallback);
-				});
-		}
-
 		strip.append(trigger);
 	});
 
