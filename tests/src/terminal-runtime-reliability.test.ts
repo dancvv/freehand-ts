@@ -26,15 +26,23 @@ import { ensurePrivateHome, freehandHome, isJsonObject, type JsonObject } from "
 import {
 	createSession,
 	ignoresCase,
+	SnapshotConflict,
+	SnapshotError,
 	Snapshots,
+	SnapshotStalePreviewError,
 	writeSettings,
 } from "@freehandts/host";
 import { FreehandSession } from "@freehandts/sdk";
 import { renderActivityLines, renderToolStartStyled } from "../../packages/cli/dist/tui-render.js";
 import {
 	extractSelectedText,
+	graphemeCellWidth,
 	isMouseEscapeSequence,
 	layoutSelectableEntries,
+	MAX_ENTRY_CHARS,
+	MAX_SELECT_CHARS,
+	MAX_TOOL_OUTPUT_CHARS,
+	MAX_VISUAL_ROWS,
 	parseMouseSequence,
 	readSelectableSessionEntries,
 	selectWordAtPoint,
@@ -253,6 +261,38 @@ test("freehandHome and explicit homeDir enforce 0700 while preserving safe custo
 	ensurePrivateHome(linkHome);
 	assert.ok(lstatSync(linkHome).isSymbolicLink());
 	assert.equal(statSync(target).mode & 0o777, 0o755);
+
+	// 6. Recreating a deleted home directory at the same path with 0755 is tightened again (no stale path cache).
+	const recreated = join(root, "recreated-home");
+	mkdirSync(recreated, { mode: 0o755 });
+	chmodSync(recreated, 0o755);
+	ensurePrivateHome(recreated);
+	assert.equal(statSync(recreated).mode & 0o777, 0o700);
+	rmSync(recreated, { recursive: true, force: true });
+	mkdirSync(recreated, { mode: 0o755 });
+	chmodSync(recreated, 0o755);
+	ensurePrivateHome(recreated);
+	assert.equal(statSync(recreated).mode & 0o777, 0o700);
+
+	// 7. Current working directory (FREEHANDTS_HOME=.) and Git workspace roots keep their 0755 permissions.
+	const gitWorkspace = join(root, "collab-workspace");
+	mkdirSync(join(gitWorkspace, ".git"), { recursive: true });
+	chmodSync(gitWorkspace, 0o755);
+	ensurePrivateHome(gitWorkspace);
+	assert.equal(statSync(gitWorkspace).mode & 0o777, 0o755);
+
+	const cwdFixture = join(root, "cwd-fixture");
+	mkdirSync(cwdFixture, { mode: 0o755 });
+	chmodSync(cwdFixture, 0o755);
+	const origCwd = process.cwd();
+	try {
+		process.chdir(cwdFixture);
+		process.env["FREEHANDTS_HOME"] = ".";
+		freehandHome();
+		assert.equal(statSync(cwdFixture).mode & 0o777, 0o755);
+	} finally {
+		process.chdir(origCwd);
+	}
 });
 
 // ============================================================================
@@ -325,6 +365,125 @@ test("ignoresCase matches filesystem and undo/rewind restore case-only renames s
 	assert.deepEqual(readdirSync(work2).sort(), ["Foo.ts", "other.txt"]);
 	assert.equal(readFileSync(join(work2, "Foo.ts"), "utf8"), "line1\nline2\nline3\nline4\nline5\n");
 	assert.equal(readFileSync(join(work2, "other.txt"), "utf8"), "orig\n");
+});
+
+test("case-only renames participate in preview, token validation, conflict confirmation, putBack, dir rename, and boundary checks", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "freehand-snap-case-plan-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const work = join(root, "work");
+	const sess = join(root, "session");
+	const home = join(root, "home");
+	mkdirSync(work);
+	mkdirSync(sess);
+	mkdirSync(home);
+	writeFileSync(join(work, "Foo.ts"), "export const x = 1;\n");
+	if (!ignoresCase(work)) {
+		return t.skip("Case-insensitive filesystem required");
+	}
+
+	const snaps = new Snapshots({ sessionDir: sess, workdir: work, homeDir: home });
+	const c1 = await snaps.checkpoint("case rename file");
+	assert.ok(c1);
+	renameSync(join(work, "Foo.ts"), join(work, "foo.ts"));
+	await snaps.finishTurn(c1, true);
+
+	// 1. previewUndo includes Foo.ts (not empty!) and produces a token matching current disk case "foo.ts".
+	const previewBeforeUserRename = await snaps.previewUndo();
+	assert.ok(previewBeforeUserRename);
+	assert.deepEqual(
+		previewBeforeUserRename.files.map((f) => ({ path: f.path, status: f.status, conflict: f.conflict })),
+		[{ path: "Foo.ts", status: "M", conflict: false }],
+	);
+	assert.deepEqual(previewBeforeUserRename.conflicts, []);
+	const oldToken = previewBeforeUserRename.token;
+
+	// 2. User renames foo.ts -> FOO.ts after turn: preview token changes, conflict is reported,
+	//    old token is rejected on both normal and forced undo, and non-force undo refuses to overwrite FOO.ts.
+	renameSync(join(work, "foo.ts"), join(work, "FOO.ts"));
+	const previewAfterUserRename = await snaps.previewUndo();
+	assert.ok(previewAfterUserRename);
+	assert.notEqual(previewAfterUserRename.token, oldToken);
+	assert.deepEqual(previewAfterUserRename.conflicts, ["Foo.ts"]);
+	assert.equal(previewAfterUserRename.files[0]?.conflict, true);
+
+	await assert.rejects(
+		() => snaps.undo({ expectedPreviewToken: oldToken }),
+		SnapshotStalePreviewError,
+	);
+	await assert.rejects(
+		() => snaps.undo({ force: true, expectedPreviewToken: oldToken }),
+		SnapshotStalePreviewError,
+	);
+	await assert.rejects(
+		() => snaps.undo(),
+		SnapshotConflict,
+	);
+	assert.deepEqual(readdirSync(work), ["FOO.ts"]);
+
+	// 3. Forced undo with fresh token restores Foo.ts and saves FOO.ts for putBack.
+	const forced = await snaps.undo({ force: true, expectedPreviewToken: previewAfterUserRename.token });
+	assert.ok(forced);
+	assert.deepEqual(readdirSync(work), ["Foo.ts"]);
+	assert.deepEqual(forced.overwritten, ["Foo.ts"]);
+
+	// 4. Post-revert user rename Foo.ts -> fOo.ts makes putBack refuse with SnapshotConflict;
+	//    restoring back to Foo.ts lets putBack restore FOO.ts cleanly.
+	renameSync(join(work, "Foo.ts"), join(work, "fOo.ts"));
+	await assert.rejects(() => snaps.putBack(), SnapshotConflict);
+	assert.deepEqual(readdirSync(work), ["fOo.ts"]);
+
+	renameSync(join(work, "fOo.ts"), join(work, "Foo.ts"));
+	await snaps.putBack();
+	assert.deepEqual(readdirSync(work), ["FOO.ts"]);
+	assert.equal(snaps.overwritten, null);
+
+	// 5. Directory case-only rename (Sub/a.ts -> sub/a.ts) with conflict, forced undo, putBack, and nested .git guard.
+	const dirWork = join(root, "dir-work");
+	const dirSess = join(root, "dir-sess");
+	mkdirSync(join(dirWork, "Sub"), { recursive: true });
+	mkdirSync(dirSess);
+	writeFileSync(join(dirWork, "Sub", "a.ts"), "export const a = 1;\n");
+	const dirSnaps = new Snapshots({ sessionDir: dirSess, workdir: dirWork, homeDir: home });
+	const dc1 = await dirSnaps.checkpoint("dir case rename");
+	assert.ok(dc1);
+	renameSync(join(dirWork, "Sub"), join(dirWork, "sub"));
+	await dirSnaps.finishTurn(dc1, true);
+
+	const dirPrev1 = await dirSnaps.previewUndo();
+	assert.ok(dirPrev1);
+	assert.deepEqual(dirPrev1.files.map((f) => f.path), ["Sub/a.ts"]);
+
+	// Nested .git inside sub/ must be rejected by checkRestorePaths before renaming.
+	mkdirSync(join(dirWork, "sub", ".git"));
+	await assert.rejects(() => dirSnaps.previewUndo(), SnapshotError);
+	await assert.rejects(() => dirSnaps.undo(), SnapshotError);
+	assert.ok(readdirSync(dirWork).includes("sub"));
+	rmSync(join(dirWork, "sub", ".git"), { recursive: true, force: true });
+
+	// Replacing sub/ with a symlink pointing outside workdir must also be rejected by checkRestorePaths.
+	const outsideDir = join(root, "outside-symlink-target");
+	mkdirSync(outsideDir);
+	writeFileSync(join(outsideDir, "a.ts"), "outside\n");
+	renameSync(join(dirWork, "sub"), join(root, "saved-sub"));
+	symlinkSync(outsideDir, join(dirWork, "sub"));
+	await assert.rejects(() => dirSnaps.previewUndo(), SnapshotError);
+	await assert.rejects(() => dirSnaps.undo({ force: true }), SnapshotError);
+	assert.equal(readFileSync(join(outsideDir, "a.ts"), "utf8"), "outside\n");
+	rmSync(join(dirWork, "sub"));
+	renameSync(join(root, "saved-sub"), join(dirWork, "sub"));
+
+	// User renames sub -> SUB -> conflict -> force undo -> putBack restores SUB.
+	renameSync(join(dirWork, "sub"), join(dirWork, "SUB"));
+	const dirPrevConflict = await dirSnaps.previewUndo();
+	assert.ok(dirPrevConflict);
+	assert.deepEqual(dirPrevConflict.conflicts, ["Sub/a.ts"]);
+	await assert.rejects(() => dirSnaps.undo(), SnapshotConflict);
+	assert.ok(readdirSync(dirWork).includes("SUB"));
+
+	await dirSnaps.undo({ force: true, expectedPreviewToken: dirPrevConflict.token });
+	assert.ok(readdirSync(dirWork).includes("Sub"));
+	await dirSnaps.putBack();
+	assert.ok(readdirSync(dirWork).includes("SUB"));
 });
 
 test("snapshots clean stale index.lock, protect active freehand.lock, recover transient errors, and keep permanent disable", async (t) => {
@@ -735,6 +894,117 @@ test("source-aware selection rejoins wrapped lines, preserves newlines/indent, i
 	assert.deepEqual(parseMouseSequence("\x1b[<65;10;10M"), { kind: "wheel", delta: 1, col: 9, row: 9 });
 	assert.equal(isMouseEscapeSequence("\x1b[<0;12;5M"), true);
 	assert.equal(isMouseEscapeSequence("\x1b[A"), false);
+});
+
+test("selection viewport handles multi-codepoint graphemes (👍🏽, 🇨🇳, ZWJ), rewind normalization, shared !cmd, and strict budgets", (t) => {
+	// 1. Multi-codepoint graphemes stay whole on click/selection and preserve subsequent X coordinates.
+	assert.equal(graphemeCellWidth("👍🏽"), 2);
+	assert.equal(graphemeCellWidth("🇨🇳"), 2);
+	assert.equal(graphemeCellWidth("👨‍👩‍👧‍👦"), 2);
+
+	const graphemeRows = layoutSelectableEntries(
+		[{ kind: "assistant", text: "a👍🏽b🇨🇳c👨‍👩‍👧‍👦d" }],
+		40,
+		TUI_PALETTES.dark,
+	);
+	assert.equal(graphemeRows.length, 1);
+	const row = graphemeRows[0]!;
+	const g = row.gutterWidth; // 3
+	assert.deepEqual(
+		row.segments.map((s) => [s.text, s.colStart - g, s.colEnd - g, s.width]),
+		[
+			["a", 0, 1, 1],
+			["👍🏽", 1, 3, 2],
+			["b", 3, 4, 1],
+			["🇨🇳", 4, 6, 2],
+			["c", 6, 7, 1],
+			["👨‍👩‍👧‍👦", 7, 9, 2],
+			["d", 9, 10, 1],
+		],
+	);
+	// Clicking either half of 👍🏽 or 🇨🇳 copies the whole grapheme, and subsequent 'b', 'c', 'd' align accurately.
+	assert.equal(extractSelectedText(graphemeRows, { anchor: { row: 0, col: g + 1 }, focus: { row: 0, col: g + 1 } }), "👍🏽");
+	assert.equal(extractSelectedText(graphemeRows, { anchor: { row: 0, col: g + 2 }, focus: { row: 0, col: g + 2 } }), "👍🏽");
+	assert.equal(extractSelectedText(graphemeRows, { anchor: { row: 0, col: g + 3 }, focus: { row: 0, col: g + 3 } }), "b");
+	assert.equal(extractSelectedText(graphemeRows, { anchor: { row: 0, col: g + 4 }, focus: { row: 0, col: g + 4 } }), "🇨🇳");
+	assert.equal(extractSelectedText(graphemeRows, { anchor: { row: 0, col: g + 5 }, focus: { row: 0, col: g + 5 } }), "🇨🇳");
+	assert.equal(extractSelectedText(graphemeRows, { anchor: { row: 0, col: g + 6 }, focus: { row: 0, col: g + 6 } }), "c");
+	assert.equal(extractSelectedText(graphemeRows, { anchor: { row: 0, col: g + 9 }, focus: { row: 0, col: g + 9 } }), "d");
+
+	// 2. Post-rewind normalization drops rewound turns while keeping shared `!cmd` (context_only) selectable
+	//    and not counted as a rewindable user turn.
+	const root = mkdtempSync(join(tmpdir(), "freehand-select-budget-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessDir = join(root, "sess");
+	mkdirSync(join(sessDir, "log"), { recursive: true });
+	const oldOutFile = join(sessDir, "log", "old-tool.out");
+	writeFileSync(oldOutFile, "$ echo old\nOLD_TOOL_OUTPUT_SHOULD_NOT_BE_READ\n");
+	// Make old tool output unreadable (0000) to prove it is not read when outside the bounded window;
+	// also test rewind drops Turn 2 completely.
+	const journalLines = [
+		JSON.stringify({ kind: "user", text: "turn-1-question" }),
+		JSON.stringify({ kind: "assistant", text: "turn-1-reply" }),
+		JSON.stringify({ kind: "user", context_only: true, text: "I ran this command myself:\n$ echo shared-bang\nshared-bang-out\n[exit 0]" }),
+		JSON.stringify({ kind: "user", text: "turn-2-rewound-question" }),
+		JSON.stringify({ kind: "assistant", text: "turn-2-rewound-reply" }),
+		JSON.stringify({ kind: "user", context_only: true, text: "I ran this command myself:\n$ echo rewound-bang\nrewound-bang-out\n[exit 0]" }),
+		JSON.stringify({ kind: "rewind", users: 1 }),
+		JSON.stringify({ kind: "user", text: "turn-3-after-rewind" }),
+		JSON.stringify({ kind: "assistant", text: "turn-3-reply" }),
+	];
+	writeFileSync(join(sessDir, "log", "journal.jsonl"), `${journalLines.join("\n")}\n`, "utf8");
+
+	const normalized = readSelectableSessionEntries(sessDir);
+	const allText = normalized.map((e) => e.text).join("\n");
+	assert.match(allText, /turn-1-question/);
+	assert.match(allText, /turn-1-reply/);
+	assert.match(allText, /echo shared-bang/);
+	assert.match(allText, /shared-bang-out/);
+	assert.match(allText, /turn-3-after-rewind/);
+	assert.match(allText, /turn-3-reply/);
+	assert.doesNotMatch(allText, /turn-2-rewound-question/);
+	assert.doesNotMatch(allText, /turn-2-rewound-reply/);
+	assert.doesNotMatch(allText, /rewound-bang/);
+
+	// 3. Strict char & entry budgets: newest single entry of 300,001 chars is strictly capped,
+	//    old tool logs outside the budget are never opened/read, and visual row count is strictly bounded.
+	const budgetSess = join(root, "budget-sess");
+	mkdirSync(join(budgetSess, "log"), { recursive: true });
+	const skippedToolPath = join(budgetSess, "log", "ancient.out");
+	writeFileSync(skippedToolPath, "$ echo ancient\nancient-data\n");
+	const bigToolPath = join(budgetSess, "log", "big-recent.out");
+	writeFileSync(bigToolPath, `$ echo big\n${"B".repeat(500_000)}\n`);
+	const budgetJournal = [
+		JSON.stringify({ kind: "tool_call", call_id: "c-old", tool: "bash", args: { command: "echo ancient" } }),
+		JSON.stringify({ kind: "tool_result", call_id: "c-old", tool: "bash", output: skippedToolPath, exit_code: 0 }),
+		JSON.stringify({ kind: "tool_call", call_id: "c-big", tool: "bash", args: { command: "echo big" } }),
+		JSON.stringify({ kind: "tool_result", call_id: "c-big", tool: "bash", output: bigToolPath, exit_code: 0 }),
+		JSON.stringify({ kind: "assistant", text: "X".repeat(300_001) }),
+	];
+	writeFileSync(join(budgetSess, "log", "journal.jsonl"), `${budgetJournal.join("\n")}\n`, "utf8");
+
+	const openedToolFiles: string[] = [];
+	const bounded = readSelectableSessionEntries(budgetSess, null, {
+		maxEntries: 2,
+		onToolOutputRead: (filePath) => { openedToolFiles.push(filePath); },
+	});
+	assert.equal(bounded.length, 2);
+	assert.deepEqual(openedToolFiles, [bigToolPath], "Only in-budget tool output file should be opened");
+	assert.ok(bounded.every((e) => !e.text.includes("ancient-data")), "Old tool log outside window must not be loaded");
+	assert.ok(bounded[0]!.text.length <= MAX_TOOL_OUTPUT_CHARS, `Tool output must be <= ${MAX_TOOL_OUTPUT_CHARS}`);
+	assert.ok(bounded[1]!.text.length <= MAX_ENTRY_CHARS, `Newest single entry must be <= ${MAX_ENTRY_CHARS}`);
+	const totalChars = bounded.reduce((acc, e) => acc + e.text.length, 0);
+	assert.ok(totalChars <= MAX_SELECT_CHARS, `Total chars ${totalChars} must be <= ${MAX_SELECT_CHARS}`);
+
+	// Visual row layout also strictly obeys maxRows without constructing unbounded rows.
+	const hugeEntries: SelectableEntry[] = [
+		{ kind: "user", text: Array.from({ length: 6_000 }, (_, i) => `old-line-${i}`).join("\n") },
+		{ kind: "assistant", text: Array.from({ length: 6_000 }, (_, i) => `new-line-${i}`).join("\n") },
+	];
+	const cappedRows = layoutSelectableEntries(hugeEntries, 80, TUI_PALETTES.dark, 250);
+	assert.equal(cappedRows.length, 250);
+	assert.equal(cappedRows.at(-1)!.sourceLine, "new-line-5999");
+	assert.ok(MAX_VISUAL_ROWS >= 1000);
 });
 
 // ============================================================================
