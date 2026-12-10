@@ -3,10 +3,12 @@ import { existsSync } from "node:fs";
 import {
 	AuthStore,
 	cloudEndpoint,
+	cloudProfileKeyName,
 	connectionApiKey,
 	DEFAULT_COMPACTION,
 	getProvider,
 	hasCloudModelCatalog,
+	isCloudKeyForEndpoint,
 	isJsonObject,
 	isProviderName,
 	parseAgentConfig,
@@ -274,9 +276,11 @@ function materializeProfiles(settings: JsonObject): {
 			const existingActive = profiles[active]!;
 			const keepActiveModels =
 				existingActive.models !== undefined && sameConnectionService(existingActive.config, topLevel);
+			const preserved = cloneJsonObject(existingActive.config);
+			for (const key of CONNECTION_CONFIG_KEYS) delete preserved[key];
 			profiles[active] = {
 				name: existingActive.name,
-				config: topLevel,
+				config: { ...preserved, ...topLevel },
 				...(keepActiveModels ? { models: existingActive.models } : {}),
 			};
 		}
@@ -692,7 +696,8 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 	if (endpoint !== undefined && (typeof endpoint !== "string" || (endpoint !== "" && !safeEndpoint(endpoint)))) {
 		throw new Error("Enter an HTTP or HTTPS API address without embedded credentials, query parameters, or a fragment.");
 	}
-	if (keyName !== undefined && (typeof keyName !== "string" || !keyNamePattern.test(keyName))) {
+	const parsedKeyName = keyName === undefined ? undefined : (typeof keyName === "string" ? keyName.trim() : null);
+	if (parsedKeyName === null || (parsedKeyName !== undefined && parsedKeyName !== "" && !keyNamePattern.test(parsedKeyName))) {
 		throw new Error("Use letters, digits and underscores for the key variable, starting with a letter or underscore.");
 	}
 	if (auth !== undefined && !isAuthentication(auth)) throw new Error("Choose an authentication method.");
@@ -719,7 +724,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		...(syncDefaults !== undefined ? { syncDefaults } : {}),
 		provider,
 		endpoint,
-		keyName,
+		keyName: parsedKeyName,
 		auth,
 		apiKey: apiKey?.trim(),
 		...(parsedServiceTier !== undefined ? { serviceTier: parsedServiceTier } : {}),
@@ -932,11 +937,16 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 			if (!target) throw new Error("Connection not found.");
 			const nextSettings: MutableJsonObject = { ...settings };
 			const prevActive = profiles[active]!;
-			profiles[active] = {
-				name: prevActive.name,
-				config: extractConnectionConfig(nextSettings),
-				...(prevActive.models !== undefined ? { models: prevActive.models } : {}),
-			};
+			const prevTopLevel = extractConnectionConfig(nextSettings);
+			if (Object.keys(prevTopLevel).length > 0) {
+				const prevPreserved = cloneJsonObject(prevActive.config);
+				for (const key of CONNECTION_CONFIG_KEYS) delete prevPreserved[key];
+				profiles[active] = {
+					name: prevActive.name,
+					config: { ...prevPreserved, ...prevTopLevel },
+					...(prevActive.models !== undefined ? { models: prevActive.models } : {}),
+				};
+			}
 			const targetConfig = cloneJsonObject(profiles[cid]!.config);
 			if (change.model) {
 				targetConfig["model"] = change.model;
@@ -993,18 +1003,35 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 				throw new Error("FreeHandTS gateway settings control this connection.");
 			}
 			const current = newSessionConfig(home, { interactive: true, homeDir: home });
+			const currentParsed = parseAgentConfig(current);
 			const changingProvider = provider !== undefined && provider !== current["provider"];
-			const nextProvider = provider ?? parseAgentConfig(current).provider;
+			const nextProvider = provider ?? currentParsed.provider;
 			const service = getProvider(nextProvider);
+			const nextBase = endpoint !== undefined || changingProvider
+				? (endpoint || service.defaultApiBase)
+				: (typeof current["api_base"] === "string" ? current["api_base"] : service.defaultApiBase);
+			const nextCloud = cloudEndpoint(nextBase, nextProvider);
+			const currentCloud = cloudEndpoint(currentParsed.api_base, currentParsed.provider);
+			const currentKeyName = typeof current["api_key_env"] === "string" ? current["api_key_env"] : undefined;
+			const nextAuth = auth ?? currentParsed.auth;
+			let keyEnvPatch: MutableJsonObject = {};
+			if (nextAuth === "google") {
+				keyEnvPatch = { api_key_env: null };
+			} else if (keyName !== undefined) {
+				keyEnvPatch = { api_key_env: keyName === "" ? (nextCloud?.keyName ?? service.defaultApiKeyEnv) : keyName };
+			} else if (
+				(nextCloud?.keyName && !isCloudKeyForEndpoint(currentKeyName, nextCloud.keyName) &&
+					(!currentKeyName || currentKeyName.startsWith("FHT_CLOUD_") || changingProvider))
+				|| (!nextCloud && currentCloud && currentKeyName?.startsWith("FHT_CLOUD_"))
+				|| changingProvider
+			) {
+				keyEnvPatch = { api_key_env: nextCloud?.keyName ?? service.defaultApiKeyEnv };
+			}
 			const patch: MutableJsonObject = {
 				model: change.model,
 				...(provider !== undefined ? { provider } : {}),
 				...(endpoint !== undefined || changingProvider ? { api_base: endpoint || service.defaultApiBase } : {}),
-				...(auth === "google"
-					? { api_key_env: null }
-					: keyName !== undefined || changingProvider
-						? { api_key_env: keyName ?? service.defaultApiKeyEnv }
-						: {}),
+				...keyEnvPatch,
 				...(auth !== undefined ? { auth } : {}),
 				...(sandbox !== undefined ? { sandbox } : {}),
 			};
@@ -1054,6 +1081,10 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		const changingProvider = provider !== undefined && provider !== currentProvider;
 		const service = getProvider(nextProvider);
 
+		const prevBase = typeof currentResolved["api_base"] === "string" ? currentResolved["api_base"] : "";
+		const prevCloud = !profileGateway && existingProfile ? cloudEndpoint(prevBase, currentProvider) : null;
+		const prevKeyName = typeof baseConfig["api_key_env"] === "string" ? baseConfig["api_key_env"] : undefined;
+
 		if (!profileGateway) {
 			baseConfig["provider"] = nextProvider;
 		}
@@ -1063,11 +1094,38 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 			if (nextBase) baseConfig["api_base"] = nextBase;
 			else delete baseConfig["api_base"];
 		}
-		if (isNew) {
-			if (keyName !== undefined) baseConfig["api_key_env"] = keyName;
-			else if (!profileGateway) baseConfig["api_key_env"] = `FREEHANDTS_CONNECTION_${cid.toUpperCase()}_API_KEY`;
-		} else if (keyName !== undefined || changingProvider) {
-			baseConfig["api_key_env"] = keyName ?? service.defaultApiKeyEnv;
+		const effectiveBase = typeof baseConfig["api_base"] === "string" && baseConfig["api_base"]
+			? baseConfig["api_base"]
+			: service.defaultApiBase;
+		const nextCloud = !profileGateway ? cloudEndpoint(effectiveBase, nextProvider) : null;
+		const effectiveAuth = auth ?? (isAuthentication(baseConfig["auth"]) ? baseConfig["auth"] : "auto");
+
+		if (!profileGateway) {
+			const isolatedCloudKey = nextCloud?.keyName ? cloudProfileKeyName(nextCloud.keyName, cid) : null;
+			const autoProfileKey = isolatedCloudKey ?? `FREEHANDTS_CONNECTION_${cid.toUpperCase()}_API_KEY`;
+			if (effectiveAuth === "google") {
+				baseConfig["api_key_env"] = null;
+			} else if (isNew) {
+				if (keyName === undefined || keyName === "" || (nextCloud?.keyName && keyName === nextCloud.keyName)) {
+					baseConfig["api_key_env"] = autoProfileKey;
+				} else {
+					baseConfig["api_key_env"] = keyName;
+				}
+			} else if (keyName !== undefined) {
+				if (keyName === "" || (nextCloud?.keyName && keyName === nextCloud.keyName && keyName !== prevKeyName)) {
+					baseConfig["api_key_env"] = autoProfileKey;
+				} else {
+					baseConfig["api_key_env"] = keyName;
+				}
+			} else if (
+				(nextCloud?.keyName && !isCloudKeyForEndpoint(prevKeyName, nextCloud.keyName) &&
+					(!prevKeyName || prevKeyName.startsWith("FHT_CLOUD_") || prevKeyName.startsWith("FREEHANDTS_CONNECTION_") || changingProvider))
+				|| (!nextCloud && prevCloud && prevKeyName?.startsWith("FHT_CLOUD_"))
+				|| changingProvider
+			) {
+				baseConfig["api_key_env"] = isolatedCloudKey
+					?? (prevKeyName?.startsWith("FREEHANDTS_CONNECTION_") ? prevKeyName : service.defaultApiKeyEnv);
+			}
 		}
 		if (auth !== undefined) {
 			baseConfig["auth"] = auth;
@@ -1364,10 +1422,16 @@ export async function probeDesktopConnection(
 				targetApiBase = request.endpoint;
 			}
 			targetAuth = request.auth ?? (baseline !== null && baselineAuth !== null ? baselineAuth : "auto");
+			const probeRoute = cloudEndpoint(targetApiBase, targetProvider);
 			if (request.keyName !== undefined) {
-				targetKeyName = request.keyName || (creatingProfile ? "" : targetService.defaultApiKeyEnv);
+				targetKeyName = request.keyName;
 			} else if (baseline !== null && targetProvider === baselineProvider && baselineKeyName !== null) {
-				targetKeyName = baselineKeyName;
+				const endpointChanged = normalizeEndpointUrl(targetApiBase) !== normalizeEndpointUrl(baselineRawBase);
+				targetKeyName = endpointChanged
+					&& baselineKeyName.startsWith("FHT_CLOUD_")
+					&& !isCloudKeyForEndpoint(baselineKeyName, probeRoute?.keyName)
+					? ""
+					: baselineKeyName;
 			} else {
 				targetKeyName = creatingProfile ? "" : targetService.defaultApiKeyEnv;
 			}
@@ -1385,17 +1449,17 @@ export async function probeDesktopConnection(
 		}
 
 		const targetService = getProvider(targetProvider);
+		const route = cloudEndpoint(targetApiBase, targetProvider);
 		checkConnection({
 			provider: targetProvider,
 			api_base: targetApiBase,
 			auth: targetAuth,
-			api_key_env: targetAuth === "google" ? null : (targetKeyName || targetService.defaultApiKeyEnv),
+			api_key_env: targetAuth === "google" ? null : (targetKeyName || route?.keyName || targetService.defaultApiKeyEnv),
 			model: request?.model || (typeof baseline?.["model"] === "string" && baseline["model"] ? baseline["model"] : "probe"),
 		});
 		if (!targetApiBase) {
 			return { ok: false, count: 0, error: "Enter the API address for this connection." };
 		}
-		const route = cloudEndpoint(targetApiBase, targetProvider);
 		if (route && !hasCloudModelCatalog(route.service)) {
 			return { ok: false, count: 0, unavailable: true, error: cloudCatalogMessage(route.spec.label) };
 		}
@@ -1548,7 +1612,7 @@ function connectionView(raw: JsonObject, store: AuthStore, tierSource: JsonObjec
 	const route = cloudEndpoint(config.api_base, config.provider);
 	let key: string | null = null;
 	if (config.auth !== "google") {
-		if (route?.keyName === keyName) {
+		if (isCloudKeyForEndpoint(keyName, route?.keyName)) {
 			try {
 				key = connectionApiKey(config, store);
 			} catch {

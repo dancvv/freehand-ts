@@ -138,6 +138,36 @@ function cloudKeyName(service: CloudService, qualifier: string): string {
 	return `FHT_CLOUD_${service}_${qualifier}`.toUpperCase().replaceAll("-", "_");
 }
 
+function shortProfileHash(value: string): string {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x811c9dc5;
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+		h2 = Math.imul(h2 ^ (code + i), 0x01000193) >>> 0;
+	}
+	return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`.toUpperCase();
+}
+
+export function cloudProfileKeyName(baseKeyName: string, profileId: string): string {
+	const rawSuffix = profileId
+		.toUpperCase()
+		.replace(/[^A-Z0-9]+/g, "_")
+		.replace(/^_+|_+$/g, "");
+	const suffix = rawSuffix || "PROFILE";
+	const maxSuffix = Math.max(4, 100 - baseKeyName.length - 2);
+	const bounded = suffix.length <= maxSuffix ? suffix : shortProfileHash(profileId).slice(0, maxSuffix);
+	return `${baseKeyName}__${bounded}`;
+}
+
+export function isCloudKeyForEndpoint(
+	keyName: string | null | undefined,
+	routeKeyName: string | null | undefined,
+): boolean {
+	if (!keyName || !routeKeyName) return false;
+	return keyName === routeKeyName || (keyName.startsWith(`${routeKeyName}__`) && keyName.length > routeKeyName.length + 2);
+}
+
 /** Recognize a canonical cloud deployment before selecting its credentials. */
 export function cloudEndpoint(base: string, provider: ProviderName) {
 	let url: URL;
@@ -152,27 +182,39 @@ export function cloudEndpoint(base: string, provider: ProviderName) {
 	const path = url.pathname.replace(/\/+$/, "");
 	let service: CloudService;
 	let qualifier: string;
+	let placeValue: string;
+	let location: string | undefined;
 	const aws = /^bedrock-runtime\.([\w-]+)\.amazonaws\.com$/.exec(url.hostname);
 	const azure = /^([\w-]+)\.(openai\.azure\.com|services\.ai\.azure\.com)$/.exec(url.hostname);
 	if (aws && regionPattern.test(aws[1]!)) {
 		if (path !== "/anthropic" && path !== "/openai/v1") return null;
 		service = path === "/anthropic" ? "bedrock" : "bedrock-openai";
 		qualifier = aws[1]!;
+		placeValue = aws[1]!;
 	} else if (azure && resourcePattern.test(azure[1]!)) {
 		service = azure[2] === "openai.azure.com" ? "azure" : "azure-claude";
 		if (path !== (service === "azure" ? "/openai/v1" : "/anthropic")) return null;
 		qualifier = azure[1]!;
+		placeValue = azure[1]!;
 	} else {
 		const vertex = /^\/v1\/projects\/([\w-]+)\/locations\/([\w-]+)(\/endpoints\/openapi)?$/.exec(path);
 		if (!vertex || !projectPattern.test(vertex[1]!) || !locationPattern.test(vertex[2]!)) return null;
 		const host = (vertex[2] === "global" ? "" : `${vertex[2]}-`) + "aiplatform.googleapis.com";
 		if (url.hostname !== host) return null;
 		service = vertex[3] ? "vertex" : "vertex-claude";
-		qualifier = `${vertex[1]}-${vertex[2]}`;
+		placeValue = vertex[1]!;
+		location = vertex[2]!;
+		qualifier = `${placeValue}-${location}`;
 	}
 	const spec = CLOUD_PRESETS[service];
 	if (provider !== spec.provider) return null;
-	return { service, spec, keyName: spec.key ? cloudKeyName(service, qualifier) : null };
+	return {
+		service,
+		spec,
+		keyName: spec.key ? cloudKeyName(service, qualifier) : null,
+		placeValue,
+		...(location !== undefined ? { location } : {}),
+	};
 }
 
 export function hasCloudModelCatalog(service: CloudService): boolean {

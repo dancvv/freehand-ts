@@ -1257,7 +1257,11 @@ export class Agent {
 		this.observe({ kind: "transport_fallback", message, detail: detail.slice(0, 2000) });
 	}
 
-	private async sendOnce(token: string | null, kind: CredentialKind): Promise<NormalizedModelResponse> {
+	private async sendOnce(
+		token: string | null,
+		kind: CredentialKind,
+		googleQuotaProject: string | null = null,
+	): Promise<NormalizedModelResponse> {
 		const startedAt = performance.now();
 		let attemptStartedAt = startedAt;
 		this.activeReqNum = null;
@@ -1288,6 +1292,7 @@ export class Agent {
 			sessionId: this.meta.session_id,
 			token,
 			credentialKind: kind,
+			...(googleQuotaProject ? { googleQuotaProject } : {}),
 			signal: this.abortController.signal,
 			steerable: this.steerable && !this.summaryOverride,
 			wsDisabled: this.wsDisabled,
@@ -1398,12 +1403,13 @@ export class Agent {
 	private async sendRequest(
 		token: string | null,
 		kind: CredentialKind,
+		googleQuotaProject: string | null = null,
 	): Promise<NormalizedModelResponse> {
 		const reqLimit = Math.min(100, Math.max(0, this.cfg.request_max_retries));
 		for (let reqAttempt = 0; reqAttempt <= reqLimit; reqAttempt += 1) {
 			this.checkCancel();
 			try {
-				return await this.sendOnce(token, kind);
+				return await this.sendOnce(token, kind, googleQuotaProject);
 			} catch (innerErr) {
 				this.checkCancel();
 				if (innerErr instanceof CancelledError) throw innerErr;
@@ -1510,6 +1516,7 @@ export class Agent {
 			this.checkCancel();
 			let token: string | null;
 			let kind: CredentialKind;
+			let googleQuotaProject: string | null = null;
 			try {
 				const creds = await resolveConnectionCredentials(this.summaryOverride?.cfg ?? this.cfg, this.authStore, {
 					forceRefresh,
@@ -1517,6 +1524,7 @@ export class Agent {
 				});
 				token = creds.token;
 				kind = creds.kind;
+				googleQuotaProject = creds.quotaProjectId ?? null;
 			} catch (err) {
 				this.checkCancel();
 				if (err instanceof NeedLoginError) throw err;
@@ -1549,7 +1557,7 @@ export class Agent {
 			let detail = "";
 
 			try {
-				return await this.sendRequest(token, kind);
+				return await this.sendRequest(token, kind, googleQuotaProject);
 			} catch (err) {
 				this.checkCancel();
 				if (err instanceof CancelledError || err instanceof ModelError) {

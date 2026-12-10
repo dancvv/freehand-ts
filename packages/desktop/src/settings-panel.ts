@@ -1,4 +1,11 @@
-import { CLOUD_PRESETS, cloudConnection, isCloudService } from "@freehandts/core/cloud-presets";
+import {
+	CLOUD_PRESETS,
+	cloudConnection,
+	cloudEndpoint,
+	isCloudKeyForEndpoint,
+	isCloudService,
+	type CloudService,
+} from "@freehandts/core/cloud-presets";
 import type { AuthMode, CompactionSettings } from "@freehandts/core";
 import type { SandboxMode } from "@freehandts/host";
 import { activeUiLanguage, t } from "./i18n.js";
@@ -145,6 +152,7 @@ export class SettingsPanel {
 	private activeSection: SettingsSectionId = "settings-sec-general";
 	private selectedProfileId = "current";
 	private creatingProfile = false;
+	private autoClearedKeyName = false;
 	private editingSkillName: string | null = null;
 	private modelTierRows: ModelTierRow[] = [];
 	private readonly modelListDrafts = new Map<string, ModelListDraft>();
@@ -377,29 +385,61 @@ export class SettingsPanel {
 		this.cloudPreset.addEventListener("change", () => {
 			const service = this.cloudPreset.value;
 			if (!isCloudService(service)) {
-				this.startNewProfile();
+				if (this.creatingProfile) {
+					this.startNewProfile();
+					return;
+				}
+				this.cloudFields.hidden = true;
+				this.model.placeholder = "";
+				if (this.keyName.value.trim().startsWith("FHT_CLOUD_")) {
+					this.keyName.value = "";
+					this.keyName.placeholder = "Auto-generated per connection";
+					this.autoClearedKeyName = true;
+				}
+				this.resetProbeState();
+				this.updateTierVisibility();
+				this.describeKey();
 				return;
 			}
 			const spec = CLOUD_PRESETS[service];
-			this.cloudFields.hidden = false;
-			this.cloudPlaceLabel.textContent = {
-				resource: t("Azure resource name", "Azure 资源名称"),
-				region: t("AWS region", "AWS 区域"),
-				project: t("Google Cloud project ID", "Google Cloud 项目 ID"),
-			}[spec.place];
-			this.cloudPlace.value = spec.place === "region" ? "us-east-1" : "";
-			this.cloudLocationWrap.hidden = spec.place !== "project";
-			this.cloudLocation.value = "global";
-			this.model.value = spec.place === "resource" ? "" : spec.model;
-			this.model.placeholder =
-				spec.place === "resource"
-					? t(`Deployment name (e.g. ${spec.model})`, `部署名称（例如 ${spec.model}）`)
-					: "Model ID";
-			this.profileName.value = spec.label;
-			this.provider.value = spec.provider;
-			this.auth.value = spec.key ? "api_key" : "google";
-			this.key.value = "";
-			for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) input.disabled = true;
+			this.applyCloudPresetChrome(service);
+			if (this.creatingProfile) {
+				this.cloudPlace.value = spec.place === "region" ? "us-east-1" : "";
+				this.cloudLocation.value = "global";
+				this.model.value = spec.place === "resource" ? "" : spec.model;
+				this.profileName.value = spec.label;
+				this.provider.value = spec.provider;
+				this.auth.value = spec.key ? "api_key" : "google";
+				this.keyName.value = "";
+				this.keyName.placeholder = spec.key ? "Auto-generated per connection" : "";
+				this.autoClearedKeyName = false;
+				this.key.value = "";
+			} else {
+				const original = this.connection();
+				const originalCloud = original ? cloudEndpoint(original.endpoint, original.provider) : null;
+				this.provider.value = spec.provider;
+				this.auth.value = spec.key ? "api_key" : "google";
+				this.key.value = "";
+				if (originalCloud?.service === service) {
+					this.cloudPlace.value = originalCloud.placeValue;
+					this.cloudLocation.value = originalCloud.location ?? "global";
+					this.keyName.value = original?.keyName ?? "";
+					this.keyName.placeholder = spec.key ? "Auto-generated per connection" : "";
+					this.autoClearedKeyName = false;
+				} else {
+					if (!originalCloud || CLOUD_PRESETS[originalCloud.service].place !== spec.place) {
+						this.cloudPlace.value = spec.place === "region" ? "us-east-1" : "";
+						this.cloudLocation.value = "global";
+					}
+					const currentKey = this.keyName.value.trim();
+					const wrongVendorKey = Object.values(CLOUD_PRESETS).some((s) => s.key === currentKey && s.key !== spec.key);
+					if (!spec.key || currentKey.startsWith("FHT_CLOUD_") || wrongVendorKey) {
+						this.keyName.value = "";
+						this.autoClearedKeyName = Boolean(spec.key);
+					}
+					this.keyName.placeholder = spec.key ? "Auto-generated per connection" : "";
+				}
+			}
 			this.updateTierVisibility();
 			this.updateCloudFields(false);
 			this.describeKey();
@@ -413,6 +453,7 @@ export class SettingsPanel {
 			this.describeKey();
 		});
 		this.keyName.addEventListener("input", () => {
+			this.autoClearedKeyName = false;
 			this.resetProbeState();
 			this.describeKey();
 		});
@@ -591,8 +632,23 @@ export class SettingsPanel {
 		}
 	}
 
+	private applyCloudPresetChrome(service: CloudService): void {
+		const spec = CLOUD_PRESETS[service];
+		this.cloudFields.hidden = false;
+		this.cloudPlaceLabel.textContent = {
+			resource: t("Azure resource name", "Azure 资源名称"),
+			region: t("AWS region", "AWS 区域"),
+			project: t("Google Cloud project ID", "Google Cloud 项目 ID"),
+		}[spec.place];
+		this.cloudLocationWrap.hidden = spec.place !== "project";
+		this.model.placeholder =
+			spec.place === "resource"
+				? t(`Deployment name (e.g. ${spec.model})`, `部署名称（例如 ${spec.model}）`)
+				: "Model ID";
+	}
+
 	private updateCloudFields(validate: boolean): void {
-		if (!this.creatingProfile || !isCloudService(this.cloudPreset.value)) return;
+		if (this.existing || this.cloudWrap.hidden || !isCloudService(this.cloudPreset.value)) return;
 		this.resetProbeState();
 		const service = this.cloudPreset.value;
 		const place = CLOUD_PRESETS[service].place;
@@ -603,10 +659,39 @@ export class SettingsPanel {
 				model: this.model.value.trim() || (validate && place === "resource" ? "" : CLOUD_PRESETS[service].model),
 			});
 			this.endpoint.value = config.api_base;
-			this.keyName.value = config.api_key_env ?? "";
+			if (config.auth === "google") {
+				this.keyName.value = "";
+				this.keyName.placeholder = "";
+				this.autoClearedKeyName = false;
+			} else {
+				const route = cloudEndpoint(config.api_base, config.provider);
+				const currentKeyName = this.keyName.value.trim();
+				const original = this.creatingProfile ? undefined : this.connection();
+				if (currentKeyName.startsWith("FHT_CLOUD_") && !isCloudKeyForEndpoint(currentKeyName, route?.keyName)) {
+					this.keyName.value = "";
+					this.keyName.placeholder = "Auto-generated per connection";
+					this.autoClearedKeyName = true;
+				} else if (
+					!currentKeyName
+					&& this.autoClearedKeyName
+					&& original
+					&& config.api_base === original.endpoint
+					&& isCloudKeyForEndpoint(original.keyName, route?.keyName)
+				) {
+					this.keyName.value = original.keyName;
+					this.autoClearedKeyName = false;
+				} else if (!currentKeyName) {
+					this.keyName.placeholder = "Auto-generated per connection";
+				}
+			}
+			this.describeKey();
 		} catch (error) {
 			this.endpoint.value = "";
-			this.keyName.value = "";
+			if (this.keyName.value.trim().startsWith("FHT_CLOUD_")) {
+				this.keyName.value = "";
+				this.autoClearedKeyName = true;
+			}
+			this.describeKey();
 			if (validate) throw error;
 		}
 	}
@@ -614,6 +699,7 @@ export class SettingsPanel {
 	private startNewProfile(): void {
 		if (!this.data || this.existing) return;
 		this.creatingProfile = true;
+		this.autoClearedKeyName = false;
 		this.cloudWrap.hidden = false;
 		this.cloudPreset.value = "";
 		this.cloudFields.hidden = true;
@@ -651,9 +737,21 @@ export class SettingsPanel {
 		const connection = this.connection();
 		if (!connection || !this.data) return;
 		const profile = this.selectedProfile();
-		this.cloudWrap.hidden = true;
-		this.model.placeholder = "";
+		this.autoClearedKeyName = false;
 		const fixed = this.existing || connection.gateway;
+		const existingCloud = !fixed ? cloudEndpoint(connection.endpoint, connection.provider) : null;
+		if (existingCloud) {
+			this.cloudWrap.hidden = false;
+			this.cloudPreset.value = existingCloud.service;
+			this.applyCloudPresetChrome(existingCloud.service);
+			this.cloudPlace.value = existingCloud.placeValue;
+			this.cloudLocation.value = existingCloud.location ?? "global";
+		} else {
+			this.cloudWrap.hidden = true;
+			this.cloudFields.hidden = true;
+			this.cloudPreset.value = "";
+			this.model.placeholder = "";
+		}
 		this.scopeHint.textContent = this.existing
 			? "This session keeps its saved connection. You can change its model, key, compaction, or suggestions."
 			: "These defaults apply to sessions you create after saving.";
@@ -673,7 +771,7 @@ export class SettingsPanel {
 		this.endpoint.value = connection.endpoint;
 		this.auth.value = connection.auth;
 		this.keyName.value = connection.keyName;
-		this.keyName.placeholder = "";
+		this.keyName.placeholder = existingCloud?.keyName ? "Auto-generated per connection" : "";
 		for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) input.disabled = fixed;
 		this.endpointHint.textContent = connection.endpointHidden
 			? "The saved address contains private parameters. Leave blank to keep it."
@@ -870,13 +968,21 @@ export class SettingsPanel {
 
 	private describeKey(): void {
 		const connection = this.creatingProfile ? undefined : this.connection();
-		const presetLocked = this.creatingProfile && isCloudService(this.cloudPreset.value);
+		const presetLocked = !this.existing && !this.cloudWrap.hidden && isCloudService(this.cloudPreset.value);
 		const fixed = this.existing || Boolean(connection?.gateway);
-		for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) {
+		for (const input of [this.provider, this.endpoint, this.auth]) {
 			input.disabled = fixed || presetLocked;
 		}
+		this.keyName.disabled = fixed || this.auth.value === "google";
 		this.key.disabled = this.auth.value === "google" || this.auth.value === "none" || this.auth.value === "chatgpt";
 		if (this.key.disabled) this.key.value = "";
+		const trimmedKeyName = this.keyName.value.trim();
+		const sameSavedTarget = Boolean(
+			connection
+			&& trimmedKeyName !== ""
+			&& connection.keyName === trimmedKeyName
+			&& (connection.endpointHidden ? this.endpoint.value.trim() === "" : this.endpoint.value.trim() === connection.endpoint),
+		);
 		if (this.auth.value === "google") {
 			this.keyHint.textContent = t(
 				"Uses Google Application Default Credentials. Run gcloud auth application-default login or configure a workload identity.",
@@ -887,9 +993,9 @@ export class SettingsPanel {
 				"No ChatGPT sign-in is saved. For a new connection, choose API key.";
 		} else if (this.auth.value === "none") {
 			this.keyHint.textContent = "Use this for a service that does not require credentials.";
-		} else if (connection?.keyName === this.keyName.value && connection.keySource === "environment") {
+		} else if (sameSavedTarget && connection?.keySource === "environment") {
 			this.keyHint.textContent = "The environment variable takes priority over any key saved here.";
-		} else if (connection?.keyName === this.keyName.value && connection.keySource === "saved") {
+		} else if (sameSavedTarget && connection?.keySource === "saved") {
 			this.keyHint.textContent = "A key is saved on this device. Leave this field blank to keep it.";
 		} else {
 			this.keyHint.textContent = "Paste the key from your model service. FreeHandTS stores it on this device.";
@@ -1023,8 +1129,10 @@ export class SettingsPanel {
 			} : {}),
 			...(editConnection && {
 				...(this.creatingProfile || chosenProvider !== original?.provider ? { provider: chosenProvider } : {}),
-				...(this.creatingProfile || this.endpoint.value !== original?.endpoint ? { endpoint: this.endpoint.value.trim() } : {}),
-				...((this.creatingProfile ? this.keyName.value.trim() !== "" : this.keyName.value !== original?.keyName)
+				...(this.creatingProfile || this.endpoint.value.trim() !== original?.endpoint ? { endpoint: this.endpoint.value.trim() } : {}),
+				...(auth !== "google" && (this.creatingProfile
+					? this.keyName.value.trim() !== ""
+					: this.keyName.value.trim() !== (original?.keyName ?? ""))
 					? { keyName: this.keyName.value.trim() } : {}),
 				...(this.creatingProfile || auth !== original?.auth ? { auth } : {}),
 			}),

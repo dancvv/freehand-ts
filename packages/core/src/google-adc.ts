@@ -12,9 +12,22 @@ const ADC_HELP =
 const LIBRARY_HELP =
 	"Vertex authentication requires google-auth-library. Reinstall FreeHandTS with optional dependencies: npm install -g freehandts --include=optional.";
 
+export interface GoogleAdcCredentials {
+	readonly token: string;
+	readonly quotaProjectId?: string;
+}
+
 interface AccessToken {
-	token: string;
-	expiresAt: number;
+	readonly token: string;
+	readonly expiresAt: number;
+	readonly quotaProjectId?: string;
+}
+
+function sanitizeQuotaProjectId(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > 128 || /[\r\n\x00]/.test(trimmed)) return undefined;
+	return trimmed;
 }
 
 async function runGoogleWorker(projectId: string): Promise<void> {
@@ -34,7 +47,12 @@ async function runGoogleWorker(projectId: string): Promise<void> {
 		controller.signal.throwIfAborted();
 		const { token } = await client.getAccessToken();
 		if (!token) throw new Error();
-		port.postMessage({ token, expiresAt: client.credentials.expiry_date ?? 0 });
+		const quotaProjectId = sanitizeQuotaProjectId("quotaProjectId" in client ? client.quotaProjectId : undefined);
+		port.postMessage({
+			token,
+			expiresAt: client.credentials.expiry_date ?? 0,
+			...(quotaProjectId ? { quotaProjectId } : {}),
+		});
 	} catch (error) {
 		// Vendor errors can contain request bodies and credentials.
 		port.postMessage({ error: error instanceof NeedLoginError ? LIBRARY_HELP : ADC_HELP });
@@ -69,7 +87,12 @@ function exchange(projectId: string, signal: AbortSignal): Promise<AccessToken> 
 		signal.addEventListener("abort", stop, { once: true });
 		worker.once("message", (message: unknown) => {
 			if (isJsonObject(message) && typeof message["token"] === "string" && typeof message["expiresAt"] === "number") {
-				resolve({ token: message["token"], expiresAt: message["expiresAt"] });
+				const quotaProjectId = sanitizeQuotaProjectId(message["quotaProjectId"]);
+				resolve({
+					token: message["token"],
+					expiresAt: message["expiresAt"],
+					...(quotaProjectId ? { quotaProjectId } : {}),
+				});
 			} else {
 				reject(
 					new NeedLoginError(
@@ -137,11 +160,20 @@ export async function abortable<T>(work: Promise<T>, signal?: AbortSignal): Prom
 	}
 }
 
-export async function googleToken(base: string, refresh: boolean, signal?: AbortSignal): Promise<string> {
+export async function googleAdcCredentials(
+	base: string,
+	refresh: boolean,
+	signal?: AbortSignal,
+): Promise<GoogleAdcCredentials> {
 	signal?.throwIfAborted();
 	const key = credentialSourceKey(base);
 	const cached = tokens.get(key);
-	if (!refresh && cached && cached.expiresAt > Date.now() + 300_000) return cached.token;
+	if (!refresh && cached && cached.expiresAt > Date.now() + 300_000) {
+		return {
+			token: cached.token,
+			...(cached.quotaProjectId ? { quotaProjectId: cached.quotaProjectId } : {}),
+		};
+	}
 	tokens.delete(key);
 	let flight = pending.get(key);
 	if (!flight) {
@@ -164,11 +196,19 @@ export async function googleToken(base: string, refresh: boolean, signal?: Abort
 	}
 	flight.waiters += 1;
 	try {
-		return (await abortable(flight.result, signal)).token;
+		const value = await abortable(flight.result, signal);
+		return {
+			token: value.token,
+			...(value.quotaProjectId ? { quotaProjectId: value.quotaProjectId } : {}),
+		};
 	} finally {
 		if (--flight.waiters === 0 && pending.get(key) === flight) {
 			pending.delete(key);
 			flight.controller.abort();
 		}
 	}
+}
+
+export async function googleToken(base: string, refresh: boolean, signal?: AbortSignal): Promise<string> {
+	return (await googleAdcCredentials(base, refresh, signal)).token;
 }

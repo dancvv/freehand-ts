@@ -398,6 +398,7 @@ export interface ProviderSendContext {
 	readonly sessionId: string;
 	readonly token: string | null;
 	readonly credentialKind: "chatgpt" | "api_key" | "google" | "none";
+	readonly googleQuotaProject?: string | null;
 	readonly signal: AbortSignal;
 	readonly steerable: boolean;
 	readonly wsDisabled: boolean;
