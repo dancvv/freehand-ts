@@ -54,6 +54,18 @@ function installFixtureSdk(home: string, moduleSource: string): void {
 	writeFileSync(join(distDir, "index.js"), moduleSource, "utf8");
 }
 
+function gatewayAndCopilot() {
+	const gateway = { api_base: "http://127.0.0.1:4900/v1", api_key_env: "GATEWAY_KEY" };
+	const gw = { gateway, model: "gateway-model" };
+	return {
+		...gw, active_connection: "copilot", sandbox: "host",
+		connections: {
+			copilot: { name: "Gateway", config: gw, models: ["gateway-model"] },
+			octo: { name: "Team Copilot", config: { ...COPILOT_CONNECTION, model: "gpt-5.4" }, models: ["gpt-5.4"] },
+		},
+	};
+}
+
 function captureStream(): { readonly stream: Writable; readonly text: () => string } {
 	let buf = "";
 	const stream = new Writable({
@@ -318,6 +330,7 @@ test("CLI check uses the Copilot SDK account for service, provider and saved con
 	assert.equal(state.turn, 8);
 	assert.equal(readFileSync(join(home, "config.json"), "utf8"), settings);
 	assert.equal(readFileSync(modelCache, "utf8"), cached);
+	assert.equal(existsSync(join(home, "copilot-sdk")), false);
 	assert.equal(existsSync(join(home, "sessions")), false);
 });
 
@@ -475,6 +488,8 @@ test("CLI fht login copilot reuses verified env token or existing account withou
 	installFixtureSdk(
 		home,
 		`
+import {writeFileSync} from "node:fs";
+import {join} from "node:path";
 const state = { savedAuthed: false, savedLogin: "", beginCalls: 0, accountIndex: 0 };
 globalThis[${JSON.stringify(stateKey)}] = state;
 export const RuntimeConnection = { forSpawnedStdio: (o) => ({ kind: "spawned-stdio", ...o }) };
@@ -503,6 +518,7 @@ export class CopilotClient {
 					if (req.allowPlaintext === true) {
 						state.savedAuthed = true;
 						state.savedLogin = "acct-" + state.accountIndex;
+						writeFileSync(join(${JSON.stringify(home)}, "copilot-sdk", "fixture-account.json"), "{}");
 						return { kind: "completed", result: { status: "completed" } };
 					}
 					return { kind: "completed", result: { status: "needs-plaintext-consent" } };
@@ -518,6 +534,8 @@ export class CopilotClient {
 	);
 
 	// 1. Valid env token: non-interactive `fht login copilot --default` (no --allow-plaintext) reuses it without creating copilot-sdk/ or calling begin().
+	const original = gatewayAndCopilot();
+	writeSettings(original, home);
 	process.env["COPILOT_GITHUB_TOKEN"] = "ghu_valid_env";
 	const out1 = captureStream();
 	const err1 = captureStream();
@@ -533,7 +551,10 @@ export class CopilotClient {
 	assert.equal(existsSync(join(home, "copilot-sdk")), false, "Env token reuse must not create copilot-sdk/");
 	const state = (globalThis as Record<string, unknown>)[stateKey] as { beginCalls: number; savedAuthed: boolean; savedLogin: string };
 	assert.equal(state.beginCalls, 0);
-	assert.equal(loadSettings(home)["provider"], "copilot");
+	assert.equal(loadSettings(home)["active_connection"], "octo");
+	assert.equal(loadSettings(home)["model"], "gpt-5.4");
+	assert.deepEqual(loadSettings(home)["connections"], original.connections);
+	writeSettings(original, home);
 
 	// 2. Invalid env token: non-interactive `fht login copilot --default` (no --allow-plaintext) rejects and still does not create copilot-sdk/.
 	process.env["COPILOT_GITHUB_TOKEN"] = "ghu_invalid_env";
@@ -585,6 +606,8 @@ export class CopilotClient {
 	assert.equal(rc4, 0, err4.text());
 	assert.match(out4.text(), /Signed in with GitHub Copilot as acct-1/);
 	assert.equal(state.beginCalls, 1, "Repeat login must not re-open device auth");
+	assert.deepEqual(loadSettings(home)["connections"], original.connections);
+	writeSettings(original, home);
 
 	// 5. Explicit account switch `--new-account` still requires consent and starts a fresh device auth flow.
 	const out5 = captureStream();
@@ -612,6 +635,10 @@ export class CopilotClient {
 	assert.equal(rc6, 0, err6.text());
 	assert.match(out6.text(), /Signed in with GitHub Copilot as acct-2/);
 	assert.equal(state.beginCalls, 2);
+	const saved = loadSettings(home);
+	assert.equal(saved["active_connection"], "copilot");
+	assert.deepEqual(saved["gateway"], original.gateway);
+	assert.deepEqual(saved["connections"], original.connections);
 });
 
 function spawnPtyTui(t: TestContext, args: readonly string[], cwd: string, homeDir: string) {
@@ -720,10 +747,8 @@ export class CopilotClient {
 		);
 
 		await setFolderTrust(cwd, true, home);
-		writeSettings(
-			{ provider: "openai-chat", model: "local", auth: "none", api_base: "http://127.0.0.1:4900/v1", sandbox: "host" },
-			home,
-		);
+		const original = gatewayAndCopilot();
+		writeSettings(original, home);
 		const created = createSession({ cwd, homeDir: home, surface: "tui", sandbox: "host" });
 		const live = spawnPtyTui(t, ["--resume", created.id], cwd, home);
 		await live.see("\x1b[?2004h");
@@ -774,6 +799,9 @@ export class CopilotClient {
 		await live.see("TUI-0002", m4);
 		await live.see("Connected to", m4);
 		assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 2);
+		assert.equal(readSessionConfig(created.dir)["model"], "gpt-5.4");
+		assert.equal(loadSettings(home)["active_connection"], "octo");
+		assert.deepEqual(loadSettings(home)["connections"], original.connections);
 
 		live.send("/quit\r");
 		assert.equal(await live.done, 0);

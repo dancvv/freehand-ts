@@ -431,6 +431,8 @@ export class CopilotClient {
 `,
 		);
 
+		mkdirSync(copilotStoragePath(home), { recursive: true });
+		writeFileSync(join(copilotStoragePath(home), "fixture-account.json"), "{}");
 		const { ctx, streams } = makeTurnContext(home);
 		const resp = await copilotTurn(ctx);
 
@@ -637,6 +639,8 @@ test("copilotLogin requires plaintext consent before creating copilot-sdk or sta
 		installFakeCopilotSdk(
 			home,
 			`
+import {writeFileSync} from "node:fs";
+import {join} from "node:path";
 const state = {
 	authed: false,
 	login: "",
@@ -692,6 +696,7 @@ export class CopilotClient {
 					if (req.allowPlaintext === true) {
 						state.authed = true;
 						state.login = "octocat";
+						writeFileSync(join(${JSON.stringify(home)}, "copilot-sdk", "fixture-account.json"), "{}");
 						return { kind: "completed", result: { status: "completed" } };
 					}
 					if (state.advanceCalls.length === 1) return { kind: "awaiting" };

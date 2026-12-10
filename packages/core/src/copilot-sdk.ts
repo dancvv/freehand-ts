@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -420,7 +420,14 @@ export function copilotStoragePath(home: string = freehandHome()): string {
 }
 
 export function copilotHasSavedState(home: string = freehandHome()): boolean {
-	return existsSync(copilotStoragePath(home));
+	const dir = copilotStoragePath(home);
+	try {
+		const entries = readdirSync(dir);
+		return entries.some((name) => name !== "cwd") ||
+			(entries.includes("cwd") && readdirSync(join(dir, "cwd")).length > 0);
+	} catch {
+		return false;
+	}
 }
 
 export function copilotStorageNotice(home: string = freehandHome()): string {
@@ -484,7 +491,7 @@ export function copilotReady(
 	sourceEnv: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
 	if (!copilotAvailable(home)) return false;
-	return Boolean(readCachedCopilotStatus(home)?.authenticated) || hasCopilotEnvToken(sourceEnv);
+	return hasCopilotEnvToken(sourceEnv) || (copilotHasSavedState(home) && Boolean(readCachedCopilotStatus(home)?.authenticated));
 }
 
 function isWithinDir(parentReal: string, childReal: string): boolean {
@@ -1537,7 +1544,7 @@ export async function copilotTurn(ctx: ProviderSendContext): Promise<NormalizedM
 	}
 	const home = ctx.homeDir ?? freehandHome();
 	const sdk = await loadTrustedCopilotSdk(home);
-	const { client, workingDirectory, cleanup } = createIsolatedClient(sdk, home, { createPersistentState: true });
+	const { client, workingDirectory, cleanup } = createIsolatedClient(sdk, home);
 	let session: SdkSessionLike | null = null;
 	let unsubscribe: (() => void) | null = null;
 
