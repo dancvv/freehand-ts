@@ -69,7 +69,13 @@ export function resolveSessionToolOutputPath(
 	const resolved = resolve(source);
 	const expectedLexical = resolve(join(sessionDir, "log", "outputs"));
 	const parent = dirname(resolved);
-	if (parent !== outDir && parent !== expectedLexical) return null;
+	if (parent !== outDir && parent !== expectedLexical) {
+		try {
+			if (realpathSync(parent) !== outDir) return null;
+		} catch {
+			return null;
+		}
+	}
 	const fileName = basename(resolved);
 	if (!SESSION_TOOL_OUTPUT_FILE_RE.test(fileName)) return null;
 	return { path: join(outDir, fileName), fileName };
