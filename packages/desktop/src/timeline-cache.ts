@@ -1,4 +1,25 @@
-import type { Entry } from "./protocol.js";
+import type { Entry, SessionImageRef } from "./protocol.js";
+
+function sessionImagesEqual(
+	a: readonly SessionImageRef[] | undefined,
+	b: readonly SessionImageRef[] | undefined,
+): boolean {
+	if (a === b) return true;
+	if (!a || !b || a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i += 1) {
+		const left = a[i]!;
+		const right = b[i]!;
+		if (left.kind !== right.kind || left.name !== right.name) return false;
+		if (left.kind === "draft" && right.kind === "draft") {
+			if (left.hash !== right.hash) return false;
+		} else if (left.kind === "stored" && right.kind === "stored") {
+			if (left.file !== right.file) return false;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
 
 export interface TimelineSnapshotMeta {
 	readonly sessionId: string;
@@ -57,6 +78,8 @@ export function entriesEqual(a: readonly Entry[], b: readonly Entry[]): boolean 
 			) {
 				return false;
 			}
+		} else if (left.kind === "user" && right.kind === "user") {
+			if (left.text !== right.text || !sessionImagesEqual(left.images, right.images)) return false;
 		} else if (left.kind !== "tool" && right.kind !== "tool") {
 			if (left.text !== right.text) return false;
 		} else {
@@ -269,5 +292,8 @@ export class TimelineCache {
 }
 
 function hasPendingInlineImages(timeline: HTMLElement): boolean {
-	return typeof timeline.querySelector === "function" && timeline.querySelector(".markdown-image-status") !== null;
+	return (
+		typeof timeline.querySelector === "function" &&
+		(timeline.querySelector(".markdown-image-status") !== null || timeline.querySelector(".user-image-status") !== null)
+	);
 }

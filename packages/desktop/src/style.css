@@ -813,9 +813,24 @@ textarea::placeholder { color: var(--muted); }
 	font: 11px/1.4 var(--mono);
 	white-space: pre-wrap;
 }
-.composer-image-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px; }
+.composer-image-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px; }
+.composer-image-preview {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 1px 2px;
+	border: 0;
+	border-radius: 6px;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	cursor: zoom-in;
+	min-width: 0;
+}
+.composer-image-preview:disabled { cursor: default; }
+.composer-image-preview:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .composer-image-thumb { width: 28px; height: 28px; object-fit: cover; border-radius: 5px; border: 1px solid var(--line); }
-.composer-image-name { max-width: 140px; }
+.composer-image-name { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-card-preview { width: 100%; max-height: 84px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); }
 .file-card-caption { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .file-card-info { display: grid; min-width: 0; }

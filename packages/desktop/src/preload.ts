@@ -41,6 +41,7 @@ const bridge: DesktopBridge = {
 	recoverDraft: (id) => ipcRenderer.invoke(channels.recoverDraft, id),
 	saveDraft: (request) => ipcRenderer.invoke(channels.saveDraft, request),
 	addImage: (request) => ipcRenderer.invoke(channels.addImage, request),
+	sessionImage: (sessionId, ref) => ipcRenderer.invoke(channels.sessionImage, { sessionId, ref }),
 	submit: (text) => ipcRenderer.invoke(channels.submit, text),
 	steer: (options) => ipcRenderer.invoke(channels.steer, options),
 	promoteFollowUp: (options) => ipcRenderer.invoke(channels.promoteFollowUp, options),

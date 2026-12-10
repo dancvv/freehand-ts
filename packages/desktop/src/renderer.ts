@@ -16,7 +16,7 @@ import { bindHistoryActions, refreshHistoryActionCopy } from "./history-actions-
 import { ContextDrawer } from "./context-drawer.js";
 import { ConversationFind } from "./conversation-find.js";
 import { ExternalPanel } from "./external-panel.js";
-import { ComposerEditor, type DraftPreviewRequest } from "./composer-editor.js";
+import { ComposerEditor, type ComposerImagePreviewRequest, type DraftPreviewRequest } from "./composer-editor.js";
 import type { ComposerContent } from "./composer-types.js";
 import { ComposerFilesPopup } from "./composer-files-popup.js";
 import type { ComposerSlashCommand } from "./composer-files-protocol.js";
@@ -57,12 +57,22 @@ import type {
 	ProjectWorkbenchTarget,
 	RecentSession,
 	Reply,
+	SessionImageRef,
 	SettingsChange,
 	SseResyncEvent,
 	ToolVisibilityMode,
 	Workspace,
 } from "./protocol.js";
-import { assistantContent, hasTextSelection, messageSource, renderMessageTimeline, renderSafeMarkdown, type MessageActions } from "./message-content.js";
+import {
+	assistantContent,
+	hasTextSelection,
+	messageSource,
+	openImageLightbox,
+	renderMessageTimeline,
+	renderSafeMarkdown,
+	type LightboxImageItem,
+	type MessageActions,
+} from "./message-content.js";
 import { PreviewPanel } from "./preview-panel.js";
 import { parseUserShellInput } from "./user-shell-protocol.js";
 import { UserShellFeed } from "./user-shell-renderer.js";
@@ -603,6 +613,18 @@ const chipPreviewText = element("chip-preview-text", HTMLElement);
 element("chip-preview-close", HTMLButtonElement).addEventListener("click", () => chipPreviewDialog.close());
 element("chip-preview-done", HTMLButtonElement).addEventListener("click", () => chipPreviewDialog.close());
 
+function openComposerImagePreview(request: ComposerImagePreviewRequest): void {
+	openImageLightbox({
+		images: request.images.map((item) => ({
+			...(item.dataUrl ? { dataUrl: item.dataUrl } : {}),
+			load: item.load,
+			label: item.name,
+		})),
+		initialIndex: request.initialIndex,
+		returnFocusTo: request.returnFocusTo,
+	});
+}
+
 function openChipPreview(item: DraftPreviewRequest): void {
 	chipPreviewTitle.textContent = item.name;
 	if (item.kind === "image") {
@@ -762,6 +784,7 @@ const editor = new ComposerEditor(api, layout.prompt, layout.composerChips, () =
 }, showError, {
 	onNotice: (text) => noticeInfo(text),
 	onPreview: openChipPreview,
+	onImagePreview: openComposerImagePreview,
 });
 // Keep ComposerEditor persistence suspended until an active session is selected.
 editor.setPersistSuspended(true);
@@ -2254,6 +2277,87 @@ function markIntermediateAssistantRows(timeline: HTMLElement): void {
 	}
 }
 
+function renderUserImages(sessionId: string | undefined, images: readonly SessionImageRef[]): HTMLElement {
+	const strip = node("div", undefined, "user-images");
+	strip.setAttribute("aria-label", t("Attached images", "附加的图片"));
+	if (!sessionId) return strip;
+
+	interface UserImageSlot {
+		readonly ref: SessionImageRef;
+		dataUrl: string | null;
+		loadPromise: Promise<string> | null;
+	}
+
+	const slots: UserImageSlot[] = images.map((ref) => {
+		const cached = ref.kind === "draft" ? editor.cachedImagePreview(ref.hash) ?? null : null;
+		return { ref, dataUrl: cached, loadPromise: null };
+	});
+
+	const loadSlot = (slot: UserImageSlot): Promise<string> => {
+		if (slot.dataUrl) return Promise.resolve(slot.dataUrl);
+		if (slot.loadPromise) return slot.loadPromise;
+		slot.loadPromise = api.sessionImage(sessionId, slot.ref).then((reply) => {
+			if (!reply.ok) throw new Error(reply.error);
+			slot.dataUrl = reply.data.dataUrl;
+			return reply.data.dataUrl;
+		});
+		return slot.loadPromise;
+	};
+
+	const toLightboxItems = (): readonly LightboxImageItem[] =>
+		slots.map((slot) => ({
+			...(slot.dataUrl ? { dataUrl: slot.dataUrl } : { load: () => loadSlot(slot) }),
+			label: slot.ref.name,
+			...(slot.ref.kind === "stored" ? { displayPath: slot.ref.file } : {}),
+		}));
+
+	slots.forEach((slot, index) => {
+		const trigger = document.createElement("button");
+		trigger.type = "button";
+		trigger.className = "user-image-trigger";
+		trigger.setAttribute("aria-label", `Open image: ${slot.ref.name}`);
+		trigger.title = `Open image: ${slot.ref.name}`;
+		trigger.addEventListener("click", () => {
+			openImageLightbox({
+				images: toLightboxItems(),
+				initialIndex: index,
+				returnFocusTo: trigger,
+			});
+		});
+
+		const mountThumb = (url: string): void => {
+			const img = document.createElement("img");
+			img.className = "user-image-thumb";
+			img.alt = slot.ref.name;
+			img.src = url;
+			img.decoding = "async";
+			trigger.replaceChildren(img);
+		};
+
+		if (slot.dataUrl) {
+			mountThumb(slot.dataUrl);
+		} else {
+			const status = node("span", `Loading image: ${slot.ref.name}…`, "user-image-status");
+			trigger.append(status);
+			void loadSlot(slot)
+				.then((url) => {
+					if (!strip.isConnected || activeSessionId() !== sessionId) return;
+					mountThumb(url);
+				})
+				.catch((error: unknown) => {
+					if (!strip.isConnected || activeSessionId() !== sessionId) return;
+					const fallback = node("span", `Image unavailable: ${slot.ref.name}`, "user-image-error");
+					fallback.title = error instanceof Error ? error.message : "Image unavailable.";
+					trigger.replaceChildren(fallback);
+				});
+		}
+
+		strip.append(trigger);
+	});
+
+	return strip;
+}
+
 function renderEntry(entry: Entry, streaming = false, actions = messageActions()): HTMLElement {
 	switch (entry.kind) {
 		case "assistant": {
@@ -2274,6 +2378,9 @@ function renderEntry(entry: Entry, streaming = false, actions = messageActions()
 			const body = node("div", entry.text, "message-text");
 			if (/^ {0,3}>/m.test(entry.text)) renderSafeMarkdown(body, entry.text, actions);
 			message.append(node("h2", localizePhrase("You"), "sr-only"), createMessageHeader("user"), body);
+			if (entry.images?.length) {
+				message.append(renderUserImages(actions.session, entry.images));
+			}
 			return message;
 		}
 		case "reasoning": {
