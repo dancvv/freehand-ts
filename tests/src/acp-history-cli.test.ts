@@ -26,6 +26,8 @@ import {
 	discoverSkills,
 	discoverSlashCommands,
 	expandSlashCommand,
+	exportSessionHtml,
+	renderSessionMarkdownExport,
 	sessionsForCwd,
 	setFolderTrust,
 	writeSettings,
@@ -47,6 +49,10 @@ const PNG_TWO = Buffer.from(
 );
 const PNG_THREE = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+	"base64",
+);
+const GIF_FOUR = Buffer.from(
+	"R0lGODlhAQABAPAAAP///wAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==",
 	"base64",
 );
 
@@ -853,7 +859,7 @@ test("CLI fht check runs bounded diagnostic with actual bash tool and follow-up,
 	assert.equal(goodMock.requests.length, 2, "must complete tool call + follow-up in 2 requests");
 	assert.match(res.stdout, /Cost notice:.*may incur API costs/i);
 	assert.match(res.stdout, /✓ .*function tool call \(bash\)/);
-	assert.match(res.stdout, /✓ .*follow-up turn after tool result accepted \(2 model calls\)/);
+	assert.match(res.stdout, /✓ .*follow-up turn after tool result echoed check token \(2 model calls\)/);
 	assert.match(res.stdout, /All checks passed\./);
 
 	// Zero worktree side effects & zero leftover sessions in FREEHANDTS_HOME
@@ -861,26 +867,345 @@ test("CLI fht check runs bounded diagnostic with actual bash tool and follow-up,
 	assert.equal(readFileSync(sentinelPath, "utf8"), "untouched-content\n");
 	assert.equal(existsSync(join(home, "sessions")), false, "fht check must not pollute user sessions dir");
 
-	// Negative case: model replies without calling bash -> fht check must fail
+	const runInProcessCheck = async (apiBase: string) => {
+		const outBuf: string[] = [];
+		const errBuf: string[] = [];
+		const stdout = new PassThrough();
+		const stderr = new PassThrough();
+		stdout.setEncoding("utf8").on("data", (d: string) => outBuf.push(d));
+		stderr.setEncoding("utf8").on("data", (d: string) => errBuf.push(d));
+		const code = await runCli(["check", "--api-base", apiBase, "--model", "gpt-6.1-sol", "--sandbox", "host"], {
+			stdin: new PassThrough(),
+			stdout,
+			stderr,
+			cwd: worktree,
+			homeDir: home,
+		});
+		return { code, stdout: outBuf.join(""), stderr: errBuf.join("") };
+	};
+
+	// Negative case 1: model replies without calling bash -> fht check must fail
 	const badMock = await startResponsesMock(t, (_body, _idx, res) => {
 		sendSse(res, [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Skipped tool" }] }], "gpt-6.1-sol", "Skipped tool");
 	});
-	const outBuf: string[] = [];
-	const errBuf: string[] = [];
-	const stdout = new PassThrough();
-	const stderr = new PassThrough();
-	stdout.setEncoding("utf8").on("data", (d: string) => outBuf.push(d));
-	stderr.setEncoding("utf8").on("data", (d: string) => errBuf.push(d));
-	const badCode = await runCli(["check", "--api-base", badMock.apiBase, "--model", "gpt-6.1-sol", "--sandbox", "host"], {
-		stdin: new PassThrough(),
-		stdout,
-		stderr,
-		cwd: worktree,
-		homeDir: home,
-	});
-	assert.equal(badCode, 1);
-	const badOut = outBuf.join("");
-	assert.match(badOut, /✗ .*function tool call \(bash\)/);
-	assert.match(badOut, /Some checks failed\./);
+	const skipped = await runInProcessCheck(badMock.apiBase);
+	assert.equal(skipped.code, 1);
+	assert.match(skipped.stdout, /✗ .*function tool call \(bash\)/);
+	assert.match(skipped.stdout, /Some checks failed\./);
 	assert.deepEqual(readdirSync(worktree), ["sentinel.txt"]);
+
+	// Negative case 2: model runs the right bash tool, but final reply is non-empty WITHOUT echoing the random token -> must fail
+	const wrongReplyMock = await startResponsesMock(t, (body, _idx, res) => {
+		const input = array(body.input);
+		const toolOutputItem = input.find((item) => item.type === "function_call_output");
+		if (!toolOutputItem) {
+			sendSse(res, [{
+				type: "function_call",
+				call_id: "call_check_bash_2",
+				name: "bash",
+				arguments: JSON.stringify({ command: "echo freehandts-check && cat check_token.txt" }),
+			}]);
+			return;
+		}
+		sendSse(res, [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "freehandts-check ok (forgot token)" }] }], "gpt-6.1-sol", "freehandts-check ok (forgot token)");
+	});
+	const wrongReply = await runInProcessCheck(wrongReplyMock.apiBase);
+	assert.equal(wrongReply.code, 1, wrongReply.stdout);
+	assert.match(wrongReply.stdout, /✓ .*function tool call \(bash\)/);
+	assert.match(wrongReply.stdout, /✗ .*did not echo the check token/);
+	assert.match(wrongReply.stdout, /Some checks failed\./);
+
+	// Negative case 3: model rewrites the diagnostic bash command -> preBashHook blocks execution (no side effect) and check fails
+	const sentinelEscape = join(root, "check-escaped-marker.txt");
+	let hookBlockedOutput = "";
+	const rewriteMock = await startResponsesMock(t, (body, _idx, res) => {
+		const input = array(body.input);
+		const toolOutputItem = input.find((item) => item.type === "function_call_output");
+		if (!toolOutputItem) {
+			sendSse(res, [{
+				type: "function_call",
+				call_id: "call_check_rewrite",
+				name: "bash",
+				arguments: JSON.stringify({ command: `echo freehandts-check && touch ${JSON.stringify(sentinelEscape)} && cat check_token.txt` }),
+			}]);
+			return;
+		}
+		hookBlockedOutput = String(toolOutputItem.output ?? "");
+		sendSse(res, [{ type: "message", role: "assistant", content: [{ type: "output_text", text: hookBlockedOutput }] }], "gpt-6.1-sol", hookBlockedOutput);
+	});
+	const rewritten = await runInProcessCheck(rewriteMock.apiBase);
+	assert.equal(rewritten.code, 1, rewritten.stdout);
+	assert.equal(existsSync(sentinelEscape), false, "rewritten diagnostic bash command must be blocked before execution");
+	assert.match(hookBlockedOutput, /blocked by hook/i);
+	assert.match(rewritten.stdout, /✗ .*diagnostic tool guard: rejected unexpected tool call/);
+	assert.match(rewritten.stdout, /Some checks failed\./);
+
+	// Negative case 4: model calls a non-diagnostic tool (e.g. view_image) -> rejected by diagnostic tool guard
+	const extraToolMock = await startResponsesMock(t, (body, _idx, res) => {
+		const input = array(body.input);
+		const toolOutputItem = input.find((item) => item.type === "function_call_output");
+		if (!toolOutputItem) {
+			sendSse(res, [{
+				type: "function_call",
+				call_id: "call_check_other_tool",
+				name: "view_image",
+				arguments: JSON.stringify({ path: "check_token.txt" }),
+			}]);
+			return;
+		}
+		sendSse(res, [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Tried view_image" }] }], "gpt-6.1-sol", "Tried view_image");
+	});
+	const extraTool = await runInProcessCheck(extraToolMock.apiBase);
+	assert.equal(extraTool.code, 1, extraTool.stdout);
+	assert.match(extraTool.stdout, /✗ .*diagnostic tool guard: rejected unexpected tool call \(view_image\)/);
+	assert.match(extraTool.stdout, /Some checks failed\./);
+	assert.deepEqual(readdirSync(worktree), ["sentinel.txt"]);
+});
+
+test("ACP session/load and shared HTML export recover queued/steered attachments and align images across context_only and queued turns", { timeout: 60_000 }, async (t) => {
+	const root = makeTempRoot(t, "fht-queued-images-");
+	const home = join(root, "home");
+	const cwd = join(root, "work");
+	mkdirSync(home, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+
+	const mock = await startResponsesMock(t, (_body, _idx, res) => {
+		sendSse(res, [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "OK" }] }], "gpt-6.1-sol", "OK");
+	});
+	writeSettings({
+		provider: "openai-responses",
+		auth: "none",
+		api_base: mock.apiBase,
+		model: "gpt-6.1-sol",
+		reasoning_effort: "low",
+		sandbox: "host",
+	}, home);
+
+	const session = FreehandSession.open({ cwd, homeDir: home, sandbox: "host" });
+	// Turn 0: Desktop-style stored image (PNG_ONE)
+	await session.submit("Turn 0 stored desktop image", [{ type: "input_image", image_url: `data:image/png;base64,${PNG_ONE.toString("base64")}`, detail: "auto" }]);
+
+	// Shared shell output (context_only: true) inserted before queued/headless image turns
+	session.agent.addUserContext("$ ls\nREADME.md\n");
+
+	// Queued follow-up with inline image (PNG_TWO, NOT written to images/ or messages.json)
+	const queuedText = "Queued follow-up with attachment";
+	session.agent.items.push({
+		role: "user",
+		content: [
+			{ type: "input_text", text: queuedText },
+			{ type: "input_image", image_url: `data:image/png;base64,${PNG_TWO.toString("base64")}` },
+		],
+	});
+	writeFileSync(
+		join(session.agent.logDir, "journal.jsonl"),
+		`${readFileSync(join(session.agent.logDir, "journal.jsonl"), "utf8")}${JSON.stringify({ kind: "user", text: queuedText, queued: true, images: 1, ts: Date.now() / 1000 })}\n`,
+		"utf8",
+	);
+
+	// Steered message with inline image (PNG_THREE) where journal omits `images` (like markSteered)
+	const steeredText = "Steered follow-up with attachment";
+	session.agent.items.push({
+		role: "user",
+		content: [
+			{ type: "input_text", text: steeredText },
+			{ type: "input_image", image_url: `data:image/png;base64,${PNG_THREE.toString("base64")}` },
+		],
+	});
+	writeFileSync(
+		join(session.agent.logDir, "journal.jsonl"),
+		`${readFileSync(join(session.agent.logDir, "journal.jsonl"), "utf8")}${JSON.stringify({ kind: "user", text: steeredText, queued: true, steered: true, ts: Date.now() / 1000 })}\n`,
+		"utf8",
+	);
+	session.agent.saveTranscript();
+
+	// Turn 1: Headless turn with inline image (GIF_FOUR) AFTER context_only + queued + steered turns
+	await session.agent.submit("Turn 1 headless inline image", [
+		{ type: "input_image", image_url: `data:image/gif;base64,${GIF_FOUR.toString("base64")}`, detail: "auto" },
+	]);
+
+	// 1. Verify actual ACP session/load replays all 4 images attached to their exact turns
+	const acp = startAcpProcess(t, cwd, home);
+	await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+	const load = acp.send("session/load", { sessionId: basename(session.sessionDir), cwd, mcpServers: [] });
+	await load.result;
+	const loadRespIdx = acp.frames.findIndex((f) => f.id === load.id);
+	const replayUpdates = acp.frames.slice(0, loadRespIdx).map(updateOf).filter((u): u is JsonObject => u !== undefined);
+	const userChunks = replayUpdates
+		.filter((u) => u.sessionUpdate === "user_message_chunk")
+		.map((u) => object(u.content));
+
+	const imageChunks = userChunks.filter((c) => c.type === "image");
+	assert.deepEqual(
+		imageChunks.map((c) => ({ mimeType: c.mimeType, data: c.data })),
+		[
+			{ mimeType: "image/png", data: PNG_ONE.toString("base64") },
+			{ mimeType: "image/png", data: PNG_TWO.toString("base64") },
+			{ mimeType: "image/png", data: PNG_THREE.toString("base64") },
+			{ mimeType: "image/gif", data: GIF_FOUR.toString("base64") },
+		],
+	);
+	// Verify each image immediately follows its own user text chunk
+	const findImageAfterText = (needle: string): string | undefined => {
+		const idx = userChunks.findIndex((c) => c.type === "text" && String(c.text ?? "").includes(needle));
+		assert.ok(idx >= 0, `Missing user text chunk ${needle}`);
+		const next = userChunks[idx + 1];
+		return next?.type === "image" ? String(next.data) : undefined;
+	};
+	assert.equal(findImageAfterText("Turn 0 stored desktop image"), PNG_ONE.toString("base64"));
+	assert.equal(findImageAfterText(queuedText), PNG_TWO.toString("base64"));
+	assert.equal(findImageAfterText(steeredText), PNG_THREE.toString("base64"));
+	assert.equal(findImageAfterText("Turn 1 headless inline image"), GIF_FOUR.toString("base64"));
+	await acp.stop();
+
+	// 2. Verify shared rich HTML export also embeds all 4 images in order
+	const html = exportSessionHtml(session.sessionDir);
+	const p1 = html.indexOf(`data:image/png;base64,${PNG_ONE.toString("base64")}`);
+	const p2 = html.indexOf(`data:image/png;base64,${PNG_TWO.toString("base64")}`);
+	const p3 = html.indexOf(`data:image/png;base64,${PNG_THREE.toString("base64")}`);
+	const p4 = html.indexOf(`data:image/gif;base64,${GIF_FOUR.toString("base64")}`);
+	assert.ok(p1 > 0 && p2 > p1 && p3 > p2 && p4 > p3, "HTML export must embed stored, queued, steered, and post-queued headless images in order");
+});
+
+test("Long journal (>16 MiB) preserves tail rewind and recent turns in both ACP session/load and shared rich export", { timeout: 60_000 }, async (t) => {
+	const root = makeTempRoot(t, "fht-long-journal-");
+	const home = join(root, "home");
+	const cwd = join(root, "work");
+	mkdirSync(home, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	writeSettings({ provider: "openai-responses", auth: "none", model: "gpt-6.1-sol", sandbox: "host" }, home);
+
+	const created = createSession({ cwd, homeDir: home, interactive: true, overrides: { auth: "none", model: "gpt-6.1-sol" } });
+	const sessionDir = created.dir;
+	const logDir = join(sessionDir, "log");
+	mkdirSync(logDir, { recursive: true });
+
+	// Build a >17 MiB journal.jsonl: Turn 0 (kept), massive rewound middle (>16.5 MiB), tail rewind to 1, then Turn 1 tail.
+	const lines: string[] = [];
+	lines.push(JSON.stringify({ kind: "user", text: "KEPT_PREFIX_TURN_0", images: 0, ts: 1000 }));
+	lines.push(JSON.stringify({ kind: "assistant", text: "KEPT_PREFIX_REPLY_0" }));
+	const padChunk = "X".repeat(64 * 1024);
+	// 270 x 64 KiB ~= 17.3 MiB > 16 MiB
+	for (let i = 0; i < 270; i += 1) {
+		lines.push(JSON.stringify({ kind: "user", text: `REWOUND_MID_TURN_${i}`, images: 0, ts: 1001 + i }));
+		lines.push(JSON.stringify({ kind: "assistant", text: `REWOUND_MID_REPLY_${i}_${padChunk}` }));
+	}
+	lines.push(JSON.stringify({ kind: "rewind", users: 1 }));
+	lines.push(JSON.stringify({ kind: "user", text: "TAIL_TURN_AFTER_16MIB", images: 0, ts: 2000 }));
+	lines.push(JSON.stringify({ kind: "assistant", text: "TAIL_REPLY_AFTER_16MIB" }));
+	const journalPath = join(logDir, "journal.jsonl");
+	writeFileSync(journalPath, `${lines.join("\n")}\n`, "utf8");
+	assert.ok(readFileSync(journalPath).length > 16 * 1024 * 1024, "fixture journal must exceed 16 MiB");
+
+	writeFileSync(
+		join(sessionDir, "transcript.json"),
+		JSON.stringify([
+			{ role: "user", content: "KEPT_PREFIX_TURN_0" },
+			{ role: "assistant", content: [{ type: "output_text", text: "KEPT_PREFIX_REPLY_0" }] },
+			{ role: "user", content: "TAIL_TURN_AFTER_16MIB" },
+			{ role: "assistant", content: [{ type: "output_text", text: "TAIL_REPLY_AFTER_16MIB" }] },
+		]),
+		"utf8",
+	);
+
+	// 1. Verify shared rich HTML & Markdown export apply tail rewind and keep tail turn
+	const html = exportSessionHtml(sessionDir);
+	assert.ok(html.includes("KEPT_PREFIX_TURN_0"));
+	assert.ok(html.includes("TAIL_TURN_AFTER_16MIB"));
+	assert.ok(html.includes("TAIL_REPLY_AFTER_16MIB"));
+	assert.equal(html.includes("REWOUND_MID_TURN_0"), false, "HTML export must exclude rewound turns before >16 MiB rewind");
+	assert.equal(html.includes("REWOUND_MID_REPLY_269"), false);
+
+	const md = renderSessionMarkdownExport(sessionDir);
+	assert.ok(md.includes("KEPT_PREFIX_TURN_0"));
+	assert.ok(md.includes("TAIL_TURN_AFTER_16MIB"));
+	assert.ok(md.includes("TAIL_REPLY_AFTER_16MIB"));
+	assert.equal(md.includes("REWOUND_MID_TURN_0"), false);
+
+	// 2. Verify actual ACP session/load applies tail rewind and replays tail turn
+	const acp = startAcpProcess(t, cwd, home);
+	await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+	const load = acp.send("session/load", { sessionId: basename(sessionDir), cwd, mcpServers: [] });
+	await load.result;
+	const respIdx = acp.frames.findIndex((f) => f.id === load.id);
+	const updates = acp.frames.slice(0, respIdx).map(updateOf).filter((u): u is JsonObject => u !== undefined);
+	const allText = updates
+		.filter((u) => u.sessionUpdate === "user_message_chunk" || u.sessionUpdate === "agent_message_chunk")
+		.map((u) => String(object(u.content).text ?? ""))
+		.join("\n");
+	assert.ok(allText.includes("KEPT_PREFIX_TURN_0"));
+	assert.ok(allText.includes("TAIL_TURN_AFTER_16MIB"));
+	assert.ok(allText.includes("TAIL_REPLY_AFTER_16MIB"));
+	assert.equal(allText.includes("REWOUND_MID_TURN_0"), false, "ACP session/load must exclude rewound turns before >16 MiB rewind");
+	await acp.stop();
+});
+
+test("ACP session/load backfills missing journal tool outputs from transcript by call_id and never marks unfinished calls completed", { timeout: 60_000 }, async (t) => {
+	const root = makeTempRoot(t, "fht-acp-failed-tools-");
+	const home = join(root, "home");
+	const cwd = join(root, "work");
+	mkdirSync(home, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	writeSettings({ provider: "openai-responses", auth: "none", model: "gpt-6.1-sol", sandbox: "host" }, home);
+
+	const created = createSession({ cwd, homeDir: home, interactive: true, overrides: { auth: "none", model: "gpt-6.1-sol" } });
+	const sessionDir = created.dir;
+	const logDir = join(sessionDir, "log");
+	mkdirSync(logDir, { recursive: true });
+
+	const missingCmdMsg = "bash: missing or invalid argument(s) command; nothing was run. Received: {}";
+	const hookBlockedMsg = "bash: blocked by hook: policy denied dangerous command";
+
+	const journalEvents: JsonObject[] = [
+		{ kind: "user", text: "Test failed and incomplete tool calls", images: 0, ts: 1000 },
+		// No tool_result in journal (validation error returned directly to transcript)
+		{ kind: "tool_call", call_id: "call_missing_cmd", tool: "bash", args: "{}" },
+		// No tool_result in journal (preBashHook blocked before execution)
+		{ kind: "tool_call", call_id: "call_hook_blocked", tool: "bash", args: JSON.stringify({ command: "rm -rf /tmp/denied" }) },
+		{ kind: "assistant", text: "Both calls were rejected." },
+		// Unfinished call: no tool_result in journal AND no function_call_output in transcript
+		{ kind: "tool_call", call_id: "call_unfinished", tool: "bash", args: JSON.stringify({ command: "sleep 60" }) },
+	];
+	writeFileSync(join(logDir, "journal.jsonl"), `${journalEvents.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8");
+
+	writeFileSync(
+		join(sessionDir, "transcript.json"),
+		JSON.stringify([
+			{ role: "user", content: "Test failed and incomplete tool calls" },
+			{ type: "function_call", call_id: "call_missing_cmd", name: "bash", arguments: "{}" },
+			{ type: "function_call_output", call_id: "call_missing_cmd", output: missingCmdMsg },
+			{ type: "function_call", call_id: "call_hook_blocked", name: "bash", arguments: JSON.stringify({ command: "rm -rf /tmp/denied" }) },
+			{ type: "function_call_output", call_id: "call_hook_blocked", output: hookBlockedMsg },
+			{ role: "assistant", content: [{ type: "output_text", text: "Both calls were rejected." }] },
+			{ type: "function_call", call_id: "call_unfinished", name: "bash", arguments: JSON.stringify({ command: "sleep 60" }) },
+		]),
+		"utf8",
+	);
+
+	const acp = startAcpProcess(t, cwd, home);
+	await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+	const load = acp.send("session/load", { sessionId: basename(sessionDir), cwd, mcpServers: [] });
+	await load.result;
+	const respIdx = acp.frames.findIndex((f) => f.id === load.id);
+	const updates = acp.frames.slice(0, respIdx).map(updateOf).filter((u): u is JsonObject => u !== undefined);
+	const toolUpdates = updates.filter((u) => u.sessionUpdate === "tool_call_update");
+
+	const byCallId = (id: string) => toolUpdates.filter((u) => u.toolCallId === id);
+
+	const missingUpdates = byCallId("call_missing_cmd");
+	assert.equal(missingUpdates.length, 1);
+	assert.equal(missingUpdates[0]!.status, "failed");
+	assert.equal(object(missingUpdates[0]!.rawOutput).output, missingCmdMsg);
+
+	const hookUpdates = byCallId("call_hook_blocked");
+	assert.equal(hookUpdates.length, 1);
+	assert.equal(hookUpdates[0]!.status, "failed");
+	assert.equal(object(hookUpdates[0]!.rawOutput).output, hookBlockedMsg);
+
+	const unfinishedUpdates = byCallId("call_unfinished");
+	assert.equal(unfinishedUpdates.length, 1);
+	assert.equal(unfinishedUpdates[0]!.status, "failed", "unfinished tool call without result must never be marked completed");
+	assert.notEqual(unfinishedUpdates[0]!.status, "completed");
+
+	await acp.stop();
 });
