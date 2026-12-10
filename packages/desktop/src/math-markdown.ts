@@ -12,7 +12,6 @@ const DISALLOWED_MATH_COMMANDS =
 // Environments that represent display math even without surrounding $$/\[...\].
 const BARE_ENV_OPEN = /^([ \t]*)\\begin\{(equation\*?|align\*?|gather\*?)\}/;
 
-// Inline math delimiters (mirrors Microsoft FreeHand web/md.js currency/shell exemptions).
 const INLINE_MATH_RE = new RegExp(
 	[
 		/(?<!\\)\\\(([\s\S]+?)\\\)/.source,
