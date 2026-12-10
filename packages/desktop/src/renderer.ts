@@ -6,10 +6,10 @@ import {
 	parseToolMode,
 	TOOL_LABELS,
 } from "@freehandts/host/client-ux";
-import type { ExternalEditorId, PlanLimitsItem } from "@freehandts/host";
+import type { ExternalEditorId } from "@freehandts/host";
 import { AttentionStore } from "./attention.js";
 import { activeUiLanguage, applyUiLanguage, localizePhrase, parseUiLanguage, t, type UiLanguage } from "./i18n.js";
-import { renderSidebarPlanLimits } from "./plan-limits-ui.js";
+import { renderSidebarPlanLimits, SidebarPlanLimitsController } from "./plan-limits-ui.js";
 import { bindWorkbench } from "./workbench-renderer.js";
 import type { TerminalCapability } from "./workbench-protocol.js";
 import { bindHistoryActions, refreshHistoryActionCopy } from "./history-actions-renderer.js";
@@ -401,52 +401,29 @@ layout.viewOpenEditor.addEventListener("click", () => {
 	void openWorkspaceInEditor(target, ".");
 });
 
-let sidebarPlanLimitsItem: PlanLimitsItem | null = null;
-let sidebarPlanLimitsLoading = false;
-let sidebarPlanLimitsAt = 0;
-let sidebarPlanLimitsSeq = 0;
-let sidebarPlanLimitsVisible = false;
+const sidebarPlanLimits = new SidebarPlanLimitsController(
+	(opts) => api.planLimits(opts),
+	(state) => {
+		renderSidebarPlanLimits(layout.sidebarPlanLimits, state.item, {
+			visible: state.visible,
+			loading: state.loading,
+			onRefresh: () => void syncSidebarPlanLimits(true),
+			onOpenSettings: () => {
+				void settings.show("defaults", { section: "settings-workspace-data" });
+			},
+		});
+	},
+);
 function paintSidebarPlanLimits(): void {
-	renderSidebarPlanLimits(layout.sidebarPlanLimits, sidebarPlanLimitsItem, {
-		visible: sidebarPlanLimitsVisible,
-		loading: sidebarPlanLimitsLoading,
-		onRefresh: () => void syncSidebarPlanLimits(true),
-		onOpenSettings: () => {
-			void settings.show("defaults", { section: "settings-workspace-data" });
-		},
-	});
+	sidebarPlanLimits.repaint();
 }
-async function syncSidebarPlanLimits(fresh = false): Promise<void> {
+function syncSidebarPlanLimits(fresh = false): Promise<void> {
 	const active = Boolean(view.chatgptSignedIn || view.defaultConnection?.auth === "chatgpt");
-	sidebarPlanLimitsVisible = active;
-	if (!active) {
-		sidebarPlanLimitsItem = null;
-		sidebarPlanLimitsLoading = false;
-		paintSidebarPlanLimits();
-		return;
-	}
-	if (!fresh && sidebarPlanLimitsAt > 0 && Date.now() - sidebarPlanLimitsAt < 60_000) {
-		paintSidebarPlanLimits();
-		return;
-	}
-	const seq = ++sidebarPlanLimitsSeq;
-	sidebarPlanLimitsLoading = true;
-	paintSidebarPlanLimits();
-	try {
-		const reply = await api.planLimits({ fresh });
-		if (seq !== sidebarPlanLimitsSeq) return;
-		sidebarPlanLimitsLoading = false;
-		sidebarPlanLimitsAt = Date.now();
-		if (reply.ok) {
-			sidebarPlanLimitsItem = reply.data.items[0] ?? null;
-			sidebarPlanLimitsVisible = active || sidebarPlanLimitsItem !== null;
-		}
-		paintSidebarPlanLimits();
-	} catch {
-		if (seq !== sidebarPlanLimitsSeq) return;
-		sidebarPlanLimitsLoading = false;
-		paintSidebarPlanLimits();
-	}
+	const effectiveConnectionId = view.session?.meter.connectionId || view.defaultConnection?.connectionId || "";
+	const scopeKey = active
+		? `${view.chatgptSignedIn ? "signedin" : "conn"}|${view.defaultConnection?.connectionId ?? ""}|${view.defaultConnection?.auth ?? ""}|${effectiveConnectionId}`
+		: "";
+	return sidebarPlanLimits.sync({ active, scopeKey }, fresh);
 }
 
 let lastPhaseEnglish = "Loading workspace";

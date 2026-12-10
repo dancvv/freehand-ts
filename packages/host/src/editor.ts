@@ -1,8 +1,14 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
+import { isAbsolute, join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
 import { findRelatedWorktreeRoot } from "./linked-worktree.js";
+import {
+	isNativeWindowsExecutable,
+	isRegularFileAccessible,
+	splitPathEnv,
+	windowsEnvDirs,
+} from "./windows-launch.js";
 
 export type ExternalEditorId = "code" | "cursor" | "windsurf" | "zed";
 
@@ -64,15 +70,86 @@ export function buildExternalEditorArgs(
 	return ["--reuse-window", targetPath];
 }
 
-function isExecutable(candidate: string, platform: NodeJS.Platform): boolean {
-	try {
-		const info = lstatSync(candidate);
-		if (info.isDirectory()) return false;
-		accessSync(candidate, platform === "win32" ? constants.F_OK : constants.X_OK);
-		return true;
-	} catch {
-		return false;
+interface WindowsEditorBinaryNames {
+	readonly directExeNames: readonly string[];
+	readonly parentExeNames: readonly string[];
+}
+
+const WINDOWS_EDITOR_BINARIES: Readonly<Record<ExternalEditorId, WindowsEditorBinaryNames>> = {
+	code: {
+		directExeNames: ["code.exe", "Code.exe"],
+		parentExeNames: ["Code.exe"],
+	},
+	cursor: {
+		directExeNames: ["cursor.exe", "Cursor.exe"],
+		parentExeNames: ["Cursor.exe"],
+	},
+	windsurf: {
+		directExeNames: ["windsurf.exe", "Windsurf.exe"],
+		parentExeNames: ["Windsurf.exe"],
+	},
+	zed: {
+		directExeNames: ["zed.exe", "Zed.exe", "cli.exe"],
+		parentExeNames: ["cli.exe", "Zed.exe"],
+	},
+};
+
+function windowsDefaultEditorCandidates(editor: ExternalEditorId, env: NodeJS.ProcessEnv): string[] {
+	const { localAppData, programFiles } = windowsEnvDirs(env);
+	const out: string[] = [];
+	const pushAll = (roots: readonly string[], relPaths: readonly (readonly string[])[]): void => {
+		for (const root of roots) {
+			for (const rel of relPaths) {
+				out.push(join(root, ...rel));
+			}
+		}
+	};
+
+	switch (editor) {
+		case "code":
+			pushAll(localAppData, [
+				["Programs", "Microsoft VS Code", "Code.exe"],
+				["Programs", "Microsoft VS Code", "bin", "code.exe"],
+			]);
+			pushAll(programFiles, [
+				["Microsoft VS Code", "Code.exe"],
+				["Microsoft VS Code", "bin", "code.exe"],
+			]);
+			break;
+		case "cursor":
+			pushAll(localAppData, [
+				["Programs", "cursor", "Cursor.exe"],
+				["Programs", "Cursor", "Cursor.exe"],
+			]);
+			pushAll(programFiles, [
+				["cursor", "Cursor.exe"],
+				["Cursor", "Cursor.exe"],
+			]);
+			break;
+		case "windsurf":
+			pushAll(localAppData, [
+				["Programs", "Windsurf", "Windsurf.exe"],
+				["Programs", "windsurf", "Windsurf.exe"],
+			]);
+			pushAll(programFiles, [
+				["Windsurf", "Windsurf.exe"],
+				["windsurf", "Windsurf.exe"],
+			]);
+			break;
+		case "zed":
+			pushAll(localAppData, [
+				["Programs", "Zed", "cli.exe"],
+				["Programs", "Zed", "Zed.exe"],
+				["Zed", "cli.exe"],
+				["Zed", "Zed.exe"],
+			]);
+			pushAll(programFiles, [
+				["Zed", "cli.exe"],
+				["Zed", "Zed.exe"],
+			]);
+			break;
 	}
+	return out;
 }
 
 export function findExternalEditorExecutable(
@@ -81,18 +158,48 @@ export function findExternalEditorExecutable(
 	platform: NodeJS.Platform = process.platform,
 ): string | null {
 	const command = EDITOR_BY_ID[editor].command;
-	const pathValue = env["PATH"] ?? env["Path"] ?? "";
-	const names = platform === "win32" ? [`${command}.cmd`, `${command}.exe`, command] : [command];
-	const dirs: string[] = [];
-	for (const part of pathValue.split(delimiter)) {
-		const trimmed = part.trim();
-		if (trimmed && !dirs.includes(trimmed)) dirs.push(trimmed);
-	}
-	for (const dir of dirs) {
-		for (const name of names) {
-			const candidate = join(dir, name);
-			if (isExecutable(candidate, platform)) return candidate;
+	const pathDirs = splitPathEnv(env, platform);
+
+	if (platform === "win32") {
+		const spec = WINDOWS_EDITOR_BINARIES[editor];
+		const seen = new Set<string>();
+		const checkNativeExe = (candidate: string): string | null => {
+			if (!isNativeWindowsExecutable(candidate)) return null;
+			const key = candidate.toLowerCase();
+			if (seen.has(key)) return null;
+			seen.add(key);
+			return isRegularFileAccessible(candidate, "win32") ? candidate : null;
+		};
+
+		// Never spawn `.cmd` shims with `shell: false` on Windows: resolve either a native `.exe` on PATH,
+		// the parent install's native `.exe` adjacent to a `bin\<cmd>.cmd` or `resources\app\bin\<cmd>.cmd` shim,
+		// or standard Windows default install paths.
+		for (const dir of pathDirs) {
+			for (const name of spec.directExeNames) {
+				const found = checkNativeExe(join(dir, name));
+				if (found) return found;
+			}
+			const shimCmd = join(dir, `${command}.cmd`);
+			if (isRegularFileAccessible(shimCmd, "win32")) {
+				for (const parentRel of [[".."], ["..", "..", ".."]]) {
+					for (const exeName of spec.parentExeNames) {
+						const found = checkNativeExe(join(dir, ...parentRel, exeName));
+						if (found) return found;
+					}
+				}
+			}
 		}
+
+		for (const candidate of windowsDefaultEditorCandidates(editor, env)) {
+			const found = checkNativeExe(candidate);
+			if (found) return found;
+		}
+		return null;
+	}
+
+	for (const dir of pathDirs) {
+		const candidate = join(dir, command);
+		if (isRegularFileAccessible(candidate, platform)) return candidate;
 	}
 
 	const home = homedir();
@@ -122,7 +229,7 @@ export function findExternalEditorExecutable(
 			`/usr/local/bin/${command}`,
 			...macAppBins[editor],
 		);
-	} else if (platform !== "win32") {
+	} else {
 		fallbackCandidates.push(
 			join(home, ".local", "bin", command),
 			`/usr/local/bin/${command}`,
@@ -130,13 +237,19 @@ export function findExternalEditorExecutable(
 		);
 	}
 	for (const candidate of fallbackCandidates) {
-		if (isExecutable(candidate, platform)) return candidate;
+		if (isRegularFileAccessible(candidate, platform)) return candidate;
 	}
 	return null;
 }
 
+function pathApiFor(sample: string, platform: NodeJS.Platform): typeof posixPath {
+	return platform === "win32" && (/^[a-zA-Z]:|^\\\\/.test(sample) || sample.includes("\\"))
+		? win32Path
+		: posixPath;
+}
+
 function isWithinDir(candidate: string, root: string, platform: NodeJS.Platform): boolean {
-	const pathApi = platform === "win32" ? win32Path : posixPath;
+	const pathApi = pathApiFor(root, platform);
 	const normCandidate = pathApi.normalize(candidate);
 	const normRoot = pathApi.normalize(root);
 	const left = platform === "win32" ? normCandidate.toLowerCase() : normCandidate;
@@ -147,7 +260,7 @@ function isWithinDir(candidate: string, root: string, platform: NodeJS.Platform)
 }
 
 function containsProtectedGitSegment(candidate: string, root: string, platform: NodeJS.Platform): boolean {
-	const pathApi = platform === "win32" ? win32Path : posixPath;
+	const pathApi = pathApiFor(root, platform);
 	const rel = pathApi.relative(root, candidate);
 	if (!rel || rel === ".") return false;
 	return rel.split(/[\\/]+/u).some((part) => part.toLowerCase() === ".git");

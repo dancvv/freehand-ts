@@ -1,8 +1,16 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { CORE_VERSION, isJsonObject, USAGE_URL } from "@freehandts/core";
+import {
+	findWindowsNodeRuntime,
+	isRegularFileAccessible,
+	resolveInstalledNpmPackageJsBin,
+	splitPathEnv,
+	windowsEnvDirs,
+	type ResolvedLaunchSpec,
+} from "./windows-launch.js";
 
 export const CODEX_LIMITS_TIMEOUT_MS = 15_000;
 export const PLAN_LIMITS_CACHE_TTL_MS = 60_000;
@@ -59,6 +67,9 @@ export interface ReadChatgptLimitsOptions {
 	readonly cacheTtlMs?: number;
 	readonly now?: () => number;
 	readonly env?: NodeJS.ProcessEnv;
+	readonly platform?: NodeJS.Platform;
+	readonly execPath?: string;
+	readonly isElectron?: boolean;
 }
 
 interface CacheEntry {
@@ -82,41 +93,101 @@ export function clearPlanLimitsCache(): void {
 	inFlightRequests.clear();
 }
 
-function isExecutableFile(candidate: string): boolean {
-	try {
-		accessSync(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
-		return true;
-	} catch {
-		return false;
-	}
-}
+export function resolveCodexLaunch(
+	env: NodeJS.ProcessEnv = process.env,
+	options: {
+		readonly platform?: NodeJS.Platform;
+		readonly execPath?: string;
+		readonly isElectron?: boolean;
+	} = {},
+): ResolvedLaunchSpec | null {
+	const platform = options.platform ?? process.platform;
+	const execPath = options.execPath ?? process.execPath;
 
-export function findCodexExecutable(env: NodeJS.ProcessEnv = process.env): string | null {
-	const pathValue = env["PATH"] ?? env["Path"] ?? "";
-	const names = process.platform === "win32" ? ["codex.cmd", "codex.exe", "codex"] : ["codex"];
-	const searchDirs: string[] = [];
-	for (const part of pathValue.split(delimiter)) {
-		const trimmed = part.trim();
-		if (trimmed) searchDirs.push(trimmed);
+	if (platform === "win32") {
+		const searchDirs: string[] = [];
+		const seen = new Set<string>();
+		const addDir = (dir: string | undefined): void => {
+			const trimmed = dir?.trim();
+			if (!trimmed) return;
+			const key = trimmed.toLowerCase();
+			if (seen.has(key)) return;
+			seen.add(key);
+			searchDirs.push(trimmed);
+		};
+
+		for (const dir of splitPathEnv(env, "win32")) addDir(dir);
+		addDir(env["npm_config_prefix"]);
+		const { appData, localAppData, programFiles, userProfile } = windowsEnvDirs(env);
+		for (const dir of appData) addDir(join(dir, "npm"));
+		for (const dir of localAppData) {
+			addDir(join(dir, "npm"));
+			addDir(join(dir, "Programs", "codex"));
+			addDir(join(dir, "Programs", "Codex"));
+		}
+		addDir(join(userProfile, ".local", "bin"));
+		const nodeRuntime = findWindowsNodeRuntime(env, {
+			platform: "win32",
+			execPath,
+			...(options.isElectron !== undefined ? { isElectron: options.isElectron } : {}),
+		});
+		if (nodeRuntime) {
+			addDir(dirname(nodeRuntime.executable));
+		}
+		for (const pf of programFiles) {
+			addDir(join(pf, "nodejs"));
+		}
+
+		// Never spawn `.cmd` with `shell: false` on Windows: resolve either native `codex.exe`
+		// or the verified installed `@openai/codex` npm package JS entrypoint via Node/Electron-as-Node.
+		for (const dir of searchDirs) {
+			const nativeExe = join(dir, "codex.exe");
+			if (isRegularFileAccessible(nativeExe, "win32")) {
+				return { executable: nativeExe, prefixArgs: [] };
+			}
+			const jsEntry = resolveInstalledNpmPackageJsBin({
+				npmDir: dir,
+				packageName: "@openai/codex",
+				binName: "codex",
+				platform: "win32",
+			});
+			if (jsEntry && nodeRuntime) {
+				return {
+					executable: nodeRuntime.executable,
+					prefixArgs: [jsEntry],
+					...(nodeRuntime.envOverrides ? { envOverrides: nodeRuntime.envOverrides } : {}),
+				};
+			}
+		}
+		return null;
 	}
+
+	const searchDirs = splitPathEnv(env, platform);
 	try {
-		const execDir = dirname(realpathSync(process.execPath));
+		const execDir = dirname(realpathSync(execPath));
 		if (execDir && !searchDirs.includes(execDir)) searchDirs.push(execDir);
 	} catch {
 		/* ignore */
 	}
-	if (process.platform !== "win32") {
-		for (const fallback of [join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]) {
-			if (!searchDirs.includes(fallback)) searchDirs.push(fallback);
-		}
+	for (const fallback of [join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]) {
+		if (!searchDirs.includes(fallback)) searchDirs.push(fallback);
 	}
 	for (const dir of searchDirs) {
-		for (const name of names) {
-			const candidate = join(dir, name);
-			if (isExecutableFile(candidate)) return candidate;
+		const candidate = join(dir, "codex");
+		if (isRegularFileAccessible(candidate, platform)) {
+			return { executable: candidate, prefixArgs: [] };
 		}
 	}
 	return null;
+}
+
+export function findCodexExecutable(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string | null {
+	const resolved = resolveCodexLaunch(env, { platform });
+	if (!resolved) return null;
+	return resolved.prefixArgs[0] ?? resolved.executable;
 }
 
 interface JsonRpcCall {
@@ -354,6 +425,12 @@ async function runAppServerJsonl(
 		};
 
 		child.stdout.setEncoding("utf8");
+		child.stdout.on("error", (err) => {
+			fail(new Error(err instanceof Error ? err.message : "Codex CLI app-server output error."));
+		});
+		child.stdin?.on("error", (err) => {
+			fail(new Error(err instanceof Error ? err.message : "Codex CLI app-server closed before answering."));
+		});
 		child.stdout.on("data", (chunk: string) => {
 			if (settled) return;
 			totalBytes += Buffer.byteLength(chunk, "utf8");
@@ -390,10 +467,18 @@ async function runAppServerJsonl(
 		});
 
 		const sendMessage = (payload: Record<string, unknown>): void => {
-			if (settled || !child.stdin || child.stdin.destroyed) {
-				throw new Error("Codex CLI app-server input closed.");
+			if (settled || !child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+				throw new Error("Codex CLI app-server closed before answering.");
 			}
-			child.stdin.write(`${JSON.stringify(payload)}\n`);
+			try {
+				child.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
+					if (err) {
+						fail(new Error(err instanceof Error ? err.message : "Codex CLI app-server closed before answering."));
+					}
+				});
+			} catch (err) {
+				throw new Error(err instanceof Error ? err.message : "Codex CLI app-server closed before answering.");
+			}
 		};
 
 		const waitForReply = (id: number): Promise<Record<string, unknown>> => {
@@ -464,13 +549,28 @@ async function fetchChatgptLimitsUncached(options: ReadChatgptLimitsOptions): Pr
 		manageUrl: USAGE_URL,
 	};
 
-	const command =
-		options.codexCommand !== undefined
-			? options.codexCommand
-			: (() => {
-					const found = findCodexExecutable(env);
-					return found ? [found, "app-server"] : null;
-				})();
+	let command: readonly string[] | null;
+	let spawnEnv: NodeJS.ProcessEnv = env;
+	if (options.codexCommand !== undefined) {
+		command = options.codexCommand;
+	} else {
+		const resolved = resolveCodexLaunch(env, {
+			...(options.platform ? { platform: options.platform } : {}),
+			...(options.execPath ? { execPath: options.execPath } : {}),
+			...(options.isElectron !== undefined ? { isElectron: options.isElectron } : {}),
+		});
+		if (resolved) {
+			command = [resolved.executable, ...resolved.prefixArgs, "app-server"];
+			if (resolved.envOverrides) {
+				spawnEnv = { ...env, ...resolved.envOverrides };
+				if (resolved.envOverrides["ELECTRON_RUN_AS_NODE"] === "1") {
+					delete spawnEnv["ELECTRON_NO_ATTACH_CONSOLE"];
+				}
+			}
+		} else {
+			command = null;
+		}
+	}
 
 	if (!command || command.length === 0) {
 		return {
@@ -493,7 +593,7 @@ async function fetchChatgptLimitsUncached(options: ReadChatgptLimitsOptions): Pr
 				{ method: "account/rateLimits/read" },
 			],
 			timeoutMs,
-			env,
+			spawnEnv,
 		);
 	} catch (error) {
 		const msg = cleanDetail(error instanceof Error ? error.message : String(error));
