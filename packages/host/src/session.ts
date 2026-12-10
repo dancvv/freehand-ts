@@ -495,14 +495,13 @@ export function syncConnection(data: MutableJsonObject): void {
 	const profiles = data["connections"];
 	if (typeof cid === "string" && cid && isJsonObject(profiles) && isJsonObject(profiles[cid])) {
 		const profile = profiles[cid];
-		const config: MutableJsonObject = {};
-		for (const key of CONNECTION_SETTINGS_KEYS) {
-			if (Object.hasOwn(data, key) && data[key] !== undefined) {
-				config[key] = data[key];
-			}
-		}
-		const nextProfile: MutableJsonObject = { ...profile, config };
+		const flat = extractConnectionConfig(data);
+		if (Object.keys(flat).length === 0) return;
 		const oldConfig = profile["config"];
+		const baseConfig: MutableJsonObject = isJsonObject(oldConfig) ? { ...oldConfig } : {};
+		for (const key of CONNECTION_SETTINGS_KEYS) delete baseConfig[key];
+		const config: MutableJsonObject = { ...baseConfig, ...flat };
+		const nextProfile: MutableJsonObject = { ...profile, config };
 		if (
 			Object.hasOwn(nextProfile, "models") &&
 			(!isJsonObject(oldConfig) || !sameConnectionService(oldConfig, config))
@@ -782,51 +781,118 @@ export async function saveSetting(
 	}, homeDir);
 }
 
+export interface LoginConnectionTarget {
+	readonly id: string;
+	readonly name: string;
+	readonly config: JsonObject;
+	readonly makeDefault: boolean;
+}
+
+export interface LoginConnectionPlan extends ConnectionSwitchPlan {
+	readonly savedConnectionId: string;
+}
+
+function uniqueProfileId(preferred: string, profiles: ReadonlyMap<string, StoredConnectionProfile>): string {
+	const clean = preferred
+		.trim()
+		.replace(/[^A-Za-z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 80);
+	if (clean && !profiles.has(clean)) return clean;
+	const base = (clean || "connection").slice(0, 67);
+	for (let n = 2; n <= MAX_SAVED_CONNECTIONS + 2; n += 1) {
+		const candidate = `${base}-${n}`;
+		if (!profiles.has(candidate)) return candidate;
+	}
+	return generateProfileId(profiles);
+}
+
+export function planSaveLoginConnection(data: JsonObject, target: LoginConnectionTarget): LoginConnectionPlan {
+	validateTargetProfileConfig(target.config);
+	const flat = extractConnectionConfig(data);
+	const rawProfiles = data["connections"];
+	if (rawProfiles !== undefined && (!isJsonObject(rawProfiles) || Object.keys(rawProfiles).length > MAX_SAVED_CONNECTIONS)) {
+		throw new SettingsError("Invalid connection profiles.");
+	}
+	const hasRawProfiles = isJsonObject(rawProfiles) && Object.keys(rawProfiles).length > 0;
+	const hadExisting = hasRawProfiles || Object.keys(flat).length > 0;
+	let active = "";
+	let profiles = new Map<string, StoredConnectionProfile>();
+	if (hadExisting) {
+		const materialized = materializeConnectionProfiles(data);
+		active = materialized.active;
+		profiles = materialized.profiles;
+	}
+
+	const activeProfile = active ? profiles.get(active) : undefined;
+	const matchedId = activeProfile && sameConnectionService(activeProfile.config, target.config)
+		? active
+		: Array.from(profiles).find(([, profile]) => sameConnectionService(profile.config, target.config))?.[0];
+
+	let targetId: string;
+	let existing: StoredConnectionProfile | undefined;
+	if (matchedId !== undefined) {
+		targetId = matchedId;
+		existing = profiles.get(matchedId)!;
+	} else {
+		if (profiles.size >= MAX_SAVED_CONNECTIONS) {
+			throw new SettingsError(`At most ${MAX_SAVED_CONNECTIONS} connections may be saved.`);
+		}
+		targetId = uniqueProfileId(target.id, profiles);
+	}
+
+	const savedConfig: MutableJsonObject = existing
+		? { ...structuredClone(existing.config), ...structuredClone(target.config) }
+		: (structuredClone(target.config) as MutableJsonObject);
+	validateTargetProfileConfig(savedConfig);
+	const parsed = parseAgentConfig(savedConfig);
+	const previousModels = existing ? readSavedModelsArray(existing["models"]) : null;
+	const models = cloudEndpoint(parsed.api_base, parsed.provider)
+		? [...new Set([...(previousModels ?? []), parsed.model])]
+		: previousModels;
+
+	const nextProfile: StoredConnectionProfile & MutableJsonObject = {
+		...(existing ? structuredClone(existing) : {}),
+		name: existing?.name ?? target.name,
+		config: savedConfig,
+	};
+	if (models !== null) {
+		nextProfile["models"] = models;
+	}
+	profiles.set(targetId, nextProfile);
+
+	const activateTarget = target.makeDefault || !hadExisting || active === targetId;
+	if (activateTarget) {
+		return {
+			...connectionSwitchPlan(data, savedConfig, targetId, profiles),
+			savedConnectionId: targetId,
+		};
+	}
+
+	const nextSettings = structuredClone(data) as MutableJsonObject;
+	nextSettings["active_connection"] = active;
+	nextSettings["connections"] = structuredClone(Object.fromEntries(profiles));
+	return {
+		connectionId: active,
+		profileConfig: structuredClone(profiles.get(active)!.config),
+		nextSettings,
+		savedConnectionId: targetId,
+	};
+}
+
 export async function saveLoginConnection(
 	id: string,
 	name: string,
 	config: JsonObject,
 	makeDefault: boolean,
 	homeDir: string = freehandHome(),
-): Promise<void> {
-	validateCredentialTarget(parseAgentConfig(config));
-	await withSettingsLock(() => {
+): Promise<string> {
+	validateTargetProfileConfig(config);
+	return await withSettingsLock(() => {
 		const settings = readSettings(homeDir);
-		syncConnection(settings);
-		const profiles: MutableJsonObject = isJsonObject(settings["connections"]) ? { ...settings["connections"] } : {};
-		const hadDefault = [...CONNECTION_SETTINGS_KEYS].some((key) => settings[key] !== undefined);
-		let active = typeof settings["active_connection"] === "string" ? settings["active_connection"] : null;
-		if (hadDefault && (!active || !isJsonObject(profiles[active]))) {
-			const previous = extractConnectionConfig(settings);
-			active = Object.hasOwn(profiles, "current") ? randomUUID() : "current";
-			profiles[active] = { name: profileLabelForConfig(previous), config: previous };
-		}
-		const existing = profiles[id];
-		if (!existing && Object.keys(profiles).length >= MAX_SAVED_CONNECTIONS) {
-			throw new Error(`At most ${MAX_SAVED_CONNECTIONS} connections may be saved.`);
-		}
-		const savedConfig =
-			isJsonObject(existing) && isJsonObject(existing["config"]) && sameConnectionIdentity(config, existing["config"])
-				? { ...existing["config"], ...config }
-				: config;
-		const parsed = parseAgentConfig(savedConfig);
-		const previousModels = isJsonObject(existing) ? readSavedModelsArray(existing["models"]) : null;
-		const models = cloudEndpoint(parsed.api_base, parsed.provider)
-			? [...new Set([...(previousModels ?? []), parsed.model])]
-			: previousModels;
-		profiles[id] = {
-			...(isJsonObject(existing) ? existing : {}),
-			name,
-			config: savedConfig,
-			...(models ? { models } : {}),
-		};
-		settings["connections"] = profiles;
-		if (makeDefault || !active || active === id) {
-			applyProfileToTopLevel(settings, savedConfig);
-			active = id;
-		}
-		settings["active_connection"] = active;
-		writeSettings(settings, homeDir);
+		const plan = planSaveLoginConnection(settings, { id, name, config, makeDefault });
+		writeSettings(plan.nextSettings, homeDir);
+		return plan.savedConnectionId;
 	}, homeDir);
 }
 

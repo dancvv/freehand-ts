@@ -572,9 +572,13 @@ export class OpenAIChatProvider implements ModelProvider {
 			);
 		}
 		const url = `${ctx.cfg.api_base.replace(/\/+$/, "")}/chat/completions`;
+		const cloud = cloudEndpoint(ctx.cfg.api_base, this.name);
 		const headers: Record<string, string> = { "Content-Type": "application/json" };
 		if (ctx.token) {
 			headers["Authorization"] = `Bearer ${ctx.token}`;
+		}
+		if (cloud?.service === "vertex" && ctx.credentialKind === "google" && ctx.googleQuotaProject) {
+			headers["x-goog-user-project"] = ctx.googleQuotaProject;
 		}
 		if (ctx.cfg.prompt_cache_key && ctx.sessionId) {
 			headers["x-session-id"] = sessionUuid(ctx.sessionId);
@@ -585,7 +589,7 @@ export class OpenAIChatProvider implements ModelProvider {
 			const body = this.buildBody(ctx);
 			ctx.recordSending(body, "messages");
 			return await proxyFetch(url, {
-				...(cloudEndpoint(ctx.cfg.api_base, this.name) ? { redirect: "error" as const } : {}),
+				...(cloud ? { redirect: "error" as const } : {}),
 				method: "POST",
 				headers: requestHeaders,
 				body: JSON.stringify(body),

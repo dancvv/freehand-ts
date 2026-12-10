@@ -1,6 +1,6 @@
 import { AuthStore, NeedLoginError } from "./auth.js";
-import { CLOUD_PRESETS, cloudEndpoint } from "./cloud-presets.js";
-import { abortable, googleToken } from "./google-adc.js";
+import { CLOUD_PRESETS, cloudEndpoint, isCloudKeyForEndpoint } from "./cloud-presets.js";
+import { abortable, googleAdcCredentials, type GoogleAdcCredentials } from "./google-adc.js";
 import { getProvider } from "./providers/index.js";
 import type { AgentConfig } from "./types.js";
 
@@ -36,7 +36,7 @@ export function validateCredentialTarget(cfg: Connection): void {
 	const name = cfg.api_key_env;
 	if (
 		name &&
-		((name.startsWith("FHT_CLOUD_") && name !== route?.keyName) ||
+		((name.startsWith("FHT_CLOUD_") && !isCloudKeyForEndpoint(name, route?.keyName ?? null)) ||
 			(Object.values(CLOUD_PRESETS).some((spec) => spec.key === name) && name !== route?.spec.key))
 	) {
 		throw new Error("The saved cloud key belongs to a different endpoint. Choose the key for this connection.");
@@ -49,7 +49,7 @@ export function connectionApiKey(cfg: Connection, store: AuthStore): string | nu
 	const local = store.resolveApiKey(name);
 	if (local) return local;
 	const route = cloudEndpoint(cfg.api_base, cfg.provider);
-	return route?.spec.key && name === route.keyName ? process.env[route.spec.key]?.trim() || null : null;
+	return route?.spec.key && isCloudKeyForEndpoint(name, route.keyName) ? process.env[route.spec.key]?.trim() || null : null;
 }
 
 export async function resolveConnectionCredentials(
@@ -58,17 +58,30 @@ export async function resolveConnectionCredentials(
 	options?: {
 		readonly forceRefresh?: boolean;
 		readonly signal?: AbortSignal;
-		readonly googleToken?: (refresh: boolean) => Promise<string>;
+		readonly googleToken?: (refresh: boolean) => Promise<string | GoogleAdcCredentials>;
 	},
-): Promise<{ readonly token: string | null; readonly kind: CredentialKind }> {
+): Promise<{ readonly token: string | null; readonly kind: CredentialKind; readonly quotaProjectId?: string }> {
 	options?.signal?.throwIfAborted();
 	validateCredentialTarget(cfg);
 	if (cfg.auth === "google") {
 		const refresh = options?.forceRefresh ?? false;
-		const token = options?.googleToken
-			? await abortable(options.googleToken(refresh), options.signal)
-			: await googleToken(cfg.api_base, refresh, options?.signal);
-		return { token, kind: "google" };
+		if (options?.googleToken) {
+			const resolved = await abortable(options.googleToken(refresh), options.signal);
+			if (typeof resolved === "string") {
+				return { token: resolved, kind: "google" };
+			}
+			return {
+				token: resolved.token,
+				kind: "google",
+				...(resolved.quotaProjectId ? { quotaProjectId: resolved.quotaProjectId } : {}),
+			};
+		}
+		const creds = await googleAdcCredentials(cfg.api_base, refresh, options?.signal);
+		return {
+			token: creds.token,
+			kind: "google",
+			...(creds.quotaProjectId ? { quotaProjectId: creds.quotaProjectId } : {}),
+		};
 	}
 	if (planSignsConfig(cfg, store)) {
 		return { token: await store.accessToken(options?.forceRefresh), kind: "chatgpt" };
