@@ -559,8 +559,13 @@ test("running Enter steers current turn, /queue lists & targets next turn, /retr
 	const runStart = live.output().length;
 	live.send("Start long turn\r");
 	const req0 = await provider.request(0);
-	await live.see(`session ${created.id}`, runStart);
-	await live.see("Enter adds to this turn", runStart);
+	await live.see("Waiting for gpt-6.1-sol", runStart);
+	await live.see("esc to interrupt", runStart);
+	await live.see("Enter adds to this turn · Ctrl+Enter queues next turn", runStart);
+	const busyIdleQueueOut = live.output().slice(runStart);
+	assert.doesNotMatch(busyIdleQueueOut, /0 pending/);
+	assert.doesNotMatch(busyIdleQueueOut, /\(turn \d+\)/);
+	assert.doesNotMatch(busyIdleQueueOut, new RegExp(`session ${created.id}`));
 
 	// Enter while running targets current turn (steer / next step).
 	live.send("steer-step-item\r");
