@@ -2,6 +2,8 @@ import {
 	CancelledError,
 	COPILOT_CONNECTION,
 	copilotAvailable,
+	copilotExistingStatus,
+	copilotHasSavedState,
 	copilotInstallHint,
 	copilotLogin,
 	copilotLogout,
@@ -11,9 +13,16 @@ import {
 	hasCopilotEnvToken,
 	isJsonObject,
 	readCachedCopilotStatus,
+	type CopilotStatus,
 } from "@freehandts/core";
 import { saveLoginConnection } from "@freehandts/host";
-import type { CopilotAuthFlow, CopilotAuthRequest, CopilotAuthState } from "./protocol.js";
+import type {
+	CopilotAuthFlow,
+	CopilotAuthRequest,
+	CopilotAuthState,
+	CopilotAuthStatusKind,
+	CopilotSettingsSummary,
+} from "./protocol.js";
 
 const INITIAL_DEVICE_WAIT_MS = 400;
 
@@ -24,6 +33,11 @@ function parseCopilotAuthRequest(raw: unknown): CopilotAuthRequest {
 	switch (raw["action"]) {
 		case "status":
 			return { action: "status" };
+		case "connect":
+			return {
+				action: "connect",
+				...(raw["makeDefault"] === true ? { makeDefault: true } : {}),
+			};
 		case "begin-login":
 			return {
 				action: "begin-login",
@@ -41,25 +55,102 @@ function parseCopilotAuthRequest(raw: unknown): CopilotAuthRequest {
 	}
 }
 
+export function buildCopilotSettingsSummary(
+	home: string,
+	options?: {
+		readonly liveStatus?: CopilotStatus;
+		readonly offlineError?: string;
+	},
+): CopilotSettingsSummary {
+	const available = copilotAvailable(home);
+	const envToken = hasCopilotEnvToken();
+	const savedState = copilotHasSavedState(home);
+	const storagePath = copilotStoragePath(home);
+	const storageNotice = copilotStorageNotice(home);
+	const installHint = copilotInstallHint(home);
+
+	if (!available) {
+		return {
+			available: false,
+			authenticated: false,
+			verified: false,
+			authState: "unavailable",
+			login: "",
+			envToken,
+			savedState,
+			storagePath,
+			storageNotice,
+			installHint,
+		};
+	}
+
+	if (options?.offlineError !== undefined) {
+		return {
+			available: true,
+			authenticated: false,
+			verified: false,
+			authState: "offline",
+			login: "",
+			envToken,
+			savedState,
+			statusError: options.offlineError,
+			storagePath,
+			storageNotice,
+			installHint,
+		};
+	}
+
+	const live = options?.liveStatus;
+	const status = live ?? readCachedCopilotStatus(home);
+	const verified = live !== undefined;
+	const hasCredential = envToken || savedState;
+
+	let authState: CopilotAuthStatusKind;
+	let authenticated = false;
+	let login = "";
+
+	if (status?.authenticated === true) {
+		authenticated = true;
+		authState = "authenticated";
+		login = status.login;
+	} else if (status !== null && status.authenticated === false && hasCredential) {
+		authState = "invalid";
+	} else if (status === null && hasCredential) {
+		authState = "unverified";
+	} else {
+		authState = "unauthenticated";
+	}
+
+	return {
+		available: true,
+		authenticated,
+		verified,
+		authState,
+		login,
+		envToken,
+		savedState,
+		storagePath,
+		storageNotice,
+		installHint,
+	};
+}
+
 export class CopilotAuthController {
 	private flow: CopilotAuthFlow = { state: "idle" };
 	private activeAbort: AbortController | null = null;
 	private flowSeq = 0;
+	private lastLiveStatus: CopilotStatus | undefined;
+	private lastOfflineError: string | undefined;
 
 	public constructor(private readonly home: string) {}
 
-	public snapshot(overrideStatus?: { readonly authenticated: boolean; readonly login: string }): CopilotAuthState {
-		const available = copilotAvailable(this.home);
-		const cached = overrideStatus ?? readCachedCopilotStatus(this.home);
-		const envToken = hasCopilotEnvToken();
+	public snapshot(): CopilotAuthState {
+		const summary = buildCopilotSettingsSummary(this.home, {
+			...(this.lastLiveStatus !== undefined ? { liveStatus: this.lastLiveStatus } : {}),
+			...(this.lastOfflineError !== undefined ? { offlineError: this.lastOfflineError } : {}),
+		});
 		return {
-			available,
-			authenticated: Boolean(cached?.authenticated) || (available && envToken),
-			login: cached?.login ?? "",
-			envToken,
-			storagePath: copilotStoragePath(this.home),
-			storageNotice: copilotStorageNotice(this.home),
-			installHint: copilotInstallHint(this.home),
+			...summary,
 			flow: this.flow,
 		};
 	}
@@ -82,10 +173,50 @@ export class CopilotAuthController {
 		switch (request.action) {
 			case "status": {
 				if (!copilotAvailable(this.home)) {
-					return this.snapshot({ authenticated: false, login: "" });
+					this.lastLiveStatus = undefined;
+					this.lastOfflineError = undefined;
+					return this.snapshot();
 				}
-				const live = await copilotStatus(this.home);
-				return this.snapshot(live);
+				try {
+					const live = await copilotStatus(this.home);
+					this.lastLiveStatus = live;
+					this.lastOfflineError = undefined;
+				} catch (err) {
+					this.lastLiveStatus = undefined;
+					this.lastOfflineError =
+						err instanceof Error ? err.message : "Could not verify GitHub Copilot status.";
+				}
+				return this.snapshot();
+			}
+			case "connect": {
+				if (!copilotAvailable(this.home)) {
+					throw new Error(copilotInstallHint(this.home));
+				}
+				this.cancelActiveFlow();
+				const seq = ++this.flowSeq;
+				const existing = await copilotExistingStatus(this.home);
+				if (!existing?.authenticated) {
+					this.lastLiveStatus = existing ?? { authenticated: false, login: "" };
+					this.lastOfflineError = undefined;
+					throw new Error(
+						"GitHub Copilot is not currently authenticated. Confirm file storage and sign in with GitHub, or provide a valid environment token.",
+					);
+				}
+				const committed = await saveLoginConnection(
+					"copilot",
+					"GitHub Copilot",
+					COPILOT_CONNECTION,
+					request.makeDefault === true,
+					this.home,
+					{ shouldCommit: () => this.flowSeq === seq },
+				);
+				if (committed && this.flowSeq === seq) {
+					this.lastLiveStatus = existing;
+					this.lastOfflineError = undefined;
+					this.flow = { state: "completed", login: existing.login };
+					onSaved?.();
+				}
+				return this.snapshot();
 			}
 			case "poll-login": {
 				return this.snapshot();
@@ -100,7 +231,9 @@ export class CopilotAuthController {
 					throw new Error(copilotInstallHint(this.home));
 				}
 				const after = await copilotLogout(this.home);
-				return this.snapshot(after);
+				this.lastLiveStatus = after;
+				this.lastOfflineError = undefined;
+				return this.snapshot();
 			}
 			case "begin-login": {
 				// Enforce explicit storage consent BEFORE creating copilot-sdk/ or initiating GitHub device auth.
@@ -126,27 +259,33 @@ export class CopilotAuthController {
 				const run = copilotLogin(
 					this.home,
 					(url, code) => {
-						if (this.flowSeq !== seq) return;
+						if (this.flowSeq !== seq || controller.signal.aborted) return;
 						this.flow = { state: "device-code", url, code };
 						notifyFirst();
 					},
 					{ allowPlaintext: true, signal: controller.signal },
 				)
 					.then(async (status) => {
-						if (this.flowSeq !== seq) return;
+						if (this.flowSeq !== seq || controller.signal.aborted) return;
 						if (!status.authenticated) {
+							this.lastLiveStatus = status;
+							this.lastOfflineError = undefined;
+							this.activeAbort = null;
 							this.flow = { state: "error", message: "GitHub Copilot sign-in did not complete." };
 							notifyFirst();
 							return;
 						}
-						await saveLoginConnection(
+						const committed = await saveLoginConnection(
 							"copilot",
 							"GitHub Copilot",
 							COPILOT_CONNECTION,
 							request.makeDefault === true,
 							this.home,
+							{ shouldCommit: () => this.flowSeq === seq && !controller.signal.aborted },
 						);
-						if (this.flowSeq !== seq) return;
+						if (!committed || this.flowSeq !== seq || controller.signal.aborted) return;
+						this.lastLiveStatus = status;
+						this.lastOfflineError = undefined;
 						this.activeAbort = null;
 						this.flow = { state: "completed", login: status.login };
 						onSaved?.();

@@ -4,20 +4,14 @@ import {
 	AuthStore,
 	cloudEndpoint,
 	connectionApiKey,
-	copilotAvailable,
-	copilotInstallHint,
-	copilotStorageNotice,
-	copilotStoragePath,
 	DEFAULT_COMPACTION,
 	getProvider,
 	hasCloudModelCatalog,
-	hasCopilotEnvToken,
 	isJsonObject,
 	isProviderName,
 	parseAgentConfig,
 	parseCompactionSettings,
 	parseServiceTier,
-	readCachedCopilotStatus,
 	validateCredentialTarget,
 	type AuthMode,
 	type CompactionSettings,
@@ -65,6 +59,7 @@ import {
 	type SandboxMode,
 } from "@freehandts/host";
 import type { FreehandSession, SessionEdit } from "@freehandts/sdk";
+import { buildCopilotSettingsSummary } from "./copilot-auth.js";
 import { applyMcpMutation, applyUserSkillMutation, listMcpServers, listUserSkills } from "./settings-extensions.js";
 import type {
 	Connection,
@@ -419,20 +414,7 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 		nativeSandbox: nativeSandbox(),
 		windows: process.platform === "win32",
 		signedIn: store.hasLogin(),
-		copilot: (() => {
-			const available = copilotAvailable(home);
-			const cached = readCachedCopilotStatus(home);
-			const envToken = hasCopilotEnvToken();
-			return {
-				available,
-				authenticated: Boolean(cached?.authenticated) || (available && envToken),
-				login: cached?.login ?? "",
-				envToken,
-				storagePath: copilotStoragePath(home),
-				storageNotice: copilotStorageNotice(home),
-				installHint: copilotInstallHint(home),
-			};
-		})(),
+		copilot: buildCopilotSettingsSummary(home),
 		knownModels,
 		persisted,
 		defaultModels,
