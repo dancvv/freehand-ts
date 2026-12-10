@@ -1,3 +1,4 @@
+import { Marked, type Token, type TokenizerAndRendererExtension, type Tokens } from "marked";
 import temml from "temml";
 
 export const MAX_MATH_SOURCE_LENGTH = 12_000;
@@ -10,35 +11,60 @@ const DISALLOWED_MATH_COMMANDS =
 	/\\(?:def|gdef|edef|xdef|newcommand|renewcommand|providecommand|DeclareMathOperator|let|global|futurelet|catcode|expandafter|csname|endcsname|input|include|write|read|openin|openout|href|url|htmlClass|htmlStyle|htmlData|htmlId|includegraphics|class|style|cssId)(?![A-Za-z])/;
 
 // Environments that represent display math even without surrounding $$/\[...\].
-const BARE_ENV_OPEN = /^([ \t]*)\\begin\{(equation\*?|align\*?|gather\*?)\}/;
+const BARE_ENV_START_RE = /^ {0,3}\\begin\{(equation\*?|align\*?|gather\*?)\}/;
+const BLOCK_DELIM_START_RE = /^ {0,3}(\$\$|\\\[)/;
+const BLOCK_SEARCH_RE = /\n {0,3}(?:\$\$|\\\[|\\begin\{(?:equation\*?|align\*?|gather\*?)\})/;
 
-// Inline math delimiters (mirrors Microsoft FreeHand web/md.js currency/shell exemptions).
-const INLINE_MATH_RE = new RegExp(
-	[
-		/(?<!\\)\\\(([\s\S]+?)\\\)/.source,
-		/(?<!\\)\\\[([\s\S]+?)\\\]/.source,
-		/(?<!\\)\$\$([\s\S]+?)(?<=(?<!\\)(?:\\\\)*)\$\$/.source,
-		/(?<![\\$\w])\$(?=\S)((?:\\\$|[^$\n])+?)(?<=\S)(?<!\\)\$(?![\w$({])/.source,
-	].join("|"),
-	"g",
-);
+const INLINE_PAREN_RE = /^\\\(([\s\S]+?)\\\)/;
+const INLINE_BRACKET_RE = /^\\\[([\s\S]+?)\\\]/;
+const INLINE_DOUBLE_RE = /^\$\$([\s\S]+?)(?<=(?<!\\)(?:\\\\)*)\$\$/;
+const INLINE_SINGLE_RE = /^\$(?=\S)((?:\\\$|[^$\n])+?)(?<=\S)(?<!\\)\$(?![\w$({])/;
+const INLINE_START_RE = /\$|\\\(|\\\[/;
 
 // Short names, numbers and punctuation with no 3+ letter prose word are math: f(x), O(n), (a, b), -x, n!.
 const PLAIN_MATH_RE = /^(?=.*[A-Za-z\d])(?!.*[A-Za-z]{3})[A-Za-z\d'()[\],.!:;*/\s-]+$/;
 
-export interface ExtractedMath {
-	readonly id: number;
-	readonly source: string;
+// GFM table delimiter row validation
+const TABLE_DELIMITER_ROW_RE = /^ {0,3}\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)*\|?[ \t]*$/;
+const TABLE_ALIGN_RIGHT_RE = /^ *-+: *$/;
+const TABLE_ALIGN_CENTER_RE = /^ *:-+: *$/;
+const TABLE_ALIGN_LEFT_RE = /^ *:-+ *$/;
+
+export interface MathBlockToken {
+	readonly type: "mathBlock";
 	readonly raw: string;
-	readonly display: boolean;
-	readonly block: boolean;
+	readonly text: string;
+	readonly formulaRaw: string;
+	readonly display: true;
+	readonly block: true;
 }
 
-export interface MathExtractionResult {
+export interface MathInlineToken {
+	readonly type: "mathInline";
+	readonly raw: string;
 	readonly text: string;
-	readonly expressions: readonly ExtractedMath[];
-	readonly sentinelPrefix: string;
-	readonly sentinelSuffix: string;
+	readonly display: boolean;
+	readonly block: false;
+}
+
+export interface MathParagraphToken {
+	readonly type: "mathParagraph";
+	readonly raw: string;
+	readonly tokens: Token[];
+}
+
+export type MathToken = MathBlockToken | MathInlineToken | MathParagraphToken;
+
+export function isMathBlockToken(token: Token): token is MathBlockToken {
+	return token.type === "mathBlock";
+}
+
+export function isMathInlineToken(token: Token): token is MathInlineToken {
+	return token.type === "mathInline";
+}
+
+export function isMathParagraphToken(token: Token): token is MathParagraphToken {
+	return token.type === "mathParagraph";
 }
 
 export function looksLikeMath(source: string): boolean {
@@ -120,38 +146,44 @@ export function renderMathToString(source: string, displayMode: boolean): string
 	}
 }
 
-function createMathFallbackElement(expr: ExtractedMath, doc: Document): HTMLElement {
+export interface RenderableMathSpec {
+	readonly source: string;
+	readonly raw: string;
+	readonly display: boolean;
+	readonly block: boolean;
+}
+
+function createMathFallbackElement(spec: RenderableMathSpec, doc: Document): HTMLElement {
 	const code = doc.createElement("code");
-	code.className = expr.display ? "math display m-src" : "math m-src";
-	code.textContent = expr.source;
-	code.dataset.mathRaw = expr.raw;
-	code.dataset.mathSource = expr.source;
+	code.className = spec.display ? "math display m-src" : "math m-src";
+	code.textContent = spec.source;
+	code.dataset.mathRaw = spec.raw;
+	code.dataset.mathSource = spec.source;
 	return code;
 }
 
 /**
- * Renders an extracted math expression directly into native MathML DOM nodes (no innerHTML).
+ * Renders a math expression directly into native MathML DOM nodes (no innerHTML).
  * Falls back to an escaped <code> element containing the original TeX source on any failure.
  */
-export function renderMathElement(expr: ExtractedMath, doc: Document = document): HTMLElement {
-	const trimmed = expr.source.trim();
+export function renderMathElement(spec: RenderableMathSpec, doc: Document = document): HTMLElement {
+	const trimmed = spec.source.trim();
 	if (!isAllowedMathSource(trimmed)) {
-		return createMathFallbackElement(expr, doc);
+		return createMathFallbackElement({ ...spec, source: trimmed }, doc);
 	}
-	const container = doc.createElement(expr.block ? "div" : "span");
-	container.className = expr.display ? "math display" : "math";
+	const container = doc.createElement(spec.block ? "div" : "span");
+	container.className = spec.display ? "math display" : "math";
 	container.title = trimmed;
-	container.dataset.mathRaw = expr.raw;
+	container.dataset.mathRaw = spec.raw;
 	container.dataset.mathSource = trimmed;
 	try {
-		temml.render(trimmed, container, temmlOptions(expr.display));
+		temml.render(trimmed, container, temmlOptions(spec.display));
 		const mathEl = container.querySelector("math");
-		if (!mathEl) return createMathFallbackElement(expr, doc);
-		// Ensure MathML element carries explicit display mode for consistent CSS/layout.
-		mathEl.setAttribute("display", expr.display ? "block" : "inline");
+		if (!mathEl) return createMathFallbackElement({ ...spec, source: trimmed }, doc);
+		mathEl.setAttribute("display", spec.display ? "block" : "inline");
 		return container;
 	} catch {
-		return createMathFallbackElement(expr, doc);
+		return createMathFallbackElement({ ...spec, source: trimmed }, doc);
 	}
 }
 
@@ -163,36 +195,62 @@ function hasEvenPrecedingBackslashes(text: string, index: number): boolean {
 	return count % 2 === 0;
 }
 
-function findUnescapedDelimiter(text: string, delimiter: string, from = 0): number {
+function findUnescapedDelimiter(text: string, delimiter: string, from = 0, limit = text.length): number {
+	const cap = Math.min(text.length, limit);
 	let idx = text.indexOf(delimiter, from);
-	while (idx >= 0) {
+	while (idx >= 0 && idx < cap) {
 		if (hasEvenPrecedingBackslashes(text, idx)) return idx;
 		idx = text.indexOf(delimiter, idx + 1);
 	}
 	return -1;
 }
 
-function maskInlineCodeSpans(line: string): { readonly masked: string; readonly spans: readonly string[] } {
-	const spans: string[] = [];
-	let out = "";
+function matchInlineMathAt(text: string, index: number): number {
+	const slice = text.slice(index);
+	const mParen = INLINE_PAREN_RE.exec(slice);
+	if (mParen && hasEvenPrecedingBackslashes(text, index)) return mParen[0].length;
+	const mBracket = INLINE_BRACKET_RE.exec(slice);
+	if (mBracket && hasEvenPrecedingBackslashes(text, index)) return mBracket[0].length;
+	const mDouble = INLINE_DOUBLE_RE.exec(slice);
+	if (mDouble && hasEvenPrecedingBackslashes(text, index)) return mDouble[0].length;
+	if (
+		text[index] === "$" &&
+		hasEvenPrecedingBackslashes(text, index) &&
+		(index === 0 || !/[\w$]/.test(text[index - 1]!))
+	) {
+		const mSingle = INLINE_SINGLE_RE.exec(slice);
+		if (mSingle?.[1] && looksLikeMath(mSingle[1])) return mSingle[0].length;
+	}
+	return 0;
+}
+
+/**
+ * Splits a GFM table row into cells without breaking on `|` or stripping `\|`
+ * inside inline code spans or inline math expressions.
+ */
+export function splitMathAwareTableCells(row: string, expectedCount?: number): string[] {
+	let text = row.trim();
+	if (text.startsWith("|")) text = text.slice(1);
+	// Strip a trailing unescaped pipe only if it is not inside math/code.
+	const cells: string[] = [];
+	let cell = "";
 	let i = 0;
-	while (i < line.length) {
-		if (line[i] === "\\") {
-			out += line.slice(i, i + 2);
-			i += 2;
-			continue;
-		}
-		if (line[i] === "`") {
+
+	while (i < text.length) {
+		const ch = text[i]!;
+
+		// Inline code span (matching exact backtick run length)
+		if (ch === "`") {
 			let ticks = 1;
-			while (i + ticks < line.length && line[i + ticks] === "`") ticks += 1;
+			while (i + ticks < text.length && text[i + ticks] === "`") ticks += 1;
 			const closeMarker = "`".repeat(ticks);
 			let searchFrom = i + ticks;
 			let close = -1;
-			while (searchFrom < line.length) {
-				const found = line.indexOf(closeMarker, searchFrom);
+			while (searchFrom < text.length) {
+				const found = text.indexOf(closeMarker, searchFrom);
 				if (found < 0) break;
-				const beforeOk = found === 0 || line[found - 1] !== "`";
-				const afterOk = found + ticks >= line.length || line[found + ticks] !== "`";
+				const beforeOk = found === 0 || text[found - 1] !== "`";
+				const afterOk = found + ticks >= text.length || text[found + ticks] !== "`";
 				if (beforeOk && afterOk) {
 					close = found;
 					break;
@@ -200,269 +258,409 @@ function maskInlineCodeSpans(line: string): { readonly masked: string; readonly 
 				searchFrom = found + 1;
 			}
 			if (close >= 0) {
-				const raw = line.slice(i, close + ticks);
-				const idx = spans.length;
-				spans.push(raw);
-				out += `\uE010${idx}\uE011`;
+				cell += text.slice(i, close + ticks);
 				i = close + ticks;
 				continue;
 			}
-			out += closeMarker;
+			cell += closeMarker;
 			i += ticks;
 			continue;
 		}
-		out += line[i]!;
+
+		// Inline math span: keep `|` and `\|` intact inside the cell!
+		if (ch === "$" || (ch === "\\" && (text[i + 1] === "(" || text[i + 1] === "["))) {
+			const mathLen = matchInlineMathAt(text, i);
+			if (mathLen > 0) {
+				cell += text.slice(i, i + mathLen);
+				i += mathLen;
+				continue;
+			}
+		}
+
+		// Escaped pipe outside code/math -> literal pipe in cell text
+		if (ch === "\\" && text[i + 1] === "|") {
+			cell += "|";
+			i += 2;
+			continue;
+		}
+
+		if (ch === "|") {
+			// Trailing outer pipe at end of row
+			if (text.slice(i + 1).trim() === "") {
+				i = text.length;
+				break;
+			}
+			cells.push(cell.trim());
+			cell = "";
+			i += 1;
+			continue;
+		}
+
+		cell += ch;
 		i += 1;
 	}
-	return { masked: out, spans };
+	cells.push(cell.trim());
+
+	if (expectedCount !== undefined) {
+		if (cells.length > expectedCount) {
+			cells.splice(expectedCount);
+		} else {
+			while (cells.length < expectedCount) cells.push("");
+		}
+	}
+	return cells;
 }
 
-function unmaskInlineCodeSpans(line: string, spans: readonly string[]): string {
-	if (spans.length === 0) return line;
-	return line.replace(/\uE010(\d+)\uE011/g, (_, idx: string) => spans[Number(idx)] ?? "");
-}
-
-function splitBlockquotePrefix(line: string): { readonly prefix: string; readonly body: string } {
-	const match = /^((?:[ \t]*>[ \t]?)*)([\s\S]*)$/.exec(line);
-	return { prefix: match?.[1] ?? "", body: match?.[2] ?? line };
-}
-
-function sameQuoteLevel(a: string, b: string): boolean {
-	const countQuotes = (s: string) => {
-		let n = 0;
-		for (const ch of s) if (ch === ">") n += 1;
-		return n;
-	};
-	return countQuotes(a) === countQuotes(b);
-}
-
-function isBlockBoundaryLine(body: string): boolean {
-	if (!body.trim()) return true;
-	if (/^[ \t]*(?:```+|~~~+)/.test(body)) return true;
-	if (/^[ \t]*#{1,6}[ \t]/.test(body)) return true;
-	if (/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/.test(body)) return true;
-	if (/^[ \t]*\|.*\|[ \t]*$/.test(body)) return true;
+function isTableRowInterrupt(line: string): boolean {
+	if (!line.trim()) return true;
+	if (/^ {0,3}(?:```+|~~~+|#{1,6}[ \t]|>|(?:[-*_][ \t]*){3,}$)/.test(line)) return true;
+	if (/^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+/.test(line)) return true;
+	if (BLOCK_DELIM_START_RE.test(line) || BARE_ENV_START_RE.test(line)) return true;
 	return false;
 }
 
-/**
- * Extracts inline and block TeX math from Markdown before Marked runs, replacing
- * each formula with a collision-free placeholder so GFM tables, lists, escapes,
- * and emphasis never mangle TeX syntax (including `|` and `\|` in table cells).
- */
-export function extractMathFromMarkdown(source: string): MathExtractionResult {
-	const normalized = String(source).replace(/\r\n?/g, "\n");
-	let sentinelPrefix = "\uE000FHTMATH";
-	let sentinelSuffix = "\uE001";
-	let salt = 0;
-	while (normalized.includes(sentinelPrefix) || normalized.includes(sentinelSuffix)) {
-		salt += 1;
-		sentinelPrefix = `\uE000FHTMATH${salt}X`;
-		sentinelSuffix = `\uE001${salt}X`;
-	}
+const mathBlockExtension: TokenizerAndRendererExtension = {
+	name: "mathBlock",
+	level: "block",
+	start(src: string): number | undefined {
+		const match = BLOCK_SEARCH_RE.exec(src);
+		if (!match) return undefined;
+		return match.index + (match[0][0] === "\n" ? 1 : 0);
+	},
+	tokenizer(src: string): MathBlockToken | MathParagraphToken | undefined {
+		const open = BLOCK_DELIM_START_RE.exec(src);
+		const bare = !open ? BARE_ENV_START_RE.exec(src) : null;
+		if (!open && !bare) return undefined;
 
-	const expressions: ExtractedMath[] = [];
-	const hold = (math: Omit<ExtractedMath, "id">): string => {
-		const id = expressions.length;
-		expressions.push({ id, ...math });
-		return `${sentinelPrefix}${id}${sentinelSuffix}`;
-	};
+		const openTok = open ? open[1]! : `\\begin{${bare![1]!}}`;
+		const closeTok = bare ? `\\end{${bare[1]!}}` : openTok === "$$" ? "$$" : "\\]";
+		const bodyStart = bare ? bare[0].indexOf("\\begin") : open![0].length;
+		const searchStart = bare ? bare[0].length : bodyStart;
+		const closeIdx = findUnescapedDelimiter(src, closeTok, searchStart, searchStart + MAX_MATH_SOURCE_LENGTH + 256);
+		if (closeIdx < 0) return undefined;
 
-	const replaceInlineInSegment = (segment: string): string => {
-		const { masked, spans } = maskInlineCodeSpans(segment);
-		const replaced = masked.replace(
-			INLINE_MATH_RE,
-			(
-				whole: string,
-				paren: string | undefined,
-				bracket: string | undefined,
-				doubleDollar: string | undefined,
-				singleDollar: string | undefined,
-			): string => {
-				const rawBody = paren ?? bracket ?? doubleDollar ?? singleDollar ?? "";
-				const body = unmaskInlineCodeSpans(rawBody, spans);
-				if (singleDollar !== undefined && !looksLikeMath(body)) {
-					return whole;
-				}
-				const display = doubleDollar !== undefined || bracket !== undefined;
-				const rawOriginal = unmaskInlineCodeSpans(whole, spans);
-				return hold({
-					source: body.trim(),
-					raw: rawOriginal,
-					display,
+		const afterClose = closeIdx + closeTok.length;
+		const nlIdx = src.indexOf("\n", afterClose);
+		const lineEnd = nlIdx < 0 ? src.length : nlIdx;
+		const trailing = src.slice(afterClose, lineEnd);
+		const body = bare ? src.slice(bodyStart, afterClose) : src.slice(bodyStart, closeIdx);
+		const formulaRaw = bare ? body : src.slice(open![0].indexOf(openTok), afterClose);
+		const raw = src.slice(0, nlIdx < 0 ? src.length : nlIdx + 1);
+
+		if (!trailing.trim()) {
+			return {
+				type: "mathBlock",
+				raw,
+				text: body.trim(),
+				formulaRaw,
+				display: true,
+				block: true,
+			};
+		}
+
+		if (bare) return undefined;
+
+		// Display math with trailing punctuation/text on the closing line (e.g. "$$\n- x + y\n$$."):
+		// emit a mathParagraph so lines like "- x + y" inside the formula are never parsed as a list.
+		const tokens: Token[] = [
+			{
+				type: "mathInline",
+				raw: formulaRaw,
+				text: body.trim(),
+				display: true,
+				block: false,
+			} satisfies MathInlineToken,
+		];
+		this.lexer.inline(trailing, tokens);
+		return {
+			type: "mathParagraph",
+			raw,
+			tokens,
+		};
+	},
+};
+
+const mathInlineExtension: TokenizerAndRendererExtension = {
+	name: "mathInline",
+	level: "inline",
+	start(src: string): number | undefined {
+		const match = INLINE_START_RE.exec(src);
+		return match ? match.index : undefined;
+	},
+	tokenizer(src: string, tokens: Token[]): MathInlineToken | undefined {
+		const prev = tokens.at(-1);
+		const prevEscDollar = prev?.type === "escape" && prev.raw === "\\$";
+
+		const mParen = INLINE_PAREN_RE.exec(src);
+		if (mParen?.[1] !== undefined) {
+			return {
+				type: "mathInline",
+				raw: mParen[0],
+				text: mParen[1].trim(),
+				display: false,
+				block: false,
+			};
+		}
+
+		const mBracket = INLINE_BRACKET_RE.exec(src);
+		if (mBracket?.[1] !== undefined) {
+			return {
+				type: "mathInline",
+				raw: mBracket[0],
+				text: mBracket[1].trim(),
+				display: true,
+				block: false,
+			};
+		}
+
+		if (!prevEscDollar) {
+			const mDouble = INLINE_DOUBLE_RE.exec(src);
+			if (mDouble?.[1] !== undefined) {
+				return {
+					type: "mathInline",
+					raw: mDouble[0],
+					text: mDouble[1].trim(),
+					display: true,
 					block: false,
+				};
+			}
+
+			const prevRaw = prev?.raw ?? "";
+			if (!/[\w$]$/.test(prevRaw)) {
+				const mSingle = INLINE_SINGLE_RE.exec(src);
+				if (mSingle?.[1] !== undefined && looksLikeMath(mSingle[1])) {
+					return {
+						type: "mathInline",
+						raw: mSingle[0],
+						text: mSingle[1].trim(),
+						display: false,
+						block: false,
+					};
+				}
+			}
+		}
+
+		return undefined;
+	},
+};
+
+/**
+ * Creates a Marked instance configured with GFM + real CommonMark/GFM-aware math
+ * block, inline, and table tokenizers (zero text-level placeholder substitution).
+ */
+export function createMathMarkdown(): Marked {
+	const instance = new Marked({ gfm: true });
+	instance.use({
+		extensions: [mathBlockExtension, mathInlineExtension],
+		tokenizer: {
+			table(src: string): Tokens.Table | false | undefined {
+				if (!this.options.gfm || this.options.pedantic) return false;
+				const firstNl = src.indexOf("\n");
+				if (firstNl < 0) return undefined;
+				const headerLine = src.slice(0, firstNl);
+				if (!headerLine.includes("|") || !headerLine.trim()) return undefined;
+				if (/^(?: {4}|\t)/.test(headerLine)) return undefined;
+
+				const restAfterHeader = src.slice(firstNl + 1);
+				const secondNl = restAfterHeader.indexOf("\n");
+				const delimLine = secondNl < 0 ? restAfterHeader : restAfterHeader.slice(0, secondNl);
+				if (!delimLine.includes("-") || !TABLE_DELIMITER_ROW_RE.test(delimLine)) return undefined;
+
+				const headerCells = splitMathAwareTableCells(headerLine);
+				const delimCells = delimLine
+					.trim()
+					.replace(/^\|/, "")
+					.replace(/\|$/, "")
+					.split("|");
+				if (headerCells.length === 0 || headerCells.length !== delimCells.length) return undefined;
+
+				const align: Array<"center" | "left" | "right" | null> = delimCells.map((cell) => {
+					if (TABLE_ALIGN_RIGHT_RE.test(cell)) return "right";
+					if (TABLE_ALIGN_CENTER_RE.test(cell)) return "center";
+					if (TABLE_ALIGN_LEFT_RE.test(cell)) return "left";
+					return null;
 				});
+
+				let consumed = firstNl + 1 + (secondNl < 0 ? delimLine.length : secondNl + 1);
+				const bodyLines: string[] = [];
+				if (secondNl >= 0) {
+					let cursor = consumed;
+					while (cursor < src.length) {
+						const nl = src.indexOf("\n", cursor);
+						const line = nl < 0 ? src.slice(cursor) : src.slice(cursor, nl);
+						if (!line.includes("|") || isTableRowInterrupt(line)) break;
+						bodyLines.push(line);
+						cursor = nl < 0 ? src.length : nl + 1;
+						consumed = cursor;
+					}
+				}
+
+				const header: Tokens.TableCell[] = headerCells.map((text, idx) => ({
+					text,
+					tokens: this.lexer.inline(text),
+					header: true,
+					align: align[idx] ?? null,
+				}));
+
+				const rows: Tokens.TableCell[][] = bodyLines.map((line) =>
+					splitMathAwareTableCells(line, header.length).map((text, idx) => ({
+						text,
+						tokens: this.lexer.inline(text),
+						header: false,
+						align: align[idx] ?? null,
+					})),
+				);
+
+				return {
+					type: "table",
+					raw: src.slice(0, consumed),
+					header,
+					align,
+					rows,
+				};
 			},
-		);
-		return unmaskInlineCodeSpans(replaced, spans);
+		},
+	});
+	return instance;
+}
+
+/**
+ * Expands a DOM selection Range so that if either endpoint lands inside a rendered
+ * math element (`[data-math-raw]`), the cloned Range covers the entire math element.
+ * Shared by both Copy and Quote so partial MathML selections always yield full TeX.
+ */
+export function expandRangeToWholeMath(range: Range, root: HTMLElement): Range {
+	const expanded = range.cloneRange();
+	const findEnclosingMath = (node: Node): HTMLElement | null => {
+		const el = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+		const math = el?.closest<HTMLElement>("[data-math-raw]") ?? null;
+		return math && root.contains(math) ? math : null;
+	};
+	const startMath = findEnclosingMath(range.startContainer);
+	if (startMath) {
+		expanded.setStartBefore(startMath);
+	}
+	const endMath = findEnclosingMath(range.endContainer);
+	if (endMath) {
+		expanded.setEndAfter(endMath);
+	}
+	return expanded;
+}
+
+function isCopyIgnoredElement(el: HTMLElement): boolean {
+	return (
+		el.tagName === "FIGCAPTION" ||
+		el.classList.contains("code-head") ||
+		el.classList.contains("markdown-image-figure") ||
+		el.classList.contains("user-images")
+	);
+}
+
+function serializePlainNodes(parent: Node): string {
+	const blocks: string[] = [];
+	let inline = "";
+
+	const flushInline = (): void => {
+		if (!inline) return;
+		if (blocks.length > 0 || inline.trim().length > 0) {
+			blocks.push(inline);
+		}
+		inline = "";
 	};
 
-	const lines = normalized.split("\n");
-	const out: string[] = [];
+	for (const node of Array.from(parent.childNodes)) {
+		if (node.nodeType === Node.TEXT_NODE) {
+			inline += node.textContent ?? "";
+			continue;
+		}
+		if (node.nodeType !== Node.ELEMENT_NODE) continue;
+		const el = node as HTMLElement;
+		const tag = el.tagName;
+		if (isCopyIgnoredElement(el)) continue;
 
-	let inFence = false;
-	let fenceChar = "";
-	let fenceLen = 0;
-	let fenceQuotePrefix = "";
-
-	for (let i = 0; i < lines.length; i += 1) {
-		const line = lines[i]!;
-		const { prefix, body } = splitBlockquotePrefix(line);
-
-		if (inFence) {
-			out.push(line);
-			if (sameQuoteLevel(prefix, fenceQuotePrefix)) {
-				const trimmed = body.trim();
-				if (
-					trimmed.length >= fenceLen &&
-					trimmed[0] === fenceChar &&
-					new RegExp(`^${fenceChar}{${fenceLen},}[ \\t]*$`).test(trimmed)
-				) {
-					inFence = false;
-				}
+		if (el.dataset.mathRaw) {
+			if (tag === "DIV" && el.classList.contains("display")) {
+				flushInline();
+				blocks.push(el.dataset.mathRaw);
 			} else {
-				inFence = false;
+				inline += el.dataset.mathRaw;
 			}
 			continue;
 		}
 
-		// Detect fenced code blocks (including inside lists and blockquotes).
-		const fenceMatch = /^[ \t]*(`{3,}|~{3,})/.exec(body);
-		if (fenceMatch?.[1]) {
-			const marker = fenceMatch[1];
-			// CommonMark: backtick info strings cannot contain backticks.
-			const info = body.slice(fenceMatch[0].length);
-			if (marker[0] !== "`" || !info.includes("`")) {
-				inFence = true;
-				fenceChar = marker[0]!;
-				fenceLen = marker.length;
-				fenceQuotePrefix = prefix;
-				out.push(line);
-				continue;
-			}
+		if (tag === "BR") {
+			inline += "\n";
+			continue;
 		}
 
-		// Detect block display math: $$, \[, or bare \begin{equation|align|gather}.
-		const openDelim = /^([ \t]*)(\$\$|\\\[)/.exec(body);
-		const bareEnv = !openDelim ? BARE_ENV_OPEN.exec(body) : null;
-
-		if (openDelim || bareEnv) {
-			const indent = openDelim ? openDelim[1]! : bareEnv![1]!;
-			const openToken = openDelim ? openDelim[2]! : `\\begin{${bareEnv![2]!}}`;
-			const closeToken = bareEnv ? `\\end{${bareEnv[2]!}}` : openToken === "$$" ? "$$" : "\\]";
-			const firstRest = bareEnv ? body.slice(indent.length) : body.slice(openDelim![0].length);
-
-			let endLine = i;
-			let closeOffset = findUnescapedDelimiter(firstRest, closeToken, bareEnv ? openToken.length : 0);
-			const bodyParts: string[] = [];
-
-			if (closeOffset >= 0) {
-				bodyParts.push(firstRest.slice(0, closeOffset));
-			} else {
-				bodyParts.push(firstRest);
-				for (let j = i + 1; j < lines.length; j += 1) {
-					const nextSplit = splitBlockquotePrefix(lines[j]!);
-					if (!sameQuoteLevel(nextSplit.prefix, prefix)) {
-						closeOffset = -1;
-						break;
-					}
-					const found = findUnescapedDelimiter(nextSplit.body, closeToken, 0);
-					if (found >= 0) {
-						bodyParts.push(nextSplit.body.slice(0, found));
-						endLine = j;
-						closeOffset = found;
-						break;
-					}
-					bodyParts.push(nextSplit.body);
-				}
+		if (tag === "PRE" || (tag === "FIGURE" && el.classList.contains("markdown-code"))) {
+			const pre = tag === "PRE" ? el : el.querySelector<HTMLElement>("pre");
+			if (pre) {
+				flushInline();
+				blocks.push((pre.textContent ?? "").replace(/\n$/, ""));
 			}
-
-			if (closeOffset >= 0) {
-				const closeLineBody = endLine === i ? firstRest : splitBlockquotePrefix(lines[endLine]!).body;
-				const trailing = closeLineBody.slice(closeOffset + closeToken.length);
-				const joinedBody = bodyParts.join("\n") + (bareEnv ? closeToken : "");
-				const raw = bareEnv
-					? joinedBody
-					: `${openToken}${bodyParts.join("\n")}${closeToken}`;
-
-				if (!trailing.trim()) {
-					const token = hold({
-						source: joinedBody.trim(),
-						raw,
-						display: true,
-						block: true,
-					});
-					out.push(`${prefix}${indent}${token}`);
-					i = endLine;
-					continue;
-				}
-				if (!bareEnv) {
-					// Display math with trailing punctuation/text on closing line: keep inline in paragraph.
-					const token = hold({
-						source: joinedBody.trim(),
-						raw,
-						display: true,
-						block: false,
-					});
-					out.push(`${prefix}${indent}${token}${replaceInlineInSegment(trailing)}`);
-					i = endLine;
-					continue;
-				}
-			}
-			// Unclosed display math (e.g. still streaming) or bare env with trailing text: fall through as text.
+			continue;
 		}
 
-		// Handle multi-line \( ... \) spanning across consecutive paragraph lines.
-		const { masked: maskedLine, spans: lineCodeSpans } = maskInlineCodeSpans(body);
-		const openParenIdx = findUnescapedDelimiter(maskedLine, "\\(", 0);
-		const hasUnclosedParen =
-			openParenIdx >= 0 && findUnescapedDelimiter(maskedLine, "\\)", openParenIdx + 2) < 0;
-
-		if (hasUnclosedParen) {
-			let foundLine = -1;
-			let foundIdx = -1;
-			const joinedLines = [body];
-			for (let j = i + 1; j < lines.length; j += 1) {
-				const nextSplit = splitBlockquotePrefix(lines[j]!);
-				if (!sameQuoteLevel(nextSplit.prefix, prefix) || isBlockBoundaryLine(nextSplit.body)) {
-					break;
-				}
-				const nextMasked = maskInlineCodeSpans(nextSplit.body).masked;
-				const closeIdx = findUnescapedDelimiter(nextMasked, "\\)", 0);
-				joinedLines.push(nextSplit.body);
-				if (closeIdx >= 0) {
-					foundLine = j;
-					foundIdx = closeIdx;
-					break;
-				}
-			}
-			if (foundLine > i && foundIdx >= 0) {
-				const combined = joinedLines.join("\n");
-				const replaced = replaceInlineInSegment(combined);
-				const splitReplaced = replaced.split("\n");
-				for (let k = 0; k < splitReplaced.length; k += 1) {
-					out.push(`${prefix}${splitReplaced[k]!}`);
-				}
-				i = foundLine;
-				continue;
-			}
+		if (tag === "P" || /^H[1-6]$/.test(tag) || tag === "BLOCKQUOTE") {
+			flushInline();
+			const body = serializePlainNodes(el);
+			if (body) blocks.push(body);
+			continue;
 		}
 
-		void lineCodeSpans;
-		out.push(`${prefix}${replaceInlineInSegment(body)}`);
+		if (tag === "HR") {
+			flushInline();
+			blocks.push("---");
+			continue;
+		}
+
+		if (tag === "UL" || tag === "OL") {
+			flushInline();
+			const items = Array.from(el.children)
+				.filter((child): child is HTMLElement => child.tagName === "LI")
+				.map((li) => serializePlainNodes(li))
+				.filter(Boolean);
+			if (items.length > 0) blocks.push(items.join("\n"));
+			continue;
+		}
+
+		if (tag === "LI") {
+			flushInline();
+			const body = serializePlainNodes(el);
+			if (body) blocks.push(body);
+			continue;
+		}
+
+		if ((tag === "DIV" && el.classList.contains("markdown-table")) || /^(TABLE|THEAD|TBODY|TR)$/.test(tag)) {
+			flushInline();
+			const rows = tag === "TR" ? [el] : Array.from(el.querySelectorAll<HTMLElement>("tr"));
+			const lines = rows
+				.map((tr) => Array.from(tr.children, (cell) => serializePlainNodes(cell).trim()).join("\t"))
+				.filter((line) => line.trim().length > 0);
+			if (lines.length > 0) blocks.push(lines.join("\n"));
+			continue;
+		}
+
+		if (tag === "DIV") {
+			flushInline();
+			const body = serializePlainNodes(el);
+			if (body) blocks.push(body);
+			continue;
+		}
+
+		// Inline wrappers (span, strong, em, del, code, a, etc.)
+		inline += serializePlainNodes(el);
 	}
 
-	return {
-		text: out.join("\n"),
-		expressions,
-		sentinelPrefix,
-		sentinelSuffix,
-	};
+	flushInline();
+	return blocks.join("\n\n");
 }
 
 /**
  * Serializes a DOM selection inside a rendered Markdown container so that any
- * selected MathML formulas copy back to their original TeX source (with delimiters).
+ * selected MathML formulas copy back to their original TeX source (with delimiters)
+ * while preserving paragraph breaks, line breaks, list items, table rows, and code.
  * Returns null if the selection does not intersect any rendered math element.
  */
 export function serializeMathSelectionForCopy(selection: Selection | null, root: HTMLElement): string | null {
@@ -474,30 +672,16 @@ export function serializeMathSelectionForCopy(selection: Selection | null, root:
 	const intersectsMath = mathNodes.some((node) => range.intersectsNode(node));
 	if (!intersectsMath) return null;
 
-	// If the entire selection is inside a single math element, copy its original TeX directly.
-	const ancestorEl =
-		range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
-			? (range.commonAncestorContainer as HTMLElement)
-			: range.commonAncestorContainer.parentElement;
-	const enclosingMath = ancestorEl?.closest<HTMLElement>("[data-math-raw]");
-	if (enclosingMath && root.contains(enclosingMath)) {
-		return enclosingMath.dataset.mathRaw ?? enclosingMath.dataset.mathSource ?? null;
-	}
+	const expanded = expandRangeToWholeMath(range, root);
+	const fragment = expanded.cloneContents();
 
-	const fragment = range.cloneContents();
-	// Replace any cloned math elements (including partial math elements whose ancestor was math) with their raw TeX.
-	for (const el of Array.from(fragment.querySelectorAll<HTMLElement>("[data-math-raw]"))) {
-		const raw = el.dataset.mathRaw ?? el.dataset.mathSource ?? "";
-		el.replaceWith(root.ownerDocument.createTextNode(raw));
-	}
-	// If the range started or ended inside a math element, cloneContents only cloned inner <math> descendants.
+	// Fallback guard for any detached <math> node without an enclosing [data-math-raw].
 	for (const mathEl of Array.from(fragment.querySelectorAll("math"))) {
+		if (mathEl.closest("[data-math-raw]")) continue;
 		const annotation = mathEl.querySelector('annotation[encoding="application/x-tex"]');
 		const tex = annotation?.textContent ?? mathEl.textContent ?? "";
 		mathEl.replaceWith(root.ownerDocument.createTextNode(tex));
 	}
 
-	const scratch = root.ownerDocument.createElement("div");
-	scratch.append(fragment);
-	return scratch.textContent ?? "";
+	return serializePlainNodes(fragment);
 }

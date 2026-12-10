@@ -14,6 +14,8 @@ function sessionImagesEqual(
 			if (left.hash !== right.hash) return false;
 		} else if (left.kind === "stored" && right.kind === "stored") {
 			if (left.file !== right.file) return false;
+		} else if (left.kind === "transcript" && right.kind === "transcript") {
+			if (left.itemIndex !== right.itemIndex || left.imageIndex !== right.imageIndex) return false;
 		} else {
 			return false;
 		}

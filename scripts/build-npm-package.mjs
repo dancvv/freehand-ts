@@ -75,6 +75,8 @@ const webAssets = [
 	"renderer.bundle.js",
 	"web-bridge.js",
 	"style.css",
+	"Temml-Local.css",
+	"Temml.woff2",
 	"message-content.css",
 	"session-library.css",
 	"conversation-find.css",
