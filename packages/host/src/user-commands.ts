@@ -93,6 +93,11 @@ function readUtf8BoundedSync(filePath: string, maxBytes: number): string {
 	}
 }
 
+/**
+ * Slash command Markdown directories from lowest to highest precedence (later entries override earlier ones).
+ * Project-local directories are only included when `project !== false` (trusted workspaces).
+ * Precedence within each base (git root, then cwd): `.freehand/commands` < `.freehandts/commands`.
+ */
 export function commandDirs(
 	cwd: string,
 	options?: { readonly project?: boolean; readonly homeDir?: string },
@@ -104,7 +109,10 @@ export function commandDirs(
 		const resolved = resolve(cwd);
 		const bases = [...new Set([gitRoot(resolved) ?? resolved, resolved])];
 		for (const base of bases) {
-			dirs.push(join(base, ".freehandts", "commands"));
+			dirs.push(
+				join(base, ".freehand", "commands"),
+				join(base, ".freehandts", "commands"),
+			);
 		}
 	}
 	return dirs;

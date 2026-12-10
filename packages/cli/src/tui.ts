@@ -2774,3 +2774,65 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 
 	return 0;
 }
+
+export async function pickResumeSession(options: {
+	readonly cwd: string;
+	readonly homeDir: string;
+	readonly input: Readable;
+	readonly output: Writable;
+	readonly stderr: Writable;
+}): Promise<string | undefined> {
+	const localRows = sessionsForCwd(options.cwd, { interactiveOnly: true, homeDir: options.homeDir });
+	if (localRows.length === 0) {
+		options.stderr.write("No earlier session in this directory; starting a new one.\n");
+		return undefined;
+	}
+	const ttyInput = options.input instanceof ReadStream ? options.input : null;
+	const ttyOutput = options.output instanceof WriteStream ? options.output : null;
+	if (!ttyInput || !ttyOutput || process.env["TERM"] === "dumb") {
+		return localRows[0]?.path;
+	}
+
+	const settings = loadSettings(options.homeDir);
+	const palette = settings["theme"] === "light" ? TUI_PALETTES.light : TUI_PALETTES.dark;
+	const terminal = new TerminalPrompt(ttyInput, ttyOutput);
+	terminal.setPalette(palette);
+	let showAll = false;
+	const loadItems = (): OverlayPickerItem[] => {
+		const rows = showAll
+			? allSessions(options.homeDir)
+			: sessionsForCwd(options.cwd, { interactiveOnly: true, homeDir: options.homeDir });
+		return rows.map((row) => {
+			const when = new Date(row.updated * 1000).toISOString().slice(0, 16).replace("T", " ");
+			const where = showAll ? ` · ${formatShortPath(row.cwd)}` : "";
+			return {
+				id: row.path,
+				label: row.title || row.id,
+				detail: `${row.id} · ${when} · ${row.turns} turns${where}`,
+				filterText: `${row.id} ${row.title} ${row.cwd}`,
+			};
+		});
+	};
+
+	terminal.start();
+	try {
+		const picked = await terminal.pickOverlay({
+			title: "Resume session (this folder)",
+			items: loadItems(),
+			hint: "↑↓ move · Enter resume · Ctrl+A toggle all folders · Esc new session",
+			onExtraKey: (key) => {
+				if (key.ctrl && key.name === "a") {
+					showAll = !showAll;
+					return {
+						refreshItems: loadItems(),
+						title: showAll ? "Resume session (all folders)" : "Resume session (this folder)",
+					};
+				}
+				return null;
+			},
+		});
+		return picked.kind === "selected" ? picked.item.id : undefined;
+	} finally {
+		terminal.reader.close();
+	}
+}

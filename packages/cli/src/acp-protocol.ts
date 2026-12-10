@@ -12,6 +12,19 @@ export const ACP_REQUEST_CANCELLED = -32800;
 export const ACP_AUTH_REQUIRED = -32000;
 export const ACP_RESOURCE_NOT_FOUND = -32002;
 export const ACP_PROTOCOL_VERSION = 1;
+export const ACP_RESOURCE_BLOB_MAX_BYTES = 1024 * 1024;
+const STANDARD_TOOL_OUTPUT_MAX_CHARS = 20_000;
+const BASE64_STRICT_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BINARY_MIME_TYPES = new Set([
+	"application/pdf",
+	"application/zip",
+	"application/gzip",
+	"application/x-gzip",
+	"application/wasm",
+	"application/x-tar",
+	"application/x-bzip2",
+	"application/x-7z-compressed",
+]);
 
 export type AcpRequestId = string | number;
 
@@ -326,6 +339,27 @@ function imagePart(data: string, mimeType: string): ResponseImagePart {
 	return { type: "input_image", image_url: data.startsWith("data:") ? data : `data:${mimeType};base64,${data}`, detail: "auto" };
 }
 
+function isExplicitBinaryMime(mimeType: string): boolean {
+	const normalized = mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+	return normalized.startsWith("audio/") || normalized.startsWith("video/") || normalized.startsWith("font/") || BINARY_MIME_TYPES.has(normalized);
+}
+
+export function decodeUtf8ResourceBlob(blob: string, mimeType: string): string | null {
+	if (isExplicitBinaryMime(mimeType)) return null;
+	const cleaned = blob.replace(/[\r\n \t]+/g, "");
+	if (cleaned.length % 4 !== 0 || !BASE64_STRICT_RE.test(cleaned)) return null;
+	const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+	const byteLength = (cleaned.length / 4) * 3 - padding;
+	if (byteLength > ACP_RESOURCE_BLOB_MAX_BYTES) return null;
+	const bytes = Buffer.from(cleaned, "base64");
+	if (bytes.length !== byteLength || bytes.includes(0)) return null;
+	try {
+		return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+	} catch {
+		return null;
+	}
+}
+
 export function convertAcpPromptBlocks(blocks: readonly JsonObject[], cwd?: string): { text: string; images: ResponseImagePart[]; unsupportedBlocks: string[] } {
 	let text = "";
 	let previousReference = false;
@@ -336,6 +370,12 @@ export function convertAcpPromptBlocks(blocks: readonly JsonObject[], cwd?: stri
 		if ((reference || previousReference) && text && !/\s$/.test(text) && !/^\s/.test(part)) text += " ";
 		text += part;
 		previousReference = reference;
+	};
+	const appendFencedFile = (path: string, content: string) => {
+		let length = 3;
+		for (const match of content.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
+		const fence = "`".repeat(length);
+		append(`<file path="${path}">\n${fence}\n${content}\n${fence}\n</file>`, true);
 	};
 	for (const block of blocks) {
 		switch (block.type) {
@@ -353,14 +393,15 @@ export function convertAcpPromptBlocks(blocks: readonly JsonObject[], cwd?: stri
 				const resource = object(block.resource);
 				const path = escapeAttribute(resourcePath(resource.uri, resource.name, cwd));
 				if (typeof resource.text === "string") {
-					let length = 3;
-					for (const match of resource.text.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
-					const fence = "`".repeat(length);
-					append(`<file path="${path}">\n${fence}\n${resource.text}\n${fence}\n</file>`, true);
+					appendFencedFile(path, resource.text);
 				} else if (typeof resource.blob === "string") {
 					const mimeType = typeof resource.mimeType === "string" ? resource.mimeType : "application/octet-stream";
 					if (mimeType.startsWith("image/")) images.push(imagePart(resource.blob, mimeType));
-					else append(`<file path="${path}" mimeType="${escapeAttribute(mimeType)}" encoding="base64"/> (binary resource omitted)`, true);
+					else {
+						const decoded = decodeUtf8ResourceBlob(resource.blob, mimeType);
+						if (decoded !== null) appendFencedFile(path, decoded);
+						else append(`<file path="${path}" mimeType="${escapeAttribute(mimeType)}" encoding="base64"/> (binary resource omitted)`, true);
+					}
 				} else unsupportedBlocks.push("resource");
 				break;
 			}
@@ -402,7 +443,9 @@ export function parseBashExitCode(result: string): { exitCode: number | null; si
 interface OpenToolState {
 	name: string;
 	isBash: boolean;
+	command: string;
 	streamed: string;
+	contentStreamed: string;
 }
 
 function textContent(text: string): JsonObject {
@@ -478,7 +521,8 @@ export class AcpTurnTranslator {
 			case "tool_start": {
 				const toolCallId = ev.callId || this.nextCallId();
 				const isBash = ev.name === "bash";
-				this.openTools.set(toolCallId, { name: ev.name, isBash, streamed: "" });
+				const command = isBash && typeof ev.args.command === "string" ? ev.args.command : "";
+				this.openTools.set(toolCallId, { name: ev.name, isBash, command, streamed: "", contentStreamed: "" });
 				const { kind, title, locations } = classifyTool(ev.name, ev.args);
 				const cwd = this.options.cwd;
 				return [{
@@ -514,6 +558,30 @@ export class AcpTurnTranslator {
 		tool.streamed += chunk;
 		return { sessionUpdate: "tool_call_update", toolCallId, status: "in_progress",
 			_meta: { terminal_output: { terminal_id: toolCallId, data: chunk } } };
+	}
+
+	appendToolOutput(toolCallId: string, chunk: string): JsonObject | null {
+		if (this.options.terminalOutput) return this.appendTerminalOutput(toolCallId, chunk);
+		const tool = this.openTools.get(toolCallId);
+		if (!tool?.isBash || !chunk) return null;
+		tool.streamed += chunk;
+		let visible = tool.streamed;
+		if (tool.command) {
+			const header = `$ ${tool.command}\n`;
+			if (header.startsWith(visible)) return null;
+			if (visible.startsWith(header)) visible = visible.slice(header.length);
+		}
+		if (visible.length > STANDARD_TOOL_OUTPUT_MAX_CHARS) {
+			visible = visible.slice(0, STANDARD_TOOL_OUTPUT_MAX_CHARS);
+		}
+		if (!visible || visible === tool.contentStreamed) return null;
+		tool.contentStreamed = visible;
+		return {
+			sessionUpdate: "tool_call_update",
+			toolCallId,
+			status: "in_progress",
+			content: toolContent(visible),
+		};
 	}
 
 	private endTool(ev: Extract<AcpSessionEvent, { type: "tool_end" }>): JsonObject[] {

@@ -70,7 +70,7 @@ The compatibility baseline is Microsoft FreeHand at [`a60d2bf0`](https://github.
 - **Minimal model surface:** A headless run starts with the verbatim upstream prompt and a single `bash` tool. The model selects its own commands, per-call `timeout_s`, background jobs, and context pruning. MCP tools are invoked through the shell.
 - **Model-managed context:** Before each request, the runtime checks `transcript.json` for model edits and adopts valid changes. If the provider API rejects an edited transcript, the runtime restores the last accepted transcript and appends an error note.
 - **Per-turn meter:** After each turn, the runtime appends token usage (including cached share), cost when known, context size, and elapsed time. A completed text reply without tool calls ends the turn; a reply truncated by `max_output_tokens` continues automatically.
-- **Opt-in compaction and trust:** Automatic compaction is disabled by default. Interactive sessions append the upstream progress instructions and include project `AGENTS.md` and skills in the first user message only when the workspace directory is trusted.
+- **Opt-in compaction and trust:** Automatic compaction is disabled by default. Interactive sessions append the upstream progress instructions and include project `AGENTS.md`, commands, and skills only when the workspace directory is trusted. In trusted workspaces, FreeHandTS also discovers upstream-compatible `.freehand/skills` and `.freehand/commands` directories at lower precedence than native `.freehandts/skills` and `.freehandts/commands` (lowest to highest: `~/.freehandts/*` < `<gitRoot>/.agents/skills` < `<gitRoot>/.freehand/*` < `<gitRoot>/.freehandts/*` < `<cwd>/.agents/skills` < `<cwd>/.freehand/*` < `<cwd>/.freehandts/*`). Untrusted workspaces never load project commands or skills from either directory.
 
 Intentional differences from upstream:
 
@@ -89,8 +89,9 @@ Run `fht --help` for the full set of options. For an existing compatible endpoin
 # Interactive TUI in the current directory
 fht
 
-# Continue the latest session or resume by ID
+# Continue the latest session, open the interactive picker, or resume by ID
 fht -c
+fht --resume
 fht --resume SESSION_ID
 
 # Headless task (activity on stderr, final answer on stdout)
@@ -108,7 +109,10 @@ fht acp
 # Stdin/stdout JSONL RPC server
 fht --rpc
 
-# Follow a live or recent interactive turn from another process
+# List, export (Markdown or standalone rich HTML), and follow sessions
+fht sessions --limit 10
+fht sessions export SESSION_ID --html -o session.html
+fht sessions export SESSION_ID --format html
 fht sessions follow SESSION_ID --json
 
 # Register and call an MCP server
@@ -116,9 +120,10 @@ fht mcp add files --persistent -- npx -y @modelcontextprotocol/server-filesystem
 fht mcp tools files
 fht mcp call files list_allowed_directories '{}'
 
-# Diagnostics, trace verification, and storage cleanup
+# Diagnostics, live provider check (incurs API usage/cost), trace verification, and storage cleanup
 fht doctor
-fht trace --verify
+fht check
+fht trace SESSION_ID --verify
 fht gc --dry-run
 ```
 

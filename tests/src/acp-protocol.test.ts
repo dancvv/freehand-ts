@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { JsonObject, TurnStatus } from "@freehandts/core";
 import {
-	AcpError, AcpTurnTranslator, JSONRPC_INVALID_PARAMS,
+	ACP_RESOURCE_BLOB_MAX_BYTES, AcpError, AcpTurnTranslator, JSONRPC_INVALID_PARAMS,
 	parseJsonRpcMessage, encodeJsonRpcResult, encodeJsonRpcError, encodeJsonRpcNotification, encodeSessionUpdate,
 	parseInitializeRequest, buildInitializeResponse,
 	parseNewSessionParams, parseLoadSessionParams, parseResumeSessionParams, parseListSessionsParams,
@@ -10,7 +10,7 @@ import {
 	parseSetConfigOptionParams, parseAuthenticateParams,
 	buildConfigOptions, buildNewSessionResponse, buildLoadSessionResponse, buildResumeSessionResponse,
 	buildListSessionsResponse, buildCloseSessionResponse, buildSetConfigOptionResponse, buildPromptResponse,
-	buildAvailableCommandsUpdate, buildUsageUpdate, convertAcpPromptBlocks, classifyTool, parseBashExitCode,
+	buildAvailableCommandsUpdate, buildUsageUpdate, convertAcpPromptBlocks, decodeUtf8ResourceBlob, classifyTool, parseBashExitCode,
 	mapTurnStatusToStopReason, type AcpStopReason,
 } from "../../packages/cli/dist/acp-protocol.js";
 
@@ -154,6 +154,56 @@ test("prompt conversion preserves text, separates references, fences embedded te
 	assert.deepEqual(result.images, ["data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB", "data:image/png;base64,CCCC"]
 		.map(image_url => ({ type: "input_image", image_url, detail: "auto" })));
 	assert.deepEqual(result.unsupportedBlocks, ["audio", "future"]);
+});
+
+test("resource.blob decodes bounded valid UTF-8 and retains binary/invalid omission", () => {
+	const utf8Source = "const greeting = '你好 🌍';\n```\nfenced\n```\n";
+	const validBlob = Buffer.from(utf8Source, "utf8").toString("base64");
+	const invalidUtf8Blob = Buffer.from([0xff, 0xfe, 0x80]).toString("base64");
+	const nulBinaryBlob = Buffer.from([0x61, 0x00, 0x62]).toString("base64");
+	const oversizedBlob = Buffer.alloc(ACP_RESOURCE_BLOB_MAX_BYTES + 1, 0x61).toString("base64");
+
+	assert.equal(decodeUtf8ResourceBlob(validBlob, "text/plain"), utf8Source);
+	assert.equal(decodeUtf8ResourceBlob(validBlob, "application/octet-stream"), utf8Source);
+	assert.equal(decodeUtf8ResourceBlob(validBlob, "application/pdf"), null);
+	assert.equal(decodeUtf8ResourceBlob(invalidUtf8Blob, "text/plain"), null);
+	assert.equal(decodeUtf8ResourceBlob(nulBinaryBlob, "text/plain"), null);
+	assert.equal(decodeUtf8ResourceBlob("NOT_VALID_BASE64", "text/plain"), null);
+	assert.equal(decodeUtf8ResourceBlob(oversizedBlob, "text/plain"), null);
+
+	const converted = convertAcpPromptBlocks([
+		{ type: "resource", resource: { uri: "file:///work/hello.ts", mimeType: "text/plain", blob: validBlob } },
+		{ type: "resource", resource: { uri: "file:///work/bad-utf8.bin", mimeType: "application/octet-stream", blob: invalidUtf8Blob } },
+		{ type: "resource", resource: { uri: "file:///work/nul.bin", mimeType: "text/plain", blob: nulBinaryBlob } },
+		{ type: "resource", resource: { uri: "file:///work/huge.txt", mimeType: "text/plain", blob: oversizedBlob } },
+	], "/work");
+	assert.ok(converted.text.includes(`<file path="hello.ts">\n\`\`\`\`\n${utf8Source}\n\`\`\`\`\n</file>`));
+	assert.ok(converted.text.includes('<file path="bad-utf8.bin" mimeType="application/octet-stream" encoding="base64"/> (binary resource omitted)'));
+	assert.ok(converted.text.includes('<file path="nul.bin" mimeType="text/plain" encoding="base64"/> (binary resource omitted)'));
+	assert.ok(converted.text.includes('<file path="huge.txt" mimeType="text/plain" encoding="base64"/> (binary resource omitted)'));
+});
+
+test("translator streams standard running bash output for non-extension clients without terminal metadata", () => {
+	const standard = new AcpTurnTranslator({ terminalOutput: false, sessionCompaction: false, cwd: "/work" });
+	assert.equal(standard.translate({ ...bashStart, callId: "s1" })[0]?.toolCallId, "s1");
+	assert.equal(standard.appendToolOutput("s1", "$ echo hi\n"), null);
+	const first = standard.appendToolOutput("s1", "hello ");
+	assert.deepEqual(first, {
+		sessionUpdate: "tool_call_update",
+		toolCallId: "s1",
+		status: "in_progress",
+		content: [{ type: "content", content: { type: "text", text: "hello " } }],
+	});
+	assert.equal("_meta" in first, false);
+	const second = standard.appendToolOutput("s1", "world\n");
+	assert.deepEqual(second, {
+		sessionUpdate: "tool_call_update",
+		toolCallId: "s1",
+		status: "in_progress",
+		content: [{ type: "content", content: { type: "text", text: "hello world\n" } }],
+	});
+	assert.equal(standard.appendTerminalOutput("s1", "ignored"), null);
+	assert.equal(standard.translate({ ...bashEnd, callId: "s1" })[0]?.status, "completed");
 });
 
 test("bash exit parsing uses the actual runtime marker and keeps prior output", () => {

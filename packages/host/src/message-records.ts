@@ -1,8 +1,11 @@
-import { withoutContextPrefix } from "@freehandts/core";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { isJsonObject, withoutContextPrefix } from "@freehandts/core";
 
 const MAX_RECORD_TEXT_LENGTH = 4000;
 const MAX_DP_CELLS = 2_000_000;
 const TIME_TIE_EPSILON = 1e-6;
+export const SAFE_PICTURE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export interface MatchableMessageRecord {
 	readonly items?: number;
@@ -10,6 +13,10 @@ export interface MatchableMessageRecord {
 	readonly text: string;
 	readonly time?: number;
 	readonly pictures?: readonly string[];
+}
+
+export interface MessageRecord extends MatchableMessageRecord {
+	readonly time: number;
 }
 
 export interface MatchableUserTurn {
@@ -529,4 +536,101 @@ export function keptRecordPrefixLength<TRecord extends MatchableMessageRecord>(
 		}
 	}
 	return 0;
+}
+
+export function listStoredImages(sessionDir: string): string[] {
+	const folder = join(sessionDir, "images");
+	if (!existsSync(folder)) return [];
+	try {
+		const st = lstatSync(folder);
+		if (!st.isDirectory() || st.isSymbolicLink()) return [];
+		return readdirSync(folder)
+			.filter((name) => SAFE_PICTURE_NAME.test(name) && !name.includes(".."))
+			.filter((name) => {
+				try {
+					const entryStat = lstatSync(join(folder, name));
+					return entryStat.isFile() && !entryStat.isSymbolicLink();
+				} catch {
+					return false;
+				}
+			})
+			.sort();
+	} catch {
+		return [];
+	}
+}
+
+export function parseMessageRecord(value: unknown): MessageRecord | null {
+	if (!isJsonObject(value)) return null;
+	const text = typeof value["text"] === "string" ? value["text"] : "";
+	const time = typeof value["time"] === "number" && Number.isFinite(value["time"]) ? value["time"] : 0;
+	const itemsRaw = value["items"];
+	const items = typeof itemsRaw === "number" && Number.isInteger(itemsRaw) && itemsRaw >= 0 ? itemsRaw : undefined;
+	const commitRaw = value["commit"];
+	const commit = typeof commitRaw === "string" && commitRaw.length > 0 ? commitRaw : commitRaw === null ? null : undefined;
+	const picturesRaw = value["pictures"];
+	const pictures = Array.isArray(picturesRaw)
+		? picturesRaw.filter((item): item is string => typeof item === "string" && SAFE_PICTURE_NAME.test(item) && !item.includes(".."))
+		: undefined;
+	return {
+		text,
+		time,
+		...(items !== undefined ? { items } : {}),
+		...(commit !== undefined ? { commit } : {}),
+		...(pictures !== undefined ? { pictures } : {}),
+	};
+}
+
+export function readMessageRecords(sessionDir: string): MessageRecord[] {
+	const msgPath = join(sessionDir, "messages.json");
+	if (!existsSync(msgPath)) return [];
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(msgPath, "utf8"));
+		if (!Array.isArray(parsed)) return [];
+		const out: MessageRecord[] = [];
+		for (const entry of parsed) {
+			const record = parseMessageRecord(entry);
+			if (record) out.push(record);
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+export interface TimelinePictureUser extends MatchableUserTurn {
+	readonly imageStart?: number;
+}
+
+export function resolveTimelinePictures(
+	sessionDir: string,
+	acceptedUsers: readonly TimelinePictureUser[],
+	records: readonly MatchableMessageRecord[] = readMessageRecords(sessionDir),
+): ReadonlyArray<readonly string[]> {
+	const storedNames = listStoredImages(sessionDir);
+	const storedSet = new Set(storedNames);
+	const matched = matchMessageRecords(acceptedUsers, records);
+	const claimedPictures = new Set<string>();
+	let hasModernRecords = false;
+	for (const rec of records) {
+		if (rec.pictures !== undefined || rec.items !== undefined) hasModernRecords = true;
+		for (const name of rec.pictures ?? []) claimedPictures.add(name);
+	}
+	return acceptedUsers.map((entry, idx) => {
+		const record = matched[idx] ?? null;
+		if (record !== null && (record.pictures !== undefined || record.items !== undefined)) {
+			return (record.pictures ?? []).filter((name) => storedSet.has(name));
+		}
+		if (record === null && hasModernRecords) {
+			return [];
+		}
+		const count = entry.images ?? 0;
+		const start = entry.imageStart ?? 0;
+		const out: string[] = [];
+		for (let k = 0; k < count; k += 1) {
+			const name = storedNames[start + k];
+			if (name && !claimedPictures.has(name)) out.push(name);
+		}
+		return out;
+	});
 }
