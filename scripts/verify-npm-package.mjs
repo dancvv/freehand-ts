@@ -661,9 +661,15 @@ async function startInstalledWeb(fhtBin, workDir, env) {
 		const html = await authedPage.text();
 		assert.match(html, /<title>FreeHandTS<\/title>/);
 		const baseUrl = new URL(launchUrl).origin;
-		for (const asset of ["/renderer.bundle.js", "/web-bridge.js"]) {
+		for (const [asset, expectedType] of [
+			["/renderer.bundle.js", /javascript/],
+			["/web-bridge.js", /javascript/],
+			["/Temml-Local.css", /text\/css/],
+			["/Temml.woff2", /font\/woff2/],
+		]) {
 			const assetResp = await fetch(`${baseUrl}${asset}`, { headers: { cookie } });
 			assert.equal(assetResp.status, 200, `Expected HTTP 200 for ${asset}`);
+			assert.match(assetResp.headers.get("content-type") ?? "", expectedType, `Unexpected content-type for ${asset}`);
 		}
 		const rpc = async (channel, value, windowId = "web_verify_window") => {
 			const resp = await fetch(`${baseUrl}/api/rpc/${encodeURIComponent(channel)}`, {

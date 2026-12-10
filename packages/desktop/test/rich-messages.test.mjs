@@ -3,11 +3,15 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Marked } from "marked";
 import { readDraftImage, storeImage } from "../dist/composer-store.js";
-import { readHistory, readHistoryReplay, readStoredSessionImage } from "../dist/history.js";
 import {
-	extractMathFromMarkdown,
+	readHistory,
+	readHistoryReplay,
+	readStoredSessionImage,
+	readTranscriptSessionImage,
+} from "../dist/history.js";
+import {
+	createMathMarkdown,
 	isAllowedMathSource,
 	looksLikeMath,
 	MAX_MATH_SOURCE_LENGTH,
@@ -28,13 +32,65 @@ const pngC = Buffer.from(
 	"base64",
 );
 
+const pngADataUrl = `data:image/png;base64,${pngA.toString("base64")}`;
+const pngBDataUrl = `data:image/png;base64,${pngB.toString("base64")}`;
+const pngCDataUrl = `data:image/png;base64,${pngC.toString("base64")}`;
+
+const md = createMathMarkdown();
+
+function collectMathTokens(tokens, out = []) {
+	for (const token of tokens ?? []) {
+		if (!token || typeof token !== "object") continue;
+		if (token.type === "mathBlock" || token.type === "mathInline") {
+			out.push(token);
+			continue;
+		}
+		if (Array.isArray(token.tokens)) collectMathTokens(token.tokens, out);
+		if (Array.isArray(token.items)) {
+			for (const item of token.items) collectMathTokens(item.tokens, out);
+		}
+		if (Array.isArray(token.header)) {
+			for (const cell of token.header) collectMathTokens(cell.tokens, out);
+		}
+		if (Array.isArray(token.rows)) {
+			for (const row of token.rows) {
+				for (const cell of row) collectMathTokens(cell.tokens, out);
+			}
+		}
+	}
+	return out;
+}
+
+function collectCodeTexts(tokens, out = []) {
+	for (const token of tokens ?? []) {
+		if (!token || typeof token !== "object") continue;
+		if (token.type === "code" || token.type === "codespan") {
+			out.push({ type: token.type, text: token.text });
+			continue;
+		}
+		if (Array.isArray(token.tokens)) collectCodeTexts(token.tokens, out);
+		if (Array.isArray(token.items)) {
+			for (const item of token.items) collectCodeTexts(item.tokens, out);
+		}
+		if (Array.isArray(token.header)) {
+			for (const cell of token.header) collectCodeTexts(cell.tokens, out);
+		}
+		if (Array.isArray(token.rows)) {
+			for (const row of token.rows) {
+				for (const cell of row) collectCodeTexts(cell.tokens, out);
+			}
+		}
+	}
+	return out;
+}
+
 async function makeTempDir(t) {
 	const dir = await mkdtemp(join(tmpdir(), "freehand-rich-msg-"));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	return dir;
 }
 
-test("offline math renders inline, block, matrices, cases, arrays, and annotations as pure MathML", () => {
+test("offline math renders inline, block, matrices, cases, arrays, accents, equations, and annotations as pure MathML", () => {
 	const samples = [
 		["$x^2$", false, "<msup>"],
 		[String.raw`\(\alpha + \beta\)`, false, "α"],
@@ -52,13 +108,18 @@ test("offline math renders inline, block, matrices, cases, arrays, and annotatio
 		[String.raw`$$\begin{cases} x^2 & \text{if } x \ge 0 \\ -x & \text{otherwise} \end{cases}$$`, true, "<mtext>"],
 		[String.raw`$$\begin{array}{c|c} \hline 1 & 2 \\ \hline 3 & 4 \\ \hline \end{array}$$`, true, "border-top"],
 		[String.raw`$$\boxed{x = 1}$$`, true, "border:1px solid"],
+		[String.raw`$\overline{x+y}$`, false, "tml-overline"],
+		[String.raw`$\underline{a+b}$`, false, "tml-underline"],
+		[String.raw`$\cancel{x}$`, false, "upstrike"],
+		[String.raw`\begin{equation} E = mc^2 \end{equation}`, true, "tml-eqn"],
 	];
 	for (const [markdown, expectedDisplay, expectedFragment] of samples) {
-		const extracted = extractMathFromMarkdown(markdown);
-		assert.equal(extracted.expressions.length, 1, `expected 1 formula for ${markdown}`);
-		const expr = extracted.expressions[0];
+		const tokens = md.lexer(markdown);
+		const exprs = collectMathTokens(tokens);
+		assert.equal(exprs.length, 1, `expected 1 formula for ${markdown}`);
+		const expr = exprs[0];
 		assert.equal(expr.display, expectedDisplay, `display mismatch for ${markdown}`);
-		const mathml = renderMathToString(expr.source, expr.display);
+		const mathml = renderMathToString(expr.text, expr.display);
 		assert.ok(mathml, `expected MathML for ${markdown}`);
 		assert.ok(mathml.includes("<math"), `missing <math> for ${markdown}`);
 		assert.ok(mathml.includes('encoding="application/x-tex"'), `missing TeX annotation for ${markdown}`);
@@ -67,15 +128,86 @@ test("offline math renders inline, block, matrices, cases, arrays, and annotatio
 	}
 });
 
+test("real Markdown lexical boundaries keep indented code, multi-line codespans, and list-nested fenced tex literal with zero placeholders", () => {
+	// 1. 4-space indented code block containing $x$ and $$y$$
+	const indented = "Intro:\n\n    $x$\n    $$y$$\n\nAfter: $z^2$";
+	const indentedTokens = md.lexer(indented);
+	assert.ok(!JSON.stringify(indentedTokens).includes("FHTMATH"), "placeholder must never exist");
+	const indentedCodes = collectCodeTexts(indentedTokens);
+	assert.equal(indentedCodes.length, 1);
+	assert.equal(indentedCodes[0].type, "code");
+	assert.equal(indentedCodes[0].text, "$x$\n$$y$$");
+	const indentedMath = collectMathTokens(indentedTokens);
+	assert.equal(indentedMath.length, 1);
+	assert.equal(indentedMath[0].text, "z^2");
+
+	// 2. Multi-line backtick inline code span
+	const multilineCode = "Check `$x$\n$y$` and ``$a$\n$b$`` then $c^2$.";
+	const multilineTokens = md.lexer(multilineCode);
+	assert.ok(!JSON.stringify(multilineTokens).includes("FHTMATH"));
+	const multilineCodes = collectCodeTexts(multilineTokens);
+	assert.equal(multilineCodes.length, 2);
+	assert.equal(multilineCodes[0].text, "$x$ $y$");
+	assert.equal(multilineCodes[1].text, "$a$ $b$");
+	const multilineMath = collectMathTokens(multilineTokens);
+	assert.equal(multilineMath.length, 1);
+	assert.equal(multilineMath[0].text, "c^2");
+
+	// 3. Fenced tex code inside list items + legitimate math after the list
+	const listFenceLoose = [
+		"- Example inside list:",
+		"",
+		"  ```tex",
+		"  $x$",
+		"  $$a + b$$",
+		"  ```",
+		"",
+		"- Second item",
+		"",
+		"After list: $z^2 + 1$ and",
+		"",
+		"$$",
+		"\\frac{1}{2}",
+		"$$",
+	].join("\n");
+	const looseTokens = md.lexer(listFenceLoose);
+	assert.ok(!JSON.stringify(looseTokens).includes("FHTMATH"));
+	const looseCodes = collectCodeTexts(looseTokens);
+	assert.equal(looseCodes.length, 1);
+	assert.equal(looseCodes[0].text, "$x$\n$$a + b$$");
+	const looseMath = collectMathTokens(looseTokens);
+	assert.deepEqual(
+		looseMath.map((t) => t.text),
+		["z^2 + 1", "\\frac{1}{2}"],
+	);
+
+	// Tight list with fenced tex on first line of item
+	const listFenceTight = [
+		"- ```tex",
+		"  $x$",
+		"  ```",
+		"",
+		"Legitimate after: $\\alpha + \\beta$",
+	].join("\n");
+	const tightTokens = md.lexer(listFenceTight);
+	assert.ok(!JSON.stringify(tightTokens).includes("FHTMATH"));
+	assert.equal(collectCodeTexts(tightTokens).length, 1);
+	assert.equal(collectCodeTexts(tightTokens)[0].text, "$x$");
+	assert.deepEqual(
+		collectMathTokens(tightTokens).map((t) => t.text),
+		["\\alpha + \\beta"],
+	);
+});
+
 test("short inline formulas match while currency, shell variables, code, and escaped dollars stay plain text", () => {
 	const mathCases = [
 		"$f(x)$", "$O(n)$", "$f'(x)$", "$(a, b)$", "$[a, b]$",
 		"$x, y, z$", "$-x$", "$x!$", "$(a-b)/c$", "$0$",
 	];
 	for (const sample of mathCases) {
-		const extracted = extractMathFromMarkdown(`so ${sample} holds`);
-		assert.equal(extracted.expressions.length, 1, `expected math for ${sample}`);
-		assert.ok(renderMathToString(extracted.expressions[0].source, false), `failed to compile ${sample}`);
+		const exprs = collectMathTokens(md.lexer(`so ${sample} holds`));
+		assert.equal(exprs.length, 1, `expected math for ${sample}`);
+		assert.ok(renderMathToString(exprs[0].text, false), `failed to compile ${sample}`);
 	}
 
 	const nonMathCases = [
@@ -102,20 +234,24 @@ test("short inline formulas match while currency, shell variables, code, and esc
 		"$f$(x) and the $n$th",
 		"```latex\n$\\frac{x}{y}$\n```",
 		"~~~tex\n\\begin{equation}\nx = 1\n\\end{equation}\n~~~",
+		"    $x$\n    $$a + b$$",
+		"`$x$\n$y$`",
 		String.raw`write \begin{equation} to open one`,
 		"\\begin{equation}\nx = 1",
 		"$$\\frac{x}{",
 	];
 	for (const sample of nonMathCases) {
-		const extracted = extractMathFromMarkdown(sample);
-		assert.equal(extracted.expressions.length, 0, `unexpected math extracted from: ${sample}`);
+		const tokens = md.lexer(sample);
+		assert.ok(!JSON.stringify(tokens).includes("FHTMATH"), `placeholder leaked for: ${sample}`);
+		const exprs = collectMathTokens(tokens);
+		assert.equal(exprs.length, 0, `unexpected math extracted from: ${sample}`);
 	}
 	assert.equal(looksLikeMath("3.50"), false);
 	assert.equal(looksLikeMath("x^2"), true);
 });
 
-test("table cells preserve | and \\| inside math while keeping currency cells untouched", () => {
-	const md = [
+test("table cells preserve | and \\| inside math while keeping currency and code cells untouched", () => {
+	const tableMd = [
 		"| quantity | formula |",
 		"|---|---|",
 		"| absolute | $|x|$ |",
@@ -124,53 +260,51 @@ test("table cells preserve | and \\| inside math while keeping currency cells un
 		"| price | tea $5 and cake $7 |",
 		"| code | `a | b` and c \\| d |",
 	].join("\n");
-	const extracted = extractMathFromMarkdown(md);
-	assert.equal(extracted.expressions.length, 3);
-	assert.deepEqual(
-		extracted.expressions.map((e) => e.source),
-		["|x|", "P(A | B)", "\\|x\\|"],
-	);
-	for (const expr of extracted.expressions) {
-		assert.ok(renderMathToString(expr.source, false));
-	}
-	const marked = new Marked({ gfm: true });
-	const tokens = marked.lexer(extracted.text);
+	const tokens = md.lexer(tableMd);
 	const table = tokens.find((token) => token.type === "table");
 	assert.ok(table && table.type === "table");
 	assert.equal(table.rows.length, 5);
 	for (const row of table.rows) {
 		assert.equal(row.length, 2, "table row split unexpectedly on math pipe");
 	}
+	const exprs = collectMathTokens(tokens);
+	assert.equal(exprs.length, 3);
+	assert.deepEqual(
+		exprs.map((e) => e.text),
+		["|x|", "P(A | B)", "\\|x\\|"],
+	);
+	for (const expr of exprs) {
+		assert.ok(renderMathToString(expr.text, false));
+	}
 });
 
 test("display math works in list items, bare environments, trailing punctuation, and \\\\$$ endings", () => {
 	const listMd = "- First item:\n  $$\n  E = mc^2\n  $$\n  and more\n- Second";
-	const listRes = extractMathFromMarkdown(listMd);
-	assert.equal(listRes.expressions.length, 1);
-	assert.equal(listRes.expressions[0].block, true);
-	assert.equal(listRes.expressions[0].source, "E = mc^2");
+	const listExprs = collectMathTokens(md.lexer(listMd));
+	assert.equal(listExprs.length, 1);
+	assert.equal(listExprs[0].display, true);
+	assert.equal(listExprs[0].text, "E = mc^2");
 
 	const punctMd = "so:\n$$\n- x + y\n$$.\nnext";
-	const punctRes = extractMathFromMarkdown(punctMd);
-	assert.equal(punctRes.expressions.length, 1);
-	assert.equal(punctRes.expressions[0].display, true);
-	assert.equal(punctRes.expressions[0].block, false);
-	const marked = new Marked({ gfm: true });
-	assert.ok(!marked.lexer(punctRes.text).some((tok) => tok.type === "list"));
+	const punctTokens = md.lexer(punctMd);
+	assert.ok(!punctTokens.some((tok) => tok.type === "list"), "math body must not become a Markdown list");
+	const punctExprs = collectMathTokens(punctTokens);
+	assert.equal(punctExprs.length, 1);
+	assert.equal(punctExprs[0].display, true);
 
-	const trailingSlash = extractMathFromMarkdown(String.raw`so $$a = 1 \\$$ holds`);
-	assert.equal(trailingSlash.expressions.length, 1);
-	assert.equal(trailingSlash.expressions[0].display, true);
+	const trailingSlash = collectMathTokens(md.lexer(String.raw`so $$a = 1 \\$$ holds`));
+	assert.equal(trailingSlash.length, 1);
+	assert.equal(trailingSlash[0].display, true);
 
-	const bareEnv = extractMathFromMarkdown("Then:\n\n\\begin{equation}\nx = 1\n\\end{equation}\n\nafter");
-	assert.equal(bareEnv.expressions.length, 1);
-	assert.equal(bareEnv.expressions[0].block, true);
-	assert.ok(renderMathToString(bareEnv.expressions[0].source, true));
+	const bareEnv = collectMathTokens(md.lexer("Then:\n\n\\begin{equation}\nx = 1\n\\end{equation}\n\nafter"));
+	assert.equal(bareEnv.length, 1);
+	assert.equal(bareEnv[0].type, "mathBlock");
+	assert.ok(renderMathToString(bareEnv[0].text, true));
 
-	const multiLineParen = extractMathFromMarkdown("before\n\\(x +\ny\\)\nafter");
-	assert.equal(multiLineParen.expressions.length, 1);
-	assert.equal(multiLineParen.expressions[0].display, false);
-	assert.ok(renderMathToString(multiLineParen.expressions[0].source, false));
+	const multiLineParen = collectMathTokens(md.lexer("before\n\\(x +\ny\\)\nafter"));
+	assert.equal(multiLineParen.length, 1);
+	assert.equal(multiLineParen[0].display, false);
+	assert.ok(renderMathToString(multiLineParen[0].text, false));
 });
 
 test("restrictive math defaults reject disallowed, malformed, deeply nested, and oversized TeX", () => {
@@ -200,7 +334,7 @@ test("restrictive math defaults reject disallowed, malformed, deeply nested, and
 	assert.equal(isAllowedMathSource("x".repeat(MAX_MATH_SOURCE_LENGTH + 1)), false);
 });
 
-test("scoped draft and stored session images validate hashes, filenames, symlinks, and integrity", async (t) => {
+test("scoped draft, stored, and transcript session images validate bounds, roles, magic bytes, and symlinks", async (t) => {
 	const root = await makeTempDir(t);
 	const home = join(root, "home");
 	const sessionA = join(home, "sessions", "sess-a");
@@ -214,22 +348,18 @@ test("scoped draft and stored session images validate hashes, filenames, symlink
 	const draftRef = storeImage(sessionA, "shot.png", pngA, home);
 	const loadedDraft = readDraftImage(sessionA, draftRef.hash, home);
 	assert.equal(loadedDraft.mime, "image/png");
-	assert.equal(loadedDraft.dataUrl, `data:image/png;base64,${pngA.toString("base64")}`);
+	assert.equal(loadedDraft.dataUrl, pngADataUrl);
 
-	// Cross-session draft read fails
 	assert.throws(() => readDraftImage(sessionB, draftRef.hash, home));
-	// Malformed draft hash fails
 	assert.throws(() => readDraftImage(sessionA, "../secret.png", home));
 	assert.throws(() => readDraftImage(sessionA, "not-a-hash", home));
 
-	// Stored session image read succeeds for valid regular file
 	await writeFile(join(sessionA, "images", "0001.png"), pngB);
 	const loadedStored = readStoredSessionImage(sessionA, "0001.png");
 	assert.equal(loadedStored.mime, "image/png");
 	assert.equal(loadedStored.name, "0001.png");
-	assert.equal(loadedStored.dataUrl, `data:image/png;base64,${pngB.toString("base64")}`);
+	assert.equal(loadedStored.dataUrl, pngBDataUrl);
 
-	// Path traversal, non-images, cross-session, and symlinks are rejected
 	assert.throws(() => readStoredSessionImage(sessionA, "../secret.png"));
 	assert.throws(() => readStoredSessionImage(sessionA, "sub/0001.png"));
 	assert.throws(() => readStoredSessionImage(sessionB, "0001.png"));
@@ -238,6 +368,263 @@ test("scoped draft and stored session images validate hashes, filenames, symlink
 	if (process.platform !== "win32") {
 		await symlink(join(root, "secret.png"), join(sessionA, "images", "0003.png"));
 		assert.throws(() => readStoredSessionImage(sessionA, "0003.png"));
+	}
+
+	// Transcript-backed image validation
+	await writeFile(
+		join(sessionA, "transcript.json"),
+		JSON.stringify({
+			items: [
+				{
+					role: "user",
+					content: [
+						{ type: "input_text", text: "ok" },
+						{ type: "input_image", image_url: pngBDataUrl },
+						{ type: "input_image", image_url: "https://example.com/remote.png" },
+						{ type: "input_image", image_url: `data:image/png;base64,${Buffer.from("not-png").toString("base64")}` },
+					],
+				},
+				{
+					role: "assistant",
+					content: [{ type: "input_image", image_url: pngCDataUrl }],
+				},
+				{
+					role: "user",
+					content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }],
+				},
+			],
+		}),
+	);
+	const loadedTranscript = readTranscriptSessionImage(sessionA, 0, 0, "steered.png");
+	assert.equal(loadedTranscript.mime, "image/png");
+	assert.equal(loadedTranscript.dataUrl, pngBDataUrl);
+	assert.equal(loadedTranscript.name, "steered.png");
+	// Reject remote URL, bad magic bytes, assistant role, tool_result user item, OOB/negative indices
+	assert.throws(() => readTranscriptSessionImage(sessionA, 0, 1));
+	assert.throws(() => readTranscriptSessionImage(sessionA, 0, 2));
+	assert.throws(() => readTranscriptSessionImage(sessionA, 1, 0));
+	assert.throws(() => readTranscriptSessionImage(sessionA, 2, 0));
+	assert.throws(() => readTranscriptSessionImage(sessionA, -1, 0));
+	assert.throws(() => readTranscriptSessionImage(sessionA, 99, 0));
+	assert.throws(() => readTranscriptSessionImage(sessionA, 0, 99));
+	if (process.platform !== "win32") {
+		await symlink(join(sessionA, "transcript.json"), join(sessionB, "transcript.json"));
+		assert.throws(() => readTranscriptSessionImage(sessionB, 0, 0));
+	}
+});
+
+test("readHistoryReplay recovers Steer now (queued) images for identical-text turns without cross-binding or base64 leakage", async (t) => {
+	const root = await makeTempDir(t);
+	const dir = join(root, "steer-session");
+	await Promise.all([
+		mkdir(join(dir, "log"), { recursive: true }),
+		mkdir(join(dir, "images"), { recursive: true }),
+	]);
+	await writeFile(join(dir, "images", "0001.png"), pngA);
+	await writeFile(join(dir, "images", "0002.png"), pngC);
+
+	const journal = [
+		{ kind: "user", text: "Same prompt", images: 1, ts: 10 },
+		{ kind: "tool_call", call_id: "c1", name: "bash", args: JSON.stringify({ command: "echo hi" }) },
+		{ kind: "tool_result", call_id: "c1", exit_code: 0, duration_s: 0.1 },
+		{ kind: "user", text: "Same prompt", images: 1, queued: true, steered: true, ts: 15 },
+		{ kind: "assistant", text: "First reply" },
+		{ kind: "user", text: "Same prompt", images: 1, ts: 20 },
+		{ kind: "assistant", text: "Second reply" },
+	];
+	const items = [
+		{
+			role: "user",
+			content: [
+				{ type: "input_text", text: "Same prompt" },
+				{ type: "input_image", image_url: pngADataUrl },
+			],
+		},
+		{ type: "function_call", call_id: "c1", name: "bash", arguments: JSON.stringify({ command: "echo hi" }) },
+		{ type: "function_call_output", call_id: "c1", output: "hi" },
+		{
+			role: "user",
+			content: [
+				{ type: "input_text", text: "Same prompt" },
+				{ type: "input_image", image_url: pngBDataUrl },
+			],
+		},
+		{ role: "assistant", content: [{ type: "output_text", text: "First reply" }] },
+		{
+			role: "user",
+			content: [
+				{ type: "input_text", text: "Same prompt" },
+				{ type: "input_image", image_url: pngCDataUrl },
+			],
+		},
+		{ role: "assistant", content: [{ type: "output_text", text: "Second reply" }] },
+	];
+	await writeFile(join(dir, "log", "journal.jsonl"), journal.map((ev) => JSON.stringify(ev)).join("\n") + "\n");
+	await writeFile(join(dir, "transcript.json"), JSON.stringify({ items }));
+	await writeFile(
+		join(dir, "messages.json"),
+		JSON.stringify([
+			{ items: 0, commit: null, text: "Same prompt", time: 10, pictures: ["0001.png"] },
+			{ items: 5, commit: null, text: "Same prompt", time: 20, pictures: ["0002.png"] },
+		]),
+	);
+
+	const replay = readHistoryReplay({ directory: dir, items, provider: "openai-responses" });
+	assert.ok(!JSON.stringify(replay.entries).includes("data:image/"), "entries must never carry raw base64");
+	const users = replay.entries.filter((entry) => entry.kind === "user");
+	assert.equal(users.length, 3);
+	assert.equal(users[0].text, "Same prompt");
+	assert.deepEqual(users[0].images, [{ kind: "stored", file: "0001.png", name: "0001.png" }]);
+	assert.equal(users[1].text, "Same prompt");
+	assert.deepEqual(users[1].images, [{ kind: "transcript", itemIndex: 3, imageIndex: 0, name: "image-1.png" }]);
+	assert.equal(users[2].text, "Same prompt");
+	assert.deepEqual(users[2].images, [{ kind: "stored", file: "0002.png", name: "0002.png" }]);
+	assert.equal(readTranscriptSessionImage(dir, 3, 0, "image-1.png").dataUrl, pngBDataUrl);
+
+	// Ambiguity fail-closed: if transcript lost one of the 3 identical turns (compaction), B must NOT cross-bind A or C!
+	const compactedItems = items.filter((_, idx) => idx !== 3);
+	const ambiguousReplay = readHistoryReplay({ directory: dir, items: compactedItems, provider: "openai-responses" });
+	const ambiguousUsers = ambiguousReplay.entries.filter((entry) => entry.kind === "user");
+	assert.equal(ambiguousUsers.length, 3);
+	assert.deepEqual(ambiguousUsers[0].images, [{ kind: "stored", file: "0001.png", name: "0001.png" }]);
+	assert.equal(ambiguousUsers[1].images, undefined);
+	assert.equal(ambiguousUsers[1].text, "Same prompt\n[1 image]");
+	assert.deepEqual(ambiguousUsers[2].images, [{ kind: "stored", file: "0002.png", name: "0002.png" }]);
+
+	// Rewind after Steer now (keep Turn 0 + Steered B, drop Turn 1 C)
+	const rewindDir = join(root, "steer-rewind");
+	await Promise.all([mkdir(join(rewindDir, "log"), { recursive: true }), mkdir(join(rewindDir, "images"), { recursive: true })]);
+	await writeFile(join(rewindDir, "images", "0001.png"), pngA);
+	const rewindJournal = [...journal, { kind: "rewind", users: 1 }];
+	const rewindItems = items.slice(0, 5);
+	await writeFile(join(rewindDir, "log", "journal.jsonl"), rewindJournal.map((ev) => JSON.stringify(ev)).join("\n") + "\n");
+	await writeFile(join(rewindDir, "transcript.json"), JSON.stringify({ items: rewindItems }));
+	await writeFile(
+		join(rewindDir, "messages.json"),
+		JSON.stringify([{ items: 0, commit: null, text: "Same prompt", time: 10, pictures: ["0001.png"] }]),
+	);
+	const rewound = readHistoryReplay({ directory: rewindDir, items: rewindItems, provider: "openai-responses" });
+	const rewoundUsers = rewound.entries.filter((entry) => entry.kind === "user");
+	assert.equal(rewoundUsers.length, 2);
+	assert.deepEqual(rewoundUsers[0].images, [{ kind: "stored", file: "0001.png", name: "0001.png" }]);
+	assert.deepEqual(rewoundUsers[1].images, [{ kind: "transcript", itemIndex: 3, imageIndex: 0, name: "image-1.png" }]);
+	assert.equal(readTranscriptSessionImage(rewindDir, 3, 0).dataUrl, pngBDataUrl);
+});
+
+test("readHistoryReplay recovers headless native-embedded images without messages.json across all four providers", async (t) => {
+	const root = await makeTempDir(t);
+	const cases = [
+		{
+			name: "openai-responses",
+			provider: "openai-responses",
+			items: [
+				{
+					role: "user",
+					content: [
+						{ type: "input_text", text: "Inspect responses" },
+						{ type: "input_image", image_url: pngADataUrl },
+					],
+				},
+				{ role: "assistant", content: [{ type: "output_text", text: "Done" }] },
+			],
+			expectedDataUrl: pngADataUrl,
+		},
+		{
+			name: "openai-chat",
+			provider: "openai-chat",
+			items: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "Inspect chat" },
+						{ type: "image_url", image_url: { url: pngBDataUrl } },
+					],
+				},
+				{ role: "assistant", content: "Done" },
+			],
+			expectedDataUrl: pngBDataUrl,
+		},
+		{
+			name: "anthropic",
+			provider: "anthropic",
+			items: [
+				{
+					role: "user",
+					content: [
+						{ type: "tool_result", tool_use_id: "tu_1", content: "ok" },
+						{ type: "text", text: "Inspect anthropic" },
+						{ type: "image", source: { type: "base64", media_type: "image/png", data: pngC.toString("base64") } },
+					],
+				},
+				{ role: "assistant", content: [{ type: "text", text: "Done" }] },
+			],
+			expectedDataUrl: pngCDataUrl,
+		},
+		{
+			name: "gemini",
+			provider: "gemini",
+			items: [
+				{
+					role: "user",
+					parts: [
+						{ text: "Inspect gemini" },
+						{ inlineData: { mimeType: "image/png", data: pngB.toString("base64") } },
+					],
+				},
+				{ role: "model", parts: [{ text: "Done" }] },
+			],
+			expectedDataUrl: pngBDataUrl,
+		},
+	];
+
+	for (const tc of cases) {
+		// Native-only (no journal, no messages.json, no images/)
+		const nativeDir = join(root, `native-${tc.name}`);
+		await mkdir(nativeDir, { recursive: true });
+		await writeFile(join(nativeDir, "transcript.json"), JSON.stringify({ items: tc.items }));
+		const nativeReplay = readHistoryReplay({ directory: nativeDir, items: tc.items, provider: tc.provider });
+		const nativeUsers = nativeReplay.entries.filter((e) => e.kind === "user");
+		assert.equal(nativeUsers.length, 1, `${tc.name}: expected 1 native user`);
+		assert.equal(nativeUsers[0].images?.length, 1, `${tc.name}: expected transcript image ref`);
+		assert.equal(nativeUsers[0].images[0].kind, "transcript");
+		const loadedNative = readTranscriptSessionImage(
+			nativeDir,
+			nativeUsers[0].images[0].itemIndex,
+			nativeUsers[0].images[0].imageIndex,
+		);
+		assert.equal(loadedNative.dataUrl, tc.expectedDataUrl, `${tc.name}: mismatched native image bytes`);
+
+		// Journal-backed headless (with journal.jsonl + context_only entry, no messages.json, no images/)
+		const journalDir = join(root, `journal-${tc.name}`);
+		await mkdir(join(journalDir, "log"), { recursive: true });
+		const itemsWithContext = [
+			{ role: "user", content: "Ran `$ pwd`" },
+			...tc.items,
+		];
+		await writeFile(join(journalDir, "transcript.json"), JSON.stringify({ items: itemsWithContext }));
+		const promptText = `Inspect ${tc.name === "gemini" ? "gemini" : tc.name === "openai-responses" ? "responses" : tc.name === "openai-chat" ? "chat" : "anthropic"}`;
+		await writeFile(
+			join(journalDir, "log", "journal.jsonl"),
+			[
+				{ kind: "user", text: "Ran `$ pwd`", context_only: true },
+				{ kind: "user", text: promptText, images: 1 },
+				{ kind: "assistant", text: "Done" },
+			]
+				.map((ev) => JSON.stringify(ev))
+				.join("\n") + "\n",
+		);
+		const journalReplay = readHistoryReplay({ directory: journalDir, items: itemsWithContext, provider: tc.provider });
+		const journalUsers = journalReplay.entries.filter((e) => e.kind === "user");
+		assert.equal(journalUsers.length, 2, `${tc.name}: expected context_only + user`);
+		assert.equal(journalUsers[0].images, undefined, `${tc.name}: context_only must not receive images`);
+		assert.equal(journalUsers[1].images?.length, 1, `${tc.name}: journal headless user should recover transcript image`);
+		assert.equal(journalUsers[1].images[0].kind, "transcript");
+		const loadedJournal = readTranscriptSessionImage(
+			journalDir,
+			journalUsers[1].images[0].itemIndex,
+			journalUsers[1].images[0].imageIndex,
+		);
+		assert.equal(loadedJournal.dataUrl, tc.expectedDataUrl);
 	}
 });
 
@@ -258,7 +645,6 @@ test("readHistoryReplay aligns restored user images across rewinds, mixed histor
 		await symlink(join(root, "outside.png"), join(dir, "images", "0099.png"));
 	}
 
-	// Rewind scenario: Turn 0 (2 images), Turn 1 (1 image) rewound, then new Turn 1 (2 images) + hostile refs
 	const journal = [
 		{ kind: "user", text: "First turn", images: 2, ts: 10 },
 		{ kind: "assistant", text: "First answer" },
@@ -329,7 +715,7 @@ test("readHistoryReplay aligns restored user images across rewinds, mixed histor
 	]);
 });
 
-test("TimelineCache entriesEqual distinguishes user turns with different image references", () => {
+test("TimelineCache entriesEqual distinguishes draft, stored, and transcript user image references", () => {
 	const draftEntry = {
 		kind: "user",
 		text: "Check images",
@@ -340,9 +726,22 @@ test("TimelineCache entriesEqual distinguishes user turns with different image r
 		text: "Check images",
 		images: [{ kind: "stored", file: "0001.png", name: "0001.png" }],
 	};
+	const transcriptEntryA = {
+		kind: "user",
+		text: "Check images",
+		images: [{ kind: "transcript", itemIndex: 1, imageIndex: 0, name: "image-1.png" }],
+	};
+	const transcriptEntryB = {
+		kind: "user",
+		text: "Check images",
+		images: [{ kind: "transcript", itemIndex: 3, imageIndex: 0, name: "image-1.png" }],
+	};
 	const plainEntry = { kind: "user", text: "Check images" };
 	assert.equal(entriesEqual([draftEntry], [draftEntry]), true);
 	assert.equal(entriesEqual([draftEntry], [storedEntry]), false);
 	assert.equal(entriesEqual([draftEntry], [plainEntry]), false);
 	assert.equal(entriesEqual([storedEntry], [{ ...storedEntry }]), true);
+	assert.equal(entriesEqual([transcriptEntryA], [{ ...transcriptEntryA }]), true);
+	assert.equal(entriesEqual([transcriptEntryA], [transcriptEntryB]), false);
+	assert.equal(entriesEqual([transcriptEntryA], [storedEntry]), false);
 });
