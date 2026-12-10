@@ -1,17 +1,16 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 import {
 	isJsonObject,
-	readOutputWithMiddleCap,
 	withoutContextPrefix,
 	type JsonObject,
 } from "@freehandts/core";
+import { stripVTControlCharacters } from "node:util";
 import {
 	ANSI_RESET,
 	cellWidth,
 	charWidth,
 	fitCells,
-	isCombiningCodePoint,
 	padCells,
 	styleText,
 	type TuiPalette,
@@ -21,13 +20,19 @@ import {
 	extractToolDescription,
 	type ActiveToolExecution,
 } from "./tui-tools.js";
-import { stripVTControlCharacters } from "node:util";
 
-const MAX_SELECT_ENTRIES = 400;
-const MAX_SELECT_CHARS = 300_000;
-const MAX_TOOL_OUTPUT_CHARS = 24_000;
-const MAX_VISUAL_ROWS = 8_000;
+export const MAX_SELECT_ENTRIES = 200;
+export const MAX_SELECT_CHARS = 160_000;
+export const MAX_ENTRY_CHARS = 32_000;
+export const MAX_TOOL_OUTPUT_CHARS = 16_000;
+export const MAX_VISUAL_ROWS = 4_000;
 const TAB_WIDTH = 4;
+
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const REGIONAL_INDICATOR_PAIR_RE = /^[\u{1F1E6}-\u{1F1FF}]{2}$/u;
+const KEYCAP_RE = /^[0-9#*]\uFE0F?\u20E3$/u;
+const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
+const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
 
 export type SelectableEntryKind = "user" | "assistant" | "tool_command" | "tool_output";
 
@@ -80,6 +85,18 @@ const SGR_MOUSE_RE = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
 
 function sanitizeSource(text: string): string {
 	return stripVTControlCharacters(text.replace(/\r\n?/g, "\n")).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+export function clampMiddle(text: string, maxChars: number): string {
+	if (maxChars <= 0) return "";
+	if (text.length <= maxChars) return text;
+	if (maxChars < 40) return text.slice(-maxChars);
+	const marker = `\n… [${text.length - maxChars} chars omitted] …\n`;
+	const room = maxChars - marker.length;
+	if (room < 16) return text.slice(-maxChars);
+	const headLen = Math.floor(room / 2);
+	const tailLen = room - headLen;
+	return `${text.slice(0, headLen)}${marker}${text.slice(-tailLen)}`;
 }
 
 export function parseMouseSequence(seq: string): ParsedMouseEvent | null {
@@ -136,37 +153,34 @@ interface SourceCluster {
 	readonly isTab: boolean;
 }
 
+/** True terminal cell width for one Unicode grapheme cluster (CJK, emoji+skin tone, flag pairs, ZWJ). */
+export function graphemeCellWidth(grapheme: string): number {
+	if (!grapheme) return 0;
+	if (grapheme.length === 1) {
+		const cp = grapheme.charCodeAt(0);
+		if (cp >= 0x20 && cp < 0x7f) return 1;
+	}
+	if (REGIONAL_INDICATOR_PAIR_RE.test(grapheme) || KEYCAP_RE.test(grapheme)) {
+		return 2;
+	}
+	if (EMOJI_PRESENTATION_RE.test(grapheme)) {
+		return 2;
+	}
+	if (EXTENDED_PICTOGRAPHIC_RE.test(grapheme) && (grapheme.includes("\uFE0F") || grapheme.includes("\u200D"))) {
+		return 2;
+	}
+	return Math.max(1, charWidth(grapheme));
+}
+
 function splitClusters(line: string): SourceCluster[] {
 	const clusters: SourceCluster[] = [];
-	let i = 0;
-	while (i < line.length) {
-		const start = i;
-		const cp = line.codePointAt(i);
-		if (cp === undefined) break;
-		i += cp > 0xffff ? 2 : 1;
-		// Keep combining marks, variation selectors, and ZWJ sequences attached to the base glyph.
-		while (i < line.length) {
-			const nextCp = line.codePointAt(i);
-			if (nextCp === undefined) break;
-			if (nextCp === 0x200d) {
-				i += 1;
-				const joined = line.codePointAt(i);
-				if (joined !== undefined) {
-					i += joined > 0xffff ? 2 : 1;
-				}
-				continue;
-			}
-			if (isCombiningCodePoint(nextCp)) {
-				i += nextCp > 0xffff ? 2 : 1;
-				continue;
-			}
-			break;
-		}
-		const text = line.slice(start, i);
+	for (const part of GRAPHEME_SEGMENTER.segment(line)) {
+		const text = part.segment;
+		const start = part.index;
 		clusters.push({
 			text,
 			sourceStart: start,
-			sourceEnd: i,
+			sourceEnd: start + text.length,
 			isWhitespace: text === " " || text === "\t",
 			isTab: text === "\t",
 		});
@@ -179,7 +193,7 @@ function clusterWidth(cluster: SourceCluster, contentCol: number): { readonly wi
 		const w = TAB_WIDTH - (contentCol % TAB_WIDTH);
 		return { width: w, displayText: " ".repeat(w) };
 	}
-	const w = Math.max(1, charWidth(cluster.text));
+	const w = graphemeCellWidth(cluster.text);
 	return { width: w, displayText: cluster.text };
 }
 
@@ -207,14 +221,14 @@ function wrapSourceLine(line: string, gutterWidth: number, contentWidth: number)
 	let idx = 0;
 	while (idx < clusters.length) {
 		const cl = clusters[idx]!;
-		// Preserve leading whitespace at row start when this is the first visual row (indent!),
-		// or keep spaces within the row; drop a single wrap-boundary space right after a soft wrap.
+		// Preserve leading whitespace on the first visual row (real indent!),
+		// and drop a single wrap-boundary space right after a soft wrap.
 		if (usedW === 0 && slices.length > 0 && cl.isWhitespace) {
 			idx += 1;
 			continue;
 		}
 
-		// Group contiguous non-whitespace ASCII/Latin word so normal words wrap cleanly at spaces.
+		// Group contiguous narrow non-whitespace words so normal words wrap cleanly at spaces.
 		if (!cl.isWhitespace) {
 			const firstW = clusterWidth(cl, usedW).width;
 			if (firstW === 1) {
@@ -226,18 +240,16 @@ function wrapSourceLine(line: string, gutterWidth: number, contentWidth: number)
 					wordW += nextW;
 					wordEnd += 1;
 				}
-				// If the word fits on a fresh row but not on the remainder of the current row, wrap before it,
-				// unless the current row only holds leading indentation (never split indent onto an empty row).
+				// Wrap before the word only if the current row already has non-whitespace content
+				// (never split leading indentation onto a blank visual row).
 				const hasRowContent = rowSegs.some((seg) => seg.text !== " " && seg.text !== "\t");
 				if (hasRowContent && usedW + wordW > maxW && wordW <= maxW) {
-					// Trim trailing whitespace segments from the visual row we are ending (source offsets stay exact!).
 					while (rowSegs.length > 0 && (rowSegs.at(-1)!.text === " " || rowSegs.at(-1)!.text === "\t")) {
 						rowSegs.pop();
 					}
 					pushRow(true);
 					continue;
 				}
-				// Emit word clusters one by one (breaking mid-word if the single word exceeds maxW).
 				while (idx < wordEnd) {
 					const item = clusters[idx]!;
 					const { width, displayText } = clusterWidth(item, usedW);
@@ -260,10 +272,9 @@ function wrapSourceLine(line: string, gutterWidth: number, contentWidth: number)
 			}
 		}
 
-		const { width, displayText } = clusterWidth(cl, usedW);
+		const { width } = clusterWidth(cl, usedW);
 		if (usedW > 0 && usedW + width > maxW) {
 			if (cl.isWhitespace) {
-				// Wrap right at this whitespace boundary without drawing a stray space.
 				pushRow(true);
 				idx += 1;
 				continue;
@@ -329,47 +340,62 @@ function gutterForEntry(
 	};
 }
 
+/**
+ * Layouts entries into visual rows bounded to at most `maxRows` rows, building from the newest
+ * entry backward so older/oversized inputs never allocate unbounded visual rows.
+ */
 export function layoutSelectableEntries(
 	entries: readonly SelectableEntry[],
 	columns: number,
 	palette: TuiPalette,
+	maxRows = MAX_VISUAL_ROWS,
 ): SelectionVisualRow[] {
 	const width = Math.max(20, columns);
-	const rows: SelectionVisualRow[] = [];
-	let logicalLineId = 0;
+	const rowBudget = Math.max(1, maxRows);
+	const chunksReversed: SelectionVisualRow[][] = [];
+	let totalRows = 0;
 
-	for (let entryIdx = 0; entryIdx < entries.length; entryIdx += 1) {
+	for (let entryIdx = entries.length - 1; entryIdx >= 0 && totalRows < rowBudget; entryIdx -= 1) {
 		const entry = entries[entryIdx]!;
 		const clean = sanitizeSource(entry.text);
 		const lines = clean.split("\n");
-		if (entryIdx > 0) {
-			const sepId = logicalLineId++;
-			rows.push({
-				rowIndex: rows.length,
-				logicalLineId: sepId,
-				entryIndex: entryIdx,
-				kind: "separator",
-				sourceLine: "",
-				gutterText: "",
-				gutterAnsi: "",
-				gutterWidth: 0,
-				segments: [],
-				softWrapNext: false,
-			});
+		const entryRowsReversed: SelectionVisualRow[][] = [];
+		let entryCount = 0;
+		const remaining = rowBudget - totalRows;
+
+		// Add separator after this entry if there is a newer entry already queued and space permits.
+		if (chunksReversed.length > 0 && remaining > 0) {
+			chunksReversed.push([
+				{
+					rowIndex: 0,
+					logicalLineId: 0,
+					entryIndex: entryIdx + 1,
+					kind: "separator",
+					sourceLine: "",
+					gutterText: "",
+					gutterAnsi: "",
+					gutterWidth: 0,
+					segments: [],
+					softWrapNext: false,
+				},
+			]);
+			totalRows += 1;
+			if (totalRows >= rowBudget) break;
 		}
 
-		for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+		const lineBudget = rowBudget - totalRows;
+		for (let lineIdx = lines.length - 1; lineIdx >= 0 && entryCount < lineBudget; lineIdx -= 1) {
 			const line = lines[lineIdx]!;
-			const lineId = logicalLineId++;
 			const sampleGutter = gutterForEntry(entry.kind, lineIdx === 0, true, palette);
 			const contentWidth = Math.max(8, width - sampleGutter.width);
 			const wrapped = wrapSourceLine(line, sampleGutter.width, contentWidth);
+			const sliceRows: SelectionVisualRow[] = [];
 			for (let w = 0; w < wrapped.length; w += 1) {
 				const slice = wrapped[w]!;
 				const gutter = gutterForEntry(entry.kind, lineIdx === 0, w === 0, palette);
-				rows.push({
-					rowIndex: rows.length,
-					logicalLineId: lineId,
+				sliceRows.push({
+					rowIndex: 0,
+					logicalLineId: -(entryIdx * 1_000_000 + lineIdx + 1), // temporary unique key per (entry, line)
 					entryIndex: entryIdx,
 					kind: entry.kind,
 					sourceLine: line,
@@ -380,12 +406,45 @@ export function layoutSelectableEntries(
 					softWrapNext: slice.softWrapNext,
 				});
 			}
+			const take = sliceRows.length > lineBudget - entryCount
+				? sliceRows.slice(-(lineBudget - entryCount))
+				: sliceRows;
+			entryRowsReversed.push(take);
+			entryCount += take.length;
 		}
+
+		const orderedEntryRows: SelectionVisualRow[] = [];
+		for (let i = entryRowsReversed.length - 1; i >= 0; i -= 1) {
+			orderedEntryRows.push(...entryRowsReversed[i]!);
+		}
+		chunksReversed.push(orderedEntryRows);
+		totalRows += orderedEntryRows.length;
 	}
 
-	if (rows.length > MAX_VISUAL_ROWS) {
-		const trimmed = rows.slice(-MAX_VISUAL_ROWS);
-		return trimmed.map((row, idx) => ({ ...row, rowIndex: idx }));
+	// Flatten in chronological order and assign clean sequential rowIndex + logicalLineId.
+	const rows: SelectionVisualRow[] = [];
+	const lineIdMap = new Map<number, number>();
+	let nextLogicalId = 0;
+	for (let i = chunksReversed.length - 1; i >= 0; i -= 1) {
+		for (const rawRow of chunksReversed[i]!) {
+			let logicalLineId: number;
+			if (rawRow.kind === "separator") {
+				logicalLineId = nextLogicalId++;
+			} else {
+				const existing = lineIdMap.get(rawRow.logicalLineId);
+				if (existing !== undefined) {
+					logicalLineId = existing;
+				} else {
+					logicalLineId = nextLogicalId++;
+					lineIdMap.set(rawRow.logicalLineId, logicalLineId);
+				}
+			}
+			rows.push({
+				...rawRow,
+				rowIndex: rows.length,
+				logicalLineId,
+			});
+		}
 	}
 	return rows;
 }
@@ -418,7 +477,7 @@ function rowSelectionBounds(
 }
 
 function segmentIsSelected(seg: VisualSegment, colStart: number, colEnd: number): boolean {
-	// Inclusive end cell and whole-glyph coverage for wide characters (CJK/emoji).
+	// Inclusive end cell and whole-grapheme coverage for wide characters (CJK/emoji/flags).
 	return seg.colEnd > colStart && seg.colStart <= colEnd;
 }
 
@@ -474,7 +533,6 @@ export function extractSelectedText(
 		}
 	}
 
-	// Build lines: keep blank lines strictly between the first and last non-empty selected logical lines.
 	const pieces: Array<{ readonly text: string; readonly hasContent: boolean }> = [];
 	for (const lineId of order) {
 		const span = spansByLine.get(lineId)!;
@@ -488,7 +546,6 @@ export function extractSelectedText(
 		}
 	}
 
-	// Trim leading/trailing empty separator rows outside selected content.
 	while (pieces.length > 0 && !pieces[0]!.hasContent) pieces.shift();
 	while (pieces.length > 0 && !pieces.at(-1)!.hasContent) pieces.pop();
 	return pieces.map((p) => p.text).join("\n");
@@ -628,22 +685,108 @@ function parseToolArgs(rawArgs: unknown): JsonObject {
 	return {};
 }
 
-function readBoundedToolOutput(outputPath: string, command: string): string {
-	if (!existsSync(outputPath)) return "";
-	const text = readOutputWithMiddleCap(outputPath, command).replace(/\n+$/, "");
-	if (text.length <= MAX_TOOL_OUTPUT_CHARS) return text;
-	const half = Math.floor(MAX_TOOL_OUTPUT_CHARS / 2);
-	return `${text.slice(0, half)}\n… [${text.length - MAX_TOOL_OUTPUT_CHARS} chars omitted] …\n${text.slice(-half)}`;
+function readExactBytes(fd: number, buf: Buffer, fileOffset: number): number {
+	let got = 0;
+	while (got < buf.length) {
+		const n = readSync(fd, buf, got, buf.length - got, fileOffset + got);
+		if (n === 0) break;
+		got += n;
+	}
+	return got;
 }
+
+/**
+ * Reads at most `maxChars` worth of head+tail content from a tool output file using bounded
+ * offset reads (never loading multi-megabyte files into memory).
+ */
+function readBoundedToolOutputFile(
+	outputPath: string,
+	command: string,
+	maxChars: number,
+	onRead?: (path: string) => void,
+): string {
+	if (maxChars <= 0 || !existsSync(outputPath)) return "";
+	let fd: number;
+	try {
+		onRead?.(outputPath);
+		fd = openSync(outputPath, "r");
+	} catch {
+		return "";
+	}
+	try {
+		const size = fstatSync(fd).size;
+		if (size <= 0) return "";
+		const prefix = `$ ${command}\n`;
+		const prefixBytes = Buffer.byteLength(prefix, "utf8");
+		// Read at most 4x maxChars bytes (worst-case UTF-8 expansion) plus optional `$ cmd\n` header.
+		const maxReadBytes = Math.max(1024, maxChars * 4);
+		let text: string;
+		if (size <= maxReadBytes + prefixBytes) {
+			const buf = Buffer.alloc(size);
+			const n = readExactBytes(fd, buf, 0);
+			text = buf.subarray(0, n).toString("utf8");
+			if (text.startsWith(prefix)) text = text.slice(prefix.length);
+		} else {
+			const halfBytes = Math.max(512, Math.floor(maxReadBytes / 2));
+			const headBuf = Buffer.alloc(Math.min(size, halfBytes + prefixBytes));
+			const headGot = readExactBytes(fd, headBuf, 0);
+			let headText = headBuf.subarray(0, headGot).toString("utf8");
+			if (headText.startsWith(prefix)) headText = headText.slice(prefix.length);
+			const tailBuf = Buffer.alloc(Math.min(size, halfBytes));
+			const tailGot = readExactBytes(fd, tailBuf, Math.max(0, size - tailBuf.length));
+			const tailText = tailBuf.subarray(0, tailGot).toString("utf8");
+			const omittedBytes = Math.max(0, size - headGot - tailGot);
+			text = `${headText}\n… [${omittedBytes} bytes omitted] …\n${tailText}`;
+		}
+		return clampMiddle(text.replace(/\n+$/, ""), maxChars);
+	} catch {
+		return "";
+	} finally {
+		closeSync(fd);
+	}
+}
+
+type EntryDescriptor =
+	| {
+			readonly kind: "inline";
+			readonly entryKind: SelectableEntryKind;
+			readonly text: string;
+			readonly label?: string;
+	  }
+	| {
+			readonly kind: "tool_result_file";
+			readonly outputPath: string | null;
+			readonly command: string;
+			readonly statusLine: string;
+	  };
+
+export interface ReadSelectableOptions {
+	readonly maxEntries?: number;
+	readonly maxChars?: number;
+	readonly maxEntryChars?: number;
+	readonly maxToolOutputChars?: number;
+	readonly onToolOutputRead?: (path: string) => void;
+}
+
+const SHARED_SHELL_PREFIX = "I ran this command myself:\n$ ";
 
 export function readSelectableSessionEntries(
 	sessionDir: string,
 	activeTool?: ActiveToolExecution | null,
+	options?: ReadSelectableOptions,
 ): SelectableEntry[] {
-	const journalPath = join(sessionDir, "log", "journal.jsonl");
-	const entries: SelectableEntry[] = [];
-	const toolByCallId = new Map<string, { command: string; tool: string }>();
+	const maxEntries = Math.max(1, options?.maxEntries ?? MAX_SELECT_ENTRIES);
+	const maxChars = Math.max(64, options?.maxChars ?? MAX_SELECT_CHARS);
+	const maxEntryChars = Math.max(32, Math.min(maxChars, options?.maxEntryChars ?? MAX_ENTRY_CHARS));
+	const maxToolOutputChars = Math.max(32, Math.min(maxChars, options?.maxToolOutputChars ?? MAX_TOOL_OUTPUT_CHARS));
 
+	const journalPath = join(sessionDir, "log", "journal.jsonl");
+	const descriptors: EntryDescriptor[] = [];
+	const userStarts: number[] = [];
+	const toolByCallId = new Map<string, { readonly command: string; readonly tool: string }>();
+
+	// Pass 1: normalize visible journal history (applying rewind truncations and keeping shared `!cmd`
+	// entries selectable without counting them as rewindable prompts) WITHOUT reading tool output files.
 	if (existsSync(journalPath)) {
 		const rawLines = readFileSync(journalPath, "utf8").split(/\r?\n/);
 		for (const raw of rawLines) {
@@ -656,77 +799,132 @@ export function readSelectableSessionEntries(
 			}
 			if (!isJsonObject(ev)) continue;
 			const kind = ev["kind"];
-			if (kind === "user" && !ev["context_only"]) {
+			if (kind === "user") {
 				const rawText = typeof ev["text"] === "string" ? ev["text"] : "";
-				const body = sanitizeSource(withoutContextPrefix(rawText)).replace(/^\n+|\n+$/g, "");
-				if (body.trim()) {
-					entries.push({ kind: "user", text: body });
+				if (!ev["context_only"]) {
+					if (!ev["queued"]) {
+						userStarts.push(descriptors.length);
+					}
+					const body = withoutContextPrefix(rawText);
+					if (body.trim()) {
+						descriptors.push({ kind: "inline", entryKind: "user", text: body });
+					}
+				} else if (rawText.trim()) {
+					// Shared `!cmd` output (context_only): selectable, never counted in userStarts.
+					if (rawText.startsWith(SHARED_SHELL_PREFIX)) {
+						const afterPrefix = rawText.slice(SHARED_SHELL_PREFIX.length);
+						const nl = afterPrefix.indexOf("\n");
+						const cmd = nl >= 0 ? afterPrefix.slice(0, nl) : afterPrefix;
+						const rest = nl >= 0 ? afterPrefix.slice(nl + 1) : "";
+						if (cmd.trim()) {
+							descriptors.push({ kind: "inline", entryKind: "tool_command", text: cmd });
+						}
+						if (rest.trim()) {
+							descriptors.push({ kind: "inline", entryKind: "tool_output", text: rest });
+						}
+					} else {
+						descriptors.push({ kind: "inline", entryKind: "tool_output", text: rawText });
+					}
 				}
 			} else if (kind === "assistant" && typeof ev["text"] === "string") {
-				const body = sanitizeSource(ev["text"]).replace(/^\n+|\n+$/g, "");
-				if (body.trim()) {
-					entries.push({ kind: "assistant", text: body });
+				if (ev["text"].trim()) {
+					descriptors.push({ kind: "inline", entryKind: "assistant", text: ev["text"] });
 				}
 			} else if (kind === "tool_call") {
 				const args = parseToolArgs(ev["args"]);
 				const tool = typeof ev["tool"] === "string" ? ev["tool"] : "bash";
-				const callId = typeof ev["call_id"] === "string" ? ev["call_id"] : `call-${entries.length + 1}`;
+				const callId = typeof ev["call_id"] === "string" ? ev["call_id"] : `call-${descriptors.length + 1}`;
 				const command = extractToolCommand(args);
 				const desc = extractToolDescription(args);
 				toolByCallId.set(callId, { command, tool });
-				const cleanCmd = sanitizeSource(command).replace(/^\n+|\n+$/g, "");
-				if (cleanCmd.trim()) {
-					entries.push({
-						kind: "tool_command",
-						text: cleanCmd,
-						...(desc ? { label: sanitizeSource(desc) } : {}),
+				if (command.trim()) {
+					descriptors.push({
+						kind: "inline",
+						entryKind: "tool_command",
+						text: command,
+						...(desc ? { label: desc } : {}),
 					});
 				}
 			} else if (kind === "tool_result") {
 				const callId = typeof ev["call_id"] === "string" ? ev["call_id"] : "";
 				const meta = callId ? toolByCallId.get(callId) : undefined;
 				const outputPath = typeof ev["output"] === "string" ? ev["output"] : null;
-				const rawOutput = outputPath ? readBoundedToolOutput(outputPath, meta?.command ?? "") : "";
 				const exitCode = typeof ev["exit_code"] === "number" ? ev["exit_code"] : null;
 				const killed = ev["killed"] === true;
 				const statusLine = killed ? "[killed (timeout)]" : exitCode !== null && exitCode !== 0 ? `[exit ${exitCode}]` : "";
-				const combined = sanitizeSource([rawOutput, statusLine].filter(Boolean).join("\n")).replace(/^\n+|\n+$/g, "");
-				if (combined.trim()) {
-					entries.push({ kind: "tool_output", text: combined });
+				if (outputPath || statusLine) {
+					descriptors.push({
+						kind: "tool_result_file",
+						outputPath,
+						command: meta?.command ?? "",
+						statusLine,
+					});
 				}
 			} else if (kind === "tool_error") {
-				const errText = sanitizeSource(typeof ev["error"] === "string" ? ev["error"] : "tool call failed").trim();
-				if (errText) {
-					entries.push({ kind: "tool_output", text: errText });
+				const errText = typeof ev["error"] === "string" ? ev["error"] : "tool call failed";
+				if (errText.trim()) {
+					descriptors.push({ kind: "inline", entryKind: "tool_output", text: errText });
+				}
+			} else if (kind === "rewind") {
+				const users = ev["users"];
+				if (typeof users === "number" && Number.isInteger(users) && users >= 0 && users < userStarts.length) {
+					descriptors.length = userStarts[users]!;
+					userStarts.length = users;
 				}
 			}
 		}
 	}
 
 	if (activeTool) {
-		const cleanCmd = sanitizeSource(activeTool.command).replace(/^\n+|\n+$/g, "");
-		const last = entries.at(-1);
-		if (cleanCmd.trim() && !(last?.kind === "tool_command" && last.text === cleanCmd)) {
-			entries.push({ kind: "tool_command", text: cleanCmd });
+		const last = descriptors.at(-1);
+		if (
+			activeTool.command.trim() &&
+			!(last?.kind === "inline" && last.entryKind === "tool_command" && last.text === activeTool.command)
+		) {
+			descriptors.push({ kind: "inline", entryKind: "tool_command", text: activeTool.command });
 		}
 		if (activeTool.outputPath) {
-			const liveOut = sanitizeSource(readBoundedToolOutput(activeTool.outputPath, activeTool.command)).replace(/^\n+|\n+$/g, "");
-			if (liveOut.trim()) {
-				entries.push({ kind: "tool_output", text: liveOut });
-			}
+			descriptors.push({
+				kind: "tool_result_file",
+				outputPath: activeTool.outputPath,
+				command: activeTool.command,
+				statusLine: "",
+			});
 		}
 	}
 
-	// Keep bounded tail of most recent entries so viewport stays responsive on large sessions.
+	// Pass 2: materialize ONLY the newest bounded entries within strict entry and character budgets,
+	// reading tool output files lazily and with bounded byte offsets.
 	const kept: SelectableEntry[] = [];
-	let totalChars = 0;
-	for (let i = entries.length - 1; i >= 0 && kept.length < MAX_SELECT_ENTRIES; i -= 1) {
-		const entry = entries[i]!;
-		if (totalChars + entry.text.length > MAX_SELECT_CHARS && kept.length > 0) {
-			break;
+	let remainingChars = maxChars;
+	for (let i = descriptors.length - 1; i >= 0 && kept.length < maxEntries && remainingChars > 0; i -= 1) {
+		if (kept.length > 0 && remainingChars < 64) break;
+		const desc = descriptors[i]!;
+		if (desc.kind === "tool_result_file") {
+			const budget = Math.min(maxToolOutputChars, remainingChars);
+			const fileText = desc.outputPath
+				? readBoundedToolOutputFile(desc.outputPath, desc.command, budget, options?.onToolOutputRead)
+				: "";
+			const combined = sanitizeSource([fileText, desc.statusLine].filter(Boolean).join("\n")).replace(/^\n+|\n+$/g, "");
+			if (!combined.trim()) continue;
+			const clamped = clampMiddle(combined, budget);
+			if (!clamped.trim()) continue;
+			kept.push({ kind: "tool_output", text: clamped });
+			remainingChars -= clamped.length;
+			continue;
 		}
-		kept.push(entry);
-		totalChars += entry.text.length;
+		const perCap = desc.entryKind === "tool_output" ? maxToolOutputChars : maxEntryChars;
+		const budget = Math.min(perCap, remainingChars);
+		const clean = sanitizeSource(desc.text).replace(/^\n+|\n+$/g, "");
+		if (!clean.trim()) continue;
+		const clamped = clampMiddle(clean, budget);
+		if (!clamped.trim()) continue;
+		kept.push({
+			kind: desc.entryKind,
+			text: clamped,
+			...(desc.label ? { label: sanitizeSource(desc.label) } : {}),
+		});
+		remainingChars -= clamped.length;
 	}
 	kept.reverse();
 	return kept;
