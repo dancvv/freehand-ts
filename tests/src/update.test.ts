@@ -1206,7 +1206,8 @@ test("runUpdateCommand covers help, invalid args, check, dry-run, skip, force, d
 			stdout: out.stream,
 			stderr: err.stream,
 			fetchImpl: mockOffline,
-			runCommand: async (_cmd, opts) => {
+			runCommand: async (cmd, opts) => {
+				assert.equal(cmd.args.at(-1), "freehandts@latest");
 				ranCwd = opts.cwd;
 				return { kind: "exit", code: 0, signal: null };
 			},
@@ -1311,6 +1312,7 @@ test("runUpdateCommand executes real child process in tmpdir and keeps --json st
 	assert.match(report.message, /Updated freehandts: 0\.1\.4 -> 0\.2\.0/);
 	assert.match(err.text(), /NOISY_CHILD_STDOUT/);
 	assert.match(err.text(), /"--no-prefer-offline","--prefer-online"/);
+	assert.match(err.text(), /"freehandts@0\.2\.0"/);
 	assert.match(err.text(), new RegExp(realpathSync(tmpdir()).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 	assert.match(err.text(), /--omit=optional/);
 	assert.match(err.text(), /https:\/\/custom\.registry\.test/);

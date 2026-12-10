@@ -1569,7 +1569,9 @@ export async function runUpdateCommand(subArgs: readonly string[], io: UpdateCom
 	}
 
 	const upgradeCmd = buildUpgradeCommand(installation, {
-		target: args.target,
+		target: installation.manager === "npm" && args.target.kind === "tag" && latestVersion !== null
+			? { kind: "version", version: latestVersion }
+			: args.target,
 		registry: commandRegistry,
 		execPath,
 		platform,
