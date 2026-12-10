@@ -1,14 +1,19 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { convertTranscript, imageMime, isProcessAlive, isJsonObject, withoutContextPrefix, type JsonObject, type ProviderName } from "@freehandts/core";
-import { alignMessageRecords, readBoundedSessionJournal, readRegularFileSlice, resolveSessionToolOutputPath, SESSION_TOOL_OUTPUT_FILE_RE } from "@freehandts/host";
+import { alignMessageRecords, normalizeTranscriptItems, type MatchableUserTurn, readBoundedSessionJournal, readRegularFileSlice, resolveSessionToolOutputPath, SESSION_TOOL_OUTPUT_FILE_RE } from "@freehandts/host";
 import { listStoredImages, readMessageRecords } from "@freehandts/sdk";
 import type { Entry, SessionImageRef, ToolState } from "./protocol.js";
 
 export const TOOL_OUTPUT_PREVIEW_LIMIT = 40_000;
 const fullToolOutputLimit = 10 * 1024 * 1024;
 const MAX_STORED_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
+const MAX_TRANSCRIPT_ITEM_INDEX = 100_000;
+const MAX_TRANSCRIPT_IMAGE_INDEX = 1_000;
 const SAFE_STORED_IMAGE_RE = /^[0-9a-zA-Z._-]{1,120}$/;
+const IMAGE_REMOVED_NOTE =
+	"[harness] an attached image was removed because the API rejected it as invalid image data]";
 
 export function normalizeToolDescription(value: unknown): string {
 	return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 120) : "";
@@ -86,6 +91,317 @@ export function readStoredSessionImage(
 	};
 }
 
+function normalizeUserMatchText(text: string): string {
+	return withoutContextPrefix(text).replace(/\r\n?/g, "\n").trim();
+}
+
+function mimeExtension(mime: string): string {
+	switch (mime) {
+		case "image/png":
+			return "png";
+		case "image/jpeg":
+			return "jpg";
+		case "image/gif":
+			return "gif";
+		case "image/webp":
+			return "webp";
+		default:
+			return "img";
+	}
+}
+
+function decodeBase64RasterImage(
+	rawBase64: string,
+	maxBytes: number,
+): { readonly mime: string; readonly bytes: Buffer } | null {
+	try {
+		const cleaned = rawBase64.replace(/\s+/g, "");
+		if (!cleaned) return null;
+		const estimatedBytes =
+			Math.floor((cleaned.length * 3) / 4) - (cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0);
+		if (estimatedBytes <= 0 || estimatedBytes > maxBytes) return null;
+		const bytes = Buffer.from(cleaned, "base64");
+		if (bytes.length === 0 || bytes.length > maxBytes) return null;
+		const mime = imageMime(bytes);
+		if (!mime) return null;
+		return { mime, bytes };
+	} catch {
+		return null;
+	}
+}
+
+function parseDataUrlRasterImage(
+	url: string,
+	maxBytes: number,
+): { readonly mime: string; readonly bytes: Buffer } | null {
+	const match = /^data:([^;,]+);base64,(.+)$/s.exec(url);
+	if (!match?.[1] || !match[2]) return null;
+	return decodeBase64RasterImage(match[2], maxBytes);
+}
+
+function isToolResponseUserItem(item: JsonObject): boolean {
+	if (item["role"] !== "user") return false;
+	const content = item["content"];
+	if (Array.isArray(content) && content.length > 0) {
+		if (content.every((block) => isJsonObject(block) && block["type"] === "tool_result")) {
+			return true;
+		}
+	}
+	const geminiParts = item["parts"];
+	if (Array.isArray(geminiParts) && geminiParts.length > 0) {
+		if (geminiParts.every((block) => isJsonObject(block) && isJsonObject(block["functionResponse"]))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isImageRemovedPlaceholderBlock(block: JsonObject, inGeminiParts: boolean): boolean {
+	if (block["text"] !== IMAGE_REMOVED_NOTE) return false;
+	if (inGeminiParts) {
+		return !("functionResponse" in block) && !("inlineData" in block);
+	}
+	return block["type"] === "input_text" || block["type"] === "text";
+}
+
+function extractInlineImageFromBlock(
+	block: JsonObject,
+	inGeminiParts: boolean,
+	maxBytes: number,
+): { readonly isImageBlock: boolean; readonly decoded: { readonly mime: string; readonly bytes: Buffer } | null } {
+	if (!inGeminiParts) {
+		if (block["type"] === "input_image") {
+			const decoded = typeof block["image_url"] === "string"
+				? parseDataUrlRasterImage(block["image_url"], maxBytes)
+				: null;
+			return { isImageBlock: true, decoded };
+		}
+		if (block["type"] === "image_url") {
+			const decoded = isJsonObject(block["image_url"]) && typeof block["image_url"]["url"] === "string"
+				? parseDataUrlRasterImage(block["image_url"]["url"], maxBytes)
+				: null;
+			return { isImageBlock: true, decoded };
+		}
+		if (block["type"] === "image") {
+			const decoded =
+				isJsonObject(block["source"]) &&
+				block["source"]["type"] === "base64" &&
+				typeof block["source"]["data"] === "string"
+					? decodeBase64RasterImage(block["source"]["data"], maxBytes)
+					: null;
+			return { isImageBlock: true, decoded };
+		}
+		return { isImageBlock: false, decoded: null };
+	}
+	if (isJsonObject(block["inlineData"])) {
+		const decoded = typeof block["inlineData"]["data"] === "string"
+			? decodeBase64RasterImage(block["inlineData"]["data"], maxBytes)
+			: null;
+		return { isImageBlock: true, decoded };
+	}
+	return { isImageBlock: false, decoded: null };
+}
+
+interface ParsedTranscriptUserForInlineMatch {
+	readonly itemIndex: number;
+	readonly text: string;
+	readonly rawText: string;
+	readonly imagesCount: number;
+	readonly strippedText: string;
+	readonly strippedImageBlocks: number;
+	readonly imageRefs: readonly SessionImageRef[];
+}
+
+function parseTranscriptUserForInlineMatch(
+	item: JsonObject,
+	itemIndex: number,
+	maxImageBytes = MAX_STORED_IMAGE_BYTES,
+): ParsedTranscriptUserForInlineMatch {
+	const content = item["content"];
+	if (typeof content === "string") {
+		const text = normalizeUserMatchText(content);
+		return {
+			itemIndex,
+			text,
+			rawText: content,
+			imagesCount: 0,
+			strippedText: text,
+			strippedImageBlocks: 0,
+			imageRefs: [],
+		};
+	}
+	const contentBlocks = Array.isArray(content) ? content : null;
+	const geminiBlocks = contentBlocks === null && Array.isArray(item["parts"]) ? item["parts"] : null;
+	const blocks = contentBlocks ?? geminiBlocks;
+	if (!blocks) {
+		return {
+			itemIndex,
+			text: "",
+			rawText: "",
+			imagesCount: 0,
+			strippedText: "",
+			strippedImageBlocks: 0,
+			imageRefs: [],
+		};
+	}
+	const inGeminiParts = geminiBlocks !== null;
+	const literalParts: string[] = [];
+	const strippedParts: string[] = [];
+	const imageRefs: SessionImageRef[] = [];
+	let imagesCount = 0;
+	let strippedImageBlocks = 0;
+	for (const block of blocks) {
+		if (!isJsonObject(block)) continue;
+		if (!inGeminiParts && block["type"] === "tool_result") continue;
+		if (inGeminiParts && isJsonObject(block["functionResponse"])) continue;
+		if (typeof block["text"] === "string") {
+			literalParts.push(block["text"]);
+			if (isImageRemovedPlaceholderBlock(block, inGeminiParts)) {
+				strippedImageBlocks += 1;
+			} else {
+				strippedParts.push(block["text"]);
+			}
+			continue;
+		}
+		const extracted = extractInlineImageFromBlock(block, inGeminiParts, maxImageBytes);
+		if (extracted.isImageBlock) {
+			const imageIndex = imagesCount;
+			imagesCount += 1;
+			if (extracted.decoded) {
+				imageRefs.push({
+					kind: "transcript",
+					itemIndex,
+					imageIndex,
+					name: `image-${imageIndex + 1}.${mimeExtension(extracted.decoded.mime)}`,
+				});
+			}
+		}
+	}
+	const rawText = literalParts.join(" ");
+	return {
+		itemIndex,
+		text: normalizeUserMatchText(rawText),
+		rawText,
+		imagesCount,
+		strippedText: normalizeUserMatchText(strippedParts.join(" ")),
+		strippedImageBlocks,
+		imageRefs,
+	};
+}
+
+function matchesTranscriptTextAndImages(
+	entry: MatchableUserTurn,
+	text: string,
+	imagesCount: number,
+): boolean {
+	if (entry.images !== undefined && imagesCount > entry.images) return false;
+	const entryText = entry.text ?? "";
+	if (entryText.length === 0) {
+		if (text.length !== 0) return false;
+		return entry.images === undefined || entry.images === 0 || imagesCount > 0;
+	}
+	return entryText === text;
+}
+
+function transcriptUserMatches(entry: MatchableUserTurn, item: ParsedTranscriptUserForInlineMatch): boolean {
+	if (matchesTranscriptTextAndImages(entry, item.text, item.imagesCount)) return true;
+	if (item.strippedImageBlocks === 0) return false;
+	if (matchesTranscriptTextAndImages(entry, item.strippedText, item.imagesCount + item.strippedImageBlocks)) {
+		return true;
+	}
+	if (item.strippedImageBlocks >= 2 && item.strippedText.length === 0) {
+		return matchesTranscriptTextAndImages(
+			entry,
+			IMAGE_REMOVED_NOTE,
+			item.imagesCount + item.strippedImageBlocks - 1,
+		);
+	}
+	return false;
+}
+
+function readBoundedTranscriptItems(directory: string): JsonObject[] | null {
+	const file = join(directory, "transcript.json");
+	try {
+		if (!lstatSync(file).isFile()) return null;
+		const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+		try {
+			const stat = fstatSync(fd);
+			if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_TRANSCRIPT_BYTES) return null;
+			const buf = Buffer.alloc(stat.size);
+			let offset = 0;
+			while (offset < stat.size) {
+				const count = readSync(fd, buf, offset, stat.size - offset, offset);
+				if (!count) return null;
+				offset += count;
+			}
+			return normalizeTranscriptItems(JSON.parse(buf.toString("utf8")));
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		return null;
+	}
+}
+
+export function readTranscriptSessionImage(
+	directory: string,
+	itemIndex: unknown,
+	imageIndex: unknown,
+	requestedName?: string,
+): { readonly mime: string; readonly dataUrl: string; readonly name: string } {
+	if (
+		typeof itemIndex !== "number" ||
+		!Number.isSafeInteger(itemIndex) ||
+		itemIndex < 0 ||
+		itemIndex >= MAX_TRANSCRIPT_ITEM_INDEX ||
+		typeof imageIndex !== "number" ||
+		!Number.isSafeInteger(imageIndex) ||
+		imageIndex < 0 ||
+		imageIndex >= MAX_TRANSCRIPT_IMAGE_INDEX
+	) {
+		throw new Error("Invalid session image reference.");
+	}
+	const items = readBoundedTranscriptItems(directory);
+	if (!items || itemIndex >= items.length) {
+		throw new Error("This session image is unavailable.");
+	}
+	const item = items[itemIndex];
+	if (!item || !isJsonObject(item) || item["role"] !== "user" || isToolResponseUserItem(item)) {
+		throw new Error("This session image is unavailable.");
+	}
+	const contentBlocks = Array.isArray(item["content"]) ? item["content"] : null;
+	const geminiBlocks = contentBlocks === null && Array.isArray(item["parts"]) ? item["parts"] : null;
+	const blocks = contentBlocks ?? geminiBlocks;
+	if (!blocks) {
+		throw new Error("This session image is unavailable.");
+	}
+	const inGeminiParts = geminiBlocks !== null;
+	let seenImages = 0;
+	for (const block of blocks) {
+		if (!isJsonObject(block)) continue;
+		if (!inGeminiParts && block["type"] === "tool_result") continue;
+		if (inGeminiParts && isJsonObject(block["functionResponse"])) continue;
+		const extracted = extractInlineImageFromBlock(block, inGeminiParts, MAX_STORED_IMAGE_BYTES);
+		if (!extracted.isImageBlock) continue;
+		if (seenImages === imageIndex) {
+			if (!extracted.decoded) {
+				throw new Error("That file is not a supported raster image.");
+			}
+			const { mime, bytes } = extracted.decoded;
+			const safeName = typeof requestedName === "string" && requestedName.trim().length > 0 && requestedName.length <= 255
+				? requestedName.trim()
+				: `image-${imageIndex + 1}.${mimeExtension(mime)}`;
+			return {
+				mime,
+				dataUrl: `data:${mime};base64,${bytes.toString("base64")}`,
+				name: safeName,
+			};
+		}
+		seenImages += 1;
+	}
+	throw new Error("This session image is unavailable.");
+}
+
 interface AskedUserImageMeta {
 	entryIndex: number;
 	readonly rawText: string;
@@ -96,54 +412,141 @@ interface AskedUserImageMeta {
 	readonly sequentialPictures: readonly string[];
 }
 
+interface TimelineUserImageMeta {
+	entryIndex: number;
+	readonly rawText: string;
+	readonly text: string;
+	readonly imagesCount: number;
+	readonly imagesKnown: boolean;
+	readonly contextOnly: boolean;
+}
+
+function alignTranscriptInlineImageRefs(
+	items: readonly JsonObject[],
+	timelineUsers: readonly TimelineUserImageMeta[],
+): ReadonlyArray<readonly SessionImageRef[]> {
+	if (timelineUsers.length === 0 || items.length === 0) {
+		return timelineUsers.map(() => []);
+	}
+	const normalizedEntries: MatchableUserTurn[] = timelineUsers.map((entry) => {
+		const text = normalizeUserMatchText(entry.rawText || entry.text);
+		const images = entry.contextOnly
+			? 0
+			: entry.imagesKnown
+				? entry.imagesCount
+				: undefined;
+		return {
+			text,
+			...(images !== undefined ? { images } : {}),
+		};
+	});
+	const allowHarness = normalizedEntries.some((entry) => (entry.text ?? "").startsWith("[harness]"));
+	const allowEmptyNoImage = normalizedEntries.some((entry) => (entry.text ?? "").length === 0 && (entry.images ?? 0) === 0);
+
+	const transcriptUsers: ParsedTranscriptUserForInlineMatch[] = [];
+	for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
+		const item = items[itemIndex]!;
+		if (item["role"] !== "user" || isToolResponseUserItem(item)) continue;
+		const parsed = parseTranscriptUserForInlineMatch(item, itemIndex);
+		const isHarness =
+			parsed.strippedImageBlocks === 0 &&
+			parsed.text !== IMAGE_REMOVED_NOTE &&
+			parsed.rawText.trimStart().startsWith("[harness]");
+		if (!allowHarness && isHarness) continue;
+		if (parsed.text.length === 0 && parsed.imagesCount === 0 && parsed.strippedImageBlocks === 0 && !allowEmptyNoImage) {
+			continue;
+		}
+		transcriptUsers.push(parsed);
+	}
+	if (transcriptUsers.length === 0) {
+		return timelineUsers.map(() => []);
+	}
+	const alignment = alignMessageRecords(normalizedEntries, transcriptUsers, {
+		matches: transcriptUserMatches,
+	});
+	return timelineUsers.map((entry, idx) => {
+		if (entry.contextOnly) return [];
+		const aligned = alignment.users[idx];
+		if (!aligned || aligned.ambiguous || aligned.record === null) return [];
+		return aligned.record.imageRefs;
+	});
+}
+
 function attachAlignedUserImages(options: {
 	readonly directory: string;
 	readonly entries: Entry[];
 	readonly askedUsers: readonly AskedUserImageMeta[];
+	readonly allUsers: readonly TimelineUserImageMeta[];
+	readonly items: readonly JsonObject[];
 	readonly storedImages: readonly string[];
 	readonly allowSequentialFallback: boolean;
 }): void {
-	const { directory, entries, askedUsers, storedImages, allowSequentialFallback } = options;
-	if (askedUsers.length === 0 || storedImages.length === 0) return;
+	const { directory, entries, askedUsers, allUsers, items, storedImages, allowSequentialFallback } = options;
 
-	const storedSet = new Set(storedImages);
-	const records = readMessageRecords(directory);
-	const alignment = alignMessageRecords(
-		askedUsers.map((entry) => ({
-			text: entry.text,
-			rawText: entry.rawText,
-			ts: entry.ts,
-			...(entry.matcherImages !== undefined ? { images: entry.matcherImages } : {}),
-		})),
-		records,
-	);
-	const claimedPictures = new Set<string>();
-	let hasModernRecords = false;
-	for (const rec of records) {
-		if (rec.pictures !== undefined || rec.items !== undefined) hasModernRecords = true;
-		for (const name of rec.pictures ?? []) claimedPictures.add(name);
+	if (askedUsers.length > 0 && storedImages.length > 0) {
+		const storedSet = new Set(storedImages);
+		const records = readMessageRecords(directory);
+		const alignment = alignMessageRecords(
+			askedUsers.map((entry) => ({
+				text: entry.text,
+				rawText: entry.rawText,
+				ts: entry.ts,
+				...(entry.matcherImages !== undefined ? { images: entry.matcherImages } : {}),
+			})),
+			records,
+		);
+		const claimedPictures = new Set<string>();
+		let hasModernRecords = false;
+		for (const rec of records) {
+			if (rec.pictures !== undefined || rec.items !== undefined) hasModernRecords = true;
+			for (const name of rec.pictures ?? []) claimedPictures.add(name);
+		}
+
+		for (let n = 0; n < askedUsers.length; n += 1) {
+			const meta = askedUsers[n]!;
+			const aligned = alignment.users[n];
+			const record = aligned && !aligned.ambiguous ? aligned.record : null;
+			let pictures: readonly string[];
+			if (!aligned || aligned.ambiguous) {
+				pictures = [];
+			} else if (record !== null && (record.pictures !== undefined || record.items !== undefined)) {
+				pictures = (record.pictures ?? []).filter((name) => storedSet.has(name));
+			} else if (record === null && hasModernRecords) {
+				pictures = [];
+			} else if (!allowSequentialFallback) {
+				pictures = [];
+			} else {
+				pictures = meta.sequentialPictures.filter((name) => storedSet.has(name) && !claimedPictures.has(name));
+			}
+			if (pictures.length === 0) continue;
+			const existing = entries[meta.entryIndex];
+			if (!existing || existing.kind !== "user") continue;
+			const refs: SessionImageRef[] = pictures.map((file) => ({ kind: "stored", file, name: file }));
+			entries[meta.entryIndex] = {
+				kind: "user",
+				text: withoutContextPrefix(meta.rawText),
+				images: refs,
+			};
+		}
 	}
 
-	for (let n = 0; n < askedUsers.length; n += 1) {
-		const meta = askedUsers[n]!;
-		const aligned = alignment.users[n];
-		const record = aligned && !aligned.ambiguous ? aligned.record : null;
-		let pictures: readonly string[];
-		if (!aligned || aligned.ambiguous) {
-			pictures = [];
-		} else if (record !== null && (record.pictures !== undefined || record.items !== undefined)) {
-			pictures = (record.pictures ?? []).filter((name) => storedSet.has(name));
-		} else if (record === null && hasModernRecords) {
-			pictures = [];
-		} else if (!allowSequentialFallback) {
-			pictures = [];
-		} else {
-			pictures = meta.sequentialPictures.filter((name) => storedSet.has(name) && !claimedPictures.has(name));
-		}
-		if (pictures.length === 0) continue;
+	if (allUsers.length === 0 || items.length === 0) return;
+	const needsTranscriptFallback = allUsers.some((meta) => {
+		if (meta.contextOnly) return false;
+		if (meta.imagesKnown && meta.imagesCount === 0) return false;
 		const existing = entries[meta.entryIndex];
-		if (!existing || existing.kind !== "user") continue;
-		const refs: SessionImageRef[] = pictures.map((file) => ({ kind: "stored", file, name: file }));
+		return existing?.kind === "user" && (!existing.images || existing.images.length === 0);
+	});
+	if (!needsTranscriptFallback) return;
+
+	const inlineRefs = alignTranscriptInlineImageRefs(items, allUsers);
+	for (let idx = 0; idx < allUsers.length; idx += 1) {
+		const meta = allUsers[idx]!;
+		if (meta.contextOnly) continue;
+		const existing = entries[meta.entryIndex];
+		if (!existing || existing.kind !== "user" || (existing.images && existing.images.length > 0)) continue;
+		const refs = inlineRefs[idx];
+		if (!refs || refs.length === 0) continue;
 		entries[meta.entryIndex] = {
 			kind: "user",
 			text: withoutContextPrefix(meta.rawText),
@@ -191,6 +594,7 @@ export function readHistoryReplay(options: {
 	const storedImages = listStoredImages(directory);
 	let storedCursor = 0;
 	const askedUsers: AskedUserImageMeta[] = [];
+	const allUsers: TimelineUserImageMeta[] = [];
 	const anchors: {
 		n: number;
 		entryIndex: number;
@@ -231,6 +635,8 @@ export function readHistoryReplay(options: {
 				const matcherImages = typeof imagesRaw === "number" && Number.isInteger(imagesRaw) && imagesRaw >= 0
 					? imagesRaw : undefined;
 				const isAsked = !event["queued"] && !event["context_only"];
+				const visibleTrimmed = withoutContextPrefix(rawText).trim();
+				const entryIndex = entries.length;
 				if (isAsked) {
 					reportInterrupted(false);
 					unfinished.length = 0;
@@ -242,9 +648,8 @@ export function readHistoryReplay(options: {
 						sequentialPictures.push(storedImages[storedCursor++]!);
 					}
 					const ts = typeof event["ts"] === "number" && Number.isFinite(event["ts"]) ? event["ts"] : null;
-					const visibleTrimmed = withoutContextPrefix(rawText).trim();
 					askedUsers.push({
-						entryIndex: entries.length,
+						entryIndex,
 						rawText,
 						text: visibleTrimmed,
 						ts,
@@ -254,7 +659,7 @@ export function readHistoryReplay(options: {
 					});
 					anchors.push({
 						n: anchors.length,
-						entryIndex: entries.length,
+						entryIndex,
 						replyEntryIndex: null,
 						text: visibleTrimmed,
 						imagesCount,
@@ -263,6 +668,14 @@ export function readHistoryReplay(options: {
 				} else if (event["queued"]) {
 					openTurn = "user";
 				}
+				allUsers.push({
+					entryIndex,
+					rawText,
+					text: visibleTrimmed,
+					imagesCount,
+					imagesKnown: matcherImages !== undefined,
+					contextOnly: Boolean(event["context_only"]),
+				});
 				entries.push({ kind: "user", text: userText(rawText, event["images"]) });
 				if (event["queued"]) entries.push({ kind: "note", text: event["steered"] ? "Delivered to the active response" : "Delivered at the next model request" });
 				break;
@@ -351,6 +764,9 @@ export function readHistoryReplay(options: {
 				entries.length = cut;
 				anchors.length = Math.min(users, anchors.length);
 				askedUsers.length = Math.min(users, askedUsers.length);
+				while (allUsers.length > 0 && allUsers[allUsers.length - 1]!.entryIndex >= cut) {
+					allUsers.pop();
+				}
 				pending = null;
 				unfinished.length = 0;
 				openTurn = "none";
@@ -400,6 +816,8 @@ export function readHistoryReplay(options: {
 				directory,
 				entries: native.replay.entries,
 				askedUsers: native.askedUsers,
+				allUsers: native.allUsers,
+				items,
 				storedImages,
 				allowSequentialFallback: true,
 			});
@@ -409,9 +827,14 @@ export function readHistoryReplay(options: {
 		if (first) {
 			entries.unshift(first);
 			for (const meta of askedUsers) meta.entryIndex += 1;
+			for (const meta of allUsers) meta.entryIndex += 1;
 			const firstMeta = native.askedUsers[0];
 			if (firstMeta) {
 				askedUsers.unshift({ ...firstMeta, entryIndex: 0 });
+			}
+			const firstAllMeta = native.allUsers[0];
+			if (firstAllMeta) {
+				allUsers.unshift({ ...firstAllMeta, entryIndex: 0 });
 			}
 			const firstAnchor = native.replay.anchors[0];
 			if (firstAnchor) {
@@ -431,6 +854,8 @@ export function readHistoryReplay(options: {
 		directory,
 		entries,
 		askedUsers,
+		allUsers,
+		items,
 		storedImages,
 		allowSequentialFallback: !journal?.clipped,
 	});
@@ -454,9 +879,10 @@ function readNativeReplay(
 	items: readonly JsonObject[],
 	provider: ProviderName,
 	storedImages: readonly string[],
-): { readonly replay: HistoryReplay; readonly askedUsers: AskedUserImageMeta[] } {
+): { readonly replay: HistoryReplay; readonly askedUsers: AskedUserImageMeta[]; readonly allUsers: TimelineUserImageMeta[] } {
 	const result: Entry[] = [];
 	const askedUsers: AskedUserImageMeta[] = [];
+	const allUsers: TimelineUserImageMeta[] = [];
 	let storedCursor = 0;
 	const anchors: {
 		n: number;
@@ -471,6 +897,9 @@ function readNativeReplay(
 		if (item["role"] === "user" || item["role"] === "assistant") {
 			const parts = Array.isArray(item["content"]) ? item["content"].filter(isJsonObject) : [];
 			const text = typeof item["content"] === "string" ? item["content"] : parts.map((part) => string(part["text"])).join("");
+			const matchRawText = typeof item["content"] === "string"
+				? item["content"]
+				: parts.filter((part) => typeof part["text"] === "string").map((part) => string(part["text"])).join(" ");
 			const images = parts.filter((part) => part["type"] === "input_image" || part["type"] === "output_image").length;
 			if (text || images) {
 				if (item["role"] === "user" && !text.trimStart().startsWith("[harness]")) {
@@ -487,6 +916,14 @@ function readNativeReplay(
 						imagesCount: images,
 						matcherImages: undefined,
 						sequentialPictures,
+					});
+					allUsers.push({
+						entryIndex: result.length,
+						rawText: matchRawText,
+						text: withoutContextPrefix(matchRawText).trim(),
+						imagesCount: images,
+						imagesKnown: true,
+						contextOnly: false,
 					});
 					anchors.push({
 						n: anchors.length,
@@ -532,6 +969,7 @@ function readNativeReplay(
 	return {
 		replay: { entries: result, anchors, latestFailureIndex: null, interrupted: false },
 		askedUsers,
+		allUsers,
 	};
 }
 

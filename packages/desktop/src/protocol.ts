@@ -450,7 +450,8 @@ export interface ToolOutputLog {
 
 export type SessionImageRef =
 	| { readonly kind: "draft"; readonly hash: string; readonly name: string }
-	| { readonly kind: "stored"; readonly file: string; readonly name: string };
+	| { readonly kind: "stored"; readonly file: string; readonly name: string }
+	| { readonly kind: "transcript"; readonly itemIndex: number; readonly imageIndex: number; readonly name: string };
 
 export interface SessionImageData {
 	readonly mime: string;

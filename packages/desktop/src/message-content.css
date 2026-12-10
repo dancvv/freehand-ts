@@ -315,24 +315,14 @@
 	border-radius: 6px;
 }
 
-/* Offline native MathML Core layout (Temml output, zero remote fonts) */
+/* Offline native MathML Core container overrides (paired with bundled Temml-Local.css + Temml.woff2) */
+.message-text.markdown,
+.preview-markdown {
+	counter-reset: tmlEqnNo;
+}
 .math {
 	font-size: 1.05em;
 	white-space: nowrap;
-}
-.math math {
-	font-family: "Latin Modern Math", "STIX Two Math", "Cambria Math", "Apple Symbols", math;
-	font-style: normal;
-	font-weight: normal;
-	line-height: normal;
-	text-indent: 0;
-	letter-spacing: normal;
-	word-wrap: normal;
-	direction: ltr;
-	font-feature-settings: "dtls" off;
-}
-.math math * {
-	border-color: currentColor;
 }
 .math.display {
 	display: block;
@@ -354,29 +344,6 @@
 .math mtext {
 	white-space: pre;
 }
-.math .tml-right {
-	text-align: right;
-	text-align: -webkit-right;
-}
-.math .tml-left {
-	text-align: left;
-	text-align: -webkit-left;
-}
-.math mtable.tml-jot > mtr > mtd {
-	padding-top: 0.7ex;
-	padding-bottom: 0.7ex;
-}
-.math mtable.tml-small mtd {
-	padding-top: 0.35ex;
-	padding-bottom: 0.35ex;
-}
-.math .tml-fbox {
-	padding: 3pt;
-	border: 1px solid currentColor;
-}
-.math .tml-sml-pad { padding-left: 0.05em; }
-.math .tml-med-pad { padding-left: 0.10em; }
-.math .tml-lrg-pad { padding-left: 0.15em; }
 code.math.m-src {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;

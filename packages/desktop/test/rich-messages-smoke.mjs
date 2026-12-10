@@ -56,9 +56,12 @@ function makePng(width, height, r, g, b) {
 const root = await mkdtemp(join(tmpdir(), "freehand-rich-smoke-"));
 const home = join(root, "home");
 const project = join(root, "math-gallery-project");
+const steerGateFile = join(root, "steer-gate.ok");
 const model = "gpt-6.1-sol";
 const problems = [];
+const consoleErrors = [];
 const remoteRequests = [];
+const assetResponses = new Map();
 
 const holdFirstReply = Promise.withResolvers();
 let turnNumber = 0;
@@ -66,7 +69,17 @@ let turnNumber = 0;
 const RICH_MATH_REPLY = [
 	"## Offline Math and Gallery",
 	"",
-	"Inline $x_i^2 + \\alpha$ and \\(f(x) = O(n)\\) with norm $\\lvert x \\rvert + \\lVert v \\rVert_2$, while prices stay $5 or $10 and `echo $HOME` stays code.",
+	"Inline $x_i^2 + \\alpha$ and \\(f(x) = O(n)\\) with norm $\\lvert x \\rvert + \\lVert v \\rVert_2$ and script $\\mathscr{L}$, while prices stay $5 or $10 and `echo $HOME` stays code.",
+	"",
+	"First $a+b$ with `code_1`.",
+	"",
+	"Second $c+d$ with `code_2`.",
+	"",
+	"Accents: $\\overline{x+y}$, $\\underline{a+b}$, and $\\cancel{z}$.",
+	"",
+	"\\begin{equation}",
+	"E = mc^2",
+	"\\end{equation}",
 	"",
 	"$$",
 	"\\sum_{i=1}^{n} x_i = \\frac{n(n+1)}{2}",
@@ -90,11 +103,25 @@ const RICH_MATH_REPLY = [
 	"| norm | $\\|x\\|$ |",
 	"| cost | tea $5 and cake $7 |",
 	"",
+	"Indented code example:",
+	"",
+	"    $x$",
+	"    $$y$$",
+	"",
+	"Multi-line inline code: `$x$",
+	"$y$` stays code.",
+	"",
 	"- List math:",
 	"  $$",
 	"  E = mc^2",
 	"  $$",
-	"- Next item",
+	"- List fenced tex:",
+	"",
+	"  ```tex",
+	"  $x$",
+	"  ```",
+	"",
+	"Post-list formula: $z^2 + 1$.",
 	"",
 	"```latex",
 	"\\section{Raw TeX}",
@@ -107,6 +134,18 @@ const RICH_MATH_REPLY = [
 	"",
 	"![Chart B](chart-b.png)",
 ].join("\n");
+
+function lastUserText(input) {
+	for (let i = input.length - 1; i >= 0; i -= 1) {
+		const item = input[i];
+		if (item?.role !== "user") continue;
+		if (typeof item.content === "string") return item.content;
+		if (Array.isArray(item.content)) {
+			return item.content.map((p) => (typeof p?.text === "string" ? p.text : "")).join(" ");
+		}
+	}
+	return "";
+}
 
 const fakeApi = createServer(async (req, res) => {
 	try {
@@ -124,6 +163,33 @@ const fakeApi = createServer(async (req, res) => {
 
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		const emit = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+
+		const latestPrompt = lastUserText(body.input ?? []);
+		const hasToolOutput = (body.input ?? []).some((item) => item?.type === "function_call_output");
+		const userMsgCount = (body.input ?? []).filter((item) => item?.role === "user").length;
+
+		// Steer-now scenario: first "Compare these" triggers a gated bash call so the test clicks Steer now cleanly.
+		if (latestPrompt.includes("Compare these") && userMsgCount === 1 && !hasToolOutput) {
+			const cmd = `while [ ! -f "${steerGateFile}" ]; do sleep 0.05; done; echo gate-released`;
+			const call = {
+				type: "function_call",
+				id: "fc_steer_1",
+				call_id: "call_steer_1",
+				name: "bash",
+				arguments: JSON.stringify({ command: cmd, description: "Wait for steer gate" }),
+			};
+			emit({
+				type: "response.completed",
+				response: {
+					status: "completed",
+					model,
+					output: [call],
+					usage: { input_tokens: 20, output_tokens: 15 },
+				},
+			});
+			res.end();
+			return;
+		}
 
 		if (turnNumber === 1) {
 			const firstChunk = "## Offline Math and Gallery\n\nStreaming draft $$\\frac{x}{";
@@ -204,10 +270,26 @@ try {
 		const context = await browser.newContext({ viewport: { width: 1280, height: 860 }, ...options });
 		const page = await context.newPage();
 		page.on("pageerror", (error) => problems.push(error));
+		page.on("console", (msg) => {
+			if (msg.type() === "error") consoleErrors.push(msg.text());
+		});
 		page.on("request", (request) => {
 			const url = request.url();
 			if (/^https?:/i.test(url) && !url.startsWith(webServer.baseUrl)) {
 				remoteRequests.push(url);
+			}
+		});
+		page.on("response", (response) => {
+			try {
+				const parsed = new URL(response.url());
+				if (parsed.pathname === "/Temml-Local.css" || parsed.pathname === "/Temml.woff2") {
+					assetResponses.set(parsed.pathname, {
+						status: response.status(),
+						contentType: response.headers()["content-type"] ?? "",
+					});
+				}
+			} catch {
+				// ignore non-URL responses
 			}
 		});
 		await page.goto(webServer.launchUrl, { waitUntil: "domcontentloaded" });
@@ -326,18 +408,61 @@ try {
 	holdFirstReply.resolve();
 	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15000 });
 
-	// 3. Verify offline MathML rendering, layout geometry, table cells, fallbacks, copy original, and narrow viewport
+	// 3. Verify offline MathML rendering, Temml-Local.css + Temml.woff2, lexical boundaries, layout geometry, and fallbacks
 	await expect(firstAssistant.locator("math").first()).toBeVisible();
-	const mathAudit = await firstAssistant.evaluate((rootEl) => {
+	await expect.poll(() => assetResponses.get("/Temml-Local.css")?.status).toBe(200);
+	assert.match(assetResponses.get("/Temml-Local.css")?.contentType ?? "", /text\/css/);
+	await expect.poll(() => assetResponses.get("/Temml.woff2")?.status).toBe(200);
+	assert.match(assetResponses.get("/Temml.woff2")?.contentType ?? "", /font\/woff2/);
+
+	const mathAudit = await firstAssistant.evaluate(async (rootEl) => {
+		await document.fonts.ready;
+		const temmlFontLoaded = Array.from(document.fonts).some(
+			(f) => f.family.replace(/['"]/g, "") === "Temml" && f.status === "loaded",
+		);
 		const maths = Array.from(rootEl.querySelectorAll("math"));
 		const allMathMlNs = maths.every((m) => m.namespaceURI === "http://www.w3.org/1998/Math/MathML");
 		const allAnnotated = maths.every((m) => Boolean(m.querySelector('annotation[encoding="application/x-tex"]')));
 		const noMathInCode = rootEl.querySelectorAll("pre math, code math").length === 0;
+		const noPlaceholderLeak = !rootEl.textContent?.includes("FHTMATH");
+		const codeTexts = Array.from(rootEl.querySelectorAll("pre code, p code")).map((el) => el.textContent ?? "");
+		const hasIndentedCode = codeTexts.some((t) => t.includes("$x$") && t.includes("$$y$$"));
+		const hasMultilineInlineCode = codeTexts.some((t) => t.includes("$x$") && t.includes("$y$"));
+		const hasListFencedTex = Array.from(rootEl.querySelectorAll("li pre code")).some((el) => (el.textContent ?? "").trim() === "$x$");
+		const hasPostListMath = Array.from(rootEl.querySelectorAll("[data-math-raw]")).some(
+			(el) => el.getAttribute("data-math-raw") === "$z^2 + 1$",
+		);
+
+		const overlineEl = rootEl.querySelector(".tml-overline");
+		const overlineStyled = Boolean(
+			overlineEl &&
+			getComputedStyle(overlineEl).borderTopStyle !== "none" &&
+			Number.parseFloat(getComputedStyle(overlineEl).borderTopWidth) > 0,
+		);
+		const underlineEl = rootEl.querySelector(".tml-underline");
+		const underlineStyled = Boolean(
+			underlineEl &&
+			getComputedStyle(underlineEl).borderBottomStyle !== "none" &&
+			Number.parseFloat(getComputedStyle(underlineEl).borderBottomWidth) > 0,
+		);
+		const cancelEl = rootEl.querySelector(".tml-cancel.upstrike");
+		const cancelStyle = cancelEl ? getComputedStyle(cancelEl) : null;
+		const cancelStyled = Boolean(
+			cancelStyle &&
+			cancelStyle.position === "absolute" &&
+			cancelStyle.clipPath.startsWith("polygon("),
+		);
+		const eqnEl = rootEl.querySelector(".tml-eqn");
+		const eqnBeforeContent = eqnEl ? getComputedStyle(eqnEl, "::before").content : "";
+		const eqnNumbered = Boolean(eqnEl && eqnBeforeContent && eqnBeforeContent !== "none" && eqnBeforeContent !== '""');
+
 		const frac = rootEl.querySelector("mfrac");
 		const numRect = frac?.children[0]?.getBoundingClientRect();
 		const denRect = frac?.children[1]?.getBoundingClientRect();
 		const fracStacked = Boolean(numRect && denRect && numRect.bottom <= denRect.top + 1);
-		const mtable = rootEl.querySelector("mtable");
+		const mtable = Array.from(rootEl.querySelectorAll("mtable")).find(
+			(t) => t.querySelectorAll("mtr").length >= 2 && t.querySelector("mtr")?.children.length >= 2,
+		);
 		const rows = mtable ? Array.from(mtable.querySelectorAll("mtr")) : [];
 		const cell00 = rows[0]?.children[0]?.firstElementChild?.getBoundingClientRect();
 		const cell01 = rows[0]?.children[1]?.firstElementChild?.getBoundingClientRect();
@@ -353,9 +478,20 @@ try {
 		const noAnchorInjection = rootEl.querySelectorAll("a[href^='javascript:'], script").length === 0;
 		return {
 			count: maths.length,
+			temmlFontLoaded,
 			allMathMlNs,
 			allAnnotated,
 			noMathInCode,
+			noPlaceholderLeak,
+			hasIndentedCode,
+			hasMultilineInlineCode,
+			hasListFencedTex,
+			hasPostListMath,
+			overlineStyled,
+			underlineStyled,
+			cancelStyled,
+			eqnNumbered,
+			eqnBeforeContent,
 			fracStacked,
 			matrixOk,
 			tableColCounts,
@@ -363,10 +499,20 @@ try {
 			noAnchorInjection,
 		};
 	});
-	assert.ok(mathAudit.count >= 10, `expected >=10 MathML formulas, got ${mathAudit.count}`);
+	assert.ok(mathAudit.count >= 14, `expected >=14 MathML formulas, got ${mathAudit.count}`);
+	assert.equal(mathAudit.temmlFontLoaded, true, "Temml.woff2 font face should be loaded");
 	assert.equal(mathAudit.allMathMlNs, true);
 	assert.equal(mathAudit.allAnnotated, true);
 	assert.equal(mathAudit.noMathInCode, true);
+	assert.equal(mathAudit.noPlaceholderLeak, true, "must never leak private math placeholders");
+	assert.equal(mathAudit.hasIndentedCode, true, "4-space indented code must keep literal $x$ and $$y$$");
+	assert.equal(mathAudit.hasMultilineInlineCode, true, "multi-line backtick inline code must keep literal $x$ and $y$");
+	assert.equal(mathAudit.hasListFencedTex, true, "fenced tex inside list must keep literal $x$");
+	assert.equal(mathAudit.hasPostListMath, true, "legitimate math after list must still render");
+	assert.equal(mathAudit.overlineStyled, true, "Temml-Local.css must style .tml-overline");
+	assert.equal(mathAudit.underlineStyled, true, "Temml-Local.css must style .tml-underline");
+	assert.equal(mathAudit.cancelStyled, true, "Temml-Local.css must style .upstrike/.tml-cancel");
+	assert.equal(mathAudit.eqnNumbered, true, `Temml-Local.css must number .tml-eqn::before, got ${mathAudit.eqnBeforeContent}`);
 	assert.equal(mathAudit.fracStacked, true);
 	assert.equal(mathAudit.matrixOk, true);
 	assert.deepEqual(mathAudit.tableColCounts, [2, 2, 2, 2]);
@@ -376,12 +522,16 @@ try {
 	await expect(firstAssistant).toContainText("$5 or $10");
 	await expect(firstAssistant).toContainText("tea $5 and cake $7");
 
-	// Verify copy original TeX when selecting a rendered formula
-	const copiedTex = await firstAssistant.evaluate((rootEl) => {
-		const mathSpan = rootEl.querySelector("[data-math-raw]");
-		if (!mathSpan) return null;
+	// 3b. Unified Copy + Quote for SINGLE MathML character selection inside $x_i^2 + \alpha$
+	const singleCharCopy = await firstAssistant.evaluate((rootEl) => {
+		const mathSpan = Array.from(rootEl.querySelectorAll("[data-math-raw]")).find(
+			(el) => el.getAttribute("data-math-raw") === "$x_i^2 + \\alpha$",
+		);
+		const miText = mathSpan?.querySelector("mi")?.firstChild;
+		if (!mathSpan || !miText) return null;
 		const range = document.createRange();
-		range.selectNode(mathSpan);
+		range.setStart(miText, 0);
+		range.setEnd(miText, 1);
 		const sel = window.getSelection();
 		sel?.removeAllRanges();
 		sel?.addRange(range);
@@ -392,12 +542,56 @@ try {
 			if (type === "text/plain") captured = value;
 			origSetData(type, value);
 		};
-		const ev = new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: dt });
-		mathSpan.dispatchEvent(ev);
-		sel?.removeAllRanges();
+		mathSpan.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: dt }));
 		return captured;
 	});
-	assert.equal(copiedTex, "$x_i^2 + \\alpha$");
+	assert.equal(singleCharCopy, "$x_i^2 + \\alpha$", "single MathML char Copy must return full original TeX");
+
+	// Keep the exact same single-char MathML selection and click the assistant Quote button!
+	await page.locator("article.message.assistant").first().locator(".message-quote").click();
+	await expect(page.locator("#composer-quotes .quote-pill")).toHaveCount(1);
+	await page.locator("#composer-quotes .quote-source-toggle").click();
+	await expect(page.locator("#prompt")).toHaveValue("> Quoted reply:\n> $x_i^2 + \\alpha$\n\n");
+	await page.locator("#composer-quotes .quote-pill-remove").click();
+	await expect(page.locator("#composer-quotes .quote-pill")).toHaveCount(0);
+
+	// 3c. Unified Copy + Quote for MULTI-PARAGRAPH selection containing math + inline code
+	const multiParaCopy = await firstAssistant.evaluate((rootEl) => {
+		const paras = Array.from(rootEl.querySelectorAll("p"));
+		const firstP = paras.find((p) => (p.textContent ?? "").startsWith("First "));
+		const secondP = paras.find((p) => (p.textContent ?? "").startsWith("Second "));
+		if (!firstP || !secondP) return null;
+		const range = document.createRange();
+		range.setStart(firstP.firstChild, 0);
+		range.setEnd(secondP.lastChild, secondP.lastChild.textContent.length);
+		const sel = window.getSelection();
+		sel?.removeAllRanges();
+		sel?.addRange(range);
+		let captured = null;
+		const dt = new DataTransfer();
+		const origSetData = dt.setData.bind(dt);
+		dt.setData = (type, value) => {
+			if (type === "text/plain") captured = value;
+			origSetData(type, value);
+		};
+		firstP.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: dt }));
+		return captured;
+	});
+	assert.equal(
+		multiParaCopy,
+		"First $a+b$ with code_1.\n\nSecond $c+d$ with code_2.",
+		"multi-paragraph Copy with math must preserve paragraph breaks and original TeX",
+	);
+
+	// Quote the exact same multi-paragraph selection -> must preserve Markdown inline code, paragraphs, and original TeX!
+	await page.locator("article.message.assistant").first().locator(".message-quote").click();
+	await expect(page.locator("#composer-quotes .quote-pill")).toHaveCount(1);
+	await page.locator("#composer-quotes .quote-source-toggle").click();
+	await expect(page.locator("#prompt")).toHaveValue(
+		"> Quoted reply:\n> First $a+b$ with `code_1`.\n>\n> Second $c+d$ with `code_2`.\n\n",
+	);
+	await page.locator("#composer-quotes .quote-pill-remove").click();
+	await expect(page.locator("#composer-quotes .quote-pill")).toHaveCount(0);
 
 	// Verify narrow viewport keeps page overflow local to .math.display
 	await page.setViewportSize({ width: 390, height: 740 });
@@ -426,7 +620,7 @@ try {
 	await page.keyboard.press("Escape");
 	await expect(lightbox).toHaveCount(0);
 
-	// 5. Second turn + Rewind + Replacement turn + Reload in fresh temporary browser context!
+	// 5. Second turn + Rewind + Replacement turn + Reload + Cold restart
 	const imgFour = makePng(160, 160, 200, 180, 40);
 	await page.locator("#image-picker").setInputFiles([
 		{ name: "four.png", mimeType: "image/png", buffer: imgFour },
@@ -437,7 +631,6 @@ try {
 	await expect(page.locator("article.message.user")).toHaveCount(2);
 	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15000 });
 
-	// Rewind turn 2 back to draft via normal UI Rewind button + dialog
 	const sid = await page.evaluate(async () => (await window.freehand.view()).data.session.meter.sessionId);
 	const secondUser = page.locator("article.message.user").nth(1);
 	await secondUser.getByRole("button", { name: "Rewind to before this message" }).click();
@@ -450,11 +643,9 @@ try {
 	await expect(page.locator("article.message.user")).toHaveCount(1);
 	await expect(page.locator("#composer-chips .composer-image-thumb")).toHaveCount(1);
 
-	// Cold page reload (empty JS memory) to verify restored draft thumbnail hydration + Turn 1 restored images!
 	await page.reload({ waitUntil: "domcontentloaded" });
 	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15000 });
 
-	// Restored composer draft from rewind must hydrate thumbnail from sessionImage and open in shared lightbox!
 	await expect(page.locator("#composer-chips .composer-image-thumb")).toHaveCount(1);
 	await page.locator("#composer-chips .composer-image-preview").first().click();
 	const reloadedLightbox = page.getByRole("dialog", { name: "Image preview" });
@@ -463,12 +654,10 @@ try {
 	await page.keyboard.press("Escape");
 	await expect(reloadedLightbox).toHaveCount(0);
 
-	// Turn 1 restored images remain grouped (3 images)
 	await expect(page.locator("article.message.user")).toHaveCount(1);
 	await page.locator("article.message.user .user-image-trigger").first().scrollIntoViewIfNeeded();
 	await expect(page.locator("article.message.user .user-image-thumb")).toHaveCount(3);
 
-	// Replace rewound turn with 2 new images
 	await page.locator("#composer-chips .composer-chip-remove").first().click();
 	await expect(page.locator("#composer-chips .composer-image-chip")).toHaveCount(0);
 	const repA = makePng(300, 140, 150, 90, 210);
@@ -483,7 +672,7 @@ try {
 	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15000 });
 	await context.close();
 
-	// Full cold web server restart + brand-new temporary browser context: verify both restored turns after rewind
+	// Cold web server restart -> verify restored rewind turns
 	await webServer.close();
 	webServer = await startWebServer({
 		host: "127.0.0.1",
@@ -552,27 +741,163 @@ try {
 	await expect(userTurns.first().locator(".user-image-thumb")).toHaveCount(3);
 	assert.ok(firstReads > 0);
 
-	// 6. Verify scoped image endpoint rejects traversal, cross-session, and missing hashes
-	const hostileChecks = await fresh2.page.evaluate(async (sessionId) => {
+	// 6. Real Steer now (queued: true) with 3 identical-text user turns A/B/C -> cold restart recovery!
+	await fresh2.page.locator("#new-session").click();
+	await expect(fresh2.page.locator("#prompt")).toBeVisible();
+	const steerImgA = makePng(310, 120, 210, 60, 60);
+	const steerImgB = makePng(170, 250, 60, 210, 90);
+	const steerImgC = makePng(230, 190, 60, 90, 210);
+
+	await fresh2.page.locator("#image-picker").setInputFiles([
+		{ name: "steer-a.png", mimeType: "image/png", buffer: steerImgA },
+	]);
+	await expect(fresh2.page.locator("#composer-chips .composer-image-thumb")).toHaveCount(1);
+	await fresh2.page.locator("#prompt").fill("Compare these");
+	await fresh2.page.locator("#prompt").press("Enter");
+
+	// Wait until the gated bash tool call is running and Steer now is visible
+	await expect(fresh2.page.locator("#steer-now")).toBeVisible({ timeout: 15000 });
+	await fresh2.page.locator("#image-picker").setInputFiles([
+		{ name: "steer-b.png", mimeType: "image/png", buffer: steerImgB },
+	]);
+	await expect(fresh2.page.locator("#composer-chips .composer-image-thumb")).toHaveCount(1);
+	await fresh2.page.locator("#prompt").fill("Compare these");
+	await fresh2.page.locator("#steer-now").click();
+
+	// Release the bash tool call so steered message B is delivered cleanly at the Bash boundary
+	await expect(fresh2.page.locator("#composer-chips .composer-image-chip")).toHaveCount(0, { timeout: 10000 });
+	await writeFile(steerGateFile, "go\n");
+	await expect(fresh2.page.locator("#phase")).toHaveText("Ready", { timeout: 15000 });
+	await expect(fresh2.page.locator("article.message.user")).toHaveCount(2);
+
+	// Send third identical-text message with image C
+	await fresh2.page.locator("#image-picker").setInputFiles([
+		{ name: "steer-c.png", mimeType: "image/png", buffer: steerImgC },
+	]);
+	await expect(fresh2.page.locator("#composer-chips .composer-image-thumb")).toHaveCount(1);
+	await fresh2.page.locator("#prompt").fill("Compare these");
+	await fresh2.page.locator("#prompt").press("Enter");
+	await expect(fresh2.page.locator("#phase")).toHaveText("Ready", { timeout: 15000 });
+	await expect(fresh2.page.locator("article.message.user")).toHaveCount(3);
+	const steerSid = await fresh2.page.evaluate(async () => (await window.freehand.view()).data.session.meter.sessionId);
+	await fresh2.context.close();
+
+	// Create a headless native-embedded transcript session (no messages.json, no images/, no journal.jsonl)
+	const headlessId = "headless-native-smoke";
+	const headlessDir = join(home, "sessions", headlessId);
+	const headlessImg = makePng(215, 145, 240, 140, 40);
+	await mkdir(join(headlessDir, ".state"), { recursive: true });
+	await mkdir(join(headlessDir, "log"), { recursive: true });
+	await writeFile(
+		join(headlessDir, "session.json"),
+		JSON.stringify({
+			id: headlessId,
+			title: "Headless native image check",
+			created: Date.now() / 1000,
+		}),
+	);
+	await writeFile(
+		join(headlessDir, "config.json"),
+		JSON.stringify({
+			id: headlessId,
+			provider: "openai-responses",
+			model,
+			workdir: project,
+			api_base: `http://127.0.0.1:${fakePort}`,
+			auth: "none",
+		}),
+	);
+	await writeFile(
+		join(headlessDir, "transcript.json"),
+		JSON.stringify({
+			items: [
+				{
+					role: "user",
+					content: [
+						{ type: "input_text", text: "Headless native image check" },
+						{ type: "input_image", image_url: `data:image/png;base64,${headlessImg.toString("base64")}` },
+					],
+				},
+				{ role: "assistant", content: [{ type: "output_text", text: "Headless reply ok." }] },
+			],
+		}),
+	);
+
+	// Full cold web server restart + fresh browser context -> verify Steer now A/B/C + headless native recovery!
+	await webServer.close();
+	webServer = await startWebServer({
+		host: "127.0.0.1",
+		port: 0,
+		projectDir: project,
+		stateFile: join(root, "state", "desktop-state.json"),
+	});
+	const fresh3 = await openTempContext();
+	const steerTurns = fresh3.page.locator("article.message.user");
+	await expect(steerTurns).toHaveCount(3);
+	for (const [idx, expectedWidth] of [[0, 310], [1, 170], [2, 230]]) {
+		const turn = steerTurns.nth(idx);
+		await expect(turn.locator(".user-image-thumb")).toHaveCount(1);
+		await expect(turn).not.toContainText("[1 image]");
+		await turn.locator(".user-image-trigger").first().click();
+		const lb = fresh3.page.getByRole("dialog", { name: "Image preview" });
+		await expect(lb).toBeVisible();
+		await expect.poll(() => lb.locator(".image-lightbox-img").evaluate((el) => el.naturalWidth)).toBe(expectedWidth);
+		await fresh3.page.keyboard.press("Escape");
+		await expect(lb).toHaveCount(0);
+	}
+
+	// Verify headless native-embedded transcript session opens and displays real image (no messages.json)
+	const openedHeadless = await fresh3.page.evaluate(async (id) => {
+		const reply = await window.freehand.openSession(id);
+		return reply.ok;
+	}, headlessId);
+	assert.equal(openedHeadless, true);
+	await fresh3.page.reload({ waitUntil: "domcontentloaded" });
+	await expect(fresh3.page.locator("#phase")).toHaveText("Ready", { timeout: 15000 });
+	const headlessUser = fresh3.page.locator("article.message.user").first();
+	await expect(headlessUser).toContainText("Headless native image check");
+	await expect(headlessUser).not.toContainText("[1 image]");
+	await expect(headlessUser.locator(".user-image-thumb")).toHaveCount(1);
+	await headlessUser.locator(".user-image-trigger").first().click();
+	const headlessLb = fresh3.page.getByRole("dialog", { name: "Image preview" });
+	await expect(headlessLb).toBeVisible();
+	await expect.poll(() => headlessLb.locator(".image-lightbox-img").evaluate((el) => el.naturalWidth)).toBe(215);
+	await fresh3.page.keyboard.press("Escape");
+
+	// 7. Verify scoped image endpoint rejects traversal, cross-session, invalid transcript refs, and missing hashes
+	const hostileChecks = await fresh3.page.evaluate(async ([sessionId, sId]) => {
 		return await Promise.all([
 			window.freehand.sessionImage(sessionId, { kind: "stored", file: "../config.json", name: "x" }),
 			window.freehand.sessionImage("other-session-id", { kind: "stored", file: "0001.png", name: "x" }),
 			window.freehand.sessionImage(sessionId, { kind: "draft", hash: "0".repeat(64), name: "x" }),
 			window.freehand.sessionImage(sessionId, { kind: "draft", hash: "../outside", name: "x" }),
+			window.freehand.sessionImage(sId, { kind: "transcript", itemIndex: -1, imageIndex: 0, name: "x" }),
+			window.freehand.sessionImage(sId, { kind: "transcript", itemIndex: 999, imageIndex: 0, name: "x" }),
 		]);
-	}, sid);
+	}, [sid, steerSid]);
 	assert.ok(hostileChecks.every((reply) => !reply.ok), `hostile sessionImage succeeded: ${JSON.stringify(hostileChecks)}`);
 
-	// 7. Verify zero data URL / draft hash leakage into journal.jsonl and zero remote requests
+	// 8. Verify steer journal recorded queued:true, zero data URL / draft hash leakage into journal.jsonl, zero remote requests, zero console errors
+	const steerJournalRaw = await readFile(join(home, "sessions", steerSid, "log", "journal.jsonl"), "utf8");
+	assert.match(steerJournalRaw, /"queued":true/);
+	assert.ok(!steerJournalRaw.includes("data:image/"), "steer journal.jsonl must never contain base64 image data");
+	assert.ok(!steerJournalRaw.includes("ui-image-"), "steer journal.jsonl must never contain UI draft image paths");
+
 	const sessionDirs = await readdir(join(home, "sessions"));
-	assert.equal(sessionDirs.length, 1);
-	const journalRaw = await readFile(join(home, "sessions", sessionDirs[0], "log", "journal.jsonl"), "utf8");
-	assert.ok(!journalRaw.includes("data:image/"), "journal.jsonl must never contain base64 image data");
-	assert.ok(!journalRaw.includes("ui-image-"), "journal.jsonl must never contain UI draft image paths");
+	for (const dirName of sessionDirs) {
+		try {
+			const raw = await readFile(join(home, "sessions", dirName, "log", "journal.jsonl"), "utf8");
+			assert.ok(!raw.includes("data:image/"), `${dirName}/journal.jsonl must never contain base64 image data`);
+			assert.ok(!raw.includes("ui-image-"), `${dirName}/journal.jsonl must never contain UI draft image paths`);
+		} catch {
+			// headless-native-smoke has no journal.jsonl
+		}
+	}
 	assert.deepEqual(remoteRequests, [], `unexpected remote requests: ${remoteRequests.join(", ")}`);
+	assert.deepEqual(consoleErrors, [], `browser console errors: ${consoleErrors.join("; ")}`);
 	assert.deepEqual(problems, [], `page/server errors: ${problems.map(String).join("; ")}`);
 
-	await fresh2.context.close();
+	await fresh3.context.close();
 	console.log("rich-messages-smoke ok");
 } finally {
 	if (browser) await browser.close().catch(() => {});

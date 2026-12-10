@@ -19,6 +19,7 @@ import {
 	readStoredSessionImage,
 	readToolOutputLog,
 	readToolOutputPreview,
+	readTranscriptSessionImage,
 	validOutputFileName,
 } from "./history.js";
 import { buildContextSnapshot, readModelContext } from "./model-context.js";
@@ -1139,6 +1140,8 @@ export class DesktopWorkspace {
 			}
 			case "stored":
 				return readStoredSessionImage(sessionDir, ref.file);
+			case "transcript":
+				return readTranscriptSessionImage(sessionDir, ref.itemIndex, ref.imageIndex, ref.name);
 			default: {
 				const _exhaustive: never = ref;
 				return _exhaustive;
@@ -1980,6 +1983,23 @@ function parseSessionImageRef(value: unknown): SessionImageRef {
 			throw new Error("Invalid stored image reference.");
 		}
 		return { kind: "stored", file, name: name || file };
+	}
+	if (kind === "transcript") {
+		const itemIndex = value["itemIndex"];
+		const imageIndex = value["imageIndex"];
+		if (
+			typeof itemIndex !== "number" ||
+			!Number.isSafeInteger(itemIndex) ||
+			itemIndex < 0 ||
+			itemIndex >= 100_000 ||
+			typeof imageIndex !== "number" ||
+			!Number.isSafeInteger(imageIndex) ||
+			imageIndex < 0 ||
+			imageIndex >= 1_000
+		) {
+			throw new Error("Invalid transcript image reference.");
+		}
+		return { kind: "transcript", itemIndex, imageIndex, name: name || `image-${imageIndex + 1}` };
 	}
 	throw new Error("Invalid session image reference.");
 }

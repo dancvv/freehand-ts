@@ -190,7 +190,7 @@ try {
 	await verifyInstalledNotices(runtime.appPath, process.platform, arch);
 	assert.equal(runtime.sandbox, true);
 	assert.match(runtime.appPath, /[\\/]resources[\\/]app$/i);
-	for (const file of ["index.html", "style.css", "message-content.css", "renderer.bundle.js", "marked-LICENSE.txt", "temml-LICENSE.txt", "preload.cjs"]) {
+	for (const file of ["index.html", "style.css", "Temml-Local.css", "Temml.woff2", "message-content.css", "renderer.bundle.js", "marked-LICENSE.txt", "temml-LICENSE.txt", "preload.cjs"]) {
 		assert.ok((await readFile(join(runtime.appPath, "dist", file))).length, file);
 	}
 	assert.equal(await realpath(fileURLToPath(page.url())), await realpath(join(runtime.appPath, "dist", "index.html")));
