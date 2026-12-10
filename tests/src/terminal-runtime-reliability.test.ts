@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -484,6 +485,168 @@ test("case-only renames participate in preview, token validation, conflict confi
 	assert.ok(readdirSync(dirWork).includes("Sub"));
 	await dirSnaps.putBack();
 	assert.ok(readdirSync(dirWork).includes("SUB"));
+});
+
+test("content-only edit followed by user case rename preserves filename or conflicts with putBack, and new-file user case rename is never empty preview", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "freehand-snap-case-user-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const probe = join(root, "probe");
+	mkdirSync(probe);
+	writeFileSync(join(probe, "Probe.ts"), "1\n");
+	if (!ignoresCase(probe)) {
+		return t.skip("Case-insensitive filesystem required");
+	}
+	const home = join(root, "home");
+	mkdirSync(home);
+
+	// 1. Agent edits content ONLY (Foo.ts v1 -> v2); user renames Foo.ts -> foo.ts afterward.
+	//    Old token is rejected; re-preview + undo reverts content AND preserves user's filename `foo.ts`.
+	{
+		const work = join(root, "w-content-preserve");
+		const sess = join(root, "s-content-preserve");
+		mkdirSync(work);
+		mkdirSync(sess);
+		writeFileSync(join(work, "Foo.ts"), "line1\nline2\nline3\nline4\nline5\n");
+		const snaps = new Snapshots({ sessionDir: sess, workdir: work, homeDir: home });
+		const c1 = await snaps.checkpoint("content-only edit");
+		assert.ok(c1);
+		writeFileSync(join(work, "Foo.ts"), "line1\nline2-agent\nline3\nline4\nline5\n");
+		await snaps.finishTurn(c1, true);
+
+		const beforeRename = await snaps.previewUndo();
+		assert.ok(beforeRename);
+		renameSync(join(work, "Foo.ts"), join(work, "foo.ts"));
+
+		await assert.rejects(
+			() => snaps.undo({ expectedPreviewToken: beforeRename.token }),
+			SnapshotStalePreviewError,
+		);
+		const afterRename = await snaps.previewUndo();
+		assert.ok(afterRename);
+		assert.notEqual(afterRename.token, beforeRename.token);
+		assert.deepEqual(afterRename.conflicts, []);
+		assert.equal(afterRename.files[0]?.path, "Foo.ts");
+		assert.equal(afterRename.files[0]?.kept, true);
+
+		await snaps.undo({ expectedPreviewToken: afterRename.token });
+		assert.deepEqual(readdirSync(work), ["foo.ts"]);
+		assert.equal(readFileSync(join(work, "foo.ts"), "utf8"), "line1\nline2\nline3\nline4\nline5\n");
+	}
+
+	// 2. Agent edits content ONLY + user makes disjoint line edit AND renames Bar.ts -> bar.ts ->
+	//    re-preview + undo merges disjoint edit AND preserves `bar.ts`.
+	{
+		const work = join(root, "w-disjoint-preserve");
+		const sess = join(root, "s-disjoint-preserve");
+		mkdirSync(work);
+		mkdirSync(sess);
+		writeFileSync(join(work, "Bar.ts"), "l1\nl2\nl3\nl4\nl5\nl6\nl7\n");
+		const snaps = new Snapshots({ sessionDir: sess, workdir: work, homeDir: home });
+		const c1 = await snaps.checkpoint("content-only disjoint");
+		assert.ok(c1);
+		writeFileSync(join(work, "Bar.ts"), "l1\nl2-agent\nl3\nl4\nl5\nl6\nl7\n");
+		await snaps.finishTurn(c1, true);
+
+		writeFileSync(join(work, "Bar.ts"), "l1\nl2-agent\nl3\nl4\nl5\nl6\nl7-user\n");
+		renameSync(join(work, "Bar.ts"), join(work, "bar.ts"));
+		const prev = await snaps.previewUndo();
+		assert.ok(prev);
+		assert.deepEqual(prev.conflicts, []);
+		await snaps.undo({ expectedPreviewToken: prev.token });
+		assert.deepEqual(readdirSync(work), ["bar.ts"]);
+		assert.equal(readFileSync(join(work, "bar.ts"), "utf8"), "l1\nl2\nl3\nl4\nl5\nl6\nl7-user\n");
+	}
+
+	// 3. Agent edits content ONLY + user makes overlapping edit AND renames Baz.ts -> baz.ts ->
+	//    conflict reported, non-force keeps `baz.ts`, forced undo + putBack restores content AND `baz.ts`.
+	{
+		const work = join(root, "w-conflict-putback");
+		const sess = join(root, "s-conflict-putback");
+		mkdirSync(work);
+		mkdirSync(sess);
+		writeFileSync(join(work, "Baz.ts"), "l1\nl2\nl3\n");
+		const snaps = new Snapshots({ sessionDir: sess, workdir: work, homeDir: home });
+		const c1 = await snaps.checkpoint("content-only conflict");
+		assert.ok(c1);
+		writeFileSync(join(work, "Baz.ts"), "l1\nl2-agent\nl3\n");
+		await snaps.finishTurn(c1, true);
+
+		writeFileSync(join(work, "Baz.ts"), "l1\nl2-user-overlap\nl3\n");
+		renameSync(join(work, "Baz.ts"), join(work, "baz.ts"));
+		const prev = await snaps.previewUndo();
+		assert.ok(prev);
+		assert.deepEqual(prev.conflicts, ["Baz.ts"]);
+		await assert.rejects(() => snaps.undo(), SnapshotConflict);
+		assert.deepEqual(readdirSync(work), ["baz.ts"]);
+		assert.equal(readFileSync(join(work, "baz.ts"), "utf8"), "l1\nl2-user-overlap\nl3\n");
+
+		await snaps.undo({ force: true, expectedPreviewToken: prev.token });
+		assert.deepEqual(readdirSync(work), ["Baz.ts"]);
+		assert.equal(readFileSync(join(work, "Baz.ts"), "utf8"), "l1\nl2\nl3\n");
+
+		await snaps.putBack();
+		assert.deepEqual(readdirSync(work), ["baz.ts"]);
+		assert.equal(readFileSync(join(work, "baz.ts"), "utf8"), "l1\nl2-user-overlap\nl3\n");
+	}
+
+	// 4. Agent creates NEW file New.ts (and Sub/NewSub.ts); user renames New.ts -> new.ts (and Sub -> sub):
+	//    previewUndo is NEVER empty, reports conflict, rejects stale token, non-force keeps `new.ts`,
+	//    forced undo deletes it, and putBack restores `new.ts` (and refuses if a post-revert file conflicts).
+	{
+		const work = join(root, "w-new-file-case");
+		const sess = join(root, "s-new-file-case");
+		mkdirSync(work);
+		mkdirSync(sess);
+		writeFileSync(join(work, "base.txt"), "base\n");
+		const snaps = new Snapshots({ sessionDir: sess, workdir: work, homeDir: home });
+		const c1 = await snaps.checkpoint("create new file");
+		assert.ok(c1);
+		writeFileSync(join(work, "New.ts"), "export const created = 1;\n");
+		mkdirSync(join(work, "Sub"));
+		writeFileSync(join(work, "Sub", "Child.ts"), "export const child = 2;\n");
+		await snaps.finishTurn(c1, true);
+
+		const beforeRename = await snaps.previewUndo();
+		assert.ok(beforeRename);
+		assert.deepEqual(beforeRename.files.map((f) => f.path), ["New.ts", "Sub/Child.ts"]);
+
+		renameSync(join(work, "New.ts"), join(work, "new.ts"));
+		renameSync(join(work, "Sub"), join(work, "sub"));
+
+		await assert.rejects(
+			() => snaps.undo({ expectedPreviewToken: beforeRename.token }),
+			SnapshotStalePreviewError,
+		);
+		const afterRename = await snaps.previewUndo();
+		assert.ok(afterRename);
+		assert.notEqual(afterRename.token, beforeRename.token);
+		assert.deepEqual(
+			afterRename.files.map((f) => ({ path: f.path, status: f.status, conflict: f.conflict, deleted: f.deleted })),
+			[
+				{ path: "New.ts", status: "A", conflict: true, deleted: 1 },
+				{ path: "Sub/Child.ts", status: "A", conflict: true, deleted: 1 },
+			],
+		);
+		assert.deepEqual(afterRename.conflicts, ["New.ts", "Sub/Child.ts"]);
+
+		await assert.rejects(() => snaps.undo(), SnapshotConflict);
+		assert.ok(readdirSync(work).includes("new.ts"));
+		assert.ok(readdirSync(work).includes("sub"));
+
+		await snaps.undo({ force: true, expectedPreviewToken: afterRename.token });
+		assert.deepEqual(readdirSync(work), ["base.txt"]);
+
+		// Post-revert conflicting creation prevents putBack from clobbering user's new file.
+		writeFileSync(join(work, "NEW.ts"), "post-revert user file\n");
+		await assert.rejects(() => snaps.putBack(), SnapshotConflict);
+		assert.equal(readFileSync(join(work, "NEW.ts"), "utf8"), "post-revert user file\n");
+		rmSync(join(work, "NEW.ts"));
+
+		await snaps.putBack();
+		assert.deepEqual(readdirSync(work).sort(), ["base.txt", "new.ts", "sub"]);
+		assert.equal(readFileSync(join(work, "new.ts"), "utf8"), "export const created = 1;\n");
+		assert.equal(readFileSync(join(work, "sub", "Child.ts"), "utf8"), "export const child = 2;\n");
+	}
 });
 
 test("snapshots clean stale index.lock, protect active freehand.lock, recover transient errors, and keep permanent disable", async (t) => {
@@ -969,10 +1132,10 @@ test("selection viewport handles multi-codepoint graphemes (👍🏽, 🇨🇳, 
 	// 3. Strict char & entry budgets: newest single entry of 300,001 chars is strictly capped,
 	//    old tool logs outside the budget are never opened/read, and visual row count is strictly bounded.
 	const budgetSess = join(root, "budget-sess");
-	mkdirSync(join(budgetSess, "log"), { recursive: true });
-	const skippedToolPath = join(budgetSess, "log", "ancient.out");
+	mkdirSync(join(budgetSess, "log", "outputs"), { recursive: true });
+	const skippedToolPath = join(budgetSess, "log", "outputs", "t001_c0.txt");
 	writeFileSync(skippedToolPath, "$ echo ancient\nancient-data\n");
-	const bigToolPath = join(budgetSess, "log", "big-recent.out");
+	const bigToolPath = join(budgetSess, "log", "outputs", "t002_c0.txt");
 	writeFileSync(bigToolPath, `$ echo big\n${"B".repeat(500_000)}\n`);
 	const budgetJournal = [
 		JSON.stringify({ kind: "tool_call", call_id: "c-old", tool: "bash", args: { command: "echo ancient" } }),
@@ -989,7 +1152,7 @@ test("selection viewport handles multi-codepoint graphemes (👍🏽, 🇨🇳, 
 		onToolOutputRead: (filePath) => { openedToolFiles.push(filePath); },
 	});
 	assert.equal(bounded.length, 2);
-	assert.deepEqual(openedToolFiles, [bigToolPath], "Only in-budget tool output file should be opened");
+	assert.deepEqual(openedToolFiles, [realpathSync(bigToolPath)], "Only in-budget tool output file should be opened");
 	assert.ok(bounded.every((e) => !e.text.includes("ancient-data")), "Old tool log outside window must not be loaded");
 	assert.ok(bounded[0]!.text.length <= MAX_TOOL_OUTPUT_CHARS, `Tool output must be <= ${MAX_TOOL_OUTPUT_CHARS}`);
 	assert.ok(bounded[1]!.text.length <= MAX_ENTRY_CHARS, `Newest single entry must be <= ${MAX_ENTRY_CHARS}`);
@@ -1005,6 +1168,156 @@ test("selection viewport handles multi-codepoint graphemes (👍🏽, 🇨🇳, 
 	assert.equal(cappedRows.length, 250);
 	assert.equal(cappedRows.at(-1)!.sourceLine, "new-line-5999");
 	assert.ok(MAX_VISUAL_ROWS >= 1000);
+});
+
+test("selection viewport confines reads to regular session logs, rejects symlinks/foreign paths/FIFOs non-blockingly, and bounds journal reads with accurate rewind", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "freehand-select-safe-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	// Synthetic non-sensitive outside fixtures.
+	const outsideFile = join(root, "synthetic-outside.txt");
+	writeFileSync(outsideFile, "$ echo outside\nSYNTHETIC_OUTSIDE_SENTINEL\n", "utf8");
+	const outsideDir = join(root, "outside-dir");
+	mkdirSync(outsideDir);
+	writeFileSync(join(outsideDir, "t001_c0.txt"), "$ echo dirlink\nSYNTHETIC_DIRLINK_SENTINEL\n", "utf8");
+	const outsideJournal = join(root, "outside-journal.jsonl");
+	writeFileSync(outsideJournal, `${JSON.stringify({ kind: "assistant", text: "SYNTHETIC_JOURNAL_SYMLINK" })}\n`, "utf8");
+
+	// 1. Only regular conventional `<sessionDir>/log/outputs/t<n>_c<n>.txt` files are read.
+	const sess = join(root, "sess-main");
+	const outputsDir = join(sess, "log", "outputs");
+	mkdirSync(outputsDir, { recursive: true });
+	const validLog = join(outputsDir, "t001_c0.txt");
+	writeFileSync(validLog, "$ echo safe\nVALID_SESSION_OUTPUT\n", "utf8");
+	const nonStandardLog = join(outputsDir, "not-conventional.txt");
+	writeFileSync(nonStandardLog, "$ echo nonstd\nNONSTANDARD_NAME_SENTINEL\n", "utf8");
+	const symlinkLog = join(outputsDir, "t002_c0.txt");
+	symlinkSync(outsideFile, symlinkLog);
+	const traversalPath = join(outputsDir, "..", "..", "..", "synthetic-outside.txt");
+
+	// Optional FIFO test on POSIX to guarantee non-blocking open never stalls on pipes.
+	const fifoLog = join(outputsDir, "t003_c0.txt");
+	let hasFifo = false;
+	if (process.platform !== "win32") {
+		const mkfifoRes = spawnSync("mkfifo", [fifoLog], { encoding: "utf8" });
+		hasFifo = mkfifoRes.status === 0;
+	}
+
+	const journal = [
+		JSON.stringify({ kind: "user", text: "check safe logs" }),
+		JSON.stringify({ kind: "tool_call", call_id: "c1", tool: "bash", args: { command: "echo safe" } }),
+		JSON.stringify({ kind: "tool_result", call_id: "c1", tool: "bash", output: validLog, exit_code: 0 }),
+		JSON.stringify({ kind: "tool_call", call_id: "c2", tool: "bash", args: { command: "echo foreign" } }),
+		JSON.stringify({ kind: "tool_result", call_id: "c2", tool: "bash", output: outsideFile, exit_code: 0 }),
+		JSON.stringify({ kind: "tool_call", call_id: "c3", tool: "bash", args: { command: "echo traversal" } }),
+		JSON.stringify({ kind: "tool_result", call_id: "c3", tool: "bash", output: traversalPath, exit_code: 0 }),
+		JSON.stringify({ kind: "tool_call", call_id: "c4", tool: "bash", args: { command: "echo nonstd" } }),
+		JSON.stringify({ kind: "tool_result", call_id: "c4", tool: "bash", output: nonStandardLog, exit_code: 0 }),
+		JSON.stringify({ kind: "tool_call", call_id: "c5", tool: "bash", args: { command: "echo symlink" } }),
+		JSON.stringify({ kind: "tool_result", call_id: "c5", tool: "bash", output: symlinkLog, exit_code: 0 }),
+		...(hasFifo
+			? [
+					JSON.stringify({ kind: "tool_call", call_id: "c6", tool: "bash", args: { command: "echo fifo" } }),
+					JSON.stringify({ kind: "tool_result", call_id: "c6", tool: "bash", output: fifoLog, exit_code: 0 }),
+				]
+			: []),
+	];
+	writeFileSync(join(sess, "log", "journal.jsonl"), `${journal.join("\n")}\n`, "utf8");
+
+	const opened: string[] = [];
+	const t0 = Date.now();
+	const entries = readSelectableSessionEntries(
+		sess,
+		{
+			callId: "live-1",
+			tool: "bash",
+			command: "echo active-outside",
+			description: "",
+			timeoutS: null,
+			outputPath: outsideFile,
+			startedAt: Date.now(),
+		},
+		{ onToolOutputRead: (p) => { opened.push(p); } },
+	);
+	assert.ok(Date.now() - t0 < 2_000, "Reading entries with a FIFO tool log must never block");
+	assert.deepEqual(opened, [realpathSync(validLog)]);
+	const combined = entries.map((e) => e.text).join("\n");
+	assert.match(combined, /VALID_SESSION_OUTPUT/);
+	assert.doesNotMatch(combined, /SYNTHETIC_OUTSIDE_SENTINEL/);
+	assert.doesNotMatch(combined, /NONSTANDARD_NAME_SENTINEL/);
+
+	// 2. Symlinked `log/outputs` directory is rejected even for conventionally named filenames.
+	const symOutSess = join(root, "sess-sym-outputs");
+	mkdirSync(join(symOutSess, "log"), { recursive: true });
+	symlinkSync(outsideDir, join(symOutSess, "log", "outputs"));
+	writeFileSync(
+		join(symOutSess, "log", "journal.jsonl"),
+		[
+			JSON.stringify({ kind: "tool_call", call_id: "c1", tool: "bash", args: { command: "echo dirlink" } }),
+			JSON.stringify({ kind: "tool_result", call_id: "c1", tool: "bash", output: join(symOutSess, "log", "outputs", "t001_c0.txt"), exit_code: 0 }),
+		].join("\n") + "\n",
+		"utf8",
+	);
+	const symOutText = readSelectableSessionEntries(symOutSess).map((e) => e.text).join("\n");
+	assert.doesNotMatch(symOutText, /SYNTHETIC_DIRLINK_SENTINEL/);
+
+	// 3. Symlinked `log/journal.jsonl` and FIFO `log/journal.jsonl` are rejected safely without blocking.
+	const symJournalSess = join(root, "sess-sym-journal");
+	mkdirSync(join(symJournalSess, "log"), { recursive: true });
+	symlinkSync(outsideJournal, join(symJournalSess, "log", "journal.jsonl"));
+	assert.deepEqual(readSelectableSessionEntries(symJournalSess), []);
+
+	if (process.platform !== "win32") {
+		const fifoJournalSess = join(root, "sess-fifo-journal");
+		mkdirSync(join(fifoJournalSess, "log"), { recursive: true });
+		const res = spawnSync("mkfifo", [join(fifoJournalSess, "log", "journal.jsonl")], { encoding: "utf8" });
+		if (res.status === 0) {
+			const start = Date.now();
+			assert.deepEqual(readSelectableSessionEntries(fifoJournalSess), []);
+			assert.ok(Date.now() - start < 2_000, "FIFO journal.jsonl must not block");
+		}
+	}
+
+	// 4. Bounded journal reading widens on rewind within rewindJournalLimitBytes so rewind remains exact,
+	//    and never leaks clipped pre-rewind turns if a journal exceeds even rewindJournalLimitBytes.
+	const rwSess = join(root, "sess-bounded-rewind");
+	mkdirSync(join(rwSess, "log"), { recursive: true });
+	const rwLines: string[] = [
+		JSON.stringify({ kind: "user", text: "TURN_ZERO_KEEP" }),
+		JSON.stringify({ kind: "assistant", text: "REPLY_ZERO_KEEP" }),
+	];
+	for (let i = 1; i <= 25; i += 1) {
+		rwLines.push(JSON.stringify({ kind: "user", text: `REWOUND_TURN_${i}_${"P".repeat(200)}` }));
+		rwLines.push(JSON.stringify({ kind: "assistant", text: `REWOUND_REPLY_${i}_${"Q".repeat(200)}` }));
+	}
+	rwLines.push(JSON.stringify({ kind: "rewind", users: 1 }));
+	rwLines.push(JSON.stringify({ kind: "user", text: "POST_REWIND_PROMPT" }));
+	rwLines.push(JSON.stringify({ kind: "assistant", text: "POST_REWIND_REPLY" }));
+	writeFileSync(join(rwSess, "log", "journal.jsonl"), `${rwLines.join("\n")}\n`, "utf8");
+
+	// Journal is ~13KB: exceeds 2KB initial limit, fits in 64KB rewind limit -> exact rewind!
+	const exactRewind = readSelectableSessionEntries(rwSess, null, {
+		journalLimitBytes: 2048,
+		rewindJournalLimitBytes: 64 * 1024,
+	});
+	const exactText = exactRewind.map((e) => e.text).join("\n");
+	assert.match(exactText, /TURN_ZERO_KEEP/);
+	assert.match(exactText, /REPLY_ZERO_KEEP/);
+	assert.match(exactText, /POST_REWIND_PROMPT/);
+	assert.match(exactText, /POST_REWIND_REPLY/);
+	assert.doesNotMatch(exactText, /REWOUND_TURN_/);
+	assert.doesNotMatch(exactText, /REWOUND_REPLY_/);
+
+	// When even rewindJournalLimitBytes clips the journal, pre-rewind clipped turns must not leak.
+	const hardCapped = readSelectableSessionEntries(rwSess, null, {
+		journalLimitBytes: 2048,
+		rewindJournalLimitBytes: 2048,
+	});
+	const hardCappedText = hardCapped.map((e) => e.text).join("\n");
+	assert.match(hardCappedText, /POST_REWIND_PROMPT/);
+	assert.match(hardCappedText, /POST_REWIND_REPLY/);
+	assert.doesNotMatch(hardCappedText, /REWOUND_TURN_/);
+	assert.doesNotMatch(hardCappedText, /REWOUND_REPLY_/);
 });
 
 // ============================================================================

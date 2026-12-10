@@ -1,10 +1,14 @@
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, readSync } from "node:fs";
 import {
 	isJsonObject,
 	withoutContextPrefix,
 	type JsonObject,
 } from "@freehandts/core";
+import {
+	openRegularFileNoFollow,
+	readBoundedSessionJournal,
+	resolveSessionToolOutputPath,
+} from "@freehandts/host";
 import { stripVTControlCharacters } from "node:util";
 import {
 	ANSI_RESET,
@@ -696,25 +700,24 @@ function readExactBytes(fd: number, buf: Buffer, fileOffset: number): number {
 }
 
 /**
- * Reads at most `maxChars` worth of head+tail content from a tool output file using bounded
- * offset reads (never loading multi-megabyte files into memory).
+ * Reads at most `maxChars` worth of head+tail content from a verified regular tool output file
+ * inside `<sessionDir>/log/outputs/` using non-blocking no-follow opening and bounded offset reads.
  */
 function readBoundedToolOutputFile(
+	sessionDir: string,
 	outputPath: string,
 	command: string,
 	maxChars: number,
 	onRead?: (path: string) => void,
 ): string {
-	if (maxChars <= 0 || !existsSync(outputPath)) return "";
-	let fd: number;
+	if (maxChars <= 0) return "";
+	const resolved = resolveSessionToolOutputPath(sessionDir, outputPath);
+	if (!resolved) return "";
+	const opened = openRegularFileNoFollow(resolved.path);
+	if (!opened) return "";
+	const { fd, size } = opened;
 	try {
-		onRead?.(outputPath);
-		fd = openSync(outputPath, "r");
-	} catch {
-		return "";
-	}
-	try {
-		const size = fstatSync(fd).size;
+		onRead?.(resolved.path);
 		if (size <= 0) return "";
 		const prefix = `$ ${command}\n`;
 		const prefixBytes = Buffer.byteLength(prefix, "utf8");
@@ -765,6 +768,8 @@ export interface ReadSelectableOptions {
 	readonly maxChars?: number;
 	readonly maxEntryChars?: number;
 	readonly maxToolOutputChars?: number;
+	readonly journalLimitBytes?: number;
+	readonly rewindJournalLimitBytes?: number;
 	readonly onToolOutputRead?: (path: string) => void;
 }
 
@@ -780,15 +785,19 @@ export function readSelectableSessionEntries(
 	const maxEntryChars = Math.max(32, Math.min(maxChars, options?.maxEntryChars ?? MAX_ENTRY_CHARS));
 	const maxToolOutputChars = Math.max(32, Math.min(maxChars, options?.maxToolOutputChars ?? MAX_TOOL_OUTPUT_CHARS));
 
-	const journalPath = join(sessionDir, "log", "journal.jsonl");
 	const descriptors: EntryDescriptor[] = [];
 	const userStarts: number[] = [];
 	const toolByCallId = new Map<string, { readonly command: string; readonly tool: string }>();
 
-	// Pass 1: normalize visible journal history (applying rewind truncations and keeping shared `!cmd`
-	// entries selectable without counting them as rewindable prompts) WITHOUT reading tool output files.
-	if (existsSync(journalPath)) {
-		const rawLines = readFileSync(journalPath, "utf8").split(/\r?\n/);
+	// Pass 1: read `<sessionDir>/log/journal.jsonl` within a bounded byte budget (safe no-follow,
+	// non-blocking, widening automatically on rewind) and normalize visible history WITHOUT reading
+	// tool output files.
+	const journal = readBoundedSessionJournal(sessionDir, {
+		...(options?.journalLimitBytes !== undefined ? { limitBytes: options.journalLimitBytes } : {}),
+		...(options?.rewindJournalLimitBytes !== undefined ? { rewindLimitBytes: options.rewindJournalLimitBytes } : {}),
+	});
+	if (journal) {
+		const rawLines = journal.text.split(/\r?\n/);
 		for (const raw of rawLines) {
 			if (!raw.trim()) continue;
 			let ev: unknown;
@@ -866,10 +875,17 @@ export function readSelectableSessionEntries(
 					descriptors.push({ kind: "inline", entryKind: "tool_output", text: errText });
 				}
 			} else if (kind === "rewind") {
-				const users = ev["users"];
-				if (typeof users === "number" && Number.isInteger(users) && users >= 0 && users < userStarts.length) {
-					descriptors.length = userStarts[users]!;
-					userStarts.length = users;
+				if (journal.clipped) {
+					// Even after widening to rewindLimitBytes, the prefix was clipped so absolute
+					// turn indices cannot be anchored; drop pre-rewind tail entries rather than leak them.
+					descriptors.length = 0;
+					userStarts.length = 0;
+				} else {
+					const users = ev["users"];
+					if (typeof users === "number" && Number.isInteger(users) && users >= 0 && users < userStarts.length) {
+						descriptors.length = userStarts[users]!;
+						userStarts.length = users;
+					}
 				}
 			}
 		}
@@ -894,7 +910,7 @@ export function readSelectableSessionEntries(
 	}
 
 	// Pass 2: materialize ONLY the newest bounded entries within strict entry and character budgets,
-	// reading tool output files lazily and with bounded byte offsets.
+	// reading verified session tool output files lazily with non-blocking no-follow offset reads.
 	const kept: SelectableEntry[] = [];
 	let remainingChars = maxChars;
 	for (let i = descriptors.length - 1; i >= 0 && kept.length < maxEntries && remainingChars > 0; i -= 1) {
@@ -903,7 +919,7 @@ export function readSelectableSessionEntries(
 		if (desc.kind === "tool_result_file") {
 			const budget = Math.min(maxToolOutputChars, remainingChars);
 			const fileText = desc.outputPath
-				? readBoundedToolOutputFile(desc.outputPath, desc.command, budget, options?.onToolOutputRead)
+				? readBoundedToolOutputFile(sessionDir, desc.outputPath, desc.command, budget, options?.onToolOutputRead)
 				: "";
 			const combined = sanitizeSource([fileText, desc.statusLine].filter(Boolean).join("\n")).replace(/^\n+|\n+$/g, "");
 			if (!combined.trim()) continue;
