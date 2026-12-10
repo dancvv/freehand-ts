@@ -4,10 +4,10 @@ import { countUniqueFileAttachments, MAX_FILE_ATTACHMENTS, mergeFileAttachments,
 import { expandSlashCommand, type ComposerSessionContext } from "./composer-files-main.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AuthStore, freehandHome, isJsonObject, normalizePersistedCost, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
-import { configuredSandboxMode, createSession, fitEffort, folderTrust, modelEfforts, readChatgptPlanLimits, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type ExternalEditorLauncher, type WorkspaceFileResults } from "@freehandts/host";
+import { configuredSandboxMode, createSession, fitEffort, folderTrust, invalidatePlanLimitsCache, modelEfforts, readChatgptPlanLimits, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type ExternalEditorLauncher, type WorkspaceFileResults } from "@freehandts/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
@@ -128,6 +128,9 @@ export class DesktopWorkspace {
 	private savingRule = false;
 	private stoppingAll = false;
 	private revision = 0;
+	private chatgptAuthGeneration = 0;
+	private lastChatgptAuthFingerprint: string | null = null;
+	private lastPlanLimitsCacheKey: string | null = null;
 
 	public constructor(
 		private readonly stateFile: string,
@@ -369,17 +372,13 @@ export class DesktopWorkspace {
 		} catch {
 			defaultConnection = undefined;
 		}
-		let chatgptSignedIn = false;
-		try {
-			chatgptSignedIn = new AuthStore(this.home).hasLogin();
-		} catch {
-			chatgptSignedIn = false;
-		}
+		const chatgptAuth = this.resolveChatgptAuthContext();
 		return {
 			windowId: this.currentWindowId(),
 			revision: this.revision,
 			...(defaultConnection !== undefined ? { defaultConnection } : {}),
-			chatgptSignedIn,
+			chatgptSignedIn: chatgptAuth.signedIn,
+			chatgptAuthScope: chatgptAuth.scopeKey,
 			project: this.project,
 			projects: [...this.projects],
 			projectGroups: groups,
@@ -630,38 +629,124 @@ export class DesktopWorkspace {
 		});
 	}
 
-	public async planLimits(request?: unknown): Promise<PlanLimitsResponse> {
-		const fresh = isJsonObject(request) && request["fresh"] === true;
-		let hasChatgpt = false;
+	private resolveChatgptAuthContext(): {
+		readonly active: boolean;
+		readonly signedIn: boolean;
+		readonly scopeKey: string;
+		readonly cacheKey: string | null;
+	} {
+		let signedIn = false;
+		let accountSubject = "";
+		let accountEmail = "";
+		let savedAt = "";
+		let authFileStamp = "missing";
 		try {
-			if (new AuthStore(this.home).hasLogin()) {
-				hasChatgpt = true;
+			const store = new AuthStore(this.home);
+			try {
+				const st = statSync(store.path);
+				authFileStamp = `${Math.trunc(st.mtimeMs)}:${st.size}`;
+			} catch {
+				authFileStamp = "missing";
+			}
+			const data = store.load();
+			const acct = data.active ? (data.accounts[data.active] ?? null) : null;
+			if (acct && acct.refresh_token && acct.plan_usage) {
+				signedIn = true;
+				accountSubject = (acct.subject || data.active || "").trim();
+				accountEmail = typeof acct.email === "string" ? acct.email.trim() : "";
+				savedAt = typeof acct.saved_at === "string" ? acct.saved_at.trim() : "";
 			}
 		} catch {
-			/* ignore auth store read failure */
+			signedIn = false;
 		}
-		if (!hasChatgpt) {
-			try {
-				if (readDefaultConnectionSummary(this.home).auth === "chatgpt") {
-					hasChatgpt = true;
-				}
-			} catch {
-				/* ignore */
-			}
+
+		let defaultConnId = "";
+		let defaultConnAuth = "";
+		try {
+			const summary = readDefaultConnectionSummary(this.home);
+			defaultConnId = summary.connectionId;
+			defaultConnAuth = summary.auth;
+		} catch {
+			/* ignore */
 		}
-		if (!hasChatgpt && this.selected) {
+
+		let selectedSessionAuth = "";
+		let selectedSessionConnId = "";
+		if (this.selected) {
 			try {
 				const cfg = readSessionConfig(sessionPath(this.root, this.selected));
-				if (cfg["auth"] === "chatgpt") hasChatgpt = true;
+				if (typeof cfg["auth"] === "string") selectedSessionAuth = cfg["auth"];
+				selectedSessionConnId = resolveSessionConnectionScope(cfg, this.home).connectionId ?? "";
 			} catch {
 				/* ignore */
 			}
 		}
-		if (!hasChatgpt) {
+
+		const active = signedIn || defaultConnAuth === "chatgpt" || selectedSessionAuth === "chatgpt";
+		// Non-token fingerprint capturing login/logout, account switch, or auth.json rewrites.
+		const authFingerprint = `${signedIn ? "1" : "0"}|${accountSubject}|${accountEmail}|${savedAt}|${authFileStamp}`;
+		if (this.lastChatgptAuthFingerprint !== null && authFingerprint !== this.lastChatgptAuthFingerprint) {
+			this.chatgptAuthGeneration += 1;
+			if (this.lastPlanLimitsCacheKey) {
+				invalidatePlanLimitsCache(this.lastPlanLimitsCacheKey);
+			}
+		}
+		this.lastChatgptAuthFingerprint = authFingerprint;
+
+		if (!active) {
+			if (this.lastPlanLimitsCacheKey) {
+				invalidatePlanLimitsCache(this.lastPlanLimitsCacheKey);
+				this.lastPlanLimitsCacheKey = null;
+			}
+			return { active: false, signedIn: false, scopeKey: "", cacheKey: null };
+		}
+
+		const effectiveConnId = selectedSessionConnId || defaultConnId;
+		const mode = signedIn ? "signedin" : "conn";
+		const scopeKey = `gen=${this.chatgptAuthGeneration}|${mode}|sub=${accountSubject}|email=${accountEmail}|conn=${defaultConnId}:${defaultConnAuth}|eff=${effectiveConnId}`;
+		const cacheKey = `chatgpt|home=${this.home}|${scopeKey}`;
+		if (this.lastPlanLimitsCacheKey && this.lastPlanLimitsCacheKey !== cacheKey) {
+			invalidatePlanLimitsCache(this.lastPlanLimitsCacheKey);
+		}
+		this.lastPlanLimitsCacheKey = cacheKey;
+		return { active: true, signedIn, scopeKey, cacheKey };
+	}
+
+	public async planLimits(
+		request?: unknown,
+		options: {
+			readonly codexCommand?: readonly string[] | null;
+			readonly env?: NodeJS.ProcessEnv;
+			readonly now?: () => number;
+			readonly cacheTtlMs?: number;
+			readonly timeoutMs?: number;
+		} = {},
+	): Promise<PlanLimitsResponse> {
+		const fresh = isJsonObject(request) && request["fresh"] === true;
+		const authCtx = this.resolveChatgptAuthContext();
+		if (!authCtx.active || !authCtx.cacheKey) {
 			return { items: [] };
 		}
-		const item = await readChatgptPlanLimits({ fresh });
-		return { items: [item] };
+		const item = await readChatgptPlanLimits({
+			fresh,
+			cacheKey: authCtx.cacheKey,
+			...(options.codexCommand !== undefined ? { codexCommand: options.codexCommand } : {}),
+			...(options.env !== undefined ? { env: options.env } : {}),
+			...(options.now !== undefined ? { now: options.now } : {}),
+			...(options.cacheTtlMs !== undefined ? { cacheTtlMs: options.cacheTtlMs } : {}),
+			...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+		});
+		// Re-check auth state after the async Codex CLI call settles so a logout or
+		// account switch mid-flight never returns the old account's limits as current.
+		const latestCtx = this.resolveChatgptAuthContext();
+		if (!latestCtx.active || latestCtx.cacheKey !== authCtx.cacheKey) {
+			return {
+				items: [],
+				...(latestCtx.scopeKey ? { scopeKey: latestCtx.scopeKey } : {}),
+				stale: true,
+			};
+		}
+		return { items: [item], scopeKey: authCtx.scopeKey };
 	}
 
 	public async applyTrust(path: string, trusted: boolean, selectProject: boolean): Promise<Workspace> {

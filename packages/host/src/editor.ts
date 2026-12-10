@@ -89,8 +89,8 @@ const WINDOWS_EDITOR_BINARIES: Readonly<Record<ExternalEditorId, WindowsEditorBi
 		parentExeNames: ["Windsurf.exe"],
 	},
 	zed: {
-		directExeNames: ["zed.exe", "Zed.exe", "cli.exe"],
-		parentExeNames: ["cli.exe", "Zed.exe"],
+		directExeNames: ["zed.exe", "Zed.exe"],
+		parentExeNames: ["Zed.exe", "zed.exe"],
 	},
 };
 
@@ -171,20 +171,56 @@ export function findExternalEditorExecutable(
 			return isRegularFileAccessible(candidate, "win32") ? candidate : null;
 		};
 
+		const isConfirmedZedInstallDir = (dir: string): boolean => {
+			const folderName = pathApiFor(dir, "win32").basename(dir.replace(/[\\/]+$/, ""));
+			return /^zed(?:$|\s|[-_])/iu.test(folderName);
+		};
+
+		const resolveConfirmedZedDir = (dir: string): string | null => {
+			let zedExe: string | null = null;
+			for (const name of ["zed.exe", "Zed.exe"]) {
+				const found = checkNativeExe(join(dir, name));
+				if (found) {
+					zedExe = found;
+					break;
+				}
+			}
+			if (!zedExe) return null;
+			// Only accept generic `cli.exe` inside a confirmed Zed installation directory
+			// (never in arbitrary PATH directories or shared bin folders).
+			if (isConfirmedZedInstallDir(dir)) {
+				const cliExe = checkNativeExe(join(dir, "cli.exe"));
+				if (cliExe) return cliExe;
+			}
+			return zedExe;
+		};
+
 		// Never spawn `.cmd` shims with `shell: false` on Windows: resolve either a native `.exe` on PATH,
 		// the parent install's native `.exe` adjacent to a `bin\<cmd>.cmd` or `resources\app\bin\<cmd>.cmd` shim,
-		// or standard Windows default install paths.
+		// or standard Windows default install paths. For Zed, generic `cli.exe` is only accepted inside
+		// confirmed Zed install directories (never arbitrary PATH directories).
 		for (const dir of pathDirs) {
-			for (const name of spec.directExeNames) {
-				const found = checkNativeExe(join(dir, name));
-				if (found) return found;
+			if (editor === "zed") {
+				const foundZed = resolveConfirmedZedDir(dir);
+				if (foundZed) return foundZed;
+			} else {
+				for (const name of spec.directExeNames) {
+					const found = checkNativeExe(join(dir, name));
+					if (found) return found;
+				}
 			}
 			const shimCmd = join(dir, `${command}.cmd`);
 			if (isRegularFileAccessible(shimCmd, "win32")) {
 				for (const parentRel of [[".."], ["..", "..", ".."]]) {
-					for (const exeName of spec.parentExeNames) {
-						const found = checkNativeExe(join(dir, ...parentRel, exeName));
-						if (found) return found;
+					const parentDir = join(dir, ...parentRel);
+					if (editor === "zed") {
+						const foundZed = resolveConfirmedZedDir(parentDir);
+						if (foundZed) return foundZed;
+					} else {
+						for (const exeName of spec.parentExeNames) {
+							const found = checkNativeExe(join(parentDir, exeName));
+							if (found) return found;
+						}
 					}
 				}
 			}

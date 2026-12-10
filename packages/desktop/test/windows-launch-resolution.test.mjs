@@ -298,6 +298,129 @@ test("Windows external editor fixture: resolves default install paths and shim-a
 	]);
 });
 
+test("Windows Zed fixture: ignores generic OtherProgram/cli.exe on PATH and accepts cli.exe only in confirmed Zed installs", async (t) => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "fh-win-zed-cli-fixture-")));
+	t.after(() => rm(root, { recursive: true, force: true }));
+
+	const otherProgramDir = join(root, "OtherProgram");
+	const otherProgramBin = join(otherProgramDir, "bin");
+	const sharedToolsBin = join(root, "Tools", "bin");
+	const customZedPathBin = join(root, "PortableTools");
+	const customZedInstall = join(root, "CustomRoot", "Zed");
+	const customZedShimBin = join(customZedInstall, "bin");
+	const localAppData = join(root, "AppData", "Local");
+	const programFiles = join(root, "ProgramFiles");
+	const userProfile = join(root, "UserProfile");
+
+	await Promise.all([
+		mkdir(otherProgramBin, { recursive: true }),
+		mkdir(sharedToolsBin, { recursive: true }),
+		mkdir(customZedPathBin, { recursive: true }),
+		mkdir(customZedShimBin, { recursive: true }),
+		mkdir(join(localAppData, "Programs", "Zed"), { recursive: true }),
+		mkdir(join(programFiles, "Zed"), { recursive: true }),
+		mkdir(userProfile, { recursive: true }),
+	]);
+
+	// 1. Generic OtherProgram/cli.exe on PATH MUST NOT be mistaken for Zed
+	const otherCliExe = join(otherProgramDir, "cli.exe");
+	await writeFile(otherCliExe, "MZ");
+	const otherOnlyEnv = {
+		PATH: otherProgramDir,
+		LOCALAPPDATA: join(root, "empty-local"),
+		ProgramFiles: join(root, "empty-pf"),
+		USERPROFILE: userProfile,
+	};
+	assert.equal(findExternalEditorExecutable("zed", otherOnlyEnv, "win32"), null);
+
+	// 2. OtherProgram/bin/zed.cmd with parent OtherProgram/cli.exe (no Zed.exe) MUST NOT resolve cli.exe
+	await writeFile(join(otherProgramBin, "zed.cmd"), "@echo off\r\n");
+	assert.equal(
+		findExternalEditorExecutable("zed", { ...otherOnlyEnv, PATH: otherProgramBin }, "win32"),
+		null,
+	);
+
+	// 3. Shared PATH bin directory containing BOTH zed.exe and unrelated cli.exe MUST return zed.exe (never cli.exe)
+	const sharedZedExe = join(sharedToolsBin, "zed.exe");
+	await writeFile(sharedZedExe, "MZ");
+	await writeFile(join(sharedToolsBin, "cli.exe"), "MZ");
+	assert.equal(
+		findExternalEditorExecutable("zed", { ...otherOnlyEnv, PATH: `${otherProgramDir};${sharedToolsBin}` }, "win32"),
+		sharedZedExe,
+	);
+
+	// 4. OtherProgram/cli.exe BEFORE legitimate default Zed install skips OtherProgram/cli.exe and picks Zed install
+	const defaultZedCli = join(localAppData, "Programs", "Zed", "cli.exe");
+	const defaultZedGui = join(localAppData, "Programs", "Zed", "Zed.exe");
+	await writeFile(defaultZedGui, "MZ");
+	await writeFile(defaultZedCli, "MZ");
+	assert.equal(
+		findExternalEditorExecutable(
+			"zed",
+			{
+				PATH: otherProgramDir,
+				LOCALAPPDATA: localAppData,
+				ProgramFiles: join(root, "empty-pf"),
+				USERPROFILE: userProfile,
+			},
+			"win32",
+		),
+		defaultZedCli,
+	);
+
+	// 5. OtherProgram/cli.exe BEFORE ProgramFiles\Zed\cli.exe falls through to ProgramFiles\Zed\cli.exe
+	const pfZedCli = join(programFiles, "Zed", "cli.exe");
+	await writeFile(pfZedCli, "MZ");
+	assert.equal(
+		findExternalEditorExecutable(
+			"zed",
+			{
+				PATH: otherProgramDir,
+				LOCALAPPDATA: join(root, "empty-local"),
+				ProgramFiles: programFiles,
+				USERPROFILE: userProfile,
+			},
+			"win32",
+		),
+		pfZedCli,
+	);
+
+	// 6. OtherProgram/cli.exe BEFORE PATH entry with Zed-specific zed.exe resolves zed.exe
+	const portableZedExe = join(customZedPathBin, "zed.exe");
+	await writeFile(portableZedExe, "MZ");
+	assert.equal(
+		findExternalEditorExecutable(
+			"zed",
+			{ ...otherOnlyEnv, PATH: `${otherProgramDir};${customZedPathBin}` },
+			"win32",
+		),
+		portableZedExe,
+	);
+
+	// 7. Confirmed Zed installation directory on PATH (...\Zed containing Zed.exe + cli.exe) and its bin\zed.cmd shim resolve cli.exe
+	const customZedGui = join(customZedInstall, "Zed.exe");
+	const customZedCli = join(customZedInstall, "cli.exe");
+	await writeFile(customZedGui, "MZ");
+	await writeFile(customZedCli, "MZ");
+	await writeFile(join(customZedShimBin, "zed.cmd"), "@echo off\r\n");
+	assert.equal(
+		findExternalEditorExecutable(
+			"zed",
+			{ ...otherOnlyEnv, PATH: `${otherProgramDir};${customZedInstall}` },
+			"win32",
+		),
+		customZedCli,
+	);
+	assert.equal(
+		findExternalEditorExecutable(
+			"zed",
+			{ ...otherOnlyEnv, PATH: `${otherProgramDir};${customZedShimBin}` },
+			"win32",
+		),
+		customZedCli,
+	);
+});
+
 test("macOS and Linux regressions: PATH resolution skips directories/non-executables and spawns direct argv safely", async (t) => {
 	if (process.platform === "win32") return;
 	const root = await realpath(await mkdtemp(join(tmpdir(), "fh-posix-launch-reg-")));

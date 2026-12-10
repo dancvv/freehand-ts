@@ -1,6 +1,9 @@
-import type { PlanLimitsItem } from "@freehandts/host";
 import { el as node, errorMessage } from "./dom.js";
-import { renderSettingsPlanLimitsBlock } from "./plan-limits-ui.js";
+import {
+	renderSettingsPlanLimitsBlock,
+	SettingsPlanLimitsController,
+	type SidebarPlanLimitsContext,
+} from "./plan-limits-ui.js";
 import type { DesktopBridge } from "./protocol.js";
 import type {
 	ConfigHealthEntry,
@@ -29,10 +32,7 @@ export interface WorkspaceDataPanelCallbacks {
 
 export class WorkspaceDataPanel {
 	private snapshot: WorkspaceDataSnapshot | null = null;
-	private planLimitsItems: readonly PlanLimitsItem[] = [];
-	private planLimitsLoading = false;
-	private planLimitsError = "";
-	private planLimitsSeq = 0;
+	private readonly planLimits: SettingsPlanLimitsController;
 	private requestSeq = 0;
 	private busy = false;
 	private statusText = "";
@@ -52,7 +52,18 @@ export class WorkspaceDataPanel {
 		private readonly api: DesktopBridge,
 		private readonly root: HTMLElement,
 		private readonly callbacks: WorkspaceDataPanelCallbacks,
-	) {}
+	) {
+		this.planLimits = new SettingsPlanLimitsController(
+			(opts) => this.api.planLimits(opts),
+			() => {
+				if (this.snapshot) this.render();
+			},
+		);
+	}
+
+	public syncPlanLimitsScope(context: SidebarPlanLimitsContext, open: boolean): Promise<void> {
+		return this.planLimits.syncScope(context, { open });
+	}
 
 	public async refresh(): Promise<void> {
 		const seq = ++this.requestSeq;
@@ -76,26 +87,7 @@ export class WorkspaceDataPanel {
 	}
 
 	public async refreshPlanLimits(fresh: boolean): Promise<void> {
-		const seq = ++this.planLimitsSeq;
-		this.planLimitsLoading = true;
-		this.planLimitsError = "";
-		if (this.snapshot) this.render();
-		try {
-			const reply = await this.api.planLimits({ fresh });
-			if (seq !== this.planLimitsSeq) return;
-			this.planLimitsLoading = false;
-			if (!reply.ok) {
-				this.planLimitsError = reply.error;
-			} else {
-				this.planLimitsItems = reply.data.items;
-			}
-			if (this.snapshot) this.render();
-		} catch (error) {
-			if (seq !== this.planLimitsSeq) return;
-			this.planLimitsLoading = false;
-			this.planLimitsError = errorMessage(error);
-			if (this.snapshot) this.render();
-		}
+		await this.planLimits.refresh(fresh);
 	}
 
 	public resetForms(): void {
@@ -143,10 +135,11 @@ export class WorkspaceDataPanel {
 			return;
 		}
 
+		const limitsState = this.planLimits.state();
 		frag.append(
-			renderSettingsPlanLimitsBlock(this.planLimitsItems, {
-				loading: this.planLimitsLoading,
-				error: this.planLimitsError,
+			renderSettingsPlanLimitsBlock(limitsState.items, {
+				loading: limitsState.loading,
+				error: limitsState.error,
 				onRefresh: () => void this.refreshPlanLimits(true),
 			}),
 		);
