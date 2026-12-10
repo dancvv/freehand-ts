@@ -128,6 +128,7 @@ These preview builds have no publisher signature or macOS notarization. Verify t
 | Agent Client Protocol (stdio) | `fht acp` |
 | JSONL RPC (stdio) | `fht --rpc` |
 | JavaScript / TypeScript SDK | [`FreehandSession`](docs/reference.md#sdk-usage) |
+| Harbor benchmark adapter (optional, host-only Python) | [`freehandts_harbor:FreehandTSAgent`](integrations/harbor/README.md) |
 
 Update an npm installation with `fht update`, or use `fht update --check` to check the available version. Desktop users can choose **Help → Check for Updates** (or the app menu on macOS). [Update behavior and configuration](docs/reference.md#updating).
 

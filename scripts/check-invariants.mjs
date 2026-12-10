@@ -41,6 +41,23 @@ if (DEFAULT_CONFIG.compaction.enabled || DEFAULT_CONFIG.progress_updates || !DEF
 	errors.push("The headless defaults require manual context management, progress updates off and the meter on.");
 }
 
+const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+const harborPyproject = readFileSync(join(ROOT, "integrations/harbor/pyproject.toml"), "utf8");
+const harborVersion = harborPyproject.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+if (harborVersion !== rootPkg.version) {
+	errors.push(`integrations/harbor/pyproject.toml version (${harborVersion ?? "missing"}) differs from package.json (${rootPkg.version}).`);
+}
+const harborPrompt = readFileSync(join(ROOT, "integrations/harbor/src/freehandts_harbor/prompt.md"), "utf8");
+if (harborPrompt !== VERBATIM_PROMPT) {
+	errors.push("integrations/harbor/src/freehandts_harbor/prompt.md differs from VERBATIM_PROMPT.");
+}
+const harborDefaults = JSON.parse(
+	readFileSync(join(ROOT, "integrations/harbor/src/freehandts_harbor/default_config.json"), "utf8"),
+);
+if (JSON.stringify(harborDefaults) !== JSON.stringify(DEFAULT_CONFIG)) {
+	errors.push("integrations/harbor/src/freehandts_harbor/default_config.json differs from DEFAULT_CONFIG.");
+}
+
 const anyPattern = /(:\s*any\b|<any>|as\s+any\b|\bany\[\])/;
 for (const dir of [join(ROOT, "packages"), join(ROOT, "tests")]) {
 	for (const file of collectTsFiles(dir)) {
