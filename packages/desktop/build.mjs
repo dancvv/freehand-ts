@@ -48,6 +48,8 @@ await Promise.all([
 	...files.map((name) => copyFile(here(`src/${name}`), here(`dist/${name}`))),
 	copyFile(new URL("LICENSE", import.meta.resolve("marked/package.json")), here("dist/marked-LICENSE.txt")),
 	copyFile(new URL("LICENSE", import.meta.resolve("temml/package.json")), here("dist/temml-LICENSE.txt")),
+	copyFile(new URL("dist/Temml-Local.css", import.meta.resolve("temml/package.json")), here("dist/Temml-Local.css")),
+	copyFile(new URL("dist/Temml.woff2", import.meta.resolve("temml/package.json")), here("dist/Temml.woff2")),
 	copyFile(new URL("LICENSE", import.meta.resolve("@xterm/xterm/package.json")), here("dist/xterm-LICENSE.txt")),
 	copyFile(new URL("LICENSE", import.meta.resolve("@xterm/addon-fit/package.json")), here("dist/xterm-addon-fit-LICENSE.txt")),
 	copyFile(new URL("css/xterm.css", import.meta.resolve("@xterm/xterm/package.json")), here("dist/xterm.css")),

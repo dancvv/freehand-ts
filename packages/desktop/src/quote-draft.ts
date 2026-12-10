@@ -1,3 +1,5 @@
+import { expandRangeToWholeMath } from "./math-markdown.js";
+
 export interface DraftQuoteOrigin {
 	readonly id: string;
 	readonly sessionId: string;
@@ -247,7 +249,12 @@ function wrapCodeFence(text: string, lang = ""): string {
 }
 
 function isIgnoredElement(el: HTMLElement): boolean {
-	return el.tagName === "FIGCAPTION" || el.classList.contains("markdown-image-figure") || el.classList.contains("user-images");
+	return (
+		el.tagName === "FIGCAPTION" ||
+		el.classList.contains("code-head") ||
+		el.classList.contains("markdown-image-figure") ||
+		el.classList.contains("user-images")
+	);
 }
 
 function escapeMarkdownText(text: string): string {
@@ -291,16 +298,43 @@ function olStartOffset(ol: HTMLOListElement, range: Range): number {
 
 function serializeNodes(parent: Node, inlineOnly = false): string {
 	const blocks: string[] = [];
-	let inline = "";
+	const inlineParts: Array<{ readonly text: string; readonly raw: boolean }> = [];
+	const pushInline = (text: string, raw = false): void => {
+		if (!text) return;
+		inlineParts.push({ text, raw });
+	};
 	const flush = () => {
-		if (!inline) return;
-		const cleaned = inlineOnly ? inline : escapeLineStarts(inline);
-		if (inlineOnly || cleaned.trim()) blocks.push(cleaned);
-		inline = "";
+		if (inlineParts.length === 0) return;
+		let combined = "";
+		if (inlineOnly) {
+			combined = inlineParts.map((part) => part.text).join("");
+		} else {
+			let atLineStart = true;
+			for (const part of inlineParts) {
+				if (part.raw) {
+					combined += part.text;
+				} else {
+					const lines = part.text.split("\n");
+					for (let i = 0; i < lines.length; i += 1) {
+						const line = lines[i]!;
+						if (i > 0) {
+							combined += "\n";
+							atLineStart = true;
+						}
+						combined += atLineStart ? escapeLineStarts(line) : line;
+						if (line.length > 0) atLineStart = false;
+					}
+				}
+				if (part.text.endsWith("\n")) atLineStart = true;
+				else if (part.text.length > 0) atLineStart = false;
+			}
+		}
+		if (inlineOnly || combined.trim()) blocks.push(combined);
+		inlineParts.length = 0;
 	};
 	for (const node of Array.from(parent.childNodes)) {
 		if (node.nodeType === 3) {
-			inline += escapeMarkdownText(node.textContent ?? "");
+			pushInline(escapeMarkdownText(node.textContent ?? ""));
 			continue;
 		}
 		if (node.nodeType !== 1) continue;
@@ -312,15 +346,15 @@ function serializeNodes(parent: Node, inlineOnly = false): string {
 				flush();
 				blocks.push(el.dataset.mathRaw);
 			} else {
-				inline += el.dataset.mathRaw;
+				pushInline(el.dataset.mathRaw, true);
 			}
 			continue;
 		}
 		const marker = INLINE_MARK[tag];
-		if (tag === "BR") inline += "  \n";
-		else if (tag === "CODE") inline += wrapCodeSpan(el.textContent ?? "");
-		else if (marker) inline += wrapInline(serializeNodes(el, true), marker);
-		else if (inlineOnly) inline += serializeNodes(el, true);
+		if (tag === "BR") pushInline("  \n");
+		else if (tag === "CODE") pushInline(wrapCodeSpan(el.textContent ?? ""), true);
+		else if (marker) pushInline(wrapInline(serializeNodes(el, true), marker), true);
+		else if (inlineOnly) pushInline(serializeNodes(el, true), true);
 		else if (tag === "PRE" || (tag === "FIGURE" && el.classList.contains("markdown-code"))) {
 			const pre = tag === "PRE" ? el : el.querySelector<HTMLElement>("pre");
 			if (pre?.textContent?.trim()) {
@@ -360,14 +394,15 @@ function serializeNodes(parent: Node, inlineOnly = false): string {
 				.filter((row) => row.trim());
 			if (rows.length) blocks.push(rows.join("\n"));
 		} else {
-			inline += serializeNodes(el, true);
+			pushInline(serializeNodes(el, true), true);
 		}
 	}
 	flush();
 	return blocks.join("\n\n");
 }
 
-function serializeSelectionMarkdown(range: Range, messageBody: HTMLElement): string {
+function serializeSelectionMarkdown(rawRange: Range, messageBody: HTMLElement): string {
+	const range = expandRangeToWholeMath(rawRange, messageBody);
 	const ancestor = range.commonAncestorContainer;
 	const startEl = ancestor.nodeType === 1 ? (ancestor as HTMLElement) : ancestor.parentElement;
 	const wrappers: HTMLElement[] = [];

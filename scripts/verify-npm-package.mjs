@@ -666,9 +666,15 @@ async function startInstalledWeb(fhtBin, workDir, env) {
 		assert.equal(pageResp.headers.get("set-cookie"), null, "Shell HTML must not set auth cookie");
 		const html = await pageResp.text();
 		assert.match(html, /<title>FreeHandTS<\/title>/);
-		for (const asset of ["/renderer.bundle.js", "/web-bridge.js"]) {
+		for (const [asset, expectedType] of [
+			["/renderer.bundle.js", /javascript/],
+			["/web-bridge.js", /javascript/],
+			["/Temml-Local.css", /text\/css/],
+			["/Temml.woff2", /font\/woff2/],
+		]) {
 			const assetResp = await fetch(`${baseUrl}${asset}`);
 			assert.equal(assetResp.status, 200, `Expected HTTP 200 for ${asset}`);
+			assert.match(assetResp.headers.get("content-type") ?? "", expectedType, `Unexpected content-type for ${asset}`);
 		}
 
 		// Privileged RPC rejects unauthenticated and cookie requests, accepts Authorization: Bearer

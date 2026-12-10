@@ -29,6 +29,7 @@ export const SSE_RING_MAX_BYTES = 2 * 1024 * 1024;
 const STATIC_MIME: Readonly<Record<string, string>> = {
 	".js": "text/javascript; charset=utf-8",
 	".css": "text/css; charset=utf-8",
+	".woff2": "font/woff2",
 	".png": "image/png",
 	".ico": "image/png",
 };
@@ -37,6 +38,8 @@ const ALLOWED_TOP_LEVEL_ASSETS = new Set([
 	"renderer.bundle.js",
 	"web-bridge.js",
 	"style.css",
+	"Temml-Local.css",
+	"Temml.woff2",
 	"message-content.css",
 	"session-library.css",
 	"conversation-find.css",

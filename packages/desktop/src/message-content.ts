@@ -1,12 +1,14 @@
-import { Marked, type MarkedToken, type Token } from "marked";
+import type { MarkedToken, Token } from "marked";
 import { bindImageThumbnail, createImageLoader } from "./message-image-loader.js";
 import { button } from "./dom.js";
 import { openImageLightbox, type LightboxImageItem, type OpenImageLightboxOptions } from "./image-lightbox.js";
 import {
-	extractMathFromMarkdown,
+	createMathMarkdown,
+	isMathBlockToken,
+	isMathInlineToken,
+	isMathParagraphToken,
 	renderMathElement,
 	serializeMathSelectionForCopy,
-	type ExtractedMath,
 } from "./math-markdown.js";
 import { markdownArtifactPath, parseArtifactLinkLocation } from "./project-file-path.js";
 import type { ArtifactImage, DesktopBridge, Entry, Reply } from "./protocol.js";
@@ -23,12 +25,7 @@ export interface MessageActions {
 	readonly session: string | undefined;
 }
 
-interface MathRenderContext {
-	readonly expressions: readonly ExtractedMath[];
-	readonly placeholderRe: RegExp;
-}
-
-const markdown = new Marked({ gfm: true });
+const markdown = createMathMarkdown();
 const rendered = new WeakMap<HTMLElement, string>();
 const waitingForSelection = new WeakMap<HTMLElement, () => void>();
 const copyBoundElements = new WeakSet<HTMLElement>();
@@ -41,10 +38,6 @@ const builtins = new Set<string>([
 
 function isBuiltin(token: Token): token is MarkedToken {
 	return builtins.has(token.type);
-}
-
-function escapeRegExp(text: string): string {
-	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function bindMathCopyHandler(element: HTMLElement): void {
@@ -69,18 +62,7 @@ export function hasTextSelection(element: HTMLElement): boolean {
 export function renderSafeMarkdown(element: HTMLElement, source: string, actions?: MessageActions): void {
 	const fragment = document.createDocumentFragment();
 	try {
-		const extracted = extractMathFromMarkdown(source);
-		const mathCtx: MathRenderContext | undefined =
-			extracted.expressions.length > 0
-				? {
-						expressions: extracted.expressions,
-						placeholderRe: new RegExp(
-							`${escapeRegExp(extracted.sentinelPrefix)}(\\d+)${escapeRegExp(extracted.sentinelSuffix)}`,
-							"g",
-						),
-					}
-				: undefined;
-		appendTokens(fragment, markdown.lexer(extracted.text), actions, mathCtx);
+		appendTokens(fragment, markdown.lexer(source), actions);
 		element.classList.add("markdown");
 		bindMathCopyHandler(element);
 	} catch {
@@ -164,111 +146,33 @@ export function renderMessageTimeline(options: {
 	return rows;
 }
 
-function appendTextWithMath(
-	parent: ParentNode,
-	text: string,
-	mathCtx: MathRenderContext | undefined,
-): void {
-	if (!text) return;
-	if (!mathCtx) {
-		parent.append(document.createTextNode(text));
-		return;
-	}
-	mathCtx.placeholderRe.lastIndex = 0;
-	let cursor = 0;
-	let match: RegExpExecArray | null;
-	while ((match = mathCtx.placeholderRe.exec(text)) !== null) {
-		if (match.index > cursor) {
-			parent.append(document.createTextNode(text.slice(cursor, match.index)));
-		}
-		const expr = mathCtx.expressions[Number(match[1])];
-		if (expr) {
-			parent.append(renderMathElement(expr));
-		} else {
-			parent.append(document.createTextNode(match[0]));
-		}
-		cursor = match.index + match[0].length;
-	}
-	if (cursor < text.length) {
-		parent.append(document.createTextNode(text.slice(cursor)));
-	}
-}
-
-function renderParagraph(
-	tokens: readonly Token[],
-	actions: MessageActions | undefined,
-	mathCtx: MathRenderContext | undefined,
-): Node {
-	if (!mathCtx) return contentElement("p", tokens, actions, undefined);
-	const temp = document.createDocumentFragment();
-	appendTokens(temp, tokens, actions, mathCtx);
-
-	// Split paragraph cleanly around any block-level display math (<div class="math display">)
-	// so block math is never nested inside <p> while preserving surrounding inline content.
-	const nodes = Array.from(temp.childNodes);
-	const hasBlockMath = nodes.some(
-		(node) => node instanceof HTMLElement && node.tagName === "DIV" && node.classList.contains("math"),
-	);
-	if (!hasBlockMath) {
-		const p = document.createElement("p");
-		p.append(temp);
-		return p;
-	}
-
-	const out = document.createDocumentFragment();
-	let inlineBuf: Node[] = [];
-	const flushParagraph = () => {
-		const meaningful = inlineBuf.some((n) => n.nodeType !== Node.TEXT_NODE || (n.textContent ?? "").trim().length > 0);
-		if (meaningful) {
-			// Trim stray single leading/trailing newlines left at the boundary around block math.
-			const first = inlineBuf[0];
-			if (first?.nodeType === Node.TEXT_NODE && first.textContent) {
-				first.textContent = first.textContent.replace(/^\n+/, "");
-			}
-			const last = inlineBuf.at(-1);
-			if (last?.nodeType === Node.TEXT_NODE && last.textContent) {
-				last.textContent = last.textContent.replace(/\n+$/, "");
-			}
-			const p = document.createElement("p");
-			p.append(...inlineBuf);
-			out.append(p);
-		}
-		inlineBuf = [];
-	};
-	for (const node of nodes) {
-		if (node instanceof HTMLElement && node.tagName === "DIV" && node.classList.contains("math")) {
-			flushParagraph();
-			out.append(node);
-		} else {
-			inlineBuf.push(node);
-		}
-	}
-	flushParagraph();
-	return out;
-}
-
-function appendTokens(
-	parent: ParentNode,
-	tokens: readonly Token[],
-	actions: MessageActions | undefined,
-	mathCtx: MathRenderContext | undefined,
-): void {
+function appendTokens(parent: ParentNode, tokens: readonly Token[], actions: MessageActions | undefined): void {
 	for (const token of tokens) {
-		const child = renderToken(token, actions, mathCtx);
-		if (child === null) continue;
-		if (typeof child === "string") {
-			appendTextWithMath(parent, child, mathCtx);
-		} else {
-			parent.append(child);
-		}
+		const child = renderToken(token, actions);
+		if (child !== null) parent.append(child);
 	}
 }
 
-function renderToken(
-	token: Token,
-	actions: MessageActions | undefined,
-	mathCtx: MathRenderContext | undefined,
-): Node | string | null {
+function renderToken(token: Token, actions: MessageActions | undefined): Node | string | null {
+	if (isMathBlockToken(token)) {
+		return renderMathElement({
+			source: token.text,
+			raw: token.formulaRaw,
+			display: true,
+			block: true,
+		});
+	}
+	if (isMathInlineToken(token)) {
+		return renderMathElement({
+			source: token.text,
+			raw: token.raw,
+			display: token.display,
+			block: false,
+		});
+	}
+	if (isMathParagraphToken(token)) {
+		return contentElement("p", token.tokens, actions);
+	}
 	if (!isBuiltin(token)) return token.raw;
 	switch (token.type) {
 		case "space":
@@ -278,21 +182,16 @@ function renderToken(
 		case "hr":
 			return document.createElement(token.type);
 		case "heading":
-			return contentElement("h" + token.depth, token.tokens, actions, mathCtx);
+			return contentElement("h" + token.depth, token.tokens, actions);
 		case "paragraph":
-			return renderParagraph(token.tokens, actions, mathCtx);
+			return contentElement("p", token.tokens, actions);
 		case "text":
-			if (token.tokens) {
-				const fragment = document.createDocumentFragment();
-				appendTokens(fragment, token.tokens, actions, mathCtx);
-				return fragment;
-			}
-			return token.text;
+			return token.tokens ? contentElement("span", token.tokens, actions) : token.text;
 		case "blockquote":
 		case "strong":
 		case "em":
 		case "del":
-			return contentElement(token.type, token.tokens, actions, mathCtx);
+			return contentElement(token.type, token.tokens, actions);
 		case "escape":
 			return token.text;
 		case "html":
@@ -307,7 +206,7 @@ function renderToken(
 		case "list": {
 			const list = token.ordered ? document.createElement("ol") : document.createElement("ul");
 			if (list instanceof HTMLOListElement && typeof token.start === "number") list.start = token.start;
-			list.append(...token.items.map((item) => contentElement("li", item.tokens, actions, mathCtx)));
+			list.append(...token.items.map((item) => contentElement("li", item.tokens, actions)));
 			return list;
 		}
 		case "checkbox": {
@@ -321,7 +220,7 @@ function renderToken(
 		case "table": {
 			const row = (cells: typeof token.header, cell: "th" | "td") => {
 				const tr = document.createElement("tr");
-				tr.append(...cells.map(({ tokens }) => contentElement(cell, tokens, actions, mathCtx)));
+				tr.append(...cells.map(({ tokens }) => contentElement(cell, tokens, actions)));
 				return tr;
 			};
 			const scroll = document.createElement("div");
@@ -358,18 +257,13 @@ function renderToken(
 			return inlineImage(actions, actions.session, path, label);
 		}
 		case "list_item":
-			return contentElement("li", token.tokens, actions, mathCtx);
+			return contentElement("li", token.tokens, actions);
 	}
 }
 
-function contentElement(
-	tag: string,
-	tokens: readonly Token[],
-	actions: MessageActions | undefined,
-	mathCtx: MathRenderContext | undefined,
-): HTMLElement {
+function contentElement(tag: string, tokens: readonly Token[], actions: MessageActions | undefined): HTMLElement {
 	const element = document.createElement(tag);
-	appendTokens(element, tokens, actions, mathCtx);
+	appendTokens(element, tokens, actions);
 	return element;
 }
 
