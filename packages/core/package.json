@@ -10,6 +10,10 @@
 			"types": "./dist/index.d.ts",
 			"default": "./dist/index.js"
 		},
+		"./runtime-info": {
+			"types": "./dist/runtime-info.d.ts",
+			"default": "./dist/runtime-info.js"
+		},
 		"./cloud-presets": {
 			"types": "./dist/cloud-presets.d.ts",
 			"default": "./dist/cloud-presets.js"

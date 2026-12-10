@@ -1,8 +1,9 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { JsonObject } from "@freehandts/core";
+import { CORE_VERSION } from "@freehandts/core/runtime-info";
 import type { OpenSessionOptions } from "@freehandts/sdk";
 import {
 	AcpError, ACP_AUTH_REQUIRED, ACP_RESOURCE_NOT_FOUND, JSONRPC_INTERNAL_ERROR,
@@ -26,28 +27,6 @@ export interface RunAcpServerOptions extends Pick<OpenSessionOptions, "sandbox" 
 }
 
 const ACP_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
-const FALLBACK_VERSION = "0.1.7";
-
-let cachedVersion: string | null = null;
-function readAcpVersion(): string {
-	if (cachedVersion !== null) return cachedVersion;
-	for (const rel of ["../package.json", "../../package.json"]) {
-		try {
-			const parsed: unknown = JSON.parse(readFileSync(new URL(rel, import.meta.url), "utf8"));
-			if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-				const ver = (parsed as Record<string, unknown>)["version"];
-				if (typeof ver === "string" && ver) {
-					cachedVersion = ver;
-					return ver;
-				}
-			}
-		} catch {
-			// Try next relative package.json path (monorepo vs bundled chunk).
-		}
-	}
-	cachedVersion = FALLBACK_VERSION;
-	return cachedVersion;
-}
 
 export async function runAcpServer(options: RunAcpServerOptions): Promise<number> {
 	const closedIds = new Set<string>();
@@ -102,7 +81,7 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 		try {
 			if (method === "initialize") {
 				capabilities = parseInitializeRequest(params).clientCapabilities;
-				reply(id, buildInitializeResponse({ version: readAcpVersion() }));
+				reply(id, buildInitializeResponse({ version: CORE_VERSION }));
 				return;
 			}
 			if (!capabilities) throw new AcpError(JSONRPC_INVALID_REQUEST, "Initialize first");

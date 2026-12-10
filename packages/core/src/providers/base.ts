@@ -88,7 +88,7 @@ export function ensureEnvProxy(): void {
 
 ensureEnvProxy();
 
-export const CORE_VERSION = "0.1.7";
+export { CORE_VERSION } from "../runtime-info.js";
 // Match the upstream runtime pinned by check-reference independently of npm releases.
 export const USER_AGENT = "freehand/0.1.2";
 
