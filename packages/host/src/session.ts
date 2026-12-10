@@ -504,7 +504,9 @@ export function syncConnection(data: MutableJsonObject): void {
 		if (Object.keys(flat).length === 0) return;
 		const oldConfig = profile["config"];
 		const baseConfig: MutableJsonObject = isJsonObject(oldConfig) ? { ...oldConfig } : {};
-		for (const key of CONNECTION_SETTINGS_KEYS) delete baseConfig[key];
+		if (hasConfiguredFlatConnection(flat)) {
+			for (const key of CONNECTION_SETTINGS_KEYS) delete baseConfig[key];
+		}
 		const config: MutableJsonObject = { ...baseConfig, ...flat };
 		const nextProfile: MutableJsonObject = { ...profile, config };
 		if (
@@ -568,6 +570,40 @@ function hasConfiguredFlatConnection(flat: JsonObject): boolean {
 	return FLAT_CONNECTION_IDENTITY_KEYS.some((key) => Object.hasOwn(flat, key) && flat[key] !== undefined);
 }
 
+/**
+ * Resolve effective settings for reading/writing connection defaults.
+ * Preserves flat-first precedence when top-level connection identity keys exist,
+ * while hydrating saved `connections[active_connection].config` when top-level keys are absent.
+ */
+export function resolveActiveConnectionSettings(rawSettings: JsonObject): MutableJsonObject {
+	const resolved: MutableJsonObject = { ...rawSettings };
+	const flat = extractConnectionConfig(rawSettings);
+	if (hasConfiguredFlatConnection(flat)) {
+		return resolved;
+	}
+	const cid = rawSettings["active_connection"];
+	const profiles = rawSettings["connections"];
+	if (
+		typeof cid === "string" &&
+		cid &&
+		isJsonObject(profiles) &&
+		isJsonObject(profiles[cid]) &&
+		isJsonObject(profiles[cid]["config"])
+	) {
+		const profileConfig = profiles[cid]["config"];
+		for (const key of CONNECTION_SETTINGS_KEYS) {
+			if (
+				!Object.hasOwn(resolved, key) &&
+				Object.hasOwn(profileConfig, key) &&
+				profileConfig[key] !== undefined
+			) {
+				resolved[key] = structuredClone(profileConfig[key]);
+			}
+		}
+	}
+	return resolved;
+}
+
 function profileLabelForConfig(config: JsonObject): string {
 	if (gatewaySetting(config)) return "Gateway";
 	const [prov, base, env] = connectionIdentityBase(config);
@@ -615,9 +651,12 @@ function materializeConnectionProfiles(settings: JsonObject) {
 		profiles.set(active, { name: profileLabelForConfig(flat), config: flat });
 	} else if (Object.keys(flat).length > 0) {
 		const config = { ...existing.config };
-		for (const key of CONNECTION_SETTINGS_KEYS) delete config[key];
-		const profile: StoredConnectionProfile & MutableJsonObject = { ...existing, config: { ...config, ...flat } };
-		if (!sameConnectionService(existing.config, flat)) delete profile["models"];
+		if (hasConfiguredFlatConnection(flat)) {
+			for (const key of CONNECTION_SETTINGS_KEYS) delete config[key];
+		}
+		const mergedConfig: MutableJsonObject = { ...config, ...flat };
+		const profile: StoredConnectionProfile & MutableJsonObject = { ...existing, config: mergedConfig };
+		if (!sameConnectionService(existing.config, mergedConfig)) delete profile["models"];
 		profiles.set(active, profile);
 	}
 	return { active, profiles };
@@ -775,7 +814,8 @@ export async function saveSetting(
 	homeDir: string = freehandHome(),
 ): Promise<void> {
 	await withSettingsLock(() => {
-		const data = readSettings(homeDir);
+		const raw = readSettings(homeDir);
+		const data = CONNECTION_SETTINGS_KEYS.has(key) ? resolveActiveConnectionSettings(raw) : raw;
 		if (value === undefined) {
 			delete data[key];
 		} else {
@@ -1581,12 +1621,16 @@ export async function probeConnectionModels(options?: {
 }): Promise<ConnectionProbeResult> {
 	const homeDir = options?.homeDir ?? freehandHome();
 	const timeoutMs = options?.timeoutMs ?? 5_000;
-	const cfg = loadSettings(homeDir);
-	const rawProv = cfg["provider"];
+	const cfg = resolveActiveConnectionSettings(loadSettings(homeDir));
+	const gw = gatewaySetting(cfg);
+	const routed = gw
+		? { ...cfg, ...gatewayRoute(String(cfg["model"] ?? DEFAULT_SESSION_MODEL), gw) }
+		: cfg;
+	const rawProv = routed["provider"];
 	const provName: ProviderName = isProviderName(rawProv) ? rawProv : "openai-responses";
 	const prov = getProvider(provName);
-	const apiBase = typeof cfg["api_base"] === "string" && cfg["api_base"] ? cfg["api_base"] : prov.defaultApiBase;
-	const parsed = parseAgentConfig({ ...cfg, provider: provName, api_base: apiBase });
+	const apiBase = typeof routed["api_base"] === "string" && routed["api_base"] ? routed["api_base"] : prov.defaultApiBase;
+	const parsed = parseAgentConfig({ ...routed, provider: provName, api_base: apiBase });
 	let token: string | null = null;
 	try {
 		const route = cloudEndpoint(apiBase, provName);
@@ -2059,7 +2103,7 @@ export function newSessionConfig(
 	},
 ): MutableJsonObject {
 	const homeDir = options.homeDir ?? freehandHome();
-	const settings = options.settings ?? loadSettings(homeDir);
+	const settings = resolveActiveConnectionSettings(options.settings ?? loadSettings(homeDir));
 	const overrides = options.overrides ?? {};
 	const baseGw = gatewaySetting(settings);
 	const baseProv: ProviderName = isProviderName(settings["provider"]) ? settings["provider"] : "openai-responses";

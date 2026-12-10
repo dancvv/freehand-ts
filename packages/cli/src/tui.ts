@@ -1393,8 +1393,9 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				return;
 			}
 			try {
-				await saveLoginConnection("copilot", "GitHub Copilot", COPILOT_CONNECTION, true, session.homeDir);
-				await applyConnectionToSessionAndDefaults(session, { kind: "activate", connectionId: "copilot" });
+				await applyConnectionToSessionAndDefaults(session, {
+					kind: "login", id: "copilot", name: "GitHub Copilot", config: COPILOT_CONNECTION, makeDefault: true,
+				});
 			} catch (err) {
 				const detail = err instanceof Error ? err.message : String(err);
 				printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} Could not switch connection: ${detail}`);
