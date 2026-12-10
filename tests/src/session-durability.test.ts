@@ -984,6 +984,7 @@ test("bundled headless runtime preserves completed results and valid wire histor
 			"openai-chat": "fake-local",
 			anthropic: "claude-sonnet-4-5",
 			gemini: "gemini-2.5-pro",
+			copilot: "auto",
 		};
 		writeFileSync(
 			join(sessionDir, "config.json"),

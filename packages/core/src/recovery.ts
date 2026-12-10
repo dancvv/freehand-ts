@@ -157,7 +157,7 @@ export function retainNewCalls(provider: ProviderName, digest: DigestResult, kno
 			if (!parts) return [item];
 			const remaining = parts.items.filter((part) => !replayed.has(toolCallId(provider, part) ?? ""));
 			if (remaining.length) return [{ ...item, [parts.field]: remaining }];
-			if (provider === "openai-chat" && item["content"]) {
+			if ((provider === "openai-chat" || provider === "copilot") && item["content"]) {
 				const { tool_calls: ignored, ...reply } = item;
 				return [reply];
 			}
@@ -181,6 +181,7 @@ function toolCallId(provider: ProviderName, part: JsonValue): string | null {
 			return part["type"] === "function_call" && typeof part["call_id"] === "string" ? part["call_id"] : null;
 		case "anthropic":
 			return part["type"] === "tool_use" && typeof part["id"] === "string" ? part["id"] : null;
+		case "copilot":
 		case "openai-chat":
 			return typeof part["id"] === "string" && isJsonObject(part["function"]) ? part["id"] : null;
 		case "gemini": {

@@ -635,6 +635,9 @@ function installSettingsDom(t) {
 		"settings-mcp-new",
 		"settings-mcp-save",
 		"settings-mcp-cancel",
+		"settings-copilot-login",
+		"settings-copilot-cancel",
+		"settings-copilot-logout",
 	]) {
 		make(id, FakeButtonElement, "button");
 	}
@@ -659,6 +662,7 @@ function installSettingsDom(t) {
 		"settings-endpoint",
 		"settings-key-name",
 		"settings-key",
+		"settings-copilot-consent",
 		"settings-model-list-filter",
 		"settings-model-list-add-input",
 		"settings-cloud-place",
@@ -682,6 +686,11 @@ function installSettingsDom(t) {
 		"settings-profile-default-wrap",
 		"settings-endpoint-hint",
 		"settings-key-hint",
+		"settings-copilot-wrap",
+		"settings-copilot-status",
+		"settings-copilot-notice",
+		"settings-copilot-consent-wrap",
+		"settings-copilot-device",
 		"settings-probe-status",
 		"settings-model-list-wrap",
 		"settings-model-list-status",
@@ -789,15 +798,15 @@ test("SettingsPanel UI adds, validates, probes, and edits cloud presets offline"
 		savedCount += 1;
 	});
 
-	// Verify all six cloud presets are grouped into 3 vendor optgroups (and no Copilot in this slice).
+	// Verify all six cloud presets plus GitHub Copilot are grouped into 4 vendor optgroups.
 	const presetSelect = dom.get("settings-cloud-preset");
 	assert.deepEqual(
 		presetSelect.children.map((g) => g.label),
-		["Amazon Web Services", "Microsoft Azure", "Google Cloud"],
+		["Amazon Web Services", "Microsoft Azure", "Google Cloud", "GitHub"],
 	);
 	assert.deepEqual(
 		presetSelect.options.map((o) => o.value),
-		Object.keys(CLOUD_PRESETS),
+		[...Object.keys(CLOUD_PRESETS), "copilot"],
 	);
 
 	// 1. Open dialog, start new profile, select Vertex AI Claude, fill project & location, probe, save.

@@ -28,6 +28,7 @@ import {
 	type MutableJsonObject,
 	type NormalizedModelResponse,
 	type ParsedToolCall,
+	type ProviderName,
 	type ReasoningEffort,
 	type SendReasoningMode,
 	type UserInputPart,
@@ -299,9 +300,9 @@ function splitChatContent(content: JsonValue | undefined): { readonly text: stri
 }
 
 export class OpenAIChatProvider implements ModelProvider {
-	public readonly name = "openai-chat" as const;
-	public readonly defaultApiBase = "";
-	public readonly defaultApiKeyEnv = "OPENAI_API_KEY";
+	public readonly name: ProviderName = "openai-chat";
+	public readonly defaultApiBase: string = "";
+	public readonly defaultApiKeyEnv: string = "OPENAI_API_KEY";
 	public readonly imagePart = "an image_url part";
 
 	public user(parts: readonly UserInputPart[]): JsonObject {

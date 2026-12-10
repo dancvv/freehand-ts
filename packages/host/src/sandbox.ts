@@ -88,6 +88,7 @@ export function defaultDeniedReadPaths(homeDir: string = freehandHome()): string
 	return [
 		join(homeDir, "auth.json"),
 		join(homeDir, "auth.lock"),
+		join(homeDir, "copilot-sdk"),
 		...credentialFile,
 		join(homeDir, "sandbox-policies"),
 		join(homeDir, "ui"),

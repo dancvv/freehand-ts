@@ -470,6 +470,7 @@
 							<select id="settings-provider">
 								<option value="openai-responses">OpenAI Responses</option>
 								<option value="openai-chat">OpenAI Chat Completions</option>
+								<option value="copilot">GitHub Copilot</option>
 								<option value="anthropic">Anthropic Messages</option>
 								<option value="gemini">Google Gemini</option>
 							</select>
@@ -493,6 +494,20 @@
 					<label for="settings-key">API key</label>
 					<input id="settings-key" type="password" autocomplete="new-password" maxlength="8192" placeholder="Paste a new key" aria-describedby="settings-key-hint">
 					<p id="settings-key-hint" class="field-hint"></p>
+					<div id="settings-copilot-wrap" class="settings-copilot" hidden>
+						<p id="settings-copilot-status" class="field-hint" role="status"></p>
+						<p id="settings-copilot-notice" class="field-hint"></p>
+						<label id="settings-copilot-consent-wrap" class="settings-checkbox">
+							<input type="checkbox" id="settings-copilot-consent">
+							<span id="settings-copilot-consent-label">I agree to store my GitHub Copilot sign-in in that file.</span>
+						</label>
+						<div id="settings-copilot-device" class="field-hint" hidden></div>
+						<div class="settings-probe-row">
+							<button type="button" class="outline" id="settings-copilot-login" disabled>Sign in with GitHub</button>
+							<button type="button" class="quiet" id="settings-copilot-cancel" hidden>Cancel sign-in</button>
+							<button type="button" class="quiet" id="settings-copilot-logout" hidden>Sign out</button>
+						</div>
+					</div>
 					<div class="settings-probe-row">
 						<button type="button" class="outline" id="settings-test-connection">Test connection</button>
 						<span id="settings-probe-status" class="field-hint" role="status"></span>

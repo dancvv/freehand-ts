@@ -10,6 +10,7 @@ export const FORMAT_NAMES: Readonly<Record<ProviderName, string>> = {
 	anthropic: "Anthropic Messages",
 	gemini: "Google Gemini Contents",
 	"openai-chat": "Chat Completions",
+	copilot: "GitHub Copilot",
 };
 
 export function formatModelJson(
@@ -473,7 +474,7 @@ export function convertTranscript(
 	from: ProviderName,
 	to: ProviderName,
 ): JsonObject[] {
-	if (from === to) {
+	if (from === to || (from === "copilot" && to === "openai-chat") || (from === "openai-chat" && to === "copilot")) {
 		return [...items];
 	}
 	let canonical: JsonObject[];
@@ -484,6 +485,7 @@ export function convertTranscript(
 		case "anthropic":
 			canonical = anthropicToResponses(items);
 			break;
+		case "copilot":
 		case "openai-chat":
 			canonical = chatToResponses(items);
 			break;
@@ -500,6 +502,7 @@ export function convertTranscript(
 			return canonical;
 		case "anthropic":
 			return responsesToAnthropic(canonical);
+		case "copilot":
 		case "openai-chat":
 			return responsesToChat(canonical);
 		case "gemini":

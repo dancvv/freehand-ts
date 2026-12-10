@@ -16,6 +16,13 @@ import {
 	cloudEndpoint,
 	connectionApiKey,
 	convertTranscript,
+	COPILOT_CONNECTION,
+	copilotAvailable,
+	copilotLogin,
+	copilotLogout,
+	copilotModels,
+	copilotStatus,
+	copilotStorageNotice,
 	CORE_VERSION,
 	DEFAULT_OAUTH_PORT,
 	freehandHome,
@@ -291,7 +298,7 @@ function printHelp(out: Writable): void {
 			"                          Existing installs keep their mode. Resumed sessions use their saved mode.",
 			"  --model <SLUG>           Model slug for this session",
 			"  --effort <LEVEL>         Reasoning effort: low, medium, high, xhigh, max",
-			"  --provider <NAME>        Provider: openai-responses, anthropic, gemini, openai-chat",
+			"  --provider <NAME>        Provider: openai-responses, anthropic, gemini, openai-chat, copilot",
 			"  --api-base <URL>         Override API base URL",
 			"  --api-key-env <VAR>      Environment variable holding the API key",
 			"  --max-turns <N>          Per-run turn budget",
@@ -302,7 +309,8 @@ function printHelp(out: Writable): void {
 			"Commands:",
 			"  acp [--help]             Run Agent Client Protocol (ACP v1) server over stdio",
 			"  web [dir] [--port N] [--host ADDR] [--no-open]  Launch local browser workspace (no Python required)",
-			"  login [service]          Connect ChatGPT, Bedrock, Azure, Vertex or an API-key service",
+			"  login [service]          Connect ChatGPT, Copilot, Bedrock, Azure, Vertex or an API-key service",
+			"  login copilot [--allow-plaintext] [--default] [--no-browser]  Sign in with GitHub Copilot",
 			"  login bedrock[-openai] [--region REGION]  Configure Amazon Bedrock",
 			"  login azure[-claude] --resource NAME --deployment NAME  Configure Azure",
 			"  login vertex[-claude] --project ID [--location LOCATION]  Use Google ADC",
@@ -800,6 +808,7 @@ async function handleLoginCommand(
 	let makeDefault = false;
 	let newAccount = false;
 	let noBrowser = false;
+	let allowPlaintext = false;
 	let port = DEFAULT_OAUTH_PORT;
 
 	for (let i = 0; i < args.length; i += 1) {
@@ -807,6 +816,7 @@ async function handleLoginCommand(
 		if (a === "--default") makeDefault = true;
 		else if (a === "--new-account") newAccount = true;
 		else if (a === "--no-browser") noBrowser = true;
+		else if (a === "--allow-plaintext") allowPlaintext = true;
 		else if (a === "--key-env" && args[i + 1]) {
 			keyEnv = args[i + 1]!;
 			i += 1;
@@ -822,6 +832,47 @@ async function handleLoginCommand(
 			i += 1;
 		} else if (!a.startsWith("-")) {
 			service = a;
+		}
+	}
+
+	if (service === "copilot" && !keyEnv) {
+		try {
+			let consented = allowPlaintext;
+			if (!consented) {
+				io.stderr.write(`${copilotStorageNotice(io.homeDir)}\n`);
+				if (!(io.stdin as { isTTY?: boolean }).isTTY) {
+					io.stderr.write(
+						"Copilot sign-in needs your agreement to store credentials in that file: pass --allow-plaintext, or use a supported environment token (COPILOT_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN).\n",
+					);
+					return 1;
+				}
+				const answer = await readCloudField(io.stdin, io.stderr, "Keep the sign-in in that file? [y/N]");
+				consented = /^(y|yes)$/i.test(answer.trim());
+				if (!consented) {
+					io.stdout.write("Nothing was saved.\n");
+					return 1;
+				}
+			}
+			const status = await copilotLogin(
+				io.homeDir,
+				(url, code) => {
+					io.stderr.write(`Open ${url} and enter ${code}.\n`);
+					if (!noBrowser) {
+						const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
+						spawn(opener, [url], { stdio: "ignore", detached: true }).unref();
+					}
+				},
+				{ allowPlaintext: true },
+			);
+			if (!status.authenticated) throw new Error("GitHub Copilot sign-in did not complete.");
+			configuredSandboxMode(io.homeDir);
+			await saveLoginConnection("copilot", "GitHub Copilot", COPILOT_CONNECTION, makeDefault, io.homeDir);
+			io.stdout.write(`Signed in with GitHub Copilot${status.login ? ` as ${status.login}` : ""}.\n`);
+			io.stdout.write("Requests use your Copilot subscription and are subject to its usage limits and billing.\n");
+			return 0;
+		} catch (error) {
+			io.stderr.write(`${error instanceof Error ? error.message : "GitHub Copilot sign-in failed."}\n`);
+			return 1;
 		}
 	}
 
@@ -875,7 +926,7 @@ async function handleLoginCommand(
 	if (keyEnv || service !== "chatgpt") {
 		const preset = SERVICES[service];
 		if (!keyEnv && !preset) {
-			io.stderr.write(`Unknown service ${JSON.stringify(service)}. Known: chatgpt, ${Object.keys(LOGIN_SERVICES).join(", ")}.\n`);
+			io.stderr.write(`Unknown service ${JSON.stringify(service)}. Known: chatgpt, copilot, ${Object.keys(LOGIN_SERVICES).join(", ")}.\n`);
 			return 2;
 		}
 		const targetEnv = keyEnv ?? preset!.api_key_env;
@@ -977,6 +1028,21 @@ async function handleLogoutCommand(
 	const keyEnvIdx = args.indexOf("--key-env");
 	const keyEnv = keyEnvIdx >= 0 ? args[keyEnvIdx + 1] : undefined;
 
+	if (service === "copilot" && !keyEnv) {
+		try {
+			const status = await copilotLogout(io.homeDir);
+			io.stdout.write("Signed out of GitHub Copilot. Credentials are managed by the official SDK runtime.\n");
+			if (status.authenticated) {
+				io.stdout.write("Another credential source remains active; check COPILOT_GITHUB_TOKEN, GH_TOKEN, and GITHUB_TOKEN.\n");
+			}
+			io.stdout.write("To revoke authorization, use GitHub Settings > Applications > Authorized OAuth Apps.\n");
+			return 0;
+		} catch (error) {
+			io.stderr.write(`${error instanceof Error ? error.message : "GitHub Copilot sign-out failed."}\n`);
+			return 1;
+		}
+	}
+
 	if (isCloudService(service)) {
 		if (!CLOUD_PRESETS[service].key) {
 			io.stdout.write("Vertex uses Google Application Default Credentials. Manage them with gcloud auth application-default.\n");
@@ -1026,7 +1092,21 @@ async function handleLogoutCommand(
 	return 0;
 }
 
-async function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir">>): Promise<number> {
+async function handleStatusCommand(
+	io: Required<Pick<CliIo, "stdout" | "homeDir">>,
+	args: readonly string[] = [],
+): Promise<number> {
+	let copilotSignedIn = false;
+	if (args.includes("copilot") || copilotAvailable(io.homeDir)) {
+		try {
+			const status = await copilotStatus(io.homeDir);
+			copilotSignedIn = status.authenticated;
+			io.stdout.write(`GitHub Copilot: ${status.authenticated ? status.login || "signed in" : "signed out"}\n`);
+		} catch (error) {
+			io.stdout.write(`${error instanceof Error ? error.message : "GitHub Copilot status unavailable."}\n`);
+		}
+		if (args.includes("copilot")) return copilotSignedIn ? 0 : 1;
+	}
 	const store = new AuthStore(io.homeDir);
 	const acct = store.activeAccount();
 	const signedIn = Boolean(acct?.refresh_token);
@@ -1069,7 +1149,7 @@ async function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir"
 	const prov = typeof settings["provider"] === "string" ? settings["provider"] : "openai-responses";
 	io.stdout.write(`Default provider: ${prov}${gatewaySetting(settings) ? " (via gateway)" : ""}\n`);
 	io.stdout.write(`Credentials path: ${store.path}\n`);
-	return googleSignedIn || signedIn || found.length > 0 ? 0 : 1;
+	return googleSignedIn || copilotSignedIn || signedIn || found.length > 0 ? 0 : 1;
 }
 
 async function handleModelsCommand(
@@ -1098,16 +1178,6 @@ async function handleModelsCommand(
 	const settings = loadSettings(io.homeDir);
 	const rawName = explicitProv ?? settings["provider"] ?? "openai-responses";
 	const provName: ProviderName = isProviderName(rawName) ? rawName : "openai-responses";
-	const prov = getProvider(provName);
-	const sameProtocol = !explicitProv || explicitProv === (settings["provider"] ?? "openai-responses");
-	const connection = sameProtocol ? settings : {};
-	const base =
-		typeof connection["api_base"] === "string" && connection["api_base"] ? connection["api_base"] : prov.defaultApiBase;
-	const envName =
-		typeof connection["api_key_env"] === "string" && connection["api_key_env"]
-			? connection["api_key_env"]
-			: prov.defaultApiKeyEnv;
-	const store = new AuthStore(io.homeDir);
 	const formatCaps = (slug: string, cw?: number): string => {
 		const meta = lookupModelMetadata(slug);
 		const ctx = cw ?? meta?.context_window;
@@ -1118,6 +1188,29 @@ async function handleModelsCommand(
 		if (meta?.input_modalities?.includes("image")) parts.push("vision");
 		return parts.length > 0 ? `  [${parts.join(", ")}]` : "";
 	};
+	if (provName === "copilot") {
+		try {
+			for (const model of await copilotModels(io.homeDir)) {
+				io.stdout.write(
+					`${model.slug}${model.name === model.slug ? "" : `  (${model.name})`}${formatCaps(model.slug)}\n`,
+				);
+			}
+			return 0;
+		} catch (error) {
+			io.stderr.write(`${error instanceof Error ? error.message : "GitHub Copilot models unavailable."}\n`);
+			return 1;
+		}
+	}
+	const prov = getProvider(provName);
+	const sameProtocol = !explicitProv || explicitProv === (settings["provider"] ?? "openai-responses");
+	const connection = sameProtocol ? settings : {};
+	const base =
+		typeof connection["api_base"] === "string" && connection["api_base"] ? connection["api_base"] : prov.defaultApiBase;
+	const envName =
+		typeof connection["api_key_env"] === "string" && connection["api_key_env"]
+			? connection["api_key_env"]
+			: prov.defaultApiKeyEnv;
+	const store = new AuthStore(io.homeDir);
 	try {
 		const cfg = parseAgentConfig({ ...connection, provider: provName, api_base: base, api_key_env: envName });
 		validateCredentialTarget(cfg);
@@ -2547,7 +2640,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 			case "logout":
 				return await handleLogoutCommand(parsed.subArgs, io);
 			case "status":
-				return await handleStatusCommand(io);
+				return await handleStatusCommand(io, parsed.subArgs);
 			case "models":
 				return await handleModelsCommand(parsed.subArgs, io);
 			case "sessions":
