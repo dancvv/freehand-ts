@@ -1,11 +1,8 @@
 import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { JsonObject, JsonValue, ResponseImagePart, TurnStatus } from "@freehandts/core";
+import { isJsonObject } from "@freehandts/core/runtime-info";
 import type { SessionEvent } from "@freehandts/sdk";
-
-function isJsonObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export const JSONRPC_PARSE_ERROR = -32700;
 export const JSONRPC_INVALID_REQUEST = -32600;

@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { MutableJsonObject, ProviderName } from "@freehandts/core";
+import type { MutableJsonObject } from "@freehandts/core";
+import { isProviderName } from "@freehandts/core/runtime-info";
 import type { SandboxMode } from "@freehandts/host";
 
 export const ACP_USAGE =
@@ -8,7 +9,6 @@ export const ACP_USAGE =
 
 const ACP_ALLOWED_FLAGS = new Set(["--sandbox", "--model", "--effort", "--provider", "--api-base", "--api-key-env"]);
 const VALID_EFFORTS = new Set(["none", "off", "on", "low", "medium", "high", "xhigh", "max"]);
-const VALID_PROVIDERS = new Set<ProviderName>(["openai-responses", "anthropic", "gemini", "openai-chat", "copilot"]);
 
 export interface ParsedAcpFlagValues {
 	readonly overrides: MutableJsonObject;
@@ -39,7 +39,7 @@ function parseSharedOption(
 		return undefined;
 	}
 	if (flag === "--provider") {
-		if (!value || !VALID_PROVIDERS.has(value as ProviderName)) {
+		if (!isProviderName(value)) {
 			throw new Error("--provider must be openai-responses, anthropic, gemini, openai-chat, or copilot");
 		}
 		overrides["provider"] = value;
