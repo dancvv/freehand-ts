@@ -364,12 +364,15 @@ interface PlanStep {
 	readonly how: PlanKind;
 	readonly result: PlannedContent;
 	readonly source: string;
+	readonly sourcePath?: string;
+	readonly removeDiskPath?: string;
 	readonly targetCase?: string;
 }
 
 interface RestorePlan {
 	readonly nowTree: string;
 	readonly current: ReadonlyMap<string, TreeEntry>;
+	readonly currentTreePath: ReadonlyMap<string, string>;
 	readonly currentDiskCase: ReadonlyMap<string, string | null>;
 	readonly steps: readonly PlanStep[];
 	readonly token: string;
@@ -1242,6 +1245,38 @@ export class Snapshots {
 		return found;
 	}
 
+	private readTreeEntriesWithFallback(
+		commitOrTree: string,
+		paths: readonly string[],
+		altPaths: ReadonlyMap<string, string | null | undefined>,
+	): { readonly entries: Map<string, TreeEntry>; readonly treePaths: Map<string, string> } {
+		const querySet = new Set<string>(paths);
+		for (const p of paths) {
+			const alt = altPaths.get(p);
+			if (alt && alt !== p) querySet.add(alt);
+		}
+		const raw = this.readTreeEntries(commitOrTree, [...querySet]);
+		const entries = new Map<string, TreeEntry>();
+		const treePaths = new Map<string, string>();
+		for (const p of paths) {
+			const exact = raw.get(p);
+			if (exact) {
+				entries.set(p, exact);
+				treePaths.set(p, p);
+				continue;
+			}
+			const alt = altPaths.get(p);
+			if (alt && alt !== p) {
+				const fallback = raw.get(alt);
+				if (fallback) {
+					entries.set(p, fallback);
+					treePaths.set(p, alt);
+				}
+			}
+		}
+		return { entries, treePaths };
+	}
+
 	private readBlob(oid: string): Buffer {
 		const res = spawnSync(
 			"git",
@@ -1405,7 +1440,8 @@ export class Snapshots {
 			}
 		}
 		const owned = [...ownedSet].sort();
-		const refs = new Set<string>([nowTree]);
+		const currentDiskCase = this.captureDiskCasesForPaths(owned);
+		const refs = new Set<string>();
 		for (const entry of entries) {
 			refs.add(entry.commit);
 			refs.add(entry.end!);
@@ -1414,8 +1450,11 @@ export class Snapshots {
 		for (const ref of refs) {
 			trees.set(ref, this.readTreeEntries(ref, owned));
 		}
-		const current = trees.get(nowTree)!;
-		const currentDiskCase = this.captureDiskCasesForPaths(owned);
+		const nowResolved = caseInsensitive
+			? this.readTreeEntriesWithFallback(nowTree, owned, currentDiskCase)
+			: { entries: this.readTreeEntries(nowTree, owned), treePaths: new Map<string, string>() };
+		const current = nowResolved.entries;
+		const currentTreePath = nowResolved.treePaths;
 		const steps: PlanStep[] = [];
 		for (const path of owned) {
 			const nowEntry = current.get(path) ?? null;
@@ -1444,14 +1483,31 @@ export class Snapshots {
 			}
 
 			let targetCase: string | undefined;
+			let caseNeedsChange = false;
+			let removeDiskPath: string | undefined;
 			if (caseInsensitive) {
 				const nowCase = currentDiskCase.get(path) ?? null;
+				const firstCase = first.caseMismatches?.[path] ?? path;
+				let expectedEndCase: string | null = trees.get(first.commit)?.has(path) ? firstCase : null;
+				for (let i = 0; i < entries.length; i += 1) {
+					const entry = entries[i]!;
+					const rename = entryCaseRenames.get(entry.commit)?.get(path);
+					if (rename) {
+						expectedEndCase = rename.to;
+					} else if (!trees.get(entry.end!)?.has(path)) {
+						expectedEndCase = null;
+					} else if (expectedEndCase === null) {
+						expectedEndCase = path;
+					}
+				}
 				let plannedCase: string | null = nowCase;
 				let caseConflict = false;
+				let hadAgentRename = false;
 				for (let i = entries.length - 1; i >= 0; i -= 1) {
 					const entry = entries[i]!;
 					const rename = entryCaseRenames.get(entry.commit)?.get(path);
 					if (!rename) continue;
+					hadAgentRename = true;
 					if (plannedCase === rename.to) {
 						plannedCase = rename.from;
 					} else if (plannedCase === rename.from) {
@@ -1461,7 +1517,11 @@ export class Snapshots {
 						break;
 					}
 				}
-				const firstCase = first.caseMismatches?.[path] ?? path;
+				// Deleting an agent-created file whose case the user renamed after the turn conflicts
+				// instead of silently deleting the user-renamed file.
+				if (!caseConflict && result === null && nowCase !== null && expectedEndCase !== null && nowCase !== expectedEndCase) {
+					caseConflict = true;
+				}
 				if (caseConflict) {
 					how = "conflict";
 					source = first.commit;
@@ -1473,9 +1533,26 @@ export class Snapshots {
 					plannedCase = null;
 				} else if (plannedCase === null) {
 					plannedCase = firstCase;
+				} else if (!hadAgentRename && expectedEndCase !== null && nowCase !== null && nowCase !== expectedEndCase) {
+					// Agent only edited content; user renamed casing afterward. Preserve user's filename.
+					how = "kept";
 				}
-				if (plannedCase !== null && plannedCase !== nowCase) {
+				const contentChanged = !(
+					samePlannedContent(result, nowEntry) ||
+					(result instanceof Uint8Array &&
+						(() => {
+							const nowText = this.asTextBytes(nowEntry);
+							return nowText !== null && Buffer.compare(result, nowText) === 0;
+						})())
+				);
+				caseNeedsChange = plannedCase !== null && plannedCase !== nowCase;
+				const caseNeedsPreserveAfterWrite =
+					contentChanged && result !== null && plannedCase !== null && plannedCase !== path;
+				if (plannedCase !== null && (caseNeedsChange || caseNeedsPreserveAfterWrite)) {
 					targetCase = plannedCase;
+				}
+				if (result === null && nowCase !== null && nowCase !== path) {
+					removeDiskPath = nowCase;
 				}
 			}
 
@@ -1486,8 +1563,15 @@ export class Snapshots {
 						const nowText = this.asTextBytes(nowEntry);
 						return nowText !== null && Buffer.compare(result, nowText) === 0;
 					})());
-			if (!contentUnchanged || targetCase !== undefined) {
-				steps.push({ path, how, result, source, ...(targetCase !== undefined ? { targetCase } : {}) });
+			if (!contentUnchanged || caseNeedsChange) {
+				steps.push({
+					path,
+					how,
+					result,
+					source,
+					...(removeDiskPath !== undefined ? { removeDiskPath } : {}),
+					...(targetCase !== undefined ? { targetCase } : {}),
+				});
 			}
 		}
 
@@ -1501,19 +1585,27 @@ export class Snapshots {
 				const diskCase = currentDiskCase.get(p) ?? null;
 				return [p, cur ? `${cur.mode}:${cur.oid}` : null, diskCase];
 			}),
-			steps: steps.map((s) => [s.path, s.how, s.targetCase ?? null]),
+			steps: steps.map((s) => [s.path, s.how, s.targetCase ?? null, s.removeDiskPath ?? null]),
 		}));
-		return { nowTree, current, currentDiskCase, steps, token: hash.digest("hex") };
+		return { nowTree, current, currentTreePath, currentDiskCase, steps, token: hash.digest("hex") };
 	}
 
 	private buildRestoreChecks(steps: readonly PlanStep[], current: ReadonlyMap<string, TreeEntry>): FileChange[] {
 		const checks: FileChange[] = [];
+		const seen = new Set<string>();
+		const pushCheck = (status: string, rel: string | undefined) => {
+			if (!rel) return;
+			const key = `${status}:${rel}`;
+			if (seen.has(key)) return;
+			seen.add(key);
+			checks.push([status, rel]);
+		};
 		for (const step of steps) {
 			const status = statusForPlan(current.get(step.path) ?? null, step.result);
-			checks.push([status, step.path]);
-			if (step.targetCase && step.targetCase !== step.path) {
-				checks.push([status, step.targetCase]);
-			}
+			pushCheck(status, step.path);
+			pushCheck(status, step.targetCase);
+			pushCheck(status, step.removeDiskPath);
+			pushCheck(status, step.sourcePath);
 		}
 		return checks;
 	}
@@ -1523,9 +1615,15 @@ export class Snapshots {
 
 		const stats = new Map<string, SnapshotFileStat>();
 		const bySource = new Map<string, string[]>();
+		const aliasSteps: PlanStep[] = [];
 		for (const step of plan.steps) {
 			if (step.result instanceof Uint8Array) continue;
 			if (sameTreeEntry(plan.current.get(step.path) ?? null, step.result)) continue;
+			const nowPath = plan.currentTreePath.get(step.path) ?? step.path;
+			if (nowPath !== step.path) {
+				aliasSteps.push(step);
+				continue;
+			}
 			const list = bySource.get(step.source) ?? [];
 			list.push(step.path);
 			bySource.set(step.source, list);
@@ -1533,6 +1631,13 @@ export class Snapshots {
 		for (const [source, paths] of bySource) {
 			for (const [filePath, stat] of this.diffStatsForRef(plan.nowTree, source, paths)) {
 				stats.set(filePath, stat);
+			}
+		}
+		for (const step of aliasSteps) {
+			const nowPath = plan.currentTreePath.get(step.path) ?? step.path;
+			const aliased = this.diffStatsForRef(plan.nowTree, step.source, [nowPath]).get(nowPath);
+			if (aliased) {
+				stats.set(step.path, { ...aliased, path: step.path });
 			}
 		}
 
@@ -1621,6 +1726,7 @@ export class Snapshots {
 	private rollbackTouchedPaths(
 		nowTree: string,
 		current: ReadonlyMap<string, TreeEntry>,
+		currentTreePath: ReadonlyMap<string, string>,
 		currentDiskCase: ReadonlyMap<string, string | null>,
 		touched: readonly string[],
 	): Error | null {
@@ -1631,8 +1737,9 @@ export class Snapshots {
 				if (!current.has(relPath)) {
 					this.removePath(relPath);
 				} else {
-					this.clearDirectoryTarget(relPath);
-					toRestore.push(relPath);
+					const treePath = currentTreePath.get(relPath) ?? relPath;
+					this.clearDirectoryTarget(treePath);
+					toRestore.push(treePath);
 				}
 			}
 			for (let i = 0; i < toRestore.length; i += 200) {
@@ -1667,7 +1774,7 @@ export class Snapshots {
 		for (const step of steps) {
 			if (step.result === null) {
 				touched.push(step.path);
-				this.removePath(step.path);
+				this.removePath(step.removeDiskPath ?? step.path);
 			}
 		}
 		// Pass 2: write merged text files atomically and batch git checkouts by source commit.
@@ -1679,10 +1786,11 @@ export class Snapshots {
 					touched.push(step.path);
 				});
 			} else if (!sameTreeEntry(current.get(step.path) ?? null, step.result)) {
+				const checkoutPath = step.sourcePath ?? step.path;
 				touched.push(step.path);
-				this.clearDirectoryTarget(step.path);
+				this.clearDirectoryTarget(checkoutPath);
 				const list = bySource.get(step.source) ?? [];
-				list.push(step.path);
+				list.push(checkoutPath);
 				bySource.set(step.source, list);
 			}
 		}
@@ -1697,7 +1805,7 @@ export class Snapshots {
 				]);
 			}
 		}
-		// Pass 3: restore exact on-disk casing on case-insensitive filesystems.
+		// Pass 3: restore or preserve exact on-disk casing on case-insensitive filesystems.
 		if (this.isCaseInsensitive()) {
 			for (const step of steps) {
 				if (step.result === null || !step.targetCase) continue;
@@ -1729,7 +1837,13 @@ export class Snapshots {
 		try {
 			this.executeSteps(plan.steps, plan.current, touched);
 		} catch (err) {
-			const rollbackErr = this.rollbackTouchedPaths(plan.nowTree, plan.current, plan.currentDiskCase, touched);
+			const rollbackErr = this.rollbackTouchedPaths(
+				plan.nowTree,
+				plan.current,
+				plan.currentTreePath,
+				plan.currentDiskCase,
+				touched,
+			);
 			if (rollbackErr) {
 				const recoveryCommit = this.createBackupCommit(plan.nowTree, "before failed restore");
 				const backupCases: Record<string, string> = {};
@@ -1896,10 +2010,19 @@ export class Snapshots {
 			}
 			const paths = [...new Set(backup.paths)].sort();
 			const nowTree = this.snapshotReadOnlyTreeSha();
-			const current = this.readTreeEntries(nowTree, paths);
-			const target = this.readTreeEntries(backup.commit, paths);
 			const currentDiskCase = this.captureDiskCasesForPaths(paths);
 			const caseInsensitive = this.isCaseInsensitive();
+			const nowResolved = caseInsensitive
+				? this.readTreeEntriesWithFallback(nowTree, paths, currentDiskCase)
+				: { entries: this.readTreeEntries(nowTree, paths), treePaths: new Map<string, string>() };
+			const current = nowResolved.entries;
+			const currentTreePath = nowResolved.treePaths;
+			const backupAlt = new Map<string, string | undefined>(paths.map((p) => [p, backup.backupCases?.[p]]));
+			const targetResolved = caseInsensitive
+				? this.readTreeEntriesWithFallback(backup.commit, paths, backupAlt)
+				: { entries: this.readTreeEntries(backup.commit, paths), treePaths: new Map<string, string>() };
+			const target = targetResolved.entries;
+			const targetTreePath = targetResolved.treePaths;
 
 			// Legacy or recovery backups without a valid post-revert baseline cannot distinguish
 			// later user edits from the reverted state; never silently overwrite or consume them.
@@ -1921,7 +2044,10 @@ export class Snapshots {
 				);
 			}
 
-			const baseline = this.readTreeEntries(backup.baseCommit, paths);
+			const baseAlt = new Map<string, string | undefined>(paths.map((p) => [p, backup.baseCases?.[p]]));
+			const baseline = caseInsensitive
+				? this.readTreeEntriesWithFallback(backup.baseCommit, paths, baseAlt).entries
+				: this.readTreeEntries(backup.baseCommit, paths);
 			const steps: PlanStep[] = [];
 			const conflicts: string[] = [];
 
@@ -1930,10 +2056,12 @@ export class Snapshots {
 				const nowEntry = current.get(path) ?? null;
 				const baseEntry = baseline.get(path) ?? null;
 				const targetEntry = target.get(path) ?? null;
+				const sourcePath = targetTreePath.get(path);
+				const nowCase = currentDiskCase.get(path) ?? null;
 
 				let stepTargetCase: string | undefined;
+				let caseNeedsChange = false;
 				if (caseInsensitive && backup.backupCases?.[path]) {
-					const nowCase = currentDiskCase.get(path) ?? null;
 					const wantedCase = backup.backupCases[path]!;
 					const baseCase = backup.baseCases?.[path] ?? null;
 					if (nowCase !== wantedCase) {
@@ -1942,14 +2070,26 @@ export class Snapshots {
 							continue;
 						}
 						if (targetEntry !== null) {
+							caseNeedsChange = true;
 							stepTargetCase = wantedCase;
 						}
+					} else if (targetEntry !== null && wantedCase !== (sourcePath ?? path)) {
+						stepTargetCase = wantedCase;
 					}
 				}
+				const removeDiskPath =
+					targetEntry === null && nowCase !== null && nowCase !== path ? nowCase : undefined;
 
 				if (sameTreeEntry(nowEntry, targetEntry)) {
-					if (stepTargetCase !== undefined) {
-						steps.push({ path, how: "restore", result: targetEntry, source: backup.commit, targetCase: stepTargetCase });
+					if (caseNeedsChange && stepTargetCase !== undefined) {
+						steps.push({
+							path,
+							how: "restore",
+							result: targetEntry,
+							source: backup.commit,
+							...(sourcePath && sourcePath !== path ? { sourcePath } : {}),
+							targetCase: stepTargetCase,
+						});
 					}
 					continue;
 				}
@@ -1959,6 +2099,8 @@ export class Snapshots {
 						how: "restore",
 						result: targetEntry,
 						source: backup.commit,
+						...(sourcePath && sourcePath !== path ? { sourcePath } : {}),
+						...(removeDiskPath !== undefined ? { removeDiskPath } : {}),
 						...(stepTargetCase !== undefined ? { targetCase: stepTargetCase } : {}),
 					});
 					continue;
@@ -1970,8 +2112,15 @@ export class Snapshots {
 				}
 				const nowText = this.asTextBytes(nowEntry);
 				if (nowText !== null && Buffer.compare(merged, nowText) === 0) {
-					if (stepTargetCase !== undefined) {
-						steps.push({ path, how: "restore", result: targetEntry, source: backup.commit, targetCase: stepTargetCase });
+					if (caseNeedsChange && stepTargetCase !== undefined) {
+						steps.push({
+							path,
+							how: "restore",
+							result: targetEntry,
+							source: backup.commit,
+							...(sourcePath && sourcePath !== path ? { sourcePath } : {}),
+							targetCase: stepTargetCase,
+						});
 					}
 					continue;
 				}
@@ -2009,7 +2158,7 @@ export class Snapshots {
 			try {
 				this.executeSteps(steps, current, touched);
 			} catch (err) {
-				const rollbackErr = this.rollbackTouchedPaths(nowTree, current, currentDiskCase, touched);
+				const rollbackErr = this.rollbackTouchedPaths(nowTree, current, currentTreePath, currentDiskCase, touched);
 				if (rollbackErr) {
 					throw new SnapshotError(
 						`Put back failed partway (${err instanceof Error ? err.message : String(err)}) and automatic rollback could not finish. Your backup was kept (commit ${backup.commit.slice(0, 12)}).`,
