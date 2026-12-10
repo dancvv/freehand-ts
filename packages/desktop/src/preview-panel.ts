@@ -22,10 +22,18 @@ interface PreviewTabState {
 	error: string | null;
 	scrollTop: number;
 	blobUrl: string | null;
+	needsTicketRefresh: boolean;
 	requestSeq: number;
 	generation: number;
 	closed: boolean;
 	readonly panel: HTMLDivElement;
+}
+
+function isTicketedWebPreview(data: ArtifactPreview | null): boolean {
+	if (!data) return false;
+	if (data.kind === "pdf") return Boolean(data.pdfUrl);
+	if (data.kind === "image") return data.dataUrl.startsWith("/api/artifact-image?");
+	return false;
 }
 
 interface SessionPreviewStore {
@@ -219,6 +227,7 @@ export class PreviewPanel {
 			error: null,
 			scrollTop: 0,
 			blobUrl: null,
+			needsTicketRefresh: false,
 			requestSeq: 0,
 			generation: 0,
 			closed: false,
@@ -364,6 +373,18 @@ export class PreviewPanel {
 		const wasOpen = !this.host.hidden;
 		this.host.hidden = !open;
 
+		const desiredPanels = new Set<HTMLElement>(tabs.map((tab) => tab.panel));
+		// Before detaching a Web ticketed PDF/image panel from another session, unload its ticketed DOM
+		// so re-attaching later never fires a request with an expired ticket (Electron blob:/data: stays intact).
+		for (const [sid, sessionStore] of this.sessions) {
+			if (sid === this.currentSessionId) continue;
+			for (const otherTab of sessionStore.tabs) {
+				if (otherTab.panel.parentElement === this.panelsContainer && isTicketedWebPreview(otherTab.data)) {
+					otherTab.needsTicketRefresh = true;
+					otherTab.panel.replaceChildren(el("p", "Loading document preview…", "preview-loading"));
+				}
+			}
+		}
 		if (!open) {
 			this.tabList.replaceChildren();
 			this.panelsContainer.replaceChildren();
@@ -371,13 +392,13 @@ export class PreviewPanel {
 			return;
 		}
 
-		// Ensure only current session's panels are attached to panelsContainer, preserving live DOM nodes (e.g. PDF iframes).
-		const desiredPanels = new Set<HTMLElement>(tabs.map((tab) => tab.panel));
+		// Ensure only current session's panels are attached to panelsContainer, preserving live DOM nodes (e.g. Electron blob PDF iframes).
 		for (const child of Array.from(this.panelsContainer.children)) {
 			if (child instanceof HTMLElement && !desiredPanels.has(child)) {
 				child.remove();
 			}
 		}
+		let tabToRenew: PreviewTabState | null = null;
 		for (const tab of tabs) {
 			if (tab.panel.parentElement !== this.panelsContainer) {
 				this.panelsContainer.append(tab.panel);
@@ -386,12 +407,19 @@ export class PreviewPanel {
 			tab.panel.hidden = !isActive;
 			if (isActive) {
 				tab.panel.scrollTop = tab.scrollTop;
+				if (tab.needsTicketRefresh && !tab.closed) {
+					tab.needsTicketRefresh = false;
+					tabToRenew = tab;
+				}
 			}
 		}
 
 		this.renderTabBar(tabs, store!.activeKey);
 		this.renderToolbar(this.activeTab());
 		if (!wasOpen) this.onOpenChange(true);
+		if (tabToRenew) {
+			void this.loadTab(tabToRenew, true);
+		}
 	}
 
 	private renderTabBar(tabs: readonly PreviewTabState[], activeKey: string | null): void {
@@ -536,10 +564,16 @@ export class PreviewPanel {
 			tab.data = reply.data;
 			tab.error = null;
 			tab.status = "ready";
-			this.renderTabBody(tab);
-			if (preserveScroll && !wasError) {
-				tab.scrollTop = savedScroll;
-				tab.panel.scrollTop = savedScroll;
+			tab.needsTicketRefresh = false;
+			if (tab.sessionId !== this.currentSessionId && isTicketedWebPreview(tab.data)) {
+				tab.needsTicketRefresh = true;
+				tab.panel.replaceChildren(el("p", "Loading document preview…", "preview-loading"));
+			} else {
+				this.renderTabBody(tab);
+				if (preserveScroll && !wasError) {
+					tab.scrollTop = savedScroll;
+					tab.panel.scrollTop = savedScroll;
+				}
 			}
 		} catch (error) {
 			if (tab.closed || tab.requestSeq !== seq || tab.generation !== tabGen) return;

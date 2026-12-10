@@ -12,3 +12,4 @@ export * from "./sandbox.js";
 export * from "./session.js";
 export * from "./snapshots.js";
 export * from "./user-commands.js";
+export * from "./windows-launch.js";
