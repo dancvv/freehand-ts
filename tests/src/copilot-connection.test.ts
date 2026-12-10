@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	Agent,
 	COPILOT_CONNECTION,
@@ -99,6 +101,81 @@ test("Copilot profile uses the optional SDK without replacing the current connec
 	}
 });
 
+function installToolRoundTripSdk(home: string, stateKey: string, command: string): void {
+	installFixtureSdk(
+		home,
+		`
+const state = { turn: 0, importedByTurn: [], envSnapshots: [], toolHandlers: [], models: [], listCalls: 0 };
+globalThis[${JSON.stringify(stateKey)}] = state;
+export const RuntimeConnection = {
+	forSpawnedStdio(opts) {
+		state.envSnapshots.push({ ...opts.env });
+		return { kind: "spawned-stdio", ...opts };
+	},
+};
+export class CopilotClient {
+	constructor(opts) { this.opts = opts; }
+	async getAuthStatus() {
+		const tok = this.opts.runtime.env.COPILOT_GITHUB_TOKEN || "";
+		return { isAuthenticated: Boolean(tok), login: tok ? "env-user" : "" };
+	}
+	async listModels() { state.listCalls++; return [{ id: "auto", name: "Auto" }, { id: "fixture-model", name: "Fixture model" }]; }
+	async createSession(cfg) {
+		state.models.push(cfg.model);
+		state.toolHandlers.push((cfg.tools?.definitions || []).map((t) => typeof t.handler));
+		let imported = [];
+		const handlers = [];
+		return {
+			sessionId: "turn-sess-" + state.turn,
+			on(fn) { handlers.push(fn); return () => {}; },
+			async abort() {},
+			rpc: {
+				managedSettings: {
+					async refresh() {
+						return { failClosed: false, managedKeys: [], bypassPermissionsDisabled: false, deviceManaged: false, serverManaged: false, source: "none" };
+					},
+				},
+				history: {
+					async importConversation(req) {
+						imported = req.events;
+						state.importedByTurn.push(imported);
+					},
+				},
+				async sendMessages() {
+					state.turn += 1;
+					const emit = (ev) => { for (const h of [...handlers]) h(ev); };
+					emit({ type: "assistant.turn_start", data: { turnId: String(state.turn) } });
+					const toolResult = imported.find((ev) => ev.type === "tool.execution_complete");
+					if (!toolResult) {
+						emit({
+							type: "assistant.message",
+							data: {
+								messageId: "m1",
+								content: "Checking echo.",
+								toolRequests: [{ toolCallId: "bash_call_1", name: "bash", arguments: { command: ${JSON.stringify(command)} } }],
+							},
+						});
+						emit({ type: "assistant.usage", data: { inputTokens: 10, outputTokens: 5, finishReason: "tool_calls" } });
+					} else {
+						const reply = "Verified: " + toolResult.data.result.content.trim();
+						emit({ type: "assistant.message_delta", data: { deltaContent: reply } });
+						emit({ type: "assistant.message", data: { messageId: "m2", content: reply } });
+						emit({ type: "assistant.usage", data: { inputTokens: 20, outputTokens: 8, finishReason: "stop" } });
+					}
+					emit({ type: "session.idle", data: {} });
+					return { messageIds: [] };
+				},
+			},
+		};
+	}
+	async deleteSession() {}
+	async stop() { return []; }
+	async forceStop() {}
+}
+`,
+	);
+}
+
 test("Copilot Agent routes bash tool execution strictly through FreeHandTS and imports tool results on turn 2", async (t) => {
 	const home = mkdtempSync(join(tmpdir(), "fht-copilot-agent-home-"));
 	const sessionDir = mkdtempSync(join(tmpdir(), "fht-copilot-agent-sess-"));
@@ -115,73 +192,7 @@ test("Copilot Agent routes bash tool execution strictly through FreeHandTS and i
 		rmSync(workdir, { recursive: true, force: true });
 	});
 
-	installFixtureSdk(
-		home,
-		`
-const state = { turn: 0, importedByTurn: [], envSnapshots: [], toolHandlers: [] };
-globalThis[${JSON.stringify(stateKey)}] = state;
-export const RuntimeConnection = {
-	forSpawnedStdio(opts) {
-		state.envSnapshots.push({ ...opts.env });
-		return { kind: "spawned-stdio", ...opts };
-	},
-};
-export class CopilotClient {
-	constructor(opts) { this.opts = opts; }
-	async getAuthStatus() {
-		const tok = this.opts.runtime.env.COPILOT_GITHUB_TOKEN || "";
-		return { isAuthenticated: Boolean(tok), login: tok ? "env-user" : "" };
-	}
-	async listModels() { return [{ id: "auto", name: "Auto" }]; }
-	async createSession(cfg) {
-		state.toolHandlers.push((cfg.tools?.definitions || []).map((t) => typeof t.handler));
-		const handlers = [];
-		return {
-			sessionId: "turn-sess-" + state.turn,
-			on(fn) { handlers.push(fn); return () => {}; },
-			async abort() {},
-			rpc: {
-				managedSettings: {
-					async refresh() {
-						return { failClosed: false, managedKeys: [], bypassPermissionsDisabled: false, deviceManaged: false, serverManaged: false, source: "none" };
-					},
-				},
-				history: {
-					async importConversation(req) {
-						state.importedByTurn.push(req.events);
-					},
-				},
-				async sendMessages() {
-					state.turn += 1;
-					const emit = (ev) => { for (const h of [...handlers]) h(ev); };
-					emit({ type: "assistant.turn_start", data: { turnId: String(state.turn) } });
-					if (state.turn === 1) {
-						emit({
-							type: "assistant.message",
-							data: {
-								messageId: "m1",
-								content: "Checking echo.",
-								toolRequests: [{ toolCallId: "bash_call_1", name: "bash", arguments: { command: "echo copilot-tool-ok" } }],
-							},
-						});
-						emit({ type: "assistant.usage", data: { inputTokens: 10, outputTokens: 5, finishReason: "tool_calls" } });
-					} else {
-						emit({ type: "assistant.message_delta", data: { deltaContent: "Verified: copilot-tool-ok" } });
-						emit({ type: "assistant.message", data: { messageId: "m2", content: "Verified: copilot-tool-ok" } });
-						emit({ type: "assistant.usage", data: { inputTokens: 20, outputTokens: 8, finishReason: "stop" } });
-					}
-					emit({ type: "session.idle", data: {} });
-					return { messageIds: [] };
-				},
-			},
-		};
-	}
-	async deleteSession() {}
-	async stop() { return []; }
-	async forceStop() {}
-}
-`,
-	);
+	installToolRoundTripSdk(home, stateKey, "echo copilot-tool-ok");
 
 	writeFileSync(
 		join(sessionDir, "config.json"),
@@ -197,7 +208,7 @@ export class CopilotClient {
 	agent.start();
 	const result = await agent.submit("Run echo copilot-tool-ok");
 	assert.equal(result.status, "replied");
-	assert.equal(result.summary, "Verified: copilot-tool-ok");
+	assert.match(result.summary, /Verified: .*copilot-tool-ok/s);
 
 	const state = (globalThis as Record<string, unknown>)[stateKey] as {
 		turn: number;
@@ -219,6 +230,84 @@ export class CopilotClient {
 	assert.equal(existsSync(join(home, "auth.json")), false);
 	const statusRaw = readFileSync(join(home, "copilot-status.json"), "utf8");
 	assert.equal(statusRaw.includes("ghu_fixture_env_token_only"), false);
+});
+
+test("CLI check uses the Copilot SDK account for service, provider and saved connection diagnostics", async (t) => {
+	const home = mkdtempSync(join(tmpdir(), "fht-copilot-check-"));
+	const cwd = join(home, "project");
+	mkdirSync(cwd);
+	const stateKey = "__fhCopilotCheckState";
+	const previousToken = process.env["COPILOT_GITHUB_TOKEN"];
+	process.env["COPILOT_GITHUB_TOKEN"] = "fixture-check-account";
+	t.after(() => {
+		if (previousToken === undefined) delete process.env["COPILOT_GITHUB_TOKEN"];
+		else process.env["COPILOT_GITHUB_TOKEN"] = previousToken;
+		delete (globalThis as Record<string, unknown>)[stateKey];
+		rmSync(home, { recursive: true, force: true });
+	});
+
+	installToolRoundTripSdk(home, stateKey, "echo freehandts-check && cat check_token.txt");
+	await saveLoginConnection("work", "Work", {
+		provider: "openai-chat", api_base: "http://localhost/v1", auth: "none", model: "local",
+	}, true, home);
+	const check = async (args: string[]) => {
+		const stdout = captureStream();
+		const stderr = captureStream();
+		const status = await runCli(["check", ...args, "--sandbox", "host"], {
+			cwd, homeDir: home, stdin: new PassThrough(), stdout: stdout.stream, stderr: stderr.stream,
+		});
+		return { status, stdout: stdout.text(), stderr: stderr.text() };
+	};
+	const modelCache = join(home, "models.json");
+	const cached = JSON.stringify({ models: { local: { context_window: 4096 } } });
+	writeFileSync(modelCache, cached);
+	const initial = readFileSync(join(home, "config.json"), "utf8");
+	const first = await check(["copilot"]);
+	assert.equal(first.status, 0, first.stderr + first.stdout);
+	assert.match(first.stdout, /model for the run: auto/);
+	assert.equal(readFileSync(join(home, "config.json"), "utf8"), initial);
+
+	await saveLoginConnection("octo", "Team Copilot", { ...COPILOT_CONNECTION, model: "fixture-model" }, false, home);
+	const settings = readFileSync(join(home, "config.json"), "utf8");
+	for (const args of [["copilot"], ["--provider", "copilot"], ["conn:octo"]]) {
+		const result = await check(args);
+		assert.equal(result.status, 0, result.stderr + result.stdout);
+		assert.match(result.stdout, /Cost notice: .*GitHub Copilot account/);
+		assert.match(result.stdout, /2 models listed .*auto, fixture-model/);
+		assert.match(result.stdout, /model for the run: fixture-model/);
+		assert.match(result.stdout, /follow-up turn after tool result echoed check token \(2 model calls\)/);
+		assert.match(result.stdout, /All checks passed/);
+	}
+	const cli = fileURLToPath(new URL("../../packages/cli/dist/bin.js", import.meta.url));
+	const output = execFileSync(process.execPath, [cli, "--provider", "copilot", "check", "--sandbox", "host"], {
+		cwd, env: { ...process.env, FREEHANDTS_HOME: home }, encoding: "utf8", timeout: 30_000,
+	});
+	assert.match(output, /model for the run: fixture-model/);
+	assert.match(output, /All checks passed/);
+
+	const state = (globalThis as Record<string, unknown>)[stateKey] as {
+		turn: number;
+		models: string[];
+		listCalls: number;
+		envSnapshots: Record<string, string>[];
+	};
+	assert.deepEqual(state.models, ["auto", "auto", ...Array<string>(6).fill("fixture-model")]);
+	assert.ok(state.listCalls >= 4);
+	assert.ok(state.envSnapshots.every((env) => env["COPILOT_GITHUB_TOKEN"] === "fixture-check-account"));
+	for (const args of [
+		["copilot", "--api-base", "https://example.test"],
+		["copilot", "--api-key-env", "OTHER_ACCOUNT"],
+		["copilot", "--provider", "openai-chat"],
+		["conn:work", "--provider", "copilot"],
+	]) {
+		const result = await check(args);
+		assert.equal(result.status, 2, result.stderr + result.stdout);
+		assert.match(result.stderr, /Copilot|different providers/);
+	}
+	assert.equal(state.turn, 8);
+	assert.equal(readFileSync(join(home, "config.json"), "utf8"), settings);
+	assert.equal(readFileSync(modelCache, "utf8"), cached);
+	assert.equal(existsSync(join(home, "sessions")), false);
 });
 
 test("CLI login/status/models/logout copilot enforces consent before device auth or plaintext SDK state", async (t) => {

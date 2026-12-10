@@ -450,7 +450,7 @@ function parseRootArgs(argv: readonly string[]): ParsedRootFlags {
 		if (arg === "--provider") {
 			const next = argv[i + 1];
 			if (!next || !isProviderName(next)) {
-				throw new Error("--provider must be openai-responses, anthropic, gemini, or openai-chat");
+				throw new Error("--provider must be openai-responses, anthropic, gemini, openai-chat, or copilot");
 			}
 			out.overrides["provider"] = next;
 			i += 2;
@@ -1943,12 +1943,16 @@ function checkConnectionSettings(settings: JsonObject, service: string | undefin
 			auth: spec.key ? "api_key" : "google", model: model ?? spec.model,
 		} : cloudConnection(service, model ? { model } : {}, process.env).config;
 	} else {
-		const preset = Object.hasOwn(SERVICES, service) ? SERVICES[service] : undefined;
-		if (!preset) throw new SettingsError(`Unknown service ${JSON.stringify(service)}. Known: ${Object.keys(LOGIN_SERVICES).join(", ")}.`);
-		profile = {
-			provider: preset.provider, api_base: preset.api_base ?? getProvider(preset.provider).defaultApiBase,
-			api_key_env: preset.api_key_env, auth: "api_key", ...(preset.model ? { model: preset.model } : {}),
-		};
+		if (service === "copilot") {
+			profile = COPILOT_CONNECTION;
+		} else {
+			const preset = Object.hasOwn(SERVICES, service) ? SERVICES[service] : undefined;
+			if (!preset) throw new SettingsError(`Unknown service ${JSON.stringify(service)}. Known: copilot, ${Object.keys(LOGIN_SERVICES).join(", ")}.`);
+			profile = {
+				provider: preset.provider, api_base: preset.api_base ?? getProvider(preset.provider).defaultApiBase,
+				api_key_env: preset.api_key_env, auth: "api_key", ...(preset.model ? { model: preset.model } : {}),
+			};
+		}
 		const saved = savedMatch((config) => sameConnectionService(config, profile));
 		if (saved) return saved;
 	}
@@ -1988,7 +1992,7 @@ async function handleCheckCommand(
 		if (a === "--provider") {
 			const next = args[++i];
 			if (!next || !isProviderName(next)) {
-				io.stderr.write("--provider must be openai-responses, anthropic, gemini, or openai-chat\n");
+				io.stderr.write("--provider must be openai-responses, anthropic, gemini, openai-chat, or copilot\n");
 				return 2;
 			}
 			subOverrides["provider"] = next;
@@ -2043,9 +2047,17 @@ async function handleCheckCommand(
 	let cfg: MutableJsonObject;
 	let connection: AgentConfig;
 	try {
-		const settings = checkConnectionSettings(readSettings(io.homeDir), service, overrides);
+		const provider = overrides["provider"];
+		const target = service ?? (provider === "copilot" ? "copilot" : undefined);
+		const settings = checkConnectionSettings(readSettings(io.homeDir), target, overrides);
+		if (target && provider && provider !== settings["provider"] && (provider === "copilot" || settings["provider"] === "copilot")) {
+			throw new SettingsError(`The selected connection and --provider ${provider} use different providers.`);
+		}
 		cfg = newSessionConfig(io.cwd, { interactive: false, overrides, homeDir: io.homeDir, settings });
 		connection = parseAgentConfig(cfg);
+		if (connection.provider === "copilot" && overrides["api_key_env"] && overrides["api_key_env"] !== COPILOT_CONNECTION.api_key_env) {
+			throw new SettingsError("GitHub Copilot uses the SDK account. Omit --api-key-env to use its configured credentials.");
+		}
 		validateCredentialTarget(connection);
 	} catch (error) {
 		io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
@@ -2071,7 +2083,10 @@ async function handleCheckCommand(
 		io.stdout.write(`  ${passed ? "✓" : "✗"} ${text}\n`);
 	};
 
-	if (useChatGpt && acct) {
+	if (provName === "copilot") {
+		io.stdout.write(`freehandts ${CORE_VERSION} check: GitHub Copilot SDK\n`);
+		io.stdout.write("  Cost notice: these model requests count toward usage on your GitHub Copilot account.\n");
+	} else if (useChatGpt && acct) {
 		io.stdout.write(`freehandts ${CORE_VERSION} check: Sign in with ChatGPT as ${acct.email ?? acct.subject}\n`);
 		io.stdout.write(`  Using ChatGPT plan · Manage usage: ${USAGE_URL}\n`);
 		io.stdout.write("  Cost notice: this sends live model requests on your ChatGPT plan (counts toward plan usage).\n");
