@@ -1,9 +1,10 @@
 import { button } from "./dom.js";
 import { t } from "./i18n.js";
+import { createImageLoader, loadMessageImage, type ImageLoader } from "./message-image-loader.js";
 
 export interface LightboxImageItem {
 	readonly dataUrl?: string;
-	readonly load?: () => Promise<string>;
+	readonly load?: ImageLoader;
 	readonly label: string;
 	readonly displayPath?: string;
 }
@@ -148,7 +149,9 @@ export function openImageLightbox(options: OpenImageLightboxOptions): void {
 	let swipe: { readonly startX: number; readonly startY: number; dx: number; dy: number } | null = null;
 	let dragged = false;
 	const pointers = new Map<number, { x: number; y: number }>();
-	const resolvedCache = new Map<number, string>();
+	const sources = items.map((item) => createImageLoader(
+		item.load ?? (async () => { throw new Error("Image unavailable."); }), item.dataUrl,
+	));
 
 	const panBounds = (): { readonly maxX: number; readonly maxY: number } => {
 		if (!activeImg || !loaded || scale <= 1) return { maxX: 0, maxY: 0 };
@@ -235,6 +238,7 @@ export function openImageLightbox(options: OpenImageLightboxOptions): void {
 	});
 
 	stage.addEventListener("pointerdown", (event) => {
+		if (event.target instanceof Element && event.target.closest("button")) return;
 		const isTouch = event.pointerType === "touch";
 		if (!isTouch && event.button !== 0) return;
 		const canSwipe = items.length > 1 && scale <= 1;
@@ -329,37 +333,12 @@ export function openImageLightbox(options: OpenImageLightboxOptions): void {
 		errorEl.className = "image-lightbox-error";
 		errorEl.setAttribute("role", "status");
 		errorEl.textContent = t("Could not load this image.", "无法加载此图片。");
+		const retry = button(t("Retry", "重试"), "markdown-copy image-lightbox-retry");
+		retry.addEventListener("click", () => show(currentIndex));
+		errorEl.append(" ", retry);
 		activeContent = errorEl;
 		stage.replaceChildren(errorEl);
 		paint();
-	};
-
-	const mountImage = (url: string, label: string, token: number): void => {
-		const img = document.createElement("img");
-		img.className = "image-lightbox-img";
-		img.alt = label;
-		img.draggable = false;
-		activeImg = img;
-		activeContent = img;
-
-		const onLoaded = (): void => {
-			if (!alive || token !== loadToken) return;
-			loaded = true;
-			paint();
-		};
-		const onError = (): void => {
-			if (!alive || token !== loadToken) return;
-			renderError();
-		};
-		img.addEventListener("load", onLoaded, { once: true });
-		img.addEventListener("error", onError, { once: true });
-		stage.replaceChildren(img);
-		img.src = url;
-		if (img.complete && img.naturalWidth > 0) {
-			onLoaded();
-		} else {
-			paint();
-		}
 	};
 
 	const show = (nextIndex: number): void => {
@@ -401,16 +380,6 @@ export function openImageLightbox(options: OpenImageLightboxOptions): void {
 		activeContent = null;
 		stage.classList.remove("pannable", "dragging");
 
-		const immediateUrl = item.dataUrl ?? resolvedCache.get(currentIndex);
-		if (immediateUrl) {
-			mountImage(immediateUrl, item.label, token);
-			return;
-		}
-		if (!item.load) {
-			renderError();
-			return;
-		}
-
 		const statusEl = document.createElement("p");
 		statusEl.className = "image-lightbox-status";
 		statusEl.setAttribute("role", "status");
@@ -419,21 +388,19 @@ export function openImageLightbox(options: OpenImageLightboxOptions): void {
 		stage.replaceChildren(statusEl);
 		paint();
 
-		void item.load().then(
-			(url) => {
-				if (!alive || token !== loadToken) return;
-				if (!url) {
-					renderError();
-					return;
-				}
-				resolvedCache.set(currentIndex, url);
-				mountImage(url, item.label, token);
-			},
-			() => {
-				if (!alive || token !== loadToken) return;
-				renderError();
-			},
-		);
+		const img = document.createElement("img");
+		img.className = "image-lightbox-img";
+		img.alt = item.label;
+		img.draggable = false;
+		const current = () => alive && dialog.open && token === loadToken;
+		void loadMessageImage(img, sources[currentIndex]!, current).then(() => {
+			if (!current()) return;
+			activeImg = img;
+			activeContent = img;
+			loaded = true;
+			stage.replaceChildren(img);
+			paint();
+		}, () => { if (current()) renderError(); });
 	};
 
 	dialog.addEventListener("click", (event) => {

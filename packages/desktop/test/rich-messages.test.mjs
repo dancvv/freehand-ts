@@ -13,6 +13,7 @@ import {
 	MAX_MATH_SOURCE_LENGTH,
 	renderMathToString,
 } from "../dist/math-markdown.js";
+import { createImageLoader, loadMessageImage } from "../dist/message-image-loader.js";
 import { entriesEqual } from "../dist/timeline-cache.js";
 
 const pngA = Buffer.from(
@@ -345,4 +346,60 @@ test("TimelineCache entriesEqual distinguishes user turns with different image r
 	assert.equal(entriesEqual([draftEntry], [storedEntry]), false);
 	assert.equal(entriesEqual([draftEntry], [plainEntry]), false);
 	assert.equal(entriesEqual([storedEntry], [{ ...storedEntry }]), true);
+});
+
+test("thumbnail and lightbox share in-flight reads, recover from an offline RPC, and renew an expired ticket only once", async () => {
+	const expired = "/api/artifact-image?ticket=expired";
+	const fresh = "/api/artifact-image?ticket=fresh";
+	const calls = [];
+	let online = false;
+	const load = createImageLoader(async (failed) => {
+		calls.push(failed);
+		if (!online) throw new Error("Offline");
+		return failed === expired ? fresh : expired;
+	});
+	await assert.rejects(load(), /Offline/);
+	online = true;
+	const img = () => ({
+		src: "",
+		async decode() { if (this.src !== fresh) throw new Error("Expired"); },
+	});
+	const thumb = img(), gallery = img();
+	await Promise.all([thumb, gallery].map((target) => loadMessageImage(target, load, () => true)));
+	assert.equal(thumb.src, fresh);
+	assert.equal(gallery.src, fresh);
+	assert.deepEqual(calls, [undefined, undefined, expired]);
+
+	const broken = { src: "", async decode() { throw new Error("Cannot decode"); } };
+	const failures = [];
+	await assert.rejects(loadMessageImage(broken, async (failed) => {
+		failures.push(failed);
+		return failed ? fresh : expired;
+	}, () => true), /Cannot decode/);
+	assert.deepEqual(failures, [undefined, expired]);
+
+	const dataReads = [];
+	await assert.rejects(loadMessageImage(broken, async (failed) => {
+		dataReads.push(failed);
+		return "data:image/png;base64,";
+	}, () => true), /Cannot decode/);
+	assert.deepEqual(dataReads, [undefined]);
+});
+
+test("leaving the session or stepping past a slide drops its pending ticket renewal", async () => {
+	const renewing = Promise.withResolvers();
+	const nextUrl = Promise.withResolvers();
+	const expired = "/api/artifact-image?ticket=outdated";
+	let current = true;
+	const img = { src: "", async decode() { throw new Error("Expired"); } };
+	const finished = loadMessageImage(img, async (failed) => {
+		if (!failed) return expired;
+		renewing.resolve();
+		return nextUrl.promise;
+	}, () => current);
+	await renewing.promise;
+	current = false;
+	nextUrl.resolve("/api/artifact-image?ticket=new");
+	await finished;
+	assert.equal(img.src, expired);
 });
