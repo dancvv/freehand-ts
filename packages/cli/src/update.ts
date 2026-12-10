@@ -27,6 +27,8 @@ export const PACKAGE_NAME = FREEHANDTS_PACKAGE_NAME;
 export { compareSemver, DESKTOP_RELEASES_URL, parseSemver, type Semver };
 
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+// npm gives prefer-offline precedence over prefer-online when both are set.
+const NPM_REFRESH_ARGS = ["--no-prefer-offline", "--prefer-online"];
 const PREVIEW_TAGS = new Set(["preview", "next", "beta", "alpha", "canary"]);
 const OPTIONAL_PTY_PACKAGE = "@lydell/node-pty";
 const PTY_SUPPORTED_TARGETS = new Set([
@@ -808,6 +810,7 @@ export function buildUpgradeCommand(
 			const npmArgs = [
 				"install",
 				"-g",
+				...NPM_REFRESH_ARGS,
 				...(install.prefix !== null ? ["--prefix", install.prefix] : []),
 				...(install.omitOptional ? ["--omit=optional"] : []),
 				...registryArgs,
@@ -1370,7 +1373,7 @@ function buildNonGlobalReport(params: {
 		case "local-package": {
 			const localArgv: readonly string[] =
 				installation.manager === "npm"
-					? ["npm", "install", ...registryArgs, spec]
+					? ["npm", "install", ...NPM_REFRESH_ARGS, ...registryArgs, spec]
 					: [installation.manager, "add", ...registryArgs, spec];
 			const display = formatCommandDisplay(localArgv[0]!, localArgv.slice(1), platform);
 			const lines = [
@@ -1397,12 +1400,12 @@ function buildNonGlobalReport(params: {
 		case "ephemeral": {
 			const rerunArgv: readonly string[] =
 				installation.runner === "npx"
-					? ["npx", "-y", spec]
+					? ["npx", "-y", ...NPM_REFRESH_ARGS, ...registryArgs, spec]
 					: installation.runner === "pnpm-dlx"
 						? ["pnpm", "dlx", spec]
 						: ["bunx", spec];
 			const rerunDisplay = formatCommandDisplay(rerunArgv[0]!, rerunArgv.slice(1), platform);
-			const globalInstall = formatCommandDisplay("npm", ["install", "-g", ...registryArgs, PACKAGE_NAME], platform);
+			const globalInstall = formatCommandDisplay("npm", ["install", "-g", ...NPM_REFRESH_ARGS, ...registryArgs, PACKAGE_NAME], platform);
 			const lines = [
 				versionLine,
 				`Ephemeral runner (${installation.runner}) detected at ${installation.entryPath}.`,
@@ -1425,7 +1428,7 @@ function buildNonGlobalReport(params: {
 			};
 		}
 		case "unknown": {
-			const installArgv: readonly string[] = ["npm", "install", "-g", ...registryArgs, spec];
+			const installArgv: readonly string[] = ["npm", "install", "-g", ...NPM_REFRESH_ARGS, ...registryArgs, spec];
 			const display = formatCommandDisplay("npm", installArgv.slice(1), platform);
 			const lines = [
 				versionLine,
@@ -1566,7 +1569,9 @@ export async function runUpdateCommand(subArgs: readonly string[], io: UpdateCom
 	}
 
 	const upgradeCmd = buildUpgradeCommand(installation, {
-		target: args.target,
+		target: installation.manager === "npm" && args.target.kind === "tag" && latestVersion !== null
+			? { kind: "version", version: latestVersion }
+			: args.target,
 		registry: commandRegistry,
 		execPath,
 		platform,
