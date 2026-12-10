@@ -81,6 +81,29 @@ Intentional differences from upstream:
 - **Rewind context recovery:** Rewinding past the initial message that carried the `<context>` block clears `context_sent`, even if a pre-turn `!command` entry precedes it.
 - **Optional sandboxes:** Host Bash is the default (`host`). Sessions can opt into OS-level isolation (`native`: macOS Seatbelt or Linux Bubblewrap) or container isolation (`docker`, reusing a session container across Bash calls).
 
+The sandbox mode is saved with the session. An installed CLI can print its version inside a native sandbox even when its installer or sign-in command needs to write outside the permitted directories. For example, a Homebrew upgrade writes to the Homebrew prefix. Run that operation in your local terminal when the session reports `Operation not permitted`.
+
+## Cloud connections
+
+Use the service name that matches your deployment's API. Add `--default` to select the connection for new conversations.
+
+| API | Example |
+| --- | --- |
+| Bedrock Claude | `fht login bedrock --region us-east-1` |
+| Bedrock OpenAI-compatible | `fht login bedrock-openai --region us-east-1` |
+| Azure OpenAI | `fht login azure --resource YOUR_RESOURCE --deployment YOUR_DEPLOYMENT` |
+| Azure Foundry Claude | `fht login azure-claude --resource YOUR_RESOURCE --deployment YOUR_DEPLOYMENT` |
+| Vertex AI | `fht login vertex --project YOUR_PROJECT --location global` |
+| Vertex Claude | `fht login vertex-claude --project YOUR_PROJECT --location global` |
+
+For Vertex, configure Google Application Default Credentials for the account or workload that will run FreeHandTS. Local developers can use `gcloud auth application-default login`. An npm installation needs the optional `google-auth-library` dependency for Vertex. In the desktop and browser apps, select a preset in the connection settings and enter the same region, resource, deployment or project.
+
+## Browser and terminal controls
+
+`fht web --no-open` prints the launch link. Open the complete link, including its fragment, in the browser you want to use. Refreshing the tab keeps it connected. Settings and the sidebar can show the signed-in Codex CLI account's subscription windows and reset times.
+
+In the TUI, the timer beside `Waiting for …` starts when you send the current message and continues through tool calls. Press Enter to add instructions to the current run, Ctrl+Enter to queue the next message, or Esc to interrupt. Use `/copy select` or Alt+S to select part of a conversation in the same terminal. Drag across wrapped lines to copy the source text with its original line breaks.
+
 ## CLI Reference
 
 Run `fht --help` for the full set of options. For an existing compatible endpoint, a new session can select the protocol with `--provider <openai-responses|openai-chat|anthropic|gemini>`, the model with `--model <SLUG>`, and the server base URL with `--api-base <URL>`. Use `--api-key-env <VAR>` to name an environment variable containing that provider's API key. The endpoint must support the selected protocol. Keep the key out of command-line arguments and shared logs.
