@@ -81,7 +81,7 @@ harbor run -p tasks/<task> \
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `session_root` | Auto (`mktemp -d`) | Explicit session path inside the container. When omitted, a uniquely owned mode-`0700` directory is provisioned under `$HOME/.freehandts/harbor`, `$TMPDIR`, `/var/tmp`, or `/freehandts/harbor`. |
+| `session_root` | Auto (`mktemp -d`) | Explicit base directory inside the container. Each trial creates its own exclusive mode-`0700` `fht-session.XXXXXX` subdirectory (preserving any pre-existing caller files). When omitted, a writable base is probed under `$HOME/.freehandts/harbor`, `$TMPDIR`, `/var/tmp`, or `/freehandts/harbor`. |
 | `runtime_bundle` | Packaged / `dist/freehandts-runtime.mjs` | Override host path to `freehandts-runtime.mjs` (also overridable via `FREEHANDTS_HARBOR_RUNTIME`). |
 | `prompt_path` | Verbatim FreeHandTS prompt | Optional host path to a custom `prompt.md`. |
 | `poll_interval_s` | `60.0` | Polling interval in seconds for `.state/meta.json`. |
@@ -91,7 +91,7 @@ Standard FreeHandTS `AgentConfig` fields (such as `reasoning_effort`, `max_turns
 ## Container Isolation, Credentials & Logs
 
 - **Non-root safe staging:** Uploaded files are staged in a unique temporary directory outside the session directory with world-readable host modes, then copied into the uniquely owned session directory as the container's agent user.
-- **Credential separation:** Raw `api_key` kwargs are rejected. Only the single configured `api_key_env` variable is forwarded when `auth` is `api_key`/`auto` (none when `auth=none`). `FREEHANDTS_HOME` is pointed at a clean isolated directory so personal `~/.freehandts` credentials are never read, and by default `shell_environment_policy` excludes `api_key_env` from the agent's `bash` tool subprocesses. Forwarded secrets are never written to `config.json`, `run.sh`, logs, or metadata.
+- **Credential separation:** Raw `api_key` kwargs are rejected. `FreehandTSAgent.extra_env` filters sensitive and harness-internal variables out of Harbor's `scoped_exec_env` overlay while preserving normal non-sensitive environment variables. Only the single configured `api_key_env` variable is forwarded to the runtime process when `auth` is `api_key`/`auto` (none when `auth=none`). `FREEHANDTS_HOME` points at an isolated directory cleaned up after every run (including pre-run errors and cancellations), and by default `shell_environment_policy` excludes sensitive variables from the agent's `bash` tool subprocesses. Forwarded secrets are redacted from captured logs and never written to `config.json`, `run.sh`, or metadata.
 - **Accounting, errors & cancellation:** `.state/meta.json` is polled during execution and refreshed on normal exit, runtime error, or cancellation (`SIGTERM` sent to the recorded runtime PID). Partial/final tokens, `cost_usd` (`null` when `cost_known` is `false`), `exit_code`, `status`, `runtime.stdout.log`/`runtime.stderr.log`, and the full session tree (`harness/`) are saved under the trial's agent logs directory.
 
 ## Offline Verification
