@@ -96,8 +96,6 @@ export const PRICING: Readonly<Record<string, ModelPricing>> = {
 	"grok-4": perMillion(3.0, 0.75, 3.0, 15.0),
 };
 
-const PRIVATE_HOMES = new Set<string>();
-
 function tryRealpath(target: string): string {
 	try {
 		return realpathSync(target);
@@ -106,50 +104,79 @@ function tryRealpath(target: string): string {
 	}
 }
 
-function isProtectedSystemDir(resolvedPath: string): boolean {
+function isSameOrAncestor(candidate: string, descendant: string): boolean {
+	if (candidate === descendant) return true;
+	let cur = descendant;
+	while (true) {
+		const parent = dirname(cur);
+		if (parent === cur) return false;
+		if (parent === candidate) return true;
+		cur = parent;
+	}
+}
+
+function isProtectedDirectory(resolvedPath: string): boolean {
 	if (dirname(resolvedPath) === resolvedPath) return true;
 	const realTarget = tryRealpath(resolvedPath);
 	if (dirname(realTarget) === realTarget) return true;
-	const systemDirs = [resolve(homedir()), resolve(tmpdir())];
-	for (const sysDir of systemDirs) {
-		if (resolvedPath === sysDir || realTarget === sysDir || realTarget === tryRealpath(sysDir)) {
+
+	// Never modify OS home, OS temp root, current working directory, or any ancestor of cwd.
+	const home = resolve(homedir());
+	const realHome = tryRealpath(home);
+	const tmp = resolve(tmpdir());
+	const realTmp = tryRealpath(tmp);
+	for (const sysDir of [home, realHome, tmp, realTmp]) {
+		if (resolvedPath === sysDir || realTarget === sysDir) {
 			return true;
 		}
 	}
+
+	try {
+		const cwd = resolve(process.cwd());
+		const realCwd = tryRealpath(cwd);
+		if (isSameOrAncestor(resolvedPath, cwd) || isSameOrAncestor(realTarget, realCwd)) {
+			return true;
+		}
+	} catch {
+		// cwd may be unavailable if deleted.
+	}
+
+	// Never tighten a Git repository / collaborative workspace root.
+	if (existsSync(join(resolvedPath, ".git"))) {
+		return true;
+	}
+
 	return false;
 }
 
 /**
  * Ensures the FreeHandTS application home directory is private to its owner (mode 0700),
- * tightening older wider permissions (e.g. 0755) on first use while preserving safe custom
- * home modes (e.g. 0700/0500), symlinks, protected system directories, and existing file modes.
+ * tightening older wider permissions (e.g. 0755) on access while preserving safe custom
+ * home modes (e.g. 0700/0500), symlinks, cwd/workspace/system directories, and existing file modes.
  */
 export function ensurePrivateHome(homeDir: string, options?: { readonly create?: boolean }): string {
 	const create = options?.create ?? true;
 	const resolved = resolve(homeDir);
-	if (PRIVATE_HOMES.has(resolved)) {
-		return homeDir;
-	}
 	if (!create && !existsSync(resolved)) {
 		return homeDir;
 	}
 	try {
-		if (create) {
+		if (create && !existsSync(resolved)) {
 			mkdirSync(resolved, { recursive: true, mode: 0o700 });
 		}
-		if (process.platform !== "win32" && !isProtectedSystemDir(resolved)) {
+		if (process.platform !== "win32") {
 			const st = lstatSync(resolved);
 			if (
 				st.isDirectory() &&
 				!st.isSymbolicLink() &&
 				typeof process.getuid === "function" &&
 				st.uid === process.getuid() &&
-				(st.mode & 0o077) !== 0
+				(st.mode & 0o077) !== 0 &&
+				!isProtectedDirectory(resolved)
 			) {
 				chmodSync(resolved, (st.mode & 0o700) || 0o700);
 			}
 		}
-		PRIVATE_HOMES.add(resolved);
 	} catch {
 		// Best-effort hardening: never break read-only or restricted environments.
 	}
