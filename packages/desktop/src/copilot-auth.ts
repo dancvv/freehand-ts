@@ -109,7 +109,7 @@ export function buildCopilotSettingsSummary(
 	let authenticated = false;
 	let login = "";
 
-	if (status?.authenticated === true) {
+	if (status?.authenticated === true && (verified || hasCredential)) {
 		authenticated = true;
 		authState = "authenticated";
 		login = status.login;
