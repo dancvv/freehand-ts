@@ -6,8 +6,10 @@ import {
 	parseToolMode,
 	TOOL_LABELS,
 } from "@freehandts/host/client-ux";
+import type { ExternalEditorId, PlanLimitsItem } from "@freehandts/host";
 import { AttentionStore } from "./attention.js";
 import { activeUiLanguage, applyUiLanguage, localizePhrase, parseUiLanguage, t, type UiLanguage } from "./i18n.js";
+import { renderSidebarPlanLimits } from "./plan-limits-ui.js";
 import { bindWorkbench } from "./workbench-renderer.js";
 import type { TerminalCapability } from "./workbench-protocol.js";
 import { bindHistoryActions, refreshHistoryActionCopy } from "./history-actions-renderer.js";
@@ -104,6 +106,7 @@ const layout = {
 	railMore: element("rail-more", HTMLDetailsElement),
 	railMoreSummary: element("rail-more-summary", HTMLElement),
 	railMoreActions: element("rail-more-actions", HTMLElement),
+	sidebarPlanLimits: element("sidebar-plan-limits", HTMLElement),
 	refresh: element("refresh", HTMLButtonElement),
 	project: element("project-name", HTMLElement),
 	projectPath: element("project-path", HTMLElement),
@@ -119,6 +122,7 @@ const layout = {
 	keymapSelect: element("keymap-scheme", HTMLSelectElement),
 	toolVisibilitySelect: element("tool-visibility", HTMLSelectElement),
 	languageSelect: element("ui-language", HTMLSelectElement),
+	preferredEditorSelect: element("preferred-editor", HTMLSelectElement),
 	activityStrip: element("activity-strip", HTMLElement),
 	activityToggle: element("activity-toggle", HTMLButtonElement),
 	activitySummary: element("activity-summary", HTMLElement),
@@ -133,6 +137,7 @@ const layout = {
 	viewReview: element("view-review", HTMLButtonElement),
 	viewTerminal: element("view-terminal", HTMLButtonElement),
 	viewWebPreview: element("view-web-preview", HTMLButtonElement),
+	viewOpenEditor: element("view-open-editor", HTMLButtonElement),
 	filesPanel: element("project-files-panel", HTMLElement),
 	instructionsPanel: element("project-instructions-panel", HTMLElement),
 	gitPanel: element("git-workbench-panel", HTMLElement),
@@ -274,6 +279,20 @@ const previewPanel = new PreviewPanel({
 		if (open && contextDrawer.isOpen()) contextDrawer.close(false);
 		panels.setDrawerOpen(open || contextDrawer.isOpen());
 	},
+	onOpenInEditor: async (path, line) => {
+		const target = view.projectWorkbench?.target;
+		if (!target) throw new Error(t("No active workspace is open.", "当前未打开工作区。"));
+		const reply = await api.openInEditor({
+			target,
+			path,
+			...(typeof line === "number" ? { line } : {}),
+			editor: preferredEditor,
+		});
+		if (!reply.ok) throw new Error(reply.error);
+		return reply.data.line
+			? t(`Opened in ${reply.data.editorName} (:${reply.data.line})`, `已在 ${reply.data.editorName} 中打开 (:${reply.data.line})`)
+			: t(`Opened in ${reply.data.editorName}`, `已在 ${reply.data.editorName} 中打开`);
+	},
 });
 const contextDrawer = new ContextDrawer({
 	api,
@@ -335,6 +354,101 @@ layout.toolVisibilitySelect.addEventListener("change", () => {
 	applyToolVisibility(mode);
 	void api.saveSettings({ scope: "defaults", model: "", toolVisibility: mode }).catch(() => {});
 });
+let preferredEditor: ExternalEditorId = "code";
+function parsePreferredEditor(raw: unknown): ExternalEditorId {
+	return raw === "cursor" || raw === "windsurf" || raw === "zed" ? raw : "code";
+}
+function applyPreferredEditor(editorId: ExternalEditorId): void {
+	preferredEditor = editorId;
+	layout.preferredEditorSelect.value = editorId;
+	try { localStorage.setItem("freehand:editor", editorId); } catch {}
+}
+try {
+	applyPreferredEditor(parsePreferredEditor(localStorage.getItem("freehand:editor")));
+} catch {
+	applyPreferredEditor("code");
+}
+layout.preferredEditorSelect.addEventListener("change", () => {
+	const editorId = parsePreferredEditor(layout.preferredEditorSelect.value);
+	applyPreferredEditor(editorId);
+	void api.saveSettings({ scope: "defaults", model: "", editor: editorId }).catch(() => {});
+});
+async function openWorkspaceInEditor(target: ProjectWorkbenchTarget, path = ".", line?: number): Promise<void> {
+	try {
+		const reply = await api.openInEditor({
+			target,
+			path,
+			...(typeof line === "number" ? { line } : {}),
+			editor: preferredEditor,
+		});
+		if (!reply.ok) {
+			notice(reply.error);
+			return;
+		}
+		noticeInfo(
+			reply.data.line
+				? t(`Opened in ${reply.data.editorName} (:${reply.data.line})`, `已在 ${reply.data.editorName} 中打开 (:${reply.data.line})`)
+				: t(`Opened in ${reply.data.editorName}`, `已在 ${reply.data.editorName} 中打开`),
+		);
+	} catch (error) {
+		showError(error);
+	}
+}
+layout.viewOpenEditor.addEventListener("click", () => {
+	closeViewMoreMenu(false);
+	const target = view.projectWorkbench?.target;
+	if (!target) return;
+	void openWorkspaceInEditor(target, ".");
+});
+
+let sidebarPlanLimitsItem: PlanLimitsItem | null = null;
+let sidebarPlanLimitsLoading = false;
+let sidebarPlanLimitsAt = 0;
+let sidebarPlanLimitsSeq = 0;
+let sidebarPlanLimitsVisible = false;
+function paintSidebarPlanLimits(): void {
+	renderSidebarPlanLimits(layout.sidebarPlanLimits, sidebarPlanLimitsItem, {
+		visible: sidebarPlanLimitsVisible,
+		loading: sidebarPlanLimitsLoading,
+		onRefresh: () => void syncSidebarPlanLimits(true),
+		onOpenSettings: () => {
+			void settings.show("defaults", { section: "settings-workspace-data" });
+		},
+	});
+}
+async function syncSidebarPlanLimits(fresh = false): Promise<void> {
+	const active = Boolean(view.chatgptSignedIn || view.defaultConnection?.auth === "chatgpt");
+	sidebarPlanLimitsVisible = active;
+	if (!active) {
+		sidebarPlanLimitsItem = null;
+		sidebarPlanLimitsLoading = false;
+		paintSidebarPlanLimits();
+		return;
+	}
+	if (!fresh && sidebarPlanLimitsAt > 0 && Date.now() - sidebarPlanLimitsAt < 60_000) {
+		paintSidebarPlanLimits();
+		return;
+	}
+	const seq = ++sidebarPlanLimitsSeq;
+	sidebarPlanLimitsLoading = true;
+	paintSidebarPlanLimits();
+	try {
+		const reply = await api.planLimits({ fresh });
+		if (seq !== sidebarPlanLimitsSeq) return;
+		sidebarPlanLimitsLoading = false;
+		sidebarPlanLimitsAt = Date.now();
+		if (reply.ok) {
+			sidebarPlanLimitsItem = reply.data.items[0] ?? null;
+			sidebarPlanLimitsVisible = active || sidebarPlanLimitsItem !== null;
+		}
+		paintSidebarPlanLimits();
+	} catch {
+		if (seq !== sidebarPlanLimitsSeq) return;
+		sidebarPlanLimitsLoading = false;
+		paintSidebarPlanLimits();
+	}
+}
+
 let lastPhaseEnglish = "Loading workspace";
 function applyLanguage(lang: UiLanguage): void {
 	const changed = activeUiLanguage() !== lang;
@@ -364,6 +478,7 @@ function applyLanguage(lang: UiLanguage): void {
 	renderAttentionUi();
 	renderQuotePills();
 	if (view.session) renderMeter(view.session.meter, view.session.elapsedSeconds);
+	paintSidebarPlanLimits();
 	syncViewMoreButton();
 	syncControls();
 }
@@ -377,6 +492,7 @@ void api.settings().then((reply) => {
 	if (reply.data.theme) applyAppearance(reply.data.theme);
 	if (reply.data.toolVisibility) applyToolVisibility(reply.data.toolVisibility);
 	if (reply.data.language) applyLanguage(reply.data.language);
+	if (reply.data.editor) applyPreferredEditor(reply.data.editor);
 }).catch(() => {});
 
 const attention = new AttentionStore(() => renderAttentionUi());
@@ -724,6 +840,11 @@ const workbench = bindWorkbench({
 		terminalCapability = capability;
 		syncTerminalMenuItem();
 	},
+	onOpenInEditor: (path, line) => {
+		const target = view.projectWorkbench?.target;
+		if (!target) return;
+		void openWorkspaceInEditor(target, path, line);
+	},
 });
 function focusChatComposer(): void {
 	selectView("scroll");
@@ -739,6 +860,9 @@ const projectWorkbench = new ProjectWorkbench({
 		void change(() => api.newSession(), "prompt");
 	},
 	onBackToDraft: focusChatComposer,
+	onOpenInEditor: (target, path, line) => {
+		void openWorkspaceInEditor(target, path, line);
+	},
 });
 const gitWorkbench = new GitWorkbenchPanel({
 	api,
@@ -751,6 +875,9 @@ const gitWorkbench = new GitWorkbenchPanel({
 	onBackToDraft: focusChatComposer,
 	onReviewChanges: () => {
 		if (view.session) selectView("turn-review");
+	},
+	onOpenInEditor: (target, path, line) => {
+		void openWorkspaceInEditor(target, path, line);
 	},
 	onWorkspaceChanged: (next) => {
 		notice();
@@ -1969,6 +2096,8 @@ function render(next: Workspace) {
 	layout.viewReview.hidden = !session;
 	layout.viewTerminal.hidden = !session && !hasWorkbench;
 	layout.viewWebPreview.hidden = !session;
+	layout.viewOpenEditor.hidden = !hasWorkbench;
+	void syncSidebarPlanLimits(false);
 
 	let desiredView = activeViewId;
 	if (changedSession || changedFolder) {
@@ -2086,7 +2215,7 @@ function messageActions(): MessageActions {
 		copy: (text) => api.copyCode(text),
 		preview: (session, path) => api.projectPreview(session, path),
 		loadImage: (session, path) => api.artifactImage(session, path),
-		openDocument: (session, path, label) => previewPanel.open(session, path, label),
+		openDocument: (session, path, label, line) => previewPanel.open(session, path, label, line),
 		isCurrentSession: (session) => activeSessionId() === session,
 		session: activeSessionId() ?? undefined,
 	};

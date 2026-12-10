@@ -12,8 +12,11 @@ import type { ObservationCursor, ObservationFrame, ObservationOwner, SessionStat
 import type { AuthMode, CompactionSettings, ProviderName, ReasoningEffort, SessionId } from "@freehandts/core";
 import type {
 	CanonicalEffort,
+	ExternalEditorId,
 	InstructionEntry,
 	NativeSandbox,
+	OpenInExternalEditorResult,
+	PlanLimitsItem,
 	SandboxMode,
 	UpdateChannel,
 	WorkspaceFileResults,
@@ -61,6 +64,8 @@ export const channels = {
 	workspaceInstructions: "freehand:workspace-instructions",
 	workspaceReadRule: "freehand:workspace-read-rule",
 	workspaceSaveRule: "freehand:workspace-save-rule",
+	openInEditor: "freehand:open-in-editor",
+	planLimits: "freehand:plan-limits",
 	modelContext: "freehand:model-context",
 	toolOutput: "freehand:tool-output",
 	settings: "freehand:settings",
@@ -155,7 +160,7 @@ export type ArtifactPreview =
 			readonly truncated: boolean;
 			readonly text: string;
 	  })
-	| (ArtifactMeta & { readonly kind: "pdf"; readonly bytes: Uint8Array })
+	| (ArtifactMeta & { readonly kind: "pdf"; readonly bytes: Uint8Array; readonly pdfUrl?: string })
 	| (ArtifactMeta & { readonly kind: "text"; readonly text: string; readonly sourceOnly: boolean; readonly previewUrl?: string })
 	| (ArtifactMeta & { readonly kind: "unsupported"; readonly reason: string });
 
@@ -178,6 +183,19 @@ export interface ProjectWorkbenchContext {
 }
 
 export type ProjectRule = Awaited<ReturnType<typeof readWorkspaceRule>>;
+
+export interface OpenInEditorRequest {
+	readonly target: ProjectWorkbenchTarget;
+	readonly path?: string;
+	readonly line?: number;
+	readonly editor?: ExternalEditorId;
+}
+
+export type OpenInEditorResult = OpenInExternalEditorResult;
+
+export interface PlanLimitsResponse {
+	readonly items: readonly PlanLimitsItem[];
+}
 
 export interface WorkspaceInstructions {
 	readonly entries: readonly InstructionEntry[];
@@ -325,6 +343,7 @@ export interface Settings {
 	readonly theme?: "dark" | "light" | "system";
 	readonly toolVisibility?: ToolVisibilityMode;
 	readonly language?: UiLanguage;
+	readonly editor?: ExternalEditorId;
 }
 
 export type SettingsChange = {
@@ -341,6 +360,7 @@ export type SettingsChange = {
 	readonly theme?: "dark" | "light" | "system";
 	readonly toolVisibility?: ToolVisibilityMode;
 	readonly language?: UiLanguage;
+	readonly editor?: ExternalEditorId;
 	readonly syncDefaults?: boolean;
 	readonly provider?: ProviderName;
 	readonly endpoint?: string;
@@ -475,6 +495,7 @@ export interface Workspace {
 	readonly windowId?: string;
 	readonly revision: number;
 	readonly defaultConnection?: DefaultConnectionSummary;
+	readonly chatgptSignedIn?: boolean;
 	readonly project: string | null;
 	readonly projects: readonly string[];
 	readonly projectGroups: readonly ProjectGroup[];
@@ -555,6 +576,8 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 		expected: Pick<ProjectRule, "name" | "version">,
 		text: string,
 	): Promise<Reply<ProjectRule>>;
+	openInEditor(request: OpenInEditorRequest): Promise<Reply<OpenInEditorResult>>;
+	planLimits(options?: { readonly fresh?: boolean }): Promise<Reply<PlanLimitsResponse>>;
 	modelContext(sessionId: string): Promise<Reply<ModelContextSnapshot>>;
 	toolOutput(sessionId: string, file: string): Promise<Reply<ToolOutputLog>>;
 	settings(): Promise<Reply<Settings>>;

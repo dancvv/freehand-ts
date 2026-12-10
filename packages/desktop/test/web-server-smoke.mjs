@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,10 +32,19 @@ function rawHttp(port, method, path, headers = {}, body = "") {
 	});
 }
 
+const TINY_PNG = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+	"base64",
+);
+const TINY_PDF = Buffer.from("%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n", "ascii");
+
 const root = await mkdtemp(join(tmpdir(), "freehand-web-smoke-"));
 const home = join(root, "home");
 const project = join(root, "demo-project");
 const project2 = join(root, "demo-project-2");
+const fakeBinDir = join(root, "fake-bin");
+const editorArgsLog = join(root, "editor-args.jsonl");
+const codexCountFile = join(root, "codex-count.txt");
 const model = "gpt-6.1-sol";
 const problems = [];
 const consoleErrors = [];
@@ -125,7 +134,7 @@ const fakeApi = createServer(async (req, res) => {
 			res.end();
 			return;
 		}
-		const text = "Web mode ready. Inspect [Preview page](page.html) right here.";
+		const text = "Web mode ready. Inspect [Preview page](page.html), [Line link](page.html:2), [Doc PDF](doc.pdf) and ![Chart](chart.png) right here.";
 		res.write(`data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text })}\n\n`);
 		res.write(`data: ${JSON.stringify({
 			type: "response.completed",
@@ -147,11 +156,61 @@ const fakeApi = createServer(async (req, res) => {
 let webServer;
 let browser;
 const prevHome = process.env["FREEHANDTS_HOME"];
+const prevPath = process.env["PATH"];
 
 try {
 	await mkdir(home, { recursive: true });
 	await mkdir(project, { recursive: true });
 	await mkdir(project2, { recursive: true });
+	await mkdir(fakeBinDir, { recursive: true });
+	const fakeCodex = join(fakeBinDir, "codex");
+	await writeFile(
+		fakeCodex,
+		`#!${process.execPath}
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import readline from "node:readline";
+const countFile = ${JSON.stringify(codexCountFile)};
+appendFileSync(countFile, "1\\n");
+const callNum = existsSync(countFile) ? readFileSync(countFile, "utf8").trim().split("\\n").length : 1;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+	if (!line.trim()) return;
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
+	} else if (msg.method === "account/read") {
+		process.stdout.write(JSON.stringify({ id: msg.id, result: { account: { email: "alice@example.com", planType: "plus" } } }) + "\\n");
+	} else if (msg.method === "account/rateLimits/read") {
+		const usedPrimary = callNum > 1 ? 25 : 10;
+		process.stdout.write(JSON.stringify({
+			id: msg.id,
+			result: {
+				rateLimitsByLimitId: {
+					codex: {
+						planType: "plus",
+						primary: { usedPercent: usedPrimary, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 7200 },
+						secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 345600 },
+					},
+				},
+			},
+		}) + "\\n");
+	}
+});
+`,
+	);
+	await chmod(fakeCodex, 0o755);
+	for (const ed of ["code", "cursor", "windsurf", "zed"]) {
+		const edPath = join(fakeBinDir, ed);
+		await writeFile(
+			edPath,
+			`#!${process.execPath}
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(editorArgsLog)}, JSON.stringify({ editor: ${JSON.stringify(ed)}, args: process.argv.slice(2), cwd: process.cwd() }) + "\\n");
+`,
+		);
+		await chmod(edPath, 0o755);
+	}
+
 	await Promise.all([
 		writeFile(
 			join(project, "page.html"),
@@ -159,8 +218,26 @@ try {
 		),
 		writeFile(join(project, "page-style.css"), "#title { color: rgb(18, 52, 86); }\n"),
 		writeFile(join(project, "page-script.js"), "document.getElementById('js-badge').textContent = 'relative-js-loaded';\n"),
+		writeFile(join(project, "chart.png"), TINY_PNG),
+		writeFile(join(project, "doc.pdf"), TINY_PDF),
 		writeFile(join(project, 'quoted"name.ts'), "export const quoted = true;\n"),
 		writeFile(join(project, "中文.ts"), "export const unicode = true;\n"),
+		writeFile(
+			join(home, "auth.json"),
+			JSON.stringify({
+				active: "acct-smoke",
+				accounts: {
+					"acct-smoke": {
+						client_id: "app_smoke",
+						access_token: "fake-access",
+						refresh_token: "fake-refresh",
+						plan_usage: true,
+						expires_at: Math.floor(Date.now() / 1000) + 3600,
+					},
+				},
+				api_keys: {},
+			}),
+		),
 	]);
 	execFileSync("git", ["init", "-q"], { cwd: project });
 	await new Promise((done) => fakeApi.listen(0, "127.0.0.1", done));
@@ -173,16 +250,24 @@ try {
 	}));
 
 	process.env["FREEHANDTS_HOME"] = home;
+	process.env["PATH"] = `${fakeBinDir}:${prevPath ?? ""}`;
 	webServer = await startWebServer({ port: 0, host: "127.0.0.1", projectDir: project });
 
-	// 1. Security checks: unauthenticated requests, bad Host, cross-origin CSRF, token+newWindow redirect
-	assert.equal((await rawHttp(webServer.port, "GET", "/")).status, 401);
-	assert.equal((await rawHttp(webServer.port, "GET", "/?newWindow=1")).status, 401);
-	const newWinTokenResp = await rawHttp(webServer.port, "GET", `/?token=${encodeURIComponent(webServer.token)}&newWindow=1`);
-	assert.equal(newWinTokenResp.status, 302);
-	assert.equal(newWinTokenResp.headers.location, "/");
-	assert.match(String(newWinTokenResp.headers["set-cookie"] ?? ""), /freehand_web_token=/);
-	assert.equal((await rawHttp(webServer.port, "GET", "/web-bridge.js")).status, 401);
+	// 1. Security checks: fragment launchUrl, no query token / no master cookies, bad Host, cross-origin CSRF
+	assert.match(webServer.launchUrl, /^http:\/\/127\.0\.0\.1:\d+\/#token=/);
+	const shellResp = await rawHttp(webServer.port, "GET", "/");
+	assert.equal(shellResp.status, 200);
+	assert.equal(shellResp.headers["set-cookie"], undefined, "Shell HTML must never set auth cookie");
+	const queryTokResp = await rawHttp(webServer.port, "GET", `/?token=${encodeURIComponent(webServer.token)}&newWindow=1`);
+	assert.equal(queryTokResp.status, 400);
+	assert.equal(queryTokResp.headers["set-cookie"], undefined);
+	assert.equal(
+		(await rawHttp(webServer.port, "POST", "/api/rpc/freehand%3Aview", {
+			Cookie: `freehand_web_token=${webServer.token}`,
+			"Content-Type": "application/json",
+		}, "{}")).status,
+		401,
+	);
 	assert.equal((await rawHttp(webServer.port, "GET", "/api/events")).status, 401);
 	assert.equal((await rawHttp(webServer.port, "POST", "/api/rpc/freehand%3Aview", { "Content-Type": "application/json" }, "{}")).status, 401);
 	assert.equal((await rawHttp(webServer.port, "GET", "/", { Host: "evil.example:80" })).status, 403);
@@ -221,6 +306,24 @@ try {
 	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 	assert.ok(!page.url().includes("token="), `Expected token stripped from URL, got ${page.url()}`);
 	assert.equal(await page.evaluate(() => document.documentElement.dataset.freehandClient), "web");
+	const tokenStorageAudit = await page.evaluate(() => ({
+		session: window.sessionStorage.getItem("freehand_web_auth_token"),
+		localKeys: Object.keys(window.localStorage).filter((k) => k.includes("token")),
+		cookies: document.cookie,
+	}));
+	assert.equal(tokenStorageAudit.session, webServer.token);
+	assert.deepEqual(tokenStorageAudit.localKeys, []);
+	assert.equal(tokenStorageAudit.cookies, "");
+
+	// Sidebar shows ChatGPT plan quota from Codex CLI with source & account
+	const sidebarLimits = page.locator("#sidebar-plan-limits");
+	await expect(sidebarLimits).toBeVisible({ timeout: 10_000 });
+	await expect(sidebarLimits).toContainText("90% left");
+	await sidebarLimits.locator("summary").click();
+	await expect(sidebarLimits).toContainText("Codex CLI");
+	await expect(sidebarLimits).toContainText("alice@example.com");
+	await expect(sidebarLimits).toContainText("5h limit");
+	await expect(sidebarLimits).toContainText("Weekly limit");
 
 	// Start a session in demo-project
 	await expect(page.locator("#project-name")).toHaveText("demo-project");
@@ -258,9 +361,30 @@ try {
 	await expect(page.locator(".assistant .message-text")).toContainText("Web mode ready.", { timeout: 15_000 });
 	await expect(page.locator("#phase")).toHaveText("Ready");
 
-	await page.locator('.assistant .message-text button[data-artifact-path="page.html"]').click();
+	// Verify scoped ticketed inline image & PDF preview in real Chromium (never master token in URL)
+	const inlineImg = page.locator('.assistant .message-text img.markdown-inline-image[alt="Chart"]');
+	await expect(inlineImg).toBeVisible({ timeout: 10_000 });
+	const inlineImgInfo = await inlineImg.evaluate((el) => ({
+		ok: el.complete && el.naturalWidth > 0,
+		src: el.getAttribute("src") || "",
+	}));
+	assert.equal(inlineImgInfo.ok, true);
+	assert.match(inlineImgInfo.src, /^\/api\/artifact-image\?.*ticket=/);
+	assert.ok(!inlineImgInfo.src.includes(webServer.token));
+
+	await page.locator('.assistant .message-text button[data-artifact-path="doc.pdf"]').click();
 	const inspector = page.locator("#preview-inspector");
 	await expect(inspector).toBeVisible();
+	const pdfFrame = inspector.locator("iframe.preview-pdf");
+	await expect(pdfFrame).toBeVisible();
+	const pdfSrc = await pdfFrame.getAttribute("src");
+	assert.match(pdfSrc ?? "", /^\/api\/artifact-pdf\?.*ticket=/);
+	assert.ok(!(pdfSrc ?? "").includes(webServer.token));
+	await page.locator("#preview-close").click();
+
+	await page.locator('.assistant .message-text button[data-artifact-path="page.html"][data-artifact-line="2"]').click();
+	await expect(inspector).toBeVisible();
+	await expect(inspector.locator('[data-preview-action="open-editor"]')).toContainText(":2");
 	await inspector.locator('[data-preview-action="toggle-mode"]').click();
 	const htmlFrame = inspector.locator("iframe.preview-html-frame");
 	await expect(htmlFrame).toBeVisible();
@@ -268,24 +392,48 @@ try {
 	await expect(htmlInner.locator("#js-badge")).toHaveText("relative-js-loaded");
 	assert.equal(await htmlInner.locator("#title").evaluate((el) => getComputedStyle(el).color), "rgb(18, 52, 86)");
 	assert.equal(await page.evaluate(() => Boolean(window.__htmlExecuted)), false);
-	await page.locator("#preview-close").click();
 
-	// Test Settings Test connection button & bilingual zh-CN <-> en live switch in browser
+	// Test Settings: Test connection, External Editor choice, Plan limits + Refresh, bilingual zh-CN <-> en
 	await page.locator("#open-settings").click();
 	await expect(page.locator("#settings-dialog")).toBeVisible();
+	await page.locator("#preferred-editor").selectOption("cursor");
+	await page.locator('#settings-nav [data-settings-section="settings-workspace-data"]').click();
+	await expect(page.locator("#wd-plan-limits")).toContainText("Codex CLI", { timeout: 10_000 });
+	await expect(page.locator("#wd-plan-limits")).toContainText("alice@example.com");
+	await expect(page.locator("#wd-plan-limits")).toContainText("90% left");
+	await page.locator("#wd-limits-refresh").click();
+	await expect(page.locator("#wd-plan-limits")).toContainText("75% left", { timeout: 10_000 });
+	await page.locator('#settings-nav [data-settings-section="settings-controls"]').click();
 	await page.locator("#settings-test-connection").click();
 	await expect(page.locator("#settings-probe-status")).toContainText("Connected · 1 model(s) discovered");
+	await page.locator('#settings-nav [data-settings-section="settings-sec-general"]').click();
 	await page.locator("#ui-language").selectOption("zh-CN");
 	await expect(page.locator("#settings-title")).toHaveText("设置");
+	await expect(page.locator('label[for="preferred-editor"]')).toHaveText("外部编辑器");
 	await expect(page.locator("#view-chat")).toHaveText("对话");
 	await expect(page.locator("#compose-model .compose-model-scope")).toContainText("当前会话");
 	await expect(page.locator("#phase")).toHaveText("就绪");
 	await page.locator("#ui-language").selectOption("en");
 	await expect(page.locator("#settings-title")).toHaveText("Settings");
+	await expect(page.locator('label[for="preferred-editor"]')).toHaveText("Open files in");
 	await expect(page.locator("#view-chat")).toHaveText("Chat");
 	await expect(page.locator("#compose-model .compose-model-scope")).toContainText("This session");
 	await expect(page.locator("#phase")).toHaveText("Ready");
 	await page.locator("#settings-close").click();
+
+	// Click Open in editor (:2) in Preview Inspector -> launches Cursor with direct argv (--reuse-window --goto <path>:2)
+	await inspector.locator('[data-preview-action="open-editor"]').click();
+	await expect.poll(async () => {
+		try {
+			return (await readFile(editorArgsLog, "utf8")).trim().split("\n").length;
+		} catch {
+			return 0;
+		}
+	}, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+	const editorEntry = JSON.parse((await readFile(editorArgsLog, "utf8")).trim().split("\n")[0]);
+	assert.equal(editorEntry.editor, "cursor");
+	assert.deepEqual(editorEntry.args, ["--reuse-window", "--goto", `${await realpath(join(project, "page.html"))}:2`]);
+	await page.locator("#preview-close").click();
 
 	// Test queued follow-ups + non-destructive Alt+ArrowUp edit during active turn
 	await page.locator("#prompt").fill("SLOW_TURN please");
@@ -352,12 +500,19 @@ try {
 	assert.equal(page1View.windowId, "main");
 	assert.equal(await page.evaluate(() => window.name), `freehand_win:${page1ClientId}`);
 
-	// The app does not open a new browser tab; the user can still open its URL manually.
+	// The app does not open a new browser tab; the user can still open its tokenized URL manually.
 	await expect(page.locator("#new-window")).toHaveCount(0);
 	assert.equal(await page.evaluate(() => typeof window.freehand.newWindow), "undefined");
+	// An unauthenticated tab without #token= or sessionStorage token stays unauthenticated (no master cookie leakage)
+	const pageUnauth = await context.newPage();
+	await pageUnauth.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
+	const unauthReply = await pageUnauth.evaluate(() => window.freehand.view());
+	assert.equal(unauthReply.ok, false);
+	await pageUnauth.close();
+
 	const page2 = await context.newPage();
 	trackPage("page2", page2);
-	await page2.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
+	await page2.goto(webServer.launchUrl, { waitUntil: "domcontentloaded" });
 	await expect(page2.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 	assert.ok(!page2.url().includes("token="));
 	assert.equal(await page2.evaluate(() => Boolean(window.opener)), false);
@@ -529,13 +684,14 @@ try {
 	assert.equal(seenRpcWindowIds.get("pageAux").has(page1ClientId), false);
 	await pageAux.close();
 
-	// Duplicate Tab A: cloned sessionStorage, cleared window.name = ""
+	// Duplicate Tab A: cloned sessionStorage (including per-origin auth token), cleared window.name = ""
 	const pageDupCleared = await context.newPage();
 	trackPage("pageDupCleared", pageDupCleared);
-	await pageDupCleared.addInitScript((clonedId) => {
+	await pageDupCleared.addInitScript(({ clonedId, authTok }) => {
 		window.sessionStorage.setItem("freehand_web_window_id", clonedId);
+		window.sessionStorage.setItem("freehand_web_auth_token", authTok);
 		window.name = "";
-	}, page1ClientId);
+	}, { clonedId: page1ClientId, authTok: webServer.token });
 	await pageDupCleared.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
 	await expect(pageDupCleared.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 	const dupClearedId = await readClientWindowId(pageDupCleared);
@@ -549,10 +705,11 @@ try {
 		const label = `pageDupClonedName_${dupAttempt}`;
 		const pageDupClonedName = await context.newPage();
 		trackPage(label, pageDupClonedName);
-		await pageDupClonedName.addInitScript((clonedId) => {
+		await pageDupClonedName.addInitScript(({ clonedId, authTok }) => {
 			window.sessionStorage.setItem("freehand_web_window_id", clonedId);
+			window.sessionStorage.setItem("freehand_web_auth_token", authTok);
 			window.name = `freehand_win:${clonedId}`;
-		}, page1ClientId);
+		}, { clonedId: page1ClientId, authTok: webServer.token });
 		await pageDupClonedName.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
 		await expect(pageDupClonedName.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 		const dupClonedNameId = await readClientWindowId(pageDupClonedName);
@@ -572,11 +729,12 @@ try {
 	// Duplicate Tab C: non-secure origin simulation (no navigator.locks), BOTH sessionStorage AND window.name cloned (tests BroadcastChannel fallback)
 	const pageDupNoLocks = await context.newPage();
 	trackPage("pageDupNoLocks", pageDupNoLocks);
-	await pageDupNoLocks.addInitScript((clonedId) => {
+	await pageDupNoLocks.addInitScript(({ clonedId, authTok }) => {
 		Object.defineProperty(navigator, "locks", { value: undefined, configurable: true });
 		window.sessionStorage.setItem("freehand_web_window_id", clonedId);
+		window.sessionStorage.setItem("freehand_web_auth_token", authTok);
 		window.name = `freehand_win:${clonedId}`;
-	}, page1ClientId);
+	}, { clonedId: page1ClientId, authTok: webServer.token });
 	await pageDupNoLocks.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
 	await expect(pageDupNoLocks.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 	const dupNoLocksId = await readClientWindowId(pageDupNoLocks);
@@ -593,7 +751,7 @@ try {
 	await expect(page2.locator("#project-name")).toHaveText("demo-project-2", { timeout: 15_000 });
 	const page3 = await context.newPage();
 	trackPage("page3", page3);
-	await page3.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
+	await page3.goto(webServer.launchUrl, { waitUntil: "domcontentloaded" });
 	await expect(page3.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 	await page3.evaluate(async (dir) => {
 		const res = await window.freehand.selectProject(dir);
@@ -621,11 +779,12 @@ try {
 	await expect(page3.locator("#prompt")).toHaveValue("START_DRAFT_WINDOW_3", { timeout: 15_000 });
 	const pageDupDraft = await context.newPage();
 	trackPage("pageDupDraft", pageDupDraft);
-	await pageDupDraft.addInitScript(({ clonedClientId, clonedServerWinId }) => {
+	await pageDupDraft.addInitScript(({ clonedClientId, clonedServerWinId, authTok }) => {
 		window.sessionStorage.setItem("freehand_web_window_id", clonedClientId);
+		window.sessionStorage.setItem("freehand_web_auth_token", authTok);
 		window.sessionStorage.setItem(`freehand.startDraft.${clonedServerWinId}`, "START_DRAFT_WINDOW_2");
 		window.name = "";
-	}, { clonedClientId: page2ClientId, clonedServerWinId: page2ServerWinId });
+	}, { clonedClientId: page2ClientId, clonedServerWinId: page2ServerWinId, authTok: webServer.token });
 	await pageDupDraft.goto(`${webServer.baseUrl}/`, { waitUntil: "domcontentloaded" });
 	await expect(pageDupDraft.locator("#composer")).toHaveAttribute("data-mode", "pre-session", { timeout: 15_000 });
 	assert.notEqual(await readClientWindowId(pageDupDraft), page2ClientId);
@@ -655,7 +814,7 @@ try {
 		}, 15_000);
 		child.stdout.on("data", (chunk) => {
 			stdout += chunk.toString("utf8");
-			if (!signaled && stdout.includes("Open: http://127.0.0.1:") && stdout.includes("/?token=")) {
+			if (!signaled && stdout.includes("Open: http://127.0.0.1:") && stdout.includes("/#token=")) {
 				signaled = true;
 				child.kill("SIGTERM");
 			}
@@ -668,7 +827,7 @@ try {
 			try {
 				assert.equal(code, 0, `Expected clean exit 0 from fht web, got ${code}. stderr=${stderr}`);
 				assert.match(stdout, /FreeHandTS Web running at http:\/\/127\.0\.0\.1:\d+/);
-				assert.match(stdout, /Open: http:\/\/127\.0\.0\.1:\d+\/\?token=/);
+				assert.match(stdout, /Open: http:\/\/127\.0\.0\.1:\d+\/#token=/);
 				resolveCli();
 			} catch (err) {
 				rejectCli(err);
@@ -688,6 +847,8 @@ try {
 	await webServer?.close();
 	if (prevHome === undefined) delete process.env["FREEHANDTS_HOME"];
 	else process.env["FREEHANDTS_HOME"] = prevHome;
+	if (prevPath === undefined) delete process.env["PATH"];
+	else process.env["PATH"] = prevPath;
 	fakeApi.closeAllConnections();
 	await new Promise((done) => fakeApi.close(done));
 	await rm(root, { recursive: true, force: true });

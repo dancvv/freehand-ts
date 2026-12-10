@@ -1,5 +1,7 @@
 export * from "./acp-mcp.js";
+export * from "./editor.js";
 export * from "./hooks.js";
+export * from "./limits.js";
 export * from "./linked-worktree.js";
 export * from "./mcp.js";
 export * from "./message-records.js";

@@ -29,11 +29,13 @@ import {
 	fitEffort,
 	gatewayRoute,
 	gatewaySetting,
+	isExternalEditorId,
 	modelEfforts,
 	nativeSandbox,
 	newSessionConfig,
 	normalizeEffortInput,
 	normalizeEndpointUrl,
+	parseExternalEditorId,
 	probeRemoteModels,
 	readModelsCache,
 	readSavedModelsArray,
@@ -51,6 +53,7 @@ import {
 	writeSessionConfig,
 	writeSettings,
 	type CanonicalEffort,
+	type ExternalEditorId,
 	type SandboxMode,
 } from "@freehandts/host";
 import type { FreehandSession, SessionEdit } from "@freehandts/sdk";
@@ -375,6 +378,7 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 			: "show_all";
 	const rawLang = rawSettings["language"];
 	const language: UiLanguage = rawLang === "zh-CN" ? "zh-CN" : "en";
+	const editor: ExternalEditorId = parseExternalEditorId(rawSettings["editor"]);
 	return {
 		defaults: {
 			...connectionView(defaultsConfig, store, rawSettings),
@@ -412,6 +416,7 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 		defaultEfforts: [...DEFAULT_EFFORTS],
 		toolVisibility,
 		language,
+		editor,
 		...(theme !== undefined ? { theme } : {}),
 		providers: providers.map((name) => {
 			const provider = getProvider(name);
@@ -506,6 +511,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		theme,
 		toolVisibility,
 		language,
+		editor,
 		syncDefaults,
 		provider,
 		endpoint,
@@ -570,6 +576,11 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		language === undefined ? undefined : language === "en" || language === "zh-CN" ? language : null;
 	if (parsedLanguage === null) {
 		throw new Error("Choose English (en) or Simplified Chinese (zh-CN).");
+	}
+	const parsedEditor: ExternalEditorId | undefined | null =
+		editor === undefined ? undefined : isExternalEditorId(editor) ? editor : null;
+	if (parsedEditor === null) {
+		throw new Error("Choose a supported editor (VS Code, Cursor, Windsurf, or Zed).");
 	}
 	const parsedCompaction = compaction === undefined ? undefined : parseCompactionSettings(compaction);
 	const parsedSkill = parseSkillMutation(skill);
@@ -647,7 +658,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		};
 	}
 	const featureOnly = (model === undefined || model === "")
-		&& (parsedCompaction !== undefined || nextQuestion !== undefined || parsedEffort !== undefined || parsedTheme !== undefined || parsedToolVisibility !== undefined || parsedLanguage !== undefined)
+		&& (parsedCompaction !== undefined || nextQuestion !== undefined || parsedEffort !== undefined || parsedTheme !== undefined || parsedToolVisibility !== undefined || parsedLanguage !== undefined || parsedEditor !== undefined)
 		&& [provider, endpoint, keyName, auth, apiKey, serviceTier, modelTierOverrides, sandbox, connectionId, connectionName, makeDefault].every(
 			(part) => part === undefined,
 		);
@@ -660,6 +671,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 			...(parsedTheme !== undefined ? { theme: parsedTheme } : {}),
 			...(parsedToolVisibility !== undefined ? { toolVisibility: parsedToolVisibility } : {}),
 			...(parsedLanguage !== undefined ? { language: parsedLanguage } : {}),
+			...(parsedEditor !== undefined ? { editor: parsedEditor } : {}),
 			...(syncDefaults !== undefined ? { syncDefaults } : {}),
 			...(parsedCompaction !== undefined ? { compaction: parsedCompaction } : {}),
 			...(nextQuestion !== undefined ? { nextQuestion } : {}),
@@ -695,6 +707,7 @@ export function parseSettingsChange(value: unknown): SettingsChange {
 		...(parsedTheme !== undefined ? { theme: parsedTheme } : {}),
 		...(parsedToolVisibility !== undefined ? { toolVisibility: parsedToolVisibility } : {}),
 		...(parsedLanguage !== undefined ? { language: parsedLanguage } : {}),
+		...(parsedEditor !== undefined ? { editor: parsedEditor } : {}),
 		...(syncDefaults !== undefined ? { syncDefaults } : {}),
 		provider,
 		endpoint,
@@ -787,6 +800,9 @@ function applyExtraDefaults(target: MutableJsonObject, change: SettingsChange): 
 	if (change.language !== undefined) {
 		target["language"] = change.language;
 	}
+	if (change.editor !== undefined) {
+		target["editor"] = change.editor;
+	}
 	if (change.compaction !== undefined) {
 		target["compaction"] = structuredClone(change.compaction) as unknown as MutableJsonObject;
 	}
@@ -866,7 +882,7 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 	}
 	await withSettingsLock(async () => {
 		const settings = readSettings(home);
-		if (!change.model && change.operation === undefined && (change.compaction !== undefined || change.nextQuestion !== undefined || change.reasoningEffort !== undefined || change.theme !== undefined || change.toolVisibility !== undefined || change.language !== undefined)) {
+		if (!change.model && change.operation === undefined && (change.compaction !== undefined || change.nextQuestion !== undefined || change.reasoningEffort !== undefined || change.theme !== undefined || change.toolVisibility !== undefined || change.language !== undefined || change.editor !== undefined)) {
 			const nextSettings: MutableJsonObject = { ...settings };
 			let normalizedChange = change;
 			if (change.reasoningEffort !== undefined) {
