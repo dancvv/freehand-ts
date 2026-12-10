@@ -20,7 +20,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { freehandHome, isJsonObject, withFileLock } from "@freehandts/core";
+import { ensurePrivateHome, freehandHome, isJsonObject, withFileLock } from "@freehandts/core";
 
 const SNAPSHOT_TIMEOUT_MS = 30_000;
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -56,6 +56,13 @@ export class SnapshotError extends Error {
 	}
 }
 
+export class SnapshotTimeout extends SnapshotError {
+	public constructor(message: string) {
+		super(message);
+		this.name = "SnapshotTimeout";
+	}
+}
+
 export class SnapshotConflict extends SnapshotError {
 	public readonly paths: readonly string[];
 
@@ -85,6 +92,11 @@ export class SnapshotStalePreviewError extends SnapshotError {
 	}
 }
 
+export interface SnapshotCaseRename {
+	readonly from: string;
+	readonly to: string;
+}
+
 export interface SnapshotCheckpoint {
 	commit: string;
 	label: string;
@@ -95,6 +107,8 @@ export interface SnapshotCheckpoint {
 	hadBash?: boolean;
 	nestedRepoAdded?: boolean;
 	workdir?: string;
+	caseMismatches?: Record<string, string>;
+	caseRenames?: SnapshotCaseRename[];
 }
 
 export interface SnapshotFileStat {
@@ -135,13 +149,27 @@ export interface SnapshotDiffResult {
 function isCheckpoint(entry: unknown): entry is SnapshotCheckpoint {
 	if (!isJsonObject(entry)) return false;
 	const validHash = (value: unknown) => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+	const validCaseMismatches = (value: unknown) =>
+		value === undefined ||
+		(isJsonObject(value) && Object.values(value).every((v) => typeof v === "string"));
+	const validCaseRenames = (value: unknown) =>
+		value === undefined ||
+		(Array.isArray(value) &&
+			value.every(
+				(item) =>
+					isJsonObject(item) &&
+					typeof item["from"] === "string" &&
+					typeof item["to"] === "string",
+			));
 	return validHash(entry["commit"]) && typeof entry["time"] === "number" && typeof entry["label"] === "string"
 		&& (entry["owner"] === undefined || typeof entry["owner"] === "string")
 		&& (entry["end"] === undefined || validHash(entry["end"]))
 		&& (entry["end_time"] === undefined || typeof entry["end_time"] === "number")
 		&& (entry["workdir"] === undefined || typeof entry["workdir"] === "string")
 		&& (entry["hadBash"] === undefined || typeof entry["hadBash"] === "boolean")
-		&& (entry["nestedRepoAdded"] === undefined || typeof entry["nestedRepoAdded"] === "boolean");
+		&& (entry["nestedRepoAdded"] === undefined || typeof entry["nestedRepoAdded"] === "boolean")
+		&& validCaseMismatches(entry["caseMismatches"])
+		&& validCaseRenames(entry["caseRenames"]);
 }
 
 function readCheckpoints(file: string): SnapshotCheckpoint[] {
@@ -229,17 +257,49 @@ function sameExistingInode(left: string, right: string): boolean | null {
 	}
 }
 
-function directoryIsCaseInsensitive(dirPath: string): boolean {
-	if (process.platform !== "darwin" && process.platform !== "win32") return false;
+function swapCase(name: string): string {
+	let out = "";
+	for (const ch of name) {
+		const lower = ch.toLowerCase();
+		const upper = ch.toUpperCase();
+		out += ch === lower ? upper : lower;
+	}
+	return out;
+}
+
+/**
+ * Whether names in `folder` ignore case (e.g. macOS APFS/HFS+, Windows, or a Windows drive in WSL).
+ * Checks up to 200 entries by looking up each entry under its case-swapped name, falling back to `folder` itself.
+ */
+export function ignoresCase(folder: string): boolean {
+	let entries: string[];
 	try {
-		const base = basename(dirPath);
-		const toggled = base.toLowerCase() === base ? base.toUpperCase() : base.toLowerCase();
-		if (toggled === base) return false;
-		const sibling = join(dirname(dirPath), toggled);
-		return sameExistingInode(dirPath, sibling) === true;
+		entries = readdirSync(folder).slice(0, 200).map((name) => join(folder, name));
 	} catch {
 		return false;
 	}
+	for (const candidate of [...entries, folder]) {
+		const base = basename(candidate);
+		const swapped = swapCase(base);
+		if (swapped === base) continue;
+		let own: ReturnType<typeof lstatSync>;
+		try {
+			own = lstatSync(candidate, { bigint: true });
+		} catch {
+			continue;
+		}
+		try {
+			const other = lstatSync(join(dirname(candidate), swapped), { bigint: true });
+			return own.dev === other.dev && own.ino === other.ino;
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
+function directoryIsCaseInsensitive(dirPath: string): boolean {
+	return ignoresCase(dirPath);
 }
 
 // Git treats a nested checkout as a gitlink. Its files and index are separate
@@ -254,7 +314,7 @@ export function workspacesOverlap(leftPath: string, rightPath: string): boolean 
 	let cmpLeft = left;
 	let cmpRight = right;
 	// Only fold case for non-existent path tails when the existing physical ancestor is actually case-insensitive.
-	if (exactSame === null && (process.platform === "darwin" || process.platform === "win32")) {
+	if (exactSame === null) {
 		const probeDir = existsSync(left) ? left : existsSync(right) ? right : existsSync(dirname(left)) ? dirname(left) : dirname(right);
 		if (existsSync(probeDir) && directoryIsCaseInsensitive(probeDir)) {
 			cmpLeft = left.toLowerCase();
@@ -437,6 +497,14 @@ export class Snapshots {
 	public readonly indexPath: string;
 	private readonly overwrittenPath: string;
 	private readonly sharedStore: string;
+	private readonly homeDir: string;
+	private readonly gitBin: string;
+	private readonly timeoutMs: number;
+	private readonly lockTimeoutMs: number;
+	private permanentDisabled = false;
+	private consecutiveTimeouts = 0;
+	private repoLockHeld = 0;
+	private ignoreCase: boolean | null = null;
 	public readonly workdir: string;
 	public disabledReason: string | null = null;
 
@@ -444,9 +512,16 @@ export class Snapshots {
 		readonly sessionDir: string;
 		readonly workdir: string;
 		readonly homeDir?: string;
+		readonly gitBin?: string;
+		readonly timeoutMs?: number;
+		readonly lockTimeoutMs?: number;
 	}) {
 		const session = physicalPath(options.sessionDir);
 		const home = options.homeDir ?? freehandHome();
+		this.homeDir = home;
+		this.gitBin = options.gitBin ?? "git";
+		this.timeoutMs = options.timeoutMs ?? SNAPSHOT_TIMEOUT_MS;
+		this.lockTimeoutMs = options.lockTimeoutMs ?? 15_000;
 		this.workdir = physicalPath(options.workdir);
 		this.sharedStore = storePath(this.workdir, home);
 		this.indexPath = join(session, "snapshots.json");
@@ -455,6 +530,7 @@ export class Snapshots {
 		this.gitDir = existsSync(join(own, "HEAD")) ? own : this.previousStore(options.workdir, home);
 		if (this.workdir === physicalPath(homedir()) || dirname(this.workdir) === this.workdir) {
 			this.disabledReason = `undo is off when working directly in ${this.workdir}`;
+			this.permanentDisabled = true;
 		}
 	}
 
@@ -575,12 +651,32 @@ export class Snapshots {
 		return this.sharedStore;
 	}
 
+	private isCaseInsensitive(): boolean {
+		if (this.ignoreCase === null) {
+			this.ignoreCase = ignoresCase(this.workdir);
+		}
+		return this.ignoreCase;
+	}
+
+	private clearStaleIndexLock(): void {
+		if (this.repoLockHeld <= 0) return;
+		try {
+			rmSync(join(this.gitDir, "index.lock"), { force: true });
+		} catch {
+			// Best-effort cleanup while freehand.lock is exclusively held.
+		}
+	}
+
 	private runGit(args: readonly string[], extraEnv?: Readonly<Record<string, string>>): string {
+		// Pass core.ignorecase=true when the work tree ignores case (e.g. macOS, Windows, or Windows drive in WSL),
+		// even if the snapshot repository itself sits on a case-sensitive filesystem or had core.ignorecase=false.
+		const caseArgs = this.isCaseInsensitive() ? (["-c", "core.ignorecase=true"] as const) : ([] as const);
 		try {
 			return execFileSync(
-				"git",
+				this.gitBin,
 				[
 					...SAFE_GIT_ARGS,
+					...caseArgs,
 					`--git-dir=${this.gitDir}`,
 					`--work-tree=${this.workdir}`,
 					...GIT_IDENTITY_ARGS,
@@ -590,11 +686,23 @@ export class Snapshots {
 					cwd: this.workdir,
 					env: cleanGitEnv(extraEnv),
 					encoding: "utf8",
-					timeout: SNAPSHOT_TIMEOUT_MS,
+					timeout: this.timeoutMs,
 					maxBuffer: 32 * 1024 * 1024,
 				},
 			);
 		} catch (err) {
+			const code = err && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
+			const killed = err && typeof err === "object" && "killed" in err ? (err as { killed?: unknown }).killed : undefined;
+			const signal = err && typeof err === "object" && "signal" in err ? (err as { signal?: unknown }).signal : undefined;
+			if (code === "ENOENT") {
+				this.permanentDisabled = true;
+				throw new SnapshotError("git is not installed");
+			}
+			if (code === "ETIMEDOUT" || (killed === true && signal === "SIGTERM")) {
+				this.clearStaleIndexLock();
+				const secs = Math.max(1, Math.round(this.timeoutMs / 1000));
+				throw new SnapshotTimeout(`snapshot took longer than ${secs}s (too many files?)`);
+			}
 			const msg =
 				err && typeof err === "object" && "stderr" in err
 					? String((err as { stderr?: unknown }).stderr ?? "")
@@ -607,10 +715,148 @@ export class Snapshots {
 	}
 
 	private async withRepoLock<T>(fn: () => Promise<T> | T): Promise<T> {
-		return await withFileLock(join(this.sharedStore, "freehand.lock"), async () => {
-			if (this.gitDir === this.sharedStore) return await fn();
-			return await withFileLock(join(this.gitDir, "freehand.lock"), async () => await fn());
-		});
+		const lockOpts = { timeoutMs: this.lockTimeoutMs };
+		const enter = async (): Promise<T> => {
+			this.repoLockHeld += 1;
+			try {
+				this.clearStaleIndexLock();
+				return await fn();
+			} finally {
+				this.repoLockHeld -= 1;
+			}
+		};
+		return await withFileLock(
+			join(this.sharedStore, "freehand.lock"),
+			async () => {
+				if (this.gitDir === this.sharedStore) return await enter();
+				return await withFileLock(join(this.gitDir, "freehand.lock"), enter, lockOpts);
+			},
+			lockOpts,
+		);
+	}
+
+	private actualDiskRelPath(relPath: string, dirCache: Map<string, ReadonlyMap<string, string>>): string | null {
+		const segments = relPath.split("/");
+		let dir = this.workdir;
+		const actual: string[] = [];
+		for (const seg of segments) {
+			let entries = dirCache.get(dir);
+			if (!entries) {
+				const map = new Map<string, string>();
+				try {
+					for (const name of readdirSync(dir)) {
+						map.set(name.toLowerCase(), name);
+					}
+				} catch {
+					return null;
+				}
+				entries = map;
+				dirCache.set(dir, entries);
+			}
+			const match = entries.get(seg.toLowerCase());
+			if (!match) return null;
+			actual.push(match);
+			dir = join(dir, match);
+		}
+		return actual.join("/");
+	}
+
+	private captureTrackedCases(commit: string): Record<string, string> {
+		const out: Record<string, string> = {};
+		const dirCache = new Map<string, ReadonlyMap<string, string>>();
+		const paths = this.runGit(["ls-tree", "-r", "--name-only", "-z", commit]).split("\0").filter(Boolean);
+		for (const treePath of paths) {
+			const actual = this.actualDiskRelPath(treePath, dirCache);
+			if (actual && actual !== treePath && actual.toLowerCase() === treePath.toLowerCase()) {
+				out[treePath] = actual;
+			}
+		}
+		return out;
+	}
+
+	private detectCaseRenames(commit: string, beforeMismatches?: Readonly<Record<string, string>>): SnapshotCaseRename[] {
+		const renames: SnapshotCaseRename[] = [];
+		const dirCache = new Map<string, ReadonlyMap<string, string>>();
+		const paths = this.runGit(["ls-tree", "-r", "--name-only", "-z", commit]).split("\0").filter(Boolean);
+		for (const treePath of paths) {
+			const before = beforeMismatches?.[treePath] ?? treePath;
+			const after = this.actualDiskRelPath(treePath, dirCache);
+			if (after && after !== before && after.toLowerCase() === before.toLowerCase()) {
+				renames.push({ from: before, to: after });
+			}
+		}
+		return renames;
+	}
+
+	private renameCaseOnly(fromRel: string, toRel: string): boolean {
+		if (fromRel === toRel || fromRel.toLowerCase() !== toRel.toLowerCase()) return false;
+		const fromSegs = fromRel.split("/");
+		const toSegs = toRel.split("/");
+		if (fromSegs.length !== toSegs.length) return false;
+		let changed = false;
+		let parent = this.workdir;
+		for (let i = 0; i < fromSegs.length; i += 1) {
+			const fromSeg = fromSegs[i]!;
+			const toSeg = toSegs[i]!;
+			let entries: string[];
+			try {
+				entries = readdirSync(parent);
+			} catch {
+				return changed;
+			}
+			const actualSeg = entries.find((name) => name.toLowerCase() === toSeg.toLowerCase());
+			if (!actualSeg) return changed;
+			if (actualSeg !== toSeg) {
+				const src = join(parent, actualSeg);
+				const dst = join(parent, toSeg);
+				if (sameExistingInode(src, dst) !== true) return changed;
+				try {
+					renameSync(src, dst);
+				} catch {
+					const temp = join(parent, `.freehand-case-${randomUUID().slice(0, 8)}`);
+					renameSync(src, temp);
+					try {
+						renameSync(temp, dst);
+					} catch (err) {
+						try { renameSync(temp, src); } catch {}
+						throw err;
+					}
+				}
+				changed = true;
+			}
+			parent = join(parent, toSeg);
+		}
+		return changed;
+	}
+
+	private restoreCaseRenames(
+		entries: readonly SnapshotCheckpoint[],
+		legacyCommit: string | null,
+		changes: FileChange[],
+	): void {
+		if (!this.isCaseInsensitive()) return;
+		const recordedPaths = new Set(changes.map(([, path]) => path.toLowerCase()));
+		if (legacyCommit !== null) {
+			const first = entries[0];
+			const detected = this.detectCaseRenames(legacyCommit, first?.caseMismatches);
+			for (const rename of detected) {
+				if (this.renameCaseOnly(rename.to, rename.from) && !recordedPaths.has(rename.from.toLowerCase())) {
+					changes.push(["M", rename.from]);
+					recordedPaths.add(rename.from.toLowerCase());
+				}
+			}
+			return;
+		}
+		for (let i = entries.length - 1; i >= 0; i -= 1) {
+			const renames = entries[i]?.caseRenames;
+			if (!renames || renames.length === 0) continue;
+			for (const rename of renames) {
+				if (this.renameCaseOnly(rename.to, rename.from) && !recordedPaths.has(rename.from.toLowerCase())) {
+					changes.push(["M", rename.from]);
+					recordedPaths.add(rename.from.toLowerCase());
+				}
+			}
+		}
 	}
 
 	public entries(): SnapshotCheckpoint[] {
@@ -629,6 +875,9 @@ export class Snapshots {
 
 	private ensureRepoInitialized(): void {
 		if (existsSync(join(this.gitDir, "HEAD"))) return;
+		if (this.gitDir === this.sharedStore) {
+			ensurePrivateHome(this.homeDir);
+		}
 		mkdirSync(this.gitDir, { recursive: true });
 		this.runGit(["init", "-q"]);
 		mkdirSync(join(this.gitDir, "info"), { recursive: true });
@@ -778,26 +1027,42 @@ export class Snapshots {
 	}
 
 	public async checkpoint(label: string): Promise<string | null> {
-		if (this.disabledReason) return null;
-		return await this.withRepoLock(() => {
-			try {
+		if (this.permanentDisabled) return null;
+		try {
+			return await this.withRepoLock(() => {
 				mkdirSync(this.workdir, { recursive: true });
 				const commit = this.commitCurrentTree(`before: ${label.slice(0, 200)}`);
 				const list = this.entries();
+				const caseBefore = this.isCaseInsensitive() ? this.captureTrackedCases(commit) : undefined;
 				list.push({
 					commit,
 					label: label.slice(0, 200),
 					time: Date.now() / 1000,
 					owner: basename(dirname(this.indexPath)),
 					workdir: this.workdir,
+					...(caseBefore && Object.keys(caseBefore).length > 0 ? { caseMismatches: caseBefore } : {}),
 				});
 				this.saveEntries(list);
+				this.consecutiveTimeouts = 0;
+				this.disabledReason = null;
 				return commit;
-			} catch (err) {
-				this.disabledReason = `undo is off for this session: ${err instanceof Error ? err.message : String(err)}`;
+			});
+		} catch (err) {
+			if (err instanceof SnapshotTimeout) {
+				this.consecutiveTimeouts += 1;
+				if (this.consecutiveTimeouts >= 2) {
+					this.permanentDisabled = true;
+					this.disabledReason = `undo is off for this session: ${err.message}`;
+				} else {
+					this.disabledReason = `undo is off until the next checkpoint succeeds: ${err.message}`;
+				}
 				return null;
 			}
-		});
+			this.consecutiveTimeouts = 0;
+			const reason = this.permanentDisabled ? "for this session" : "until the next checkpoint succeeds";
+			this.disabledReason = `undo is off ${reason}: ${err instanceof Error ? err.message : String(err)}`;
+			return null;
+		}
 	}
 
 	public checkpointAsync(label: string): {
@@ -823,6 +1088,10 @@ export class Snapshots {
 					if (nestedRepoAdded) entry.nestedRepoAdded = true;
 					if (hadBash !== undefined) entry.hadBash = hadBash;
 					entry.end_time = Date.now() / 1000;
+					if (this.isCaseInsensitive()) {
+						const renames = this.detectCaseRenames(commit, entry.caseMismatches);
+						if (renames.length > 0) entry.caseRenames = renames;
+					}
 				}
 			}
 			this.saveEntries(list);
@@ -1447,6 +1716,7 @@ export class Snapshots {
 					this.setOverwritten(null);
 					return done;
 				})();
+			this.restoreCaseRenames(range, plan ? null : commit, changes);
 			this.saveEntries(keep);
 			return changes;
 		});
@@ -1648,6 +1918,7 @@ export class Snapshots {
 					this.setOverwritten(null);
 					return done;
 				})();
+			this.restoreCaseRenames([last], plan ? null : last.commit, changes);
 			const overwritten = this.readOverwritten()?.paths ?? [];
 			this.saveEntries(list.filter((entry) => entry.commit !== last.commit));
 			return { checkpoint: last, changes, overwritten };

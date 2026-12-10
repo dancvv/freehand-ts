@@ -18,6 +18,18 @@ import {
 	TUI_PALETTES,
 	type TuiPalette,
 } from "./tui-style.js";
+import {
+	extractSelectedText,
+	isMouseEscapeSequence,
+	layoutSelectableEntries,
+	parseMouseSequence,
+	renderSelectionViewportFrame,
+	selectWordAtPoint,
+	type SelectableEntry,
+	type SelectionPoint,
+	type SelectionRange,
+	type SelectionVisualRow,
+} from "./tui-select.js";
 
 const SYNC_BEGIN = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
@@ -40,6 +52,7 @@ const SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
 	["ctrl+g", "edit in $EDITOR"],
 	["alt+p", "switch model"],
 	["alt+q", "quote a message"],
+	["alt+s", "select & copy text"],
 	["ctrl+o", "toggle tool output"],
 	["ctrl+v", "paste image"],
 	["esc", "stop turn"],
@@ -273,6 +286,7 @@ export interface TerminalActions {
 	readonly queueNext: (line: string, plainRefs: readonly PlainRefSpan[]) => void;
 	readonly toggleToolOutput?: () => void;
 	readonly openQuote?: () => void;
+	readonly openSelect?: () => void;
 	readonly openModelPicker?: () => void;
 	readonly openRewindPicker?: () => void;
 	readonly isBusy?: () => boolean;
@@ -406,6 +420,34 @@ function wrapInputBuffer(
 		cursorCol = Math.min(columns - 1, cellWidth(rows[cursorRow] ?? ""));
 	}
 	return { rows, cursorRow, cursorCol };
+}
+
+export interface SelectionViewportOptions {
+	readonly title?: string;
+	readonly entries: readonly SelectableEntry[];
+	readonly onCopy?: (text: string) => boolean;
+}
+
+export interface SelectionViewportResult {
+	readonly copiedText: string | null;
+	readonly copied: boolean;
+}
+
+interface ActiveSelectionViewport {
+	readonly title: string;
+	readonly entries: readonly SelectableEntry[];
+	readonly onCopy: (text: string) => boolean;
+	rows: SelectionVisualRow[];
+	scrollTop: number;
+	selection: SelectionRange | null;
+	dragging: boolean;
+	hasDragged: boolean;
+	lastClickMs: number;
+	lastClickPoint: SelectionPoint | null;
+	copiedText: string | null;
+	copied: boolean;
+	statusMessage: string;
+	readonly resolve: (result: SelectionViewportResult) => void;
 }
 
 interface ActiveOverlayPicker {
@@ -695,13 +737,14 @@ export class TerminalPrompt {
 	private historyDraft: DraftInput = { text: "", plainRefs: [] };
 	private plainRefs: PlainRefSpan[] = [];
 	private subprompt: string | null = null;
-	private secretSubprompt = false;
+	private subpromptSecret = false;
 	private parkedDraft: { line: string; cursor: number; plainRefs: PlainRefSpan[] } | null = null;
 	private actions: TerminalActions | null = null;
 	private liveMenu: { choices: readonly MenuCandidate[]; word: string; index: number; navigated: boolean } | null = null;
 	private menuDismissedWord: string | null = null;
 	private subpromptPicker: { choices: readonly SubpromptPickerChoice[]; index: number } | null = null;
 	private overlayPicker: ActiveOverlayPicker | null = null;
+	private selectionViewport: ActiveSelectionViewport | null = null;
 	private showHelp = false;
 	private flashMessage: string | null = null;
 	private flashTimer: ReturnType<typeof setTimeout> | null = null;
@@ -730,6 +773,10 @@ export class TerminalPrompt {
 
 	public get columns(): number {
 		return Math.max(40, this.output.columns || 80);
+	}
+
+	public get rows(): number {
+		return Math.max(8, this.output.rows || 24);
 	}
 
 	public setPalette(palette: TuiPalette): void {
@@ -808,8 +855,8 @@ export class TerminalPrompt {
 	}
 
 	public setSubprompt(label: string | null, secret = false): void {
-		if (this.subprompt === label && this.secretSubprompt === secret) return;
-		this.secretSubprompt = secret;
+		const nextSecret = label !== null && secret;
+		if (this.subprompt === label && this.subpromptSecret === nextSecret) return;
 		const wasSubprompt = this.subprompt !== null;
 		if (!wasSubprompt && label !== null) {
 			this.parkedDraft = {
@@ -819,6 +866,7 @@ export class TerminalPrompt {
 			};
 		}
 		this.subprompt = label;
+		this.subpromptSecret = nextSecret;
 		this.liveMenu = null;
 		this.showHelp = false;
 		if (label === null) {
@@ -832,8 +880,277 @@ export class TerminalPrompt {
 			this.plainRefs = [];
 			Object.assign(this.reader, { line: "", cursor: 0 });
 		}
-		if (!this.closed && !this.muted && !this.suspended) {
+		if (!this.closed && !this.muted && !this.suspended && !this.selectionViewport) {
 			this.redraw();
+		}
+	}
+
+	public openSelectionViewport(options: SelectionViewportOptions): Promise<SelectionViewportResult> {
+		if (this.closed || this.suspended) {
+			return Promise.resolve({ copiedText: null, copied: false });
+		}
+		if (this.selectionViewport) {
+			this.closeSelectionViewport();
+		}
+		if (this.overlayPicker) {
+			const prev = this.overlayPicker;
+			this.overlayPicker = null;
+			prev.resolve({ kind: "cancelled" });
+		}
+		this.liveMenu = null;
+		this.showHelp = false;
+		this.inputGeneration += 1;
+		this.clearInputTimers();
+		this.decoder.reset();
+
+		if (this.shown) {
+			this.output.write(SYNC_BEGIN);
+			this.erase();
+			this.output.write(SYNC_END);
+			this.shown = false;
+		}
+
+		const rows = layoutSelectableEntries(options.entries, this.columns, this.palette);
+		const contentHeight = Math.max(1, this.rows - 2);
+		const initialScroll = Math.max(0, rows.length - contentHeight);
+
+		return new Promise<SelectionViewportResult>((resolve) => {
+			this.selectionViewport = {
+				title: options.title ?? "Select & Copy",
+				entries: options.entries,
+				onCopy: options.onCopy ?? ((text) => copyToClipboard(text, this.output)),
+				rows,
+				scrollTop: initialScroll,
+				selection: null,
+				dragging: false,
+				hasDragged: false,
+				lastClickMs: 0,
+				lastClickPoint: null,
+				copiedText: null,
+				copied: false,
+				statusMessage: "Drag to select original text (wrapped lines joined, gutters omitted) · Esc/q return",
+				resolve,
+			};
+			// Enter same-terminal alternate screen with SGR button-drag mouse tracking (no new OS window).
+			this.output.write("\x1b[?2004l\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+			this.renderSelectionViewport();
+		});
+	}
+
+	private renderSelectionViewport(): void {
+		const vp = this.selectionViewport;
+		if (!vp || this.closed) return;
+		const frame = renderSelectionViewportFrame({
+			title: vp.title,
+			rows: vp.rows,
+			scrollTop: vp.scrollTop,
+			columns: this.columns,
+			height: this.rows,
+			selection: vp.selection,
+			statusMessage: vp.statusMessage,
+			palette: this.palette,
+		});
+		this.output.write(`${SYNC_BEGIN}${frame}${SYNC_END}`);
+	}
+
+	private closeSelectionViewport(redrawPrompt = true): void {
+		const vp = this.selectionViewport;
+		if (!vp) return;
+		this.selectionViewport = null;
+		this.inputGeneration += 1;
+		this.clearInputTimers();
+		this.decoder.reset();
+		// Always restore mouse capture, cursor visibility, alternate screen, and bracketed paste.
+		this.output.write(
+			`\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l${this.started && !this.closed ? "\x1b[?2004h" : ""}`,
+		);
+		this.shown = false;
+		this.drawnRows = 0;
+		this.cursorRowOffset = 0;
+		if (redrawPrompt && !this.closed && !this.muted && !this.suspended) {
+			this.redraw();
+		}
+		vp.resolve({ copiedText: vp.copiedText, copied: vp.copied });
+	}
+
+	private copySelectionInViewport(vp: ActiveSelectionViewport): boolean {
+		const text = extractSelectedText(vp.rows, vp.selection);
+		if (!text) return false;
+		const ok = vp.onCopy(text);
+		vp.copiedText = text;
+		vp.copied = ok;
+		const lines = text.split("\n").length;
+		const unit = lines > 1 ? `${text.length} chars, ${lines} lines` : `${text.length} chars`;
+		vp.statusMessage = ok
+			? `✓ Copied ${unit} to clipboard · Esc or q to return`
+			: `Selected ${unit} (clipboard unavailable; press c to retry) · Esc or q to return`;
+		return ok;
+	}
+
+	private handleSelectionViewportEvent(event: DecodedInputEvent): void {
+		const vp = this.selectionViewport;
+		if (!vp) return;
+		const height = this.rows;
+		const contentHeight = Math.max(1, height - 2);
+		const maxScroll = Math.max(0, vp.rows.length - contentHeight);
+		const clampScroll = (next: number) => Math.max(0, Math.min(maxScroll, next));
+
+		if (event.kind === "key") {
+			const mouse = parseMouseSequence(event.raw);
+			if (mouse) {
+				if (mouse.kind === "wheel") {
+					vp.scrollTop = clampScroll(vp.scrollTop + mouse.delta * 3);
+					this.renderSelectionViewport();
+					return;
+				}
+				const toPoint = (screenRow: number, screenCol: number): SelectionPoint => {
+					const contentRow = Math.max(0, Math.min(contentHeight - 1, screenRow - 1));
+					const rowIdx = Math.max(0, Math.min(Math.max(0, vp.rows.length - 1), vp.scrollTop + contentRow));
+					return { row: rowIdx, col: screenCol };
+				};
+				if (mouse.kind === "press" && mouse.button === 0) {
+					if (mouse.row === 0 || mouse.row >= height - 1 || vp.rows.length === 0) return;
+					const pt = toPoint(mouse.row, mouse.col);
+					const now = Date.now();
+					const isDoubleClick =
+						vp.lastClickPoint !== null &&
+						now - vp.lastClickMs <= 400 &&
+						vp.lastClickPoint.row === pt.row &&
+						Math.abs(vp.lastClickPoint.col - pt.col) <= 1;
+					vp.lastClickMs = now;
+					vp.lastClickPoint = pt;
+					if (isDoubleClick) {
+						const wordSel = selectWordAtPoint(vp.rows, pt);
+						if (wordSel) {
+							vp.selection = wordSel;
+							vp.dragging = false;
+							vp.hasDragged = false;
+							this.copySelectionInViewport(vp);
+							this.renderSelectionViewport();
+							return;
+						}
+					}
+					vp.selection = { anchor: pt, focus: pt };
+					vp.dragging = true;
+					vp.hasDragged = false;
+					vp.statusMessage = "Selecting… release to copy";
+					this.renderSelectionViewport();
+					return;
+				}
+				if (mouse.kind === "drag" && vp.dragging && vp.selection) {
+					if (mouse.row === 0 && vp.scrollTop > 0) {
+						vp.scrollTop = clampScroll(vp.scrollTop - 1);
+					} else if (mouse.row >= height - 1 && vp.scrollTop < maxScroll) {
+						vp.scrollTop = clampScroll(vp.scrollTop + 1);
+					}
+					const pt = toPoint(mouse.row, mouse.col);
+					vp.selection = { anchor: vp.selection.anchor, focus: pt };
+					vp.hasDragged = true;
+					const previewText = extractSelectedText(vp.rows, vp.selection);
+					vp.statusMessage = previewText
+						? `Selecting ${previewText.length} chars… release to copy`
+						: "Selecting… release to copy";
+					this.renderSelectionViewport();
+					return;
+				}
+				if (mouse.kind === "release" && mouse.button === 0 && vp.dragging && vp.selection) {
+					const pt = toPoint(mouse.row, mouse.col);
+					vp.dragging = false;
+					const moved = pt.row !== vp.selection.anchor.row || pt.col !== vp.selection.anchor.col;
+					if (vp.hasDragged || moved) {
+						vp.selection = { anchor: vp.selection.anchor, focus: pt };
+						if (!this.copySelectionInViewport(vp)) {
+							vp.statusMessage = "Nothing selected · drag across text to copy · Esc/q return";
+						}
+					} else {
+						vp.selection = null;
+						vp.statusMessage = "Drag to select original text (wrapped lines joined, gutters omitted) · Esc/q return";
+					}
+					vp.hasDragged = false;
+					this.renderSelectionViewport();
+					return;
+				}
+				return;
+			}
+
+			const seq = event.raw;
+			if (seq === "\x1b") {
+				this.closeSelectionViewport();
+				return;
+			}
+			if (seq === "\x1b[A" || seq === "\x1bOA") {
+				vp.scrollTop = clampScroll(vp.scrollTop - 1);
+				this.renderSelectionViewport();
+				return;
+			}
+			if (seq === "\x1b[B" || seq === "\x1bOB") {
+				vp.scrollTop = clampScroll(vp.scrollTop + 1);
+				this.renderSelectionViewport();
+				return;
+			}
+			if (seq === "\x1b[5~") {
+				vp.scrollTop = clampScroll(vp.scrollTop - Math.max(1, contentHeight - 2));
+				this.renderSelectionViewport();
+				return;
+			}
+			if (seq === "\x1b[6~") {
+				vp.scrollTop = clampScroll(vp.scrollTop + Math.max(1, contentHeight - 2));
+				this.renderSelectionViewport();
+				return;
+			}
+			if (seq === "\x1b[H" || seq === "\x1b[1~" || seq === "\x1bOH") {
+				vp.scrollTop = 0;
+				this.renderSelectionViewport();
+				return;
+			}
+			if (seq === "\x1b[F" || seq === "\x1b[4~" || seq === "\x1bOF") {
+				vp.scrollTop = maxScroll;
+				this.renderSelectionViewport();
+				return;
+			}
+			return;
+		}
+
+		if (event.kind === "text") {
+			for (const ch of event.text) {
+				if (ch === "q" || ch === "Q" || ch === "\x03" || ch === "\x04") {
+					this.closeSelectionViewport();
+					return;
+				}
+				if (ch === "\r" || ch === "\n") {
+					if (vp.selection) {
+						this.copySelectionInViewport(vp);
+					}
+					this.closeSelectionViewport();
+					return;
+				}
+				if (ch === "c" || ch === "y") {
+					if (vp.selection) {
+						this.copySelectionInViewport(vp);
+						this.renderSelectionViewport();
+					}
+					continue;
+				}
+				if (ch === "k") {
+					vp.scrollTop = clampScroll(vp.scrollTop - 1);
+					this.renderSelectionViewport();
+				} else if (ch === "j") {
+					vp.scrollTop = clampScroll(vp.scrollTop + 1);
+					this.renderSelectionViewport();
+				} else if (ch === " " || ch === "\x06") {
+					vp.scrollTop = clampScroll(vp.scrollTop + Math.max(1, contentHeight - 2));
+					this.renderSelectionViewport();
+				} else if (ch === "\x02" || ch === "\x15") {
+					vp.scrollTop = clampScroll(vp.scrollTop - Math.max(1, contentHeight - 2));
+					this.renderSelectionViewport();
+				} else if (ch === "g") {
+					vp.scrollTop = 0;
+					this.renderSelectionViewport();
+				} else if (ch === "G") {
+					vp.scrollTop = maxScroll;
+					this.renderSelectionViewport();
+				}
+			}
 		}
 	}
 
@@ -1209,7 +1526,7 @@ export class TerminalPrompt {
 	}
 
 	private redraw(): void {
-		if (this.closed || this.muted || this.suspended) return;
+		if (this.closed || this.muted || this.suspended || this.selectionViewport) return;
 		this.output.write(SYNC_BEGIN);
 		this.draw();
 		this.output.write(SYNC_END);
@@ -1279,14 +1596,14 @@ export class TerminalPrompt {
 			let contPrefixW: number;
 
 			if (this.subprompt !== null) {
-				if (this.secretSubprompt) {
-					displayText = "";
-					displayCursor = 0;
-				}
 				firstPrefix = styleText(this.subprompt, { fg: this.palette.accent, bold: true });
 				firstPrefixW = cellWidth(this.subprompt);
 				contPrefix = " ".repeat(firstPrefixW);
 				contPrefixW = firstPrefixW;
+				if (this.subpromptSecret) {
+					displayText = "•".repeat(Array.from(text).length);
+					displayCursor = Array.from(text.slice(0, this.reader.cursor)).length;
+				}
 			} else if (isShell) {
 				const mark = `${"!".repeat(shellCount)} `;
 				firstPrefix = styleText(mark, { fg: this.palette.shell, bold: true });
@@ -1895,6 +2212,17 @@ export class TerminalPrompt {
 			return;
 		}
 
+		if (
+			((key.meta && !key.ctrl && !key.shift && key.name === "s") || key.sequence === "\x1b[115;3u") &&
+			this.actions?.openSelect
+		) {
+			if (this.subprompt === null) {
+				this.liveMenu = null;
+				this.actions.openSelect();
+			}
+			return;
+		}
+
 		if (key.name === "enter" && followsReturn) return;
 		if (
 			key.sequence === "\x1b[13;2u" ||
@@ -1974,12 +2302,17 @@ export class TerminalPrompt {
 		for (const event of events) {
 			if (this.closed || this.suspended || gen !== this.inputGeneration) return;
 			if (event.kind === "reply_dropped") continue;
+			if (this.selectionViewport) {
+				this.handleSelectionViewportEvent(event);
+				continue;
+			}
 			if (event.kind === "paste") {
 				this.flushBurstBuffer();
 				this.insertPastedPayload(event.text);
 				continue;
 			}
 			if (event.kind === "key") {
+				if (isMouseEscapeSequence(event.raw)) continue;
 				this.flushBurstBuffer();
 				this.keyStream.write(event.raw);
 				continue;
@@ -2011,24 +2344,45 @@ export class TerminalPrompt {
 				if (this.closed || this.suspended || gen !== this.inputGeneration) return;
 				const bare = this.decoder.flushBareEsc();
 				if (bare && bare.kind === "key") {
-					this.flushBurstBuffer();
-					this.keyStream.write(bare.raw);
+					if (this.selectionViewport) {
+						this.handleSelectionViewportEvent(bare);
+					} else {
+						this.flushBurstBuffer();
+						this.keyStream.write(bare.raw);
+					}
 				}
 			}, BARE_ESC_FLUSH_MS);
 		}
 	};
 
 	private readonly onResize = (): void => {
+		if (this.selectionViewport) {
+			const vp = this.selectionViewport;
+			vp.rows = layoutSelectableEntries(vp.entries, this.columns, this.palette);
+			const contentHeight = Math.max(1, this.rows - 2);
+			vp.scrollTop = Math.max(0, Math.min(vp.scrollTop, Math.max(0, vp.rows.length - contentHeight)));
+			vp.selection = null;
+			vp.dragging = false;
+			vp.hasDragged = false;
+			this.renderSelectionViewport();
+			return;
+		}
 		if (this.shown) this.redraw();
 	};
 
 	private readonly onEnd = (): void => {
+		if (this.selectionViewport) {
+			this.closeSelectionViewport(false);
+		}
 		this.flushBurstBuffer();
 		this.reader.close();
 	};
 
 	private readonly onClose = (): void => {
 		if (this.flashTimer) clearTimeout(this.flashTimer);
+		if (this.selectionViewport) {
+			this.closeSelectionViewport(false);
+		}
 		if (this.overlayPicker) {
 			const p = this.overlayPicker;
 			this.overlayPicker = null;

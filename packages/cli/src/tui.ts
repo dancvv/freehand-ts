@@ -102,6 +102,7 @@ import {
 	type PromptMessage,
 } from "./terminal-input.js";
 import { runQuoteBrowser, type QuoteSelection } from "./tui-quote.js";
+import { readSelectableSessionEntries } from "./tui-select.js";
 import {
 	renderActivityLines,
 	renderAssistantReply,
@@ -244,7 +245,7 @@ const SLASH_SPECS: readonly SlashSpec[] = [
 	{ cmd: "/quote", description: `${CLIENT_COMMAND_CATALOG.quote.description} (Alt+Q)`, group: "Workspace", autoSubmit: true },
 	{ cmd: "/instructions", description: CLIENT_COMMAND_CATALOG.instructions.description, group: "Workspace", autoSubmit: true },
 	{ cmd: "/undo", description: "restore files from previous turn checkpoint", group: "Conversation", autoSubmit: true },
-	{ cmd: "/copy", description: "interactive copy picker (/copy 2 or /copy code)", group: "Conversation", autoSubmit: true },
+	{ cmd: "/copy", description: "copy reply, code, or mouse-select text (/copy select, Alt+S)", group: "Conversation", autoSubmit: true },
 	{ cmd: "/fork", description: "branch conversation into a new session", group: "Conversation", autoSubmit: true },
 	{ cmd: "/context", description: "open native transcript.json in $EDITOR", group: "Conversation", autoSubmit: true },
 	{ cmd: "/export", description: "export conversation as Markdown or .html", group: "Conversation", autoSubmit: false },
@@ -617,6 +618,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	let subpromptWaiter: ((line: string | null) => void) | null = null;
 	let subpromptAbort: AbortController | null = null;
 	let inSubprompt = false;
+	let inSelectionViewport = false;
 	let closed = false;
 	const attachments = new TerminalImages();
 	const makeMessage = (draft: DraftInput) =>
@@ -964,7 +966,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		turnState = "running";
 		turnStartedMs = Date.now();
 		streamChars = 0;
-		activityText = "Thinking";
+		activityText = `Waiting for ${session.agent.cfg.model}`;
 		startPulse();
 		printRaw(`\n${renderUserTurn(text, palette, cols())}`);
 		refresh();
@@ -1043,7 +1045,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				case "model_call":
 					if (turnState === "stopping") session.cancel();
 					clearDraft();
-					activityText = `Calling ${session.agent.cfg.model} (turn ${ev.turn})`;
+					activityText = `Waiting for ${session.agent.cfg.model}`;
 					refresh();
 					break;
 				case "reasoning_delta":
@@ -1089,7 +1091,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 						const rendered = renderToolEndStyled(ev.name, command, ev.result, outputPath, fullToolOutput, palette);
 						if (rendered) printRaw(rendered);
 					}
-					activityText = "Thinking";
+					activityText = `Waiting for ${session.agent.cfg.model}`;
 					refresh();
 					break;
 				}
@@ -1137,6 +1139,32 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					refresh();
 					break;
 				}
+				case "compaction_start":
+					clearDraft();
+					activityText = ev.reason === "overflow" ? "Compacting context (fallback)" : "Compacting context";
+					if (!terminal) {
+						print(`◆ Compacting context (${ev.reason})…`);
+					}
+					refresh();
+					break;
+				case "compaction": {
+					const head =
+						ev.reason === "overflow" ? "Context nearly full, compacted as a fallback" : "Context compacted";
+					const note = `${head}: ${ev.tokensBefore.toLocaleString("en-US")} → ~${ev.estimatedTokensAfter.toLocaleString("en-US")} tokens (${ev.oldItems} → ${ev.newItems} items)`;
+					printRaw(
+						`${styleText(THREAD_BRANCH, { fg: palette.rule })}${styleText(`◆ ${note}`, { fg: palette.dim })}`,
+					);
+					activityText = `Waiting for ${session.agent.cfg.model}`;
+					refresh();
+					break;
+				}
+				case "compaction_failed":
+					printRaw(
+						`${styleText(THREAD_BRANCH, { fg: palette.rule })}${styleText(`◆ Context compaction skipped: ${terminalText(ev.error)}`, { fg: palette.warn })}`,
+					);
+					activityText = `Waiting for ${session.agent.cfg.model}`;
+					refresh();
+					break;
 				case "turn_result":
 					finalStatus = ev.result.status;
 					finalSummary = ev.result.summary;
@@ -1249,6 +1277,36 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		const afterOffered = modelEfforts(sessionCfgAfter, session.agent.cfg.model, session.homeDir);
 		if (session.agent.cfg.reasoning_effort !== beforeEffort && afterOffered.length > 0) {
 			printRaw(`  ${styleText(`Reasoning effort: ${effortLabel(beforeEffort, afterOffered)} → ${effortLabel(session.agent.cfg.reasoning_effort, afterOffered)} (${session.agent.cfg.model} takes ${effortsText(afterOffered)})`, { fg: palette.dim })}`);
+		}
+	};
+
+	const openInteractiveSelection = async (): Promise<void> => {
+		if (inSelectionViewport) return;
+		if (!terminal) {
+			print("Interactive text selection requires a TTY. Use /copy, /copy <n>, or /copy code.");
+			return;
+		}
+		const entries = readSelectableSessionEntries(session.sessionDir, activeTool);
+		if (entries.length === 0) {
+			terminal.flash("No conversation text to select yet");
+			print("No conversation text to select yet.");
+			return;
+		}
+		inSelectionViewport = true;
+		try {
+			const res = await terminal.openSelectionViewport({
+				title: "Select & Copy",
+				entries,
+				onCopy: (text) => copyToClipboard(text, ttyOutput ?? undefined),
+			});
+			if (res.copied && res.copiedText) {
+				printRaw(
+					`  ${styleText("✓", { fg: palette.ok, bold: true })} Copied ${res.copiedText.length} chars to clipboard.`,
+				);
+			}
+		} finally {
+			inSelectionViewport = false;
+			refresh();
 		}
 	};
 
@@ -1664,6 +1722,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				lines.push(`    ${styleText("!cmd / !!cmd".padEnd(16), { fg: palette.shell, bold: true })} ${styleText("run shell (share with model / local only)", { fg: palette.dim })}`);
 				lines.push(`    ${styleText("? / Alt+P / ^R".padEnd(16), { fg: palette.text, bold: true })} ${styleText("shortcuts / switch model / search history", { fg: palette.dim })}`);
 				lines.push(`    ${styleText("^O / Alt+Q / ^G".padEnd(16), { fg: palette.text, bold: true })} ${styleText("tool output / quote message / edit in $EDITOR", { fg: palette.dim })}`);
+				lines.push(`    ${styleText("Alt+S / /copy".padEnd(16), { fg: palette.text, bold: true })} ${styleText("mouse-select original text / copy reply or code", { fg: palette.dim })}`);
 				printRaw(lines.join("\n"));
 				return "continue";
 			}
@@ -1953,8 +2012,30 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				return "continue";
 			}
 			case "/copy": {
+				if (arg === "select" || arg === "mouse") {
+					await openInteractiveSelection();
+					return "continue";
+				}
 				const replies = readAssistantReplies(session.sessionDir);
 				if (replies.length === 0) {
+					if (!arg && terminal && readSelectableSessionEntries(session.sessionDir, activeTool).length > 0) {
+						const picked = await terminal.pickOverlay({
+							title: "Copy conversation text to clipboard",
+							items: [
+								{
+									id: "__select__",
+									label: "Select text with mouse (source-aware)",
+									detail: "drag across prompts, replies & tool output · Alt+S",
+									filterText: "select mouse drag source copy",
+								},
+							],
+							hint: "Enter open selection viewport · Esc cancel",
+						});
+						if (picked.kind === "selected" && picked.item.id === "__select__") {
+							await openInteractiveSelection();
+						}
+						return "continue";
+					}
 					write("No assistant reply to copy yet.");
 					return "continue";
 				}
@@ -1962,7 +2043,14 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				if (!arg && terminal) {
 					const blocks = extractAllCodeBlocks(replies);
 					const copyMap = new Map<string, string>();
-					const items: OverlayPickerItem[] = [];
+					const items: OverlayPickerItem[] = [
+						{
+							id: "__select__",
+							label: "Select text with mouse (source-aware)",
+							detail: "drag across prompts, replies & tool output · Alt+S",
+							filterText: "select mouse drag source copy",
+						},
+					];
 					for (let i = replies.length - 1; i >= 0; i -= 1) {
 						const r = replies[i]!;
 						const id = `reply:${i}`;
@@ -1989,9 +2077,13 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					const picked = await terminal.pickOverlay({
 						title: "Copy reply or code block to clipboard",
 						items,
-						hint: "↑↓ move · type to filter · Enter copy · Esc cancel",
+						hint: "↑↓ move · type to filter · Enter copy/select · Esc cancel",
 					});
 					if (picked.kind !== "selected") return "continue";
+					if (picked.item.id === "__select__") {
+						await openInteractiveSelection();
+						return "continue";
+					}
 					textToCopy = copyMap.get(picked.item.id) ?? null;
 				} else if (arg === "code") {
 					for (let i = replies.length - 1; i >= 0; i -= 1) {
@@ -2416,19 +2508,23 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			refresh();
 		},
 		openQuote: () => {
-			if (closed || inSubprompt || turnState !== "idle" || userShell || !lineWaiter) return;
+			if (closed || inSubprompt || inSelectionViewport || turnState !== "idle" || userShell || !lineWaiter) return;
 			processLine(plainDraft("/quote"));
 			inSubprompt = true;
 			subpromptQueue.length = 0;
 			subpromptAbort = new AbortController();
 			terminal?.setSubprompt("quote> ");
 		},
+		openSelect: () => {
+			if (closed || inSubprompt || inSelectionViewport || turnState !== "idle" || userShell || !lineWaiter) return;
+			void openInteractiveSelection();
+		},
 		openModelPicker: () => {
-			if (closed || inSubprompt || turnState !== "idle" || userShell || !lineWaiter) return;
+			if (closed || inSubprompt || inSelectionViewport || turnState !== "idle" || userShell || !lineWaiter) return;
 			processLine(plainDraft("/model"));
 		},
 		openRewindPicker: () => {
-			if (closed || inSubprompt || turnState !== "idle" || userShell || !lineWaiter) return;
+			if (closed || inSubprompt || inSelectionViewport || turnState !== "idle" || userShell || !lineWaiter) return;
 			void openInteractiveRewind();
 		},
 	});

@@ -1,4 +1,3 @@
-import { stripVTControlCharacters } from "node:util";
 import { blendHex } from "./meter.js";
 import { terminalText } from "./terminal.js";
 import {
@@ -291,8 +290,9 @@ export function renderToolStartStyled(
 	if (name !== "bash") {
 		return `${styleText(THREAD_BRANCH, { fg: palette.rule })}${styleText(raw.trim(), { fg: palette.code })}`;
 	}
-	const desc = extractToolDescription(args);
-	const cmd = extractToolCommand(args);
+	const descRaw = extractToolDescription(args);
+	const desc = descRaw ? terminalText(descRaw).replace(/\n+/g, " ") : null;
+	const cmd = terminalText(extractToolCommand(args));
 	const timeout = extractToolTimeout(args) ?? defaultTimeoutS;
 	const firstLine = (cmd.split("\n")[0] ?? "").trim();
 	const lines: string[] = [];
@@ -392,7 +392,7 @@ export function renderColoredDiff(patch: string, palette: TuiPalette, width: num
 export interface ActivityRenderState {
 	readonly busy: boolean;
 	readonly stopping: boolean;
-	readonly sessionId: string;
+	readonly sessionId?: string;
 	readonly activityText: string;
 	readonly startedMs: number;
 	readonly streamChars: number;
@@ -421,7 +421,7 @@ export function renderActivityLines(
 		if (approxTok > 0) parts.push(`↓ ${approxTok >= 1000 ? `${(approxTok / 1000).toFixed(1)}k` : approxTok} tokens`);
 		if (!state.stopping) parts.push("esc to interrupt");
 
-		const doingRaw = state.stopping ? "Stopping" : (state.activityText || "Working");
+		const doingRaw = terminalText(state.stopping ? "Stopping" : (state.activityText || "Working")).replace(/\n+/g, " ");
 		const doing = doingRaw.endsWith("…") ? doingRaw : `${doingRaw}…`;
 		const tailStr = `  ${parts.join(" · ")}`;
 		const doingFit = fitCells(doing, Math.max(12, width - cellWidth(tailStr) - 5));
@@ -432,7 +432,7 @@ export function renderActivityLines(
 
 		if (state.runningCommand) {
 			const cmdSec = Math.max(0, (nowMs - state.commandStartedMs) / 1000).toFixed(1);
-			const firstLine = (state.runningCommand.split("\n")[0] ?? "").trim();
+			const firstLine = (terminalText(state.runningCommand).split("\n")[0] ?? "").trim();
 			const clock = ` · ${cmdSec}s`;
 			lines.push(
 				`${styleText(`${THREAD_PIPE}  `, { fg: palette.rule })}${styleText("$ ", { fg: palette.shell, bold: true })}${styleText(fitCells(firstLine, Math.max(12, width - 8 - cellWidth(clock))), { fg: palette.text })}${styleText(clock, { fg: palette.dim })}`,
@@ -440,13 +440,13 @@ export function renderActivityLines(
 		}
 		for (const tl of state.tailLines.slice(-4)) {
 			lines.push(
-				`${styleText(`${THREAD_PIPE}    `, { fg: palette.rule })}${styleText(fitCells(stripVTControlCharacters(tl), Math.max(12, width - 8)), { fg: palette.dim })}`,
+				`${styleText(`${THREAD_PIPE}    `, { fg: palette.rule })}${styleText(fitCells(terminalText(tl).replace(/\n+/g, " "), Math.max(12, width - 8)), { fg: palette.dim })}`,
 			);
 		}
 
 		for (let i = 0; i < state.queued.length; i += 1) {
 			const q = state.queued[i]!;
-			const first = (q.text.split("\n")[0] ?? "").trim();
+			const first = (terminalText(q.text).split("\n")[0] ?? "").trim();
 			const isLast = i === state.queued.length - 1;
 			const projection = projectPendingItem(
 				{ id: `tui-${i}`, state: q.kind === "steering" ? "queued" : "next" },
@@ -461,17 +461,19 @@ export function renderActivityLines(
 		}
 
 		if (!state.stopping) {
-			const queueGuide = formatQueueHeaderHint({
-				active: true,
-				count: state.queued.length,
-				hasResumable: false,
-				hasNeedsCheck: false,
-				enterAction: "steer",
-				mac: false,
-			});
-			const targetGuide = `session ${state.sessionId} · ${queueGuide}`;
+			const queueGuide =
+				state.queued.length > 0
+					? formatQueueHeaderHint({
+							active: true,
+							count: state.queued.length,
+							hasResumable: false,
+							hasNeedsCheck: false,
+							enterAction: "steer",
+							mac: false,
+						})
+					: "Enter adds to this turn · Ctrl+Enter queues next turn";
 			lines.push(
-				`${styleText(`${THREAD_PIPE}  `, { fg: palette.rule })}${styleText(fitCells(targetGuide, Math.max(16, width - 6)), { fg: palette.dim })}`,
+				`${styleText(`${THREAD_PIPE}  `, { fg: palette.rule })}${styleText(fitCells(queueGuide, Math.max(16, width - 6)), { fg: palette.dim })}`,
 			);
 		}
 	}

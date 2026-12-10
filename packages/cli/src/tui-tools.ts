@@ -220,7 +220,7 @@ export function formatToolEndLines(
 	expanded: boolean,
 ): string {
 	if (!expanded) {
-		const lines = result.split(/\r?\n/);
+		const lines = terminalText(result).split("\n");
 		const out: string[] = [];
 		if (lines.length > COLLAPSED_TAIL_LINES) {
 			out.push(
