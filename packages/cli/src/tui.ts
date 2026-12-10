@@ -1759,14 +1759,14 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		}
 	};
 
-	const discoveredMessageSpecs = (): ReadonlyArray<{
+	const discoveredMessageSpecs = (project = isProjectTrusted()): ReadonlyArray<{
 		readonly cmd: string;
 		readonly description: string;
 		readonly autoSubmit: boolean;
 	}> =>
 		discoverSlashCommands({
 			cwd: session.workdir,
-			project: isProjectTrusted(),
+			project,
 			homeDir: session.homeDir,
 			taken: TUI_UI_COMMAND_NAMES,
 		}).map((command) => ({
@@ -1774,6 +1774,13 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			description: command.kind === "skill" ? `${command.description} (skill)` : command.description,
 			autoSubmit: false,
 		}));
+
+	let completionCatalog: {
+		sessionDir: string;
+		project: boolean;
+		lastInput: number;
+		commands: ReturnType<typeof discoveredMessageSpecs>;
+	} | undefined;
 
 	const expandUserSlashCommand = (trimmedText: string): string | null =>
 		expandSlashCommand({
@@ -2568,7 +2575,19 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		complete: (word): readonly MenuCandidate[] => {
 			if (!word.startsWith("@")) {
 				const q = word.toLowerCase();
-				const allSpecs = [...SLASH_SPECS, ...discoveredMessageSpecs()];
+				const project = isProjectTrusted();
+				const now = Date.now();
+				if (
+					!completionCatalog || word === "/" ||
+					completionCatalog.sessionDir !== session.sessionDir || completionCatalog.project !== project ||
+					now - completionCatalog.lastInput > 1000
+				) {
+					const commands = discoveredMessageSpecs(project);
+					completionCatalog = { sessionDir: session.sessionDir, project, commands, lastInput: Date.now() };
+				} else {
+					completionCatalog.lastInput = now;
+				}
+				const allSpecs = [...SLASH_SPECS, ...completionCatalog.commands];
 				const starts = allSpecs.filter((s) => s.cmd.startsWith(q));
 				const contains = q.length > 1
 					? allSpecs.filter((s) => !s.cmd.startsWith(q) && (s.cmd.includes(q.slice(1)) || s.description.toLowerCase().includes(q.slice(1))))
