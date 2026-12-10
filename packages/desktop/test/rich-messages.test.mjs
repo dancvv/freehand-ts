@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -801,4 +801,21 @@ test("leaving the session or stepping past a slide drops its pending ticket rene
 	nextUrl.resolve("/api/artifact-image?ticket=new");
 	await finished;
 	assert.equal(img.src, expired);
+});
+
+test("a rewind beyond the journal preview uses the surviving transcript turns", async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), "fht-history-rewind-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	await mkdir(join(directory, "log"));
+	const journal = join(directory, "log", "journal.jsonl");
+	await writeFile(journal, "");
+	await truncate(journal, 33 * 1024 * 1024);
+	await appendFile(journal, "\n" + [
+		{ kind: "user", text: "withdrawn question" },
+		{ kind: "rewind", users: 1 },
+		{ kind: "user", text: "replacement" },
+	].map((event) => JSON.stringify(event)).join("\n") + "\n");
+	const items = ["retained", "replacement"].map((text) => ({ role: "user", content: text }));
+	const history = readHistoryReplay({ directory, items, provider: "openai-responses" });
+	assert.deepEqual(history.entries.filter((entry) => entry.kind === "user").map((entry) => entry.text), ["retained", "replacement"]);
 });

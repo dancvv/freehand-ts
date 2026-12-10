@@ -481,9 +481,10 @@ export function readHistoryReplay(options: {
 		}
 	}
 
-	if (!sawUser && !sawRewind && !journal?.clipped) {
+	const rewindBeforeVisibleHistory = Boolean(journal?.clipped && sawRewind);
+	if (rewindBeforeVisibleHistory || (!sawUser && !sawRewind && !journal?.clipped)) {
 		const native = readNativeReplay(items, provider, storedImages);
-		if (entries.length === 0) {
+		if (rewindBeforeVisibleHistory || entries.length === 0) {
 			attachAlignedUserImages({
 				directory,
 				entries: native.replay.entries,
@@ -491,7 +492,7 @@ export function readHistoryReplay(options: {
 				allUsers: native.allUsers,
 				items,
 				storedImages,
-				allowSequentialFallback: true,
+				allowSequentialFallback: !rewindBeforeVisibleHistory,
 			});
 			return native.replay;
 		}
