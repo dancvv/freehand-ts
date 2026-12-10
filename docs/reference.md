@@ -61,6 +61,7 @@ Supported flags: `--check`, `--dry-run`, `--json`, `--force`, and `--registry <U
 | `packages/cli` | `@freehandts/cli` | `fht` / `freehandts` CLI, `CSI ?2026h` differential TUI, headless `-p` / `--json` modes, `fht acp`, `fht web`, and management subcommands |
 | `packages/desktop` | `@freehandts/desktop` | Cross-platform Electron workbench and standalone HTTP/WebSocket browser server |
 | `dist/freehandts-runtime.mjs` | — | Self-contained single-file container runtime built by `scripts/bundle-container.mjs` |
+| `integrations/harbor` | `freehandts-harbor` | Optional host-only Python adapter (`freehandts_harbor:FreehandTSAgent`) for Harbor benchmarks |
 | `dist/npm-package` | `freehandts` | Standalone npm distribution (zero required dependencies; optional prebuilt `@lydell/node-pty` for `fht web` terminal) built by `scripts/build-npm-package.mjs` |
 
 ## Runtime Contract & Upstream Compatibility
@@ -148,6 +149,16 @@ for await (const event of session.submitStream("Run the unit tests and summarize
 		process.stdout.write(event.delta);
 	}
 }
+```
+
+## Harbor Benchmarks
+
+The optional host-only Python adapter in [`integrations/harbor`](../integrations/harbor/README.md) runs `dist/freehandts-runtime.mjs` inside Harbor task containers (Node.js `>= 22.12.0` required in the container; no Python or Harbor dependency is added to `fht`):
+
+```sh
+npm run build
+uv pip install --python /path/to/harbor-venv/bin/python ./integrations/harbor
+harbor run -p tasks/<task> -a freehandts_harbor:FreehandTSAgent -m openai/gpt-6-astra --ak reasoning_effort=high
 ```
 
 ## Build, Test & Verification
