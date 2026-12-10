@@ -889,6 +889,11 @@ export function planSaveLoginConnection(data: JsonObject, target: LoginConnectio
 	const savedConfig: MutableJsonObject = existing
 		? { ...structuredClone(existing.config), ...structuredClone(target.config) }
 		: (structuredClone(target.config) as MutableJsonObject);
+	const previousModel = existing?.config["model"];
+	if (target.config["provider"] === "copilot" && target.config["model"] === DEFAULT_MODELS_BY_PROVIDER.copilot &&
+		typeof previousModel === "string" && previousModel.trim()) {
+		savedConfig["model"] = previousModel;
+	}
 	validateTargetProfileConfig(savedConfig);
 	const parsed = parseAgentConfig(savedConfig);
 	const previousModels = existing ? readSavedModelsArray(existing["models"]) : null;

@@ -407,10 +407,21 @@ export class CopilotClient {
 	assert.equal(valid.authState, "authenticated");
 	assert.equal(valid.login, "env-verified");
 
+	const selected = { ...COPILOT_CONNECTION, model: "gpt-5.4" };
+	const profile = { name: "Team account", config: selected, models: ["gpt-5.4"] };
+	writeSettings({ ...selected, active_connection: "team", connections: { team: profile } }, home);
 	const connected = await controller.handle({ action: "connect", makeDefault: true });
 	assert.equal(connected.authenticated, true);
 	assert.equal(connected.flow.state, "completed");
 	assert.equal(existsSync(join(home, "copilot-sdk")), false);
-	assert.equal(loadSettings(home).provider, "copilot");
-	assert.equal(loadSettings(home).active_connection, "copilot");
+	assert.equal(loadSettings(home).active_connection, "team");
+	assert.equal(loadSettings(home).model, "gpt-5.4");
+	assert.deepEqual(loadSettings(home).connections.team, profile);
+
+	delete process.env.COPILOT_GITHUB_TOKEN;
+	mkdirSync(join(home, "copilot-sdk", "cwd"), { recursive: true });
+	const stale = readDesktopSettings(home, null).copilot;
+	assert.equal(stale.savedState, false);
+	assert.equal(stale.authState, "unauthenticated");
+	assert.equal(stale.authenticated, false);
 });
