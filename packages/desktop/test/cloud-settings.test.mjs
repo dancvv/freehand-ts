@@ -269,13 +269,12 @@ test("web server serves cloud preset UI controls and handles cloud profile add/e
 	});
 	t.after(() => server.close());
 
-	const bootstrap = await fetch(server.launchUrl, { redirect: "manual" });
-	assert.equal(bootstrap.status, 302);
-	const cookie = (bootstrap.headers.get("set-cookie") ?? "").split(";")[0];
-	assert.ok(cookie);
-
-	const htmlRes = await fetch(server.baseUrl, { headers: { cookie } });
+	const launch = new URL(server.launchUrl);
+	const token = new URLSearchParams(launch.hash.slice(1)).get("token");
+	assert.ok(token);
+	const htmlRes = await fetch(launch);
 	assert.equal(htmlRes.status, 200);
+	assert.equal(htmlRes.headers.get("set-cookie"), null);
 	const html = await htmlRes.text();
 	assert.match(html, /id="settings-cloud-preset"/);
 	assert.match(html, /id="settings-cloud-place"/);
@@ -286,7 +285,8 @@ test("web server serves cloud preset UI controls and handles cloud profile add/e
 		const res = await fetch(`${server.baseUrl}/api/rpc/${encodeURIComponent(channel)}`, {
 			method: "POST",
 			headers: {
-				cookie,
+				authorization: `Bearer ${token}`,
+				origin: launch.origin,
 				"content-type": "application/json",
 				"x-freehand-window-id": "cloud_test_win",
 			},
