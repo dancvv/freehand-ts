@@ -822,6 +822,8 @@ test("buildUpgradeCommand generates safe per-manager commands for POSIX and Wind
 		args: [
 			"install",
 			"-g",
+			"--no-prefer-offline",
+			"--prefer-online",
 			"--prefix",
 			"/tmp/my prefix",
 			"--omit=optional",
@@ -830,7 +832,7 @@ test("buildUpgradeCommand generates safe per-manager commands for POSIX and Wind
 			"freehandts@0.2.0",
 		],
 		display:
-			"/Users/alice/.nvm/node/bin/npm install -g --prefix '/tmp/my prefix' --omit=optional --registry https://reg.example freehandts@0.2.0",
+			"/Users/alice/.nvm/node/bin/npm install -g --no-prefer-offline --prefer-online --prefix '/tmp/my prefix' --omit=optional --registry https://reg.example freehandts@0.2.0",
 		useShell: false,
 	});
 
@@ -857,7 +859,7 @@ test("buildUpgradeCommand generates safe per-manager commands for POSIX and Wind
 		},
 	);
 	assert.equal(fallbackNpm.executable, "npm");
-	assert.deepEqual(fallbackNpm.args, ["install", "-g", "--prefix", "/usr/local", "freehandts@next"]);
+	assert.deepEqual(fallbackNpm.args, ["install", "-g", "--no-prefer-offline", "--prefer-online", "--prefix", "/usr/local", "freehandts@next"]);
 
 	// Windows npm prefers node.exe + npm-cli.js with useShell: false and readable display.
 	const npmWin: Extract<Installation, { kind: "global-package" }> = {
@@ -884,7 +886,7 @@ test("buildUpgradeCommand generates safe per-manager commands for POSIX and Wind
 	assert.equal(winNpmCli.useShell, false);
 	assert.equal(
 		winNpmCli.display,
-		'npm install -g --prefix "C:\\Users\\Alice Smith\\AppData\\Roaming\\npm" --omit=optional freehandts@latest',
+		'npm install -g --no-prefer-offline --prefer-online --prefix "C:\\Users\\Alice Smith\\AppData\\Roaming\\npm" --omit=optional freehandts@latest',
 	);
 
 	const winNpmFallback = buildUpgradeCommand(npmWin, {
@@ -1128,7 +1130,7 @@ test("runUpdateCommand covers help, invalid args, check, dry-run, skip, force, d
 		});
 		assert.equal(code, 0);
 		assert.match(err.text(), /Warning: registry lookup failed/);
-		assert.match(out.text(), /Would run: \/usr\/local\/bin\/npm install -g --prefix \/usr\/local --omit=optional freehandts@latest/);
+		assert.match(out.text(), /Would run: \/usr\/local\/bin\/npm install -g --no-prefer-offline --prefer-online --prefix \/usr\/local --omit=optional freehandts@latest/);
 	}
 
 	// Up-to-date and ahead skip without --force.
@@ -1308,6 +1310,7 @@ test("runUpdateCommand executes real child process in tmpdir and keeps --json st
 	assert.equal(report.latestVersion, "0.2.0");
 	assert.match(report.message, /Updated freehandts: 0\.1\.4 -> 0\.2\.0/);
 	assert.match(err.text(), /NOISY_CHILD_STDOUT/);
+	assert.match(err.text(), /"--no-prefer-offline","--prefer-online"/);
 	assert.match(err.text(), new RegExp(realpathSync(tmpdir()).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 	assert.match(err.text(), /--omit=optional/);
 	assert.match(err.text(), /https:\/\/custom\.registry\.test/);
@@ -1424,7 +1427,7 @@ test("runUpdateCommand prints safe manual guidance for non-global installs witho
 
 	// Local project manager-specific instructions.
 	for (const [lockfile, expectedCmd] of [
-		[null, "npm install freehandts@0.3.0"],
+		[null, "npm install --no-prefer-offline --prefer-online freehandts@0.3.0"],
 		["pnpm-lock.yaml", "pnpm add freehandts@0.3.0"],
 		["bun.lock", "bun add freehandts@0.3.0"],
 		["yarn.lock", "yarn add freehandts@0.3.0"],
@@ -1458,7 +1461,7 @@ test("runUpdateCommand prints safe manual guidance for non-global installs witho
 
 	// Ephemeral runners.
 	for (const [entryPath, expectedRerun] of [
-		["/home/u/.npm/_npx/1/node_modules/freehandts/dist/bin.mjs", "npx -y freehandts@next"],
+		["/home/u/.npm/_npx/1/node_modules/freehandts/dist/bin.mjs", "npx -y --no-prefer-offline --prefer-online freehandts@next"],
 		["/home/u/.cache/pnpm/dlx/1/node_modules/freehandts/dist/bin.mjs", "pnpm dlx freehandts@next"],
 		["/tmp/bunx-1000-freehandts/node_modules/freehandts/dist/bin.mjs", "bunx freehandts@next"],
 	] as const) {
@@ -1479,7 +1482,7 @@ test("runUpdateCommand prints safe manual guidance for non-global installs witho
 		});
 		assert.equal(code, 0);
 		assert.ok(out.text().includes(expectedRerun), `missing ${expectedRerun} in ${out.text()}`);
-		assert.ok(out.text().includes("npm install -g freehandts"));
+		assert.ok(out.text().includes("npm install -g --no-prefer-offline --prefer-online freehandts"));
 	}
 
 	// Unknown.
@@ -1501,7 +1504,7 @@ test("runUpdateCommand prints safe manual guidance for non-global installs witho
 		});
 		assert.equal(code, 0);
 		assert.ok(out.text().includes("/mystery/bin.mjs"));
-		assert.ok(out.text().includes("npm install -g freehandts@latest"));
+		assert.ok(out.text().includes("npm install -g --no-prefer-offline --prefer-online freehandts@latest"));
 	}
 });
 
