@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
-	AuthStore, OpenAIResponsesProvider, cloudConnection,
+	AuthStore, OpenAIResponsesProvider, cloudConnection, cloudProfileKeyName,
 	type NormalizedModelResponse, type ProviderSendContext,
 } from "@freehandts/core";
 import { readSettings, writeSettings } from "@freehandts/host";
@@ -17,6 +17,10 @@ test("check uses the requested account and deployment without changing the defau
 	t.after(() => rmSync(home, { force: true, recursive: true }));
 	const azure = cloudConnection("azure", { resource: "test-resource", deployment: "test-deployment" });
 	const second = cloudConnection("azure", { resource: "second-resource", deployment: "other-deployment" });
+	const keys = {
+		first: cloudProfileKeyName(azure.config.api_key_env!, "first"),
+		teammate: cloudProfileKeyName(azure.config.api_key_env!, "teammate"),
+	};
 	const config = {
 		active_connection: "openai",
 		connections: {
@@ -24,7 +28,9 @@ test("check uses the requested account and deployment without changing the defau
 				name: "OpenAI API",
 				config: { provider: "openai-responses", auth: "api_key", api_key_env: "FHT_TEST_SELECTED_KEY", model: "default-model" },
 			},
-			first: azure, second,
+			first: { name: "First account", config: { ...azure.config, api_key_env: keys.first } },
+			teammate: { name: "Team account", config: { ...azure.config, api_key_env: keys.teammate } },
+			second,
 		},
 	};
 	writeSettings(config, home);
@@ -34,7 +40,12 @@ test("check uses the requested account and deployment without changing the defau
 			subject: "fixture", client_id: "fixture", ext_agent_host_id: "fixture", plan_usage: true,
 			access_token: "fixture-plan-token", refresh_token: "fixture-refresh", expires_at: Date.now() / 1000 + 3600,
 		} },
-		api_keys: { FHT_TEST_SELECTED_KEY: "fixture-api-key", [azure.config.api_key_env!]: "fixture-deployment-key", [second.config.api_key_env!]: "fixture-second-key" },
+		api_keys: {
+			FHT_TEST_SELECTED_KEY: "fixture-api-key",
+			[keys.first]: "fixture-deployment-key",
+			[keys.teammate]: "fixture-team-key",
+			[second.config.api_key_env!]: "fixture-second-key",
+		},
 	});
 
 	const seen: string[][] = [];
@@ -65,10 +76,12 @@ test("check uses the requested account and deployment without changing the defau
 	assert.equal(seen.length, 1);
 	await check("conn:first");
 	assert.deepEqual(seen[1], ["api_key", "fixture-deployment-key", "test-deployment", azure.config.api_base]);
+	assert.equal((await check("azure", "--api-base", azure.config.api_base)).code, 2);
+	await check("conn:teammate");
+	assert.deepEqual(seen[2], ["api_key", "fixture-team-key", "test-deployment", azure.config.api_base]);
 	assert.equal((await check("toString")).code, 2);
 	await check("azure", "--api-base", second.config.api_base, "--model", "updated-deployment");
-	assert.equal(seen[2]?.[2], "updated-deployment");
-	assert.equal(seen[2]?.[3], second.config.api_base);
+	assert.deepEqual(seen[3], ["api_key", "fixture-second-key", "updated-deployment", second.config.api_base]);
 	assert.equal((await check("azure", "--api-base", "https://example.invalid/v1")).code, 2);
 	assert.deepEqual(readSettings(home), config);
 });
