@@ -247,7 +247,7 @@ function wrapCodeFence(text: string, lang = ""): string {
 }
 
 function isIgnoredElement(el: HTMLElement): boolean {
-	return el.tagName === "FIGCAPTION" || el.classList.contains("markdown-image-figure");
+	return el.tagName === "FIGCAPTION" || el.classList.contains("markdown-image-figure") || el.classList.contains("user-images");
 }
 
 function escapeMarkdownText(text: string): string {
@@ -307,6 +307,15 @@ function serializeNodes(parent: Node, inlineOnly = false): string {
 		const el = node as HTMLElement;
 		const tag = el.tagName;
 		if (isIgnoredElement(el)) continue;
+		if (el.dataset.mathRaw) {
+			if (el.classList.contains("display") && tag === "DIV" && !inlineOnly) {
+				flush();
+				blocks.push(el.dataset.mathRaw);
+			} else {
+				inline += el.dataset.mathRaw;
+			}
+			continue;
+		}
 		const marker = INLINE_MARK[tag];
 		if (tag === "BR") inline += "  \n";
 		else if (tag === "CODE") inline += wrapCodeSpan(el.textContent ?? "");

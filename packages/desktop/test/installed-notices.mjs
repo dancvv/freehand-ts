@@ -21,6 +21,7 @@ export async function verifyInstalledNotices(app, platform, arch) {
 		["THIRD_PARTY_NOTICES.md", join(repo, "THIRD_PARTY_NOTICES.md")],
 		["node_modules/@freehandts/core/THIRD_PARTY_NOTICES.md", join(repo, "packages/core/THIRD_PARTY_NOTICES.md")],
 		["dist/marked-LICENSE.txt", join(repo, "node_modules/marked/LICENSE")],
+		["dist/temml-LICENSE.txt", join(repo, "node_modules/temml/LICENSE")],
 		["dist/xterm-LICENSE.txt", join(repo, "node_modules/@xterm/xterm/LICENSE")],
 		["dist/xterm-addon-fit-LICENSE.txt", join(repo, "node_modules/@xterm/addon-fit/LICENSE")],
 		["node_modules/@lydell/node-pty/LICENSE", join(repo, "node_modules/@lydell/node-pty/LICENSE")],

@@ -78,6 +78,19 @@ export type DraftPreviewRequest =
 	| { readonly kind: "text"; readonly name: string; readonly text: string; readonly size: number }
 	| { readonly kind: "image"; readonly name: string; readonly dataUrl: string };
 
+export interface ComposerImagePreviewItem {
+	readonly hash: string;
+	readonly name: string;
+	readonly dataUrl?: string;
+	readonly load: () => Promise<string>;
+}
+
+export interface ComposerImagePreviewRequest {
+	readonly images: readonly ComposerImagePreviewItem[];
+	readonly initialIndex: number;
+	readonly returnFocusTo: HTMLElement;
+}
+
 function measureUtf8Bytes(text: string): number {
 	return typeof TextEncoder === "function" ? new TextEncoder().encode(text).byteLength : text.length;
 }
@@ -102,6 +115,7 @@ export class ComposerEditor {
 	private shiftPastePending = false;
 	private readonly deferredBySession = new Map<string, DeferredSessionAttachments>();
 	private readonly imagePreviews = new Map<string, string>();
+	private readonly hydratingPreviews = new Set<string>();
 
 	public constructor(
 		private readonly api: DesktopBridge,
@@ -112,6 +126,7 @@ export class ComposerEditor {
 		private readonly hooks?: {
 			readonly onNotice?: (text: string) => void;
 			readonly onPreview?: (item: DraftPreviewRequest) => void;
+			readonly onImagePreview?: (request: ComposerImagePreviewRequest) => void;
 		},
 	) {
 		prompt.addEventListener("input", () => {
@@ -212,6 +227,7 @@ export class ComposerEditor {
 		}
 
 		this.paint();
+		this.hydrateImagePreviews();
 		if (mergedDeferred) {
 			this.changed();
 		}
@@ -252,6 +268,10 @@ export class ComposerEditor {
 		this.persistSuspended = suspended;
 	}
 
+	public cachedImagePreview(hash: string): string | undefined {
+		return this.imagePreviews.get(hash);
+	}
+
 	public applyContent(body: ComposerContent, expectedSessionId?: string, persist = true): boolean {
 		if (!this.canInsert(expectedSessionId)) return false;
 		this.foldedPrefix = "";
@@ -260,6 +280,7 @@ export class ComposerEditor {
 		this.files = [...(body.files ?? [])];
 		this.comments = [...body.comments];
 		this.paint();
+		this.hydrateImagePreviews();
 		if (persist) {
 			this.changed();
 		} else {
@@ -685,6 +706,43 @@ export class ComposerEditor {
 		if (url) this.imagePreviews.set(hash, url);
 	}
 
+	private async loadDraftImagePreview(sessionId: string, image: ImageReference): Promise<string> {
+		const cached = this.imagePreviews.get(image.hash);
+		if (cached) return cached;
+		if (typeof this.api.sessionImage !== "function") {
+			throw new Error("Image preview is unavailable.");
+		}
+		const loaded = await result(this.api.sessionImage(sessionId, { kind: "draft", hash: image.hash, name: image.name }));
+		if (/^data:image\/(png|jpeg|gif|webp);base64,/.test(loaded.dataUrl)) {
+			this.imagePreviews.set(image.hash, loaded.dataUrl);
+		}
+		return loaded.dataUrl;
+	}
+
+	private hydrateImagePreviews(): void {
+		const sessionId = this.sessionId;
+		if (!sessionId || typeof this.api.sessionImage !== "function") return;
+		const generation = this.generation;
+		for (const image of this.images) {
+			if (this.imagePreviews.has(image.hash)) continue;
+			const key = `${sessionId}:${image.hash}`;
+			if (this.hydratingPreviews.has(key)) continue;
+			this.hydratingPreviews.add(key);
+			void this.loadDraftImagePreview(sessionId, image)
+				.then(() => {
+					if (this.sessionId === sessionId && this.generation === generation) {
+						this.paint();
+					}
+				})
+				.catch(() => {
+					// Unavailable draft thumbnails fall back silently to filename chips.
+				})
+				.finally(() => {
+					this.hydratingPreviews.delete(key);
+				});
+		}
+	}
+
 	private deferredFor(sessionId: string): DeferredSessionAttachments {
 		let entry = this.deferredBySession.get(sessionId);
 		if (!entry) {
@@ -825,18 +883,49 @@ export class ComposerEditor {
 				return;
 			}
 			const thumbUrl = this.imagePreviews.get(hash);
-			const chip = el("figure", undefined, thumbUrl && this.hooks?.onPreview ? "composer-image-chip is-clickable" : "composer-image-chip");
+			const canOpenGroup = Boolean(this.hooks?.onImagePreview && this.sessionId);
+			const canOpenLegacy = Boolean(thumbUrl && this.hooks?.onPreview);
+			const chip = el("figure", undefined, canOpenGroup || canOpenLegacy ? "composer-image-chip is-clickable" : "composer-image-chip");
+			chip.dataset.imageHash = hash;
+			const openPreview = (triggerEl: HTMLElement): void => {
+				const sessionId = this.sessionId;
+				if (this.hooks?.onImagePreview && sessionId) {
+					const snapshot = [...this.images];
+					this.hooks.onImagePreview({
+						images: snapshot.map((item) => {
+							const cached = this.imagePreviews.get(item.hash);
+							return {
+								hash: item.hash,
+								name: item.name,
+								...(cached ? { dataUrl: cached } : {}),
+								load: () => this.loadDraftImagePreview(sessionId, item),
+							};
+						}),
+						initialIndex: index,
+						returnFocusTo: triggerEl,
+					});
+					return;
+				}
+				if (thumbUrl && this.hooks?.onPreview) {
+					this.hooks.onPreview({ kind: "image", name, dataUrl: thumbUrl });
+				}
+			};
+
+			const previewBtn = el("button", undefined, "composer-image-preview");
+			previewBtn.type = "button";
+			previewBtn.setAttribute("aria-label", `Preview image: ${name}`);
+			previewBtn.title = `Preview image: ${name}`;
 			if (thumbUrl) {
 				const img = el("img", undefined, "composer-image-thumb");
 				img.src = thumbUrl;
 				img.alt = name;
-				chip.append(img);
-				if (this.hooks?.onPreview) {
-					chip.addEventListener("click", (event) => {
-						if (event.target instanceof Element && event.target.closest("button")) return;
-						this.hooks?.onPreview?.({ kind: "image", name, dataUrl: thumbUrl });
-					});
-				}
+				previewBtn.append(img);
+			}
+			previewBtn.append(el("span", name, "composer-image-name"));
+			if (canOpenGroup || canOpenLegacy) {
+				previewBtn.addEventListener("click", () => openPreview(previewBtn));
+			} else {
+				previewBtn.disabled = true;
 			}
 			const remove = makeButton("×", () => {
 				this.mutationSeq += 1;
@@ -846,7 +935,7 @@ export class ComposerEditor {
 				this.prompt.focus?.();
 			}, "quiet icon-button composer-chip-remove", `Remove image: ${name}`);
 			remove.title = `Remove image: ${name}`;
-			chip.append(el("figcaption", name, "composer-image-name"), remove);
+			chip.append(previewBtn, remove);
 			nodes.push(chip);
 		});
 

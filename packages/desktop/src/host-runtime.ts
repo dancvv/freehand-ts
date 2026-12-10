@@ -260,6 +260,7 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 	transport.handleSessionBound(channels.recoverDraft, (id) => workspace.recoverDraft(id), "value");
 	transport.handleSessionBound(channels.saveDraft, (value) => workspace.saveDraft(value));
 	transport.handleSessionBound(channels.addImage, (value) => workspace.addImage(value));
+	transport.handleSessionBound(channels.sessionImage, (value) => workspace.readSessionImage(value));
 	transport.handle(channels.submit, (value, win) => {
 		if (isJsonObject(value)) assertSessionTargetField(workspace.selectedSession(win.id), value);
 		return workspace.submit(value);
