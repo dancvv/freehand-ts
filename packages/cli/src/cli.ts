@@ -15,6 +15,7 @@ import {
 	connectionApiKey,
 	COPILOT_CONNECTION,
 	copilotAvailable,
+	copilotExistingStatus,
 	copilotLogin,
 	copilotLogout,
 	copilotModels,
@@ -192,6 +193,30 @@ async function readCloudField(input: Readable, output: Writable, label: string, 
 	}
 }
 
+function openExternalBrowserUrl(url: string, platform: NodeJS.Platform = process.platform): void {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return;
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+		return;
+	}
+	const safeUrl = parsed.toString();
+	const cmd = platform === "darwin" ? "open" : platform === "win32" ? "rundll32.exe" : "xdg-open";
+	const args = platform === "win32" ? ["url.dll,FileProtocolHandler", safeUrl] : [safeUrl];
+	try {
+		const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+		child.on("error", () => {
+			// Ignore missing browser launcher so URL/code stays visible and login polling continues.
+		});
+		child.unref();
+	} catch {
+		// Ignore synchronous spawn failures (e.g. missing launcher).
+	}
+}
+
 function whichBinary(name: string): string | null {
 	const pathEnv = process.env["PATH"] ?? "";
 	const sep = process.platform === "win32" ? ";" : ":";
@@ -297,7 +322,7 @@ function printHelp(out: Writable): void {
 			"  acp [--help]             Run Agent Client Protocol (ACP v1) server over stdio",
 			"  web [dir] [--port N] [--host ADDR] [--no-open]  Launch local browser workspace (no Python required)",
 			"  login [service]          Connect ChatGPT, Copilot, Bedrock, Azure, Vertex or an API-key service",
-			"  login copilot [--allow-plaintext] [--default] [--no-browser]  Sign in with GitHub Copilot",
+			"  login copilot [--allow-plaintext] [--default] [--new-account] [--no-browser]  Sign in with GitHub Copilot",
 			"  login bedrock[-openai] [--region REGION]  Configure Amazon Bedrock",
 			"  login azure[-claude] --resource NAME --deployment NAME  Configure Azure",
 			"  login vertex[-claude] --project ID [--location LOCATION]  Use Google ADC",
@@ -822,6 +847,16 @@ async function handleLoginCommand(
 
 	if (service === "copilot" && !keyEnv) {
 		try {
+			if (!newAccount) {
+				const existing = await copilotExistingStatus(io.homeDir).catch(() => null);
+				if (existing?.authenticated) {
+					configuredSandboxMode(io.homeDir);
+					await saveLoginConnection("copilot", "GitHub Copilot", COPILOT_CONNECTION, makeDefault, io.homeDir);
+					io.stdout.write(`Signed in with GitHub Copilot${existing.login ? ` as ${existing.login}` : ""}.\n`);
+					io.stdout.write("Requests use your Copilot subscription and are subject to its usage limits and billing.\n");
+					return 0;
+				}
+			}
 			let consented = allowPlaintext;
 			if (!consented) {
 				io.stderr.write(`${copilotStorageNotice(io.homeDir)}\n`);
@@ -843,8 +878,7 @@ async function handleLoginCommand(
 				(url, code) => {
 					io.stderr.write(`Open ${url} and enter ${code}.\n`);
 					if (!noBrowser) {
-						const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
-						spawn(opener, [url], { stdio: "ignore", detached: true }).unref();
+						openExternalBrowserUrl(url);
 					}
 				},
 				{ allowPlaintext: true },
@@ -964,8 +998,7 @@ async function handleLoginCommand(
 			openBrowser: noBrowser
 				? undefined
 				: (url) => {
-						const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
-						spawn(opener, [url], { stdio: "ignore", detached: true }).unref();
+						openExternalBrowserUrl(url);
 					},
 		});
 		io.stdout.write(`Signed in with ChatGPT as ${account.email ?? account.subject}.\n`);
@@ -2055,14 +2088,7 @@ async function handleWebCommand(
 		io.stdout.write("Press Ctrl+C to stop.\n");
 
 		if (!noOpen) {
-			try {
-				const openCmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-				const openArgs = process.platform === "win32" ? ["/c", "start", "", running.launchUrl] : [running.launchUrl];
-				const child = spawn(openCmd, openArgs, { stdio: "ignore", detached: true });
-				child.unref();
-			} catch {
-				/* ignore browser launch failure */
-			}
+			openExternalBrowserUrl(running.launchUrl);
 		}
 
 		await stopped;

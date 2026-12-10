@@ -6,6 +6,8 @@ export {
 	COPILOT_SDK_VERSION,
 	CopilotError,
 	copilotAvailable,
+	copilotExistingStatus,
+	copilotHasSavedState,
 	copilotInstallHint,
 	copilotLogin,
 	copilotLogout,

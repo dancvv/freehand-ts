@@ -791,9 +791,13 @@ export async function saveLoginConnection(
 	config: JsonObject,
 	makeDefault: boolean,
 	homeDir: string = freehandHome(),
-): Promise<void> {
+	options?: { readonly shouldCommit?: () => boolean },
+): Promise<boolean> {
 	validateCredentialTarget(parseAgentConfig(config));
-	await withSettingsLock(() => {
+	return await withSettingsLock(() => {
+		if (options?.shouldCommit && !options.shouldCommit()) {
+			return false;
+		}
 		const settings = readSettings(homeDir);
 		syncConnection(settings);
 		const profiles: MutableJsonObject = isJsonObject(settings["connections"]) ? { ...settings["connections"] } : {};
@@ -829,7 +833,11 @@ export async function saveLoginConnection(
 			active = id;
 		}
 		settings["active_connection"] = active;
+		if (options?.shouldCommit && !options.shouldCommit()) {
+			return false;
+		}
 		writeSettings(settings, homeDir);
+		return true;
 	}, homeDir);
 }
 

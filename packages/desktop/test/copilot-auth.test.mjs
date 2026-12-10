@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { COPILOT_CONNECTION, COPILOT_SDK_VERSION } from "@freehandts/core";
-import { loadSettings } from "@freehandts/host";
+import { loadSettings, withSettingsLock, writeSettings } from "@freehandts/host";
+import { CopilotAuthController } from "../dist/copilot-auth.js";
 import { probeDesktopConnection, readDesktopSettings, saveKey } from "../dist/settings.js";
 import { DesktopWorkspace } from "../dist/workspace.js";
 import { startWebServer } from "../dist/web-server.js";
@@ -226,4 +227,192 @@ test("Desktop & Web Copilot auth enforces plaintext consent, surfaces device cod
 	assert.equal(canceled.data.flow.state, "idle");
 	await new Promise((r) => setTimeout(r, 30));
 	assert.ok(state.canceledFlows.length >= 1, "Expected cancel-login to cancel the SDK flow");
+});
+
+test("Desktop settings.lock race: canceling or superseding a flow while blocked on settings.lock never overwrites the existing gateway default", async (t) => {
+	const home = mkdtempSync(join(tmpdir(), "fht-desktop-copilot-race-"));
+	const stateKey = "__fhDesktopCopilotRaceState";
+	t.after(() => {
+		delete globalThis[stateKey];
+		rmSync(home, { recursive: true, force: true });
+	});
+
+	installFixtureSdk(home, fixtureModule(stateKey));
+	const gatewayConfig = {
+		provider: "openai-responses",
+		model: "gw-model",
+		auth: "api_key",
+		api_base: "https://gw.example.test/v1",
+		gateway: { api_base: "https://gw.example.test/v1" },
+		active_connection: "gw",
+		connections: {
+			gw: {
+				name: "Corporate Gateway",
+				config: {
+					provider: "openai-responses",
+					model: "gw-model",
+					auth: "api_key",
+					api_base: "https://gw.example.test/v1",
+					gateway: { api_base: "https://gw.example.test/v1" },
+				},
+			},
+		},
+	};
+	writeSettings(gatewayConfig, home);
+
+	const controller = new CopilotAuthController(home);
+	t.after(() => controller.dispose());
+
+	// 1. Hold settings.lock (config.lock) while begin-login (makeDefault: true) finishes SDK auth and waits to commit config.json.
+	let releaseLock = null;
+	const lockAcquired = new Promise((resolve) => {
+		void withSettingsLock(async () => {
+			resolve();
+			await new Promise((r) => { releaseLock = r; });
+		}, home);
+	});
+	await lockAcquired;
+
+	let savedCallbacks = 0;
+	const began = await controller.handle({ action: "begin-login", allowPlaintext: true, makeDefault: true }, () => {
+		savedCallbacks += 1;
+	});
+	assert.equal(began.flow.state, "device-code");
+
+	// Give the background flow time to complete SDK advance() and block on settings.lock.
+	await new Promise((r) => setTimeout(r, 80));
+
+	// Cancel while blocked on settings.lock.
+	const afterCancel = await controller.handle({ action: "cancel-login" });
+	assert.equal(afterCancel.flow.state, "idle");
+
+	// Release settings.lock and verify the canceled flow does NOT switch default away from the gateway.
+	releaseLock();
+	await new Promise((r) => setTimeout(r, 120));
+
+	const afterRelease = loadSettings(home);
+	assert.equal(afterRelease.active_connection, "gw", "Canceled login must not switch active_connection to copilot");
+	assert.equal(afterRelease.provider, "openai-responses");
+	assert.equal(savedCallbacks, 0);
+
+	// 2. Superseded flow race: Flow 1 (makeDefault: true) blocks on settings.lock; Flow 2 (makeDefault: false) starts before lock releases.
+	let releaseLock2 = null;
+	const lockAcquired2 = new Promise((resolve) => {
+		void withSettingsLock(async () => {
+			resolve();
+			await new Promise((r) => { releaseLock2 = r; });
+		}, home);
+	});
+	await lockAcquired2;
+
+	await controller.handle({ action: "begin-login", allowPlaintext: true, makeDefault: true });
+	await new Promise((r) => setTimeout(r, 80));
+
+	// Supersede with Flow 2 (makeDefault: false).
+	const state = globalThis[stateKey];
+	state.holdAdvance = true;
+	const flow2 = await controller.handle({ action: "begin-login", allowPlaintext: true, makeDefault: false });
+	assert.equal(flow2.flow.state, "device-code");
+
+	// Release lock so stale Flow 1 wakes up first — it must NOT commit makeDefault: true!
+	releaseLock2();
+	await new Promise((r) => setTimeout(r, 120));
+	assert.equal(loadSettings(home).active_connection, "gw", "Superseded makeDefault:true flow must not overwrite default");
+
+	// Now let Flow 2 (makeDefault: false) finish: copilot is added to connections, but gateway stays default.
+	state.holdAdvance = false;
+	state.releaseAdvance();
+	for (let i = 0; i < 30; i += 1) {
+		const snap = await controller.handle({ action: "poll-login" });
+		if (snap.flow.state === "completed") break;
+		await new Promise((r) => setTimeout(r, 20));
+	}
+	const finalSettings = loadSettings(home);
+	assert.equal(finalSettings.active_connection, "gw", "Flow 2 with makeDefault:false must preserve gateway as default");
+	assert.ok(finalSettings.connections?.copilot, "Flow 2 should still save copilot profile");
+});
+
+test("Desktop/Web distinguishes credential presence (envToken/savedState) from verified authState (unauthenticated/unverified/invalid/offline/authenticated) and supports connect reuse", async (t) => {
+	const home = mkdtempSync(join(tmpdir(), "fht-desktop-copilot-states-"));
+	const stateKey = "__fhDesktopCopilotStates";
+	const prevToken = process.env.COPILOT_GITHUB_TOKEN;
+	delete process.env.COPILOT_GITHUB_TOKEN;
+	t.after(() => {
+		delete globalThis[stateKey];
+		if (prevToken === undefined) delete process.env.COPILOT_GITHUB_TOKEN;
+		else process.env.COPILOT_GITHUB_TOKEN = prevToken;
+		rmSync(home, { recursive: true, force: true });
+	});
+
+	installFixtureSdk(
+		home,
+		`
+const state = { mode: "env" };
+globalThis[${JSON.stringify(stateKey)}] = state;
+export const RuntimeConnection = { forSpawnedStdio: (o) => ({ kind: "spawned-stdio", ...o }) };
+export class CopilotClient {
+	constructor(opts) { this.opts = opts; }
+	async getAuthStatus() {
+		if (state.mode === "offline") throw new Error("network down");
+		const tok = this.opts.runtime.env.COPILOT_GITHUB_TOKEN || "";
+		if (tok === "ghu_good") return { isAuthenticated: true, login: "env-verified" };
+		return { isAuthenticated: false, login: "" };
+	}
+	async stop() { return []; }
+	async forceStop() {}
+}
+`,
+	);
+
+	const controller = new CopilotAuthController(home);
+	t.after(() => controller.dispose());
+
+	// 1. No env token, no saved state -> unauthenticated.
+	const noCred = readDesktopSettings(home, null).copilot;
+	assert.equal(noCred?.authenticated, false);
+	assert.equal(noCred?.envToken, false);
+	assert.equal(noCred?.savedState, false);
+	assert.equal(noCred?.authState, "unauthenticated");
+
+	// 2. Invalid env token set -> before live check: unverified (NOT authenticated!).
+	process.env.COPILOT_GITHUB_TOKEN = "ghu_bad";
+	const unverified = readDesktopSettings(home, null).copilot;
+	assert.equal(unverified?.authenticated, false, "Env token presence alone must never mark authenticated:true");
+	assert.equal(unverified?.envToken, true);
+	assert.equal(unverified?.verified, false);
+	assert.equal(unverified?.authState, "unverified");
+
+	// 3. Live SDK check rejects invalid env token -> invalid (NOT authenticated!), and copilot-sdk/ is still not created.
+	const invalid = await controller.handle({ action: "status" });
+	assert.equal(invalid.authenticated, false);
+	assert.equal(invalid.envToken, true);
+	assert.equal(invalid.verified, true);
+	assert.equal(invalid.authState, "invalid");
+	assert.equal(existsSync(join(home, "copilot-sdk")), false);
+
+	// 4. Runtime offline/error -> offline (NOT authenticated!).
+	globalThis[stateKey].mode = "offline";
+	const offline = await controller.handle({ action: "status" });
+	assert.equal(offline.authenticated, false);
+	assert.equal(offline.envToken, true);
+	assert.equal(offline.verified, false);
+	assert.equal(offline.authState, "offline");
+	assert.ok(offline.statusError);
+
+	// 5. Valid env token -> live status reports authenticated + verified, and `connect` reuses it without plaintext consent or copilot-sdk/.
+	globalThis[stateKey].mode = "env";
+	process.env.COPILOT_GITHUB_TOKEN = "ghu_good";
+	const valid = await controller.handle({ action: "status" });
+	assert.equal(valid.authenticated, true);
+	assert.equal(valid.envToken, true);
+	assert.equal(valid.verified, true);
+	assert.equal(valid.authState, "authenticated");
+	assert.equal(valid.login, "env-verified");
+
+	const connected = await controller.handle({ action: "connect", makeDefault: true });
+	assert.equal(connected.authenticated, true);
+	assert.equal(connected.flow.state, "completed");
+	assert.equal(existsSync(join(home, "copilot-sdk")), false);
+	assert.equal(loadSettings(home).provider, "copilot");
+	assert.equal(loadSettings(home).active_connection, "copilot");
 });
