@@ -7,7 +7,6 @@ import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
-	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -30,16 +29,22 @@ import {
 	atomicWriteJson,
 	forkSession,
 	keptRecordPrefixLength,
+	listStoredImages,
+	readMessageRecords,
 	readTranscriptItems,
 	readTranscriptItemsOrNull,
+	SAFE_PICTURE_NAME,
 	SnapshotConflict,
 	SnapshotError,
 	Snapshots,
 	SnapshotStalePreviewError,
 	type MatchableUserTurn,
+	type MessageRecord,
 	type MessageRecordAlignment,
 	type SnapshotRestoreFileStat,
 } from "@freehandts/host";
+
+export { listStoredImages, readMessageRecords, type MessageRecord };
 
 export type RewindMode = "conversation" | "code" | "both";
 
@@ -96,14 +101,6 @@ export interface RewindOptions extends HistorySelectionOptions {
 	readonly requireEnd?: boolean;
 }
 
-export interface MessageRecord {
-	readonly items?: number;
-	readonly commit?: string | null;
-	readonly text: string;
-	readonly time: number;
-	readonly pictures?: readonly string[];
-}
-
 export interface AskedMessage {
 	readonly n: number;
 	readonly text: string;
@@ -158,7 +155,6 @@ export interface RecordedMessageHandle {
 	readonly pictures: readonly string[];
 }
 
-const SAFE_PICTURE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UNCERTAIN_HISTORY_MESSAGE = "Cannot safely determine which saved messages to keep at this point.";
 const AMBIGUOUS_CHECKPOINT_MESSAGE =
 	"Cannot determine which saved file checkpoint belongs to this message.";
@@ -202,25 +198,6 @@ function parseDataUrl(url: string): { readonly mediaType: string; readonly bytes
 		return { mediaType: match[1], bytes: Buffer.from(match[2], "base64") };
 	} catch {
 		return null;
-	}
-}
-
-export function listStoredImages(sessionDir: string): string[] {
-	const folder = join(sessionDir, "images");
-	if (!existsSync(folder)) return [];
-	try {
-		return readdirSync(folder)
-			.filter((name) => SAFE_PICTURE_NAME.test(name) && !name.includes(".."))
-			.filter((name) => {
-				try {
-					return lstatSync(join(folder, name)).isFile();
-				} catch {
-					return false;
-				}
-			})
-			.sort();
-	} catch {
-		return [];
 	}
 }
 
@@ -292,27 +269,6 @@ export function readStoredPictures(sessionDir: string, names: readonly string[])
 	return names.map((name) => readStoredPicture(sessionDir, name));
 }
 
-function parseMessageRecord(value: unknown): MessageRecord | null {
-	if (!isJsonObject(value)) return null;
-	const text = typeof value["text"] === "string" ? value["text"] : "";
-	const time = typeof value["time"] === "number" && Number.isFinite(value["time"]) ? value["time"] : 0;
-	const itemsRaw = value["items"];
-	const items = typeof itemsRaw === "number" && Number.isInteger(itemsRaw) && itemsRaw >= 0 ? itemsRaw : undefined;
-	const commitRaw = value["commit"];
-	const commit = typeof commitRaw === "string" && commitRaw.length > 0 ? commitRaw : commitRaw === null ? null : undefined;
-	const picturesRaw = value["pictures"];
-	const pictures = Array.isArray(picturesRaw)
-		? picturesRaw.filter((item): item is string => typeof item === "string" && SAFE_PICTURE_NAME.test(item) && !item.includes(".."))
-		: undefined;
-	return {
-		text,
-		time,
-		...(items !== undefined ? { items } : {}),
-		...(commit !== undefined ? { commit } : {}),
-		...(pictures !== undefined ? { pictures } : {}),
-	};
-}
-
 function serializeMessageRecord(record: MessageRecord): JsonObject {
 	return {
 		...(record.items !== undefined ? { items: record.items } : {}),
@@ -321,23 +277,6 @@ function serializeMessageRecord(record: MessageRecord): JsonObject {
 		time: record.time,
 		...(record.pictures && record.pictures.length > 0 ? { pictures: [...record.pictures] } : {}),
 	};
-}
-
-export function readMessageRecords(sessionDir: string): MessageRecord[] {
-	const msgPath = join(sessionDir, "messages.json");
-	if (!existsSync(msgPath)) return [];
-	try {
-		const parsed: unknown = JSON.parse(readFileSync(msgPath, "utf8"));
-		if (!Array.isArray(parsed)) return [];
-		const out: MessageRecord[] = [];
-		for (const entry of parsed) {
-			const record = parseMessageRecord(entry);
-			if (record) out.push(record);
-		}
-		return out;
-	} catch {
-		return [];
-	}
 }
 
 export function saveMessageRecords(sessionDir: string, records: readonly MessageRecord[]): void {

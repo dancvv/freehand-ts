@@ -91,7 +91,14 @@ async function fixture(t: TestContext) {
 		model: "gpt-6.1-sol", reasoning_effort: "medium", sandbox: "host", context_window: 128000,
 	}));
 	writeFileSync(join(home, "models.json"), JSON.stringify({ models: { "gpt-6.1-sol": { context_window: 128000 }, "gpt-6.1": { context_window: 128000 } } }));
-	const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, FREEHANDTS_HOME: home };
+	const env = {
+		PATH: process.env.PATH,
+		SystemRoot: process.env.SystemRoot,
+		HOME: root,
+		FREEHANDTS_HOME: home,
+		FREEHANDTS_NO_SYSTEM_PROXY: "1",
+		NO_PROXY: "127.0.0.1,localhost",
+	};
 	const children = new Set<ReturnType<typeof spawn>>();
 	t.after(async () => {
 		for (const child of children) child.kill("SIGKILL");
