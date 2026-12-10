@@ -1,0 +1,20 @@
+[build-system]
+requires = []
+build-backend = "_build_backend"
+backend-path = ["."]
+
+[project]
+name = "freehandts-harbor"
+version = "0.1.7"
+description = "Optional host-only Harbor benchmark adapter for the FreeHandTS TypeScript runtime."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+harbor = ["harbor>=0.1.0"]
+
+[project.urls]
+Homepage = "https://github.com/dancvv/freehand-ts"
+Repository = "https://github.com/dancvv/freehand-ts.git"
