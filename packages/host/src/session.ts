@@ -1808,6 +1808,11 @@ export function parseSkillFrontMatter(text: string): Record<string, string> {
 	return out;
 }
 
+/**
+ * Skill discovery directories from lowest to highest precedence (later entries override earlier ones).
+ * Project-local directories are only included when `project !== false` (trusted workspaces).
+ * Precedence within each base (git root, then cwd): `.agents/skills` < `.freehand/skills` < `.freehandts/skills`.
+ */
 export function skillDirs(cwd: string, options?: { readonly project?: boolean; readonly homeDir?: string }): string[] {
 	const homeDir = options?.homeDir ?? freehandHome();
 	const dirs = [join(homeDir, "skills")];
@@ -1815,7 +1820,11 @@ export function skillDirs(cwd: string, options?: { readonly project?: boolean; r
 		const resolved = resolve(cwd);
 		const bases = [...new Set([gitRoot(resolved) ?? resolved, resolved])];
 		for (const base of bases) {
-			dirs.push(join(base, ".agents", "skills"), join(base, ".freehandts", "skills"));
+			dirs.push(
+				join(base, ".agents", "skills"),
+				join(base, ".freehand", "skills"),
+				join(base, ".freehandts", "skills"),
+			);
 		}
 	}
 	return dirs;
@@ -2398,6 +2407,15 @@ export function allSessions(homeDir: string = freehandHome()): SessionSummary[] 
 	return out.sort((a, b) => b.asked - a.asked);
 }
 
+function isIdentifiableLegacyAcpSession(summary: SessionSummary): boolean {
+	if (summary.interactive) return false;
+	// Matches ACP_MCP_MARKER (".state/acp-mcp.json") without introducing an intra-package import cycle.
+	if (existsSync(join(summary.path, ".state", "acp-mcp.json"))) return true;
+	// Older 0.1.7 ACP sessions opened FreehandSession with surface "headless" and recorded messages.json
+	// without creating the headless CLI's task.md file.
+	return summary.surface === "headless" && summary.hasMessages && !existsSync(join(summary.path, "task.md"));
+}
+
 export function sessionsForCwd(
 	cwd: string,
 	options?: { readonly interactiveOnly?: boolean; readonly homeDir?: string },
@@ -2405,7 +2423,7 @@ export function sessionsForCwd(
 	const resolved = resolve(cwd);
 	const interactiveOnly = options?.interactiveOnly ?? true;
 	return allSessions(options?.homeDir).filter(
-		(s) => resolve(s.cwd) === resolved && (s.interactive || !interactiveOnly),
+		(s) => resolve(s.cwd) === resolved && (s.interactive || !interactiveOnly || isIdentifiableLegacyAcpSession(s)),
 	);
 }
 
@@ -2479,6 +2497,10 @@ export function forkSession(
 	const srcJournal = join(sourceDir, "log", "journal.jsonl");
 	if (existsSync(srcJournal)) {
 		copyFileSync(srcJournal, join(targetDir, "log", "journal.jsonl"));
+	}
+	const srcOutputs = join(sourceDir, "log", "outputs");
+	if (existsSync(srcOutputs) && statSync(srcOutputs).isDirectory()) {
+		cpSync(srcOutputs, join(targetDir, "log", "outputs"), { recursive: true });
 	}
 
 	const srcMeta = src?.meta ?? {};
@@ -2666,27 +2688,6 @@ export function exportSessionMarkdown(sessionDir: string, maxOutputLines: number
 		);
 	}
 	return out.join("\n");
-}
-
-function escapeHtml(raw: string): string {
-	return raw
-		.replaceAll("&", "&amp;")
-		.replaceAll("<", "&lt;")
-		.replaceAll(">", "&gt;")
-		.replaceAll('"', "&quot;");
-}
-
-export function exportSessionHtml(sessionDir: string): string {
-	const md = exportSessionMarkdown(sessionDir);
-	const info = sessionInfo(sessionDir);
-	const title = escapeHtml(info?.title || basename(sessionDir));
-	return [
-		"<!doctype html>",
-		'<html lang="en"><head><meta charset="utf-8">',
-		`<title>${title} — FreeHandTS</title>`,
-		"<style>body{max-width:52rem;margin:2rem auto;padding:0 1rem;font:15px/1.6 system-ui,sans-serif;background:#0f1115;color:#e6e8ee}pre{white-space:pre-wrap;background:#171a21;padding:1rem;border-radius:8px;border:1px solid #262b36}</style>",
-		`</head><body><pre>${escapeHtml(md)}</pre></body></html>\n`,
-	].join("\n");
 }
 
 export interface UsageBucket {

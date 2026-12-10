@@ -107,11 +107,16 @@ test("single saved legacy session with usage and no cost fields reports unknown 
 
 	for (const [label, content] of [
 		["host markdown", hostMd],
-		["host html", hostHtml],
 		["sdk markdown", sdkMd],
-		["sdk html", sdkHtml],
 	] as const) {
 		assert.match(content, /cost unknown/, `${label} must report cost unknown`);
+		assert.doesNotMatch(content, /\$0\.00/, `${label} must not fabricate $0.00`);
+	}
+	for (const [label, content] of [
+		["host html", hostHtml],
+		["sdk html", sdkHtml],
+	] as const) {
+		assert.match(content, /<b>unknown<\/b>Cost/, `${label} must report unknown cost`);
 		assert.doesNotMatch(content, /\$0\.00/, `${label} must not fabricate $0.00`);
 	}
 
@@ -146,7 +151,7 @@ test("persisted cost matrix preserves real zero, finite legacy cost, explicit fa
 		assert.equal(snap.costKnown, true);
 		assert.equal(snap.costUsd, 0);
 		assert.match(exportSessionMarkdown(fx.sessionDir), /\$0\.00 at API prices/);
-		assert.match(exportSessionHtml(fx.sessionDir), /\$0\.00 at API prices/);
+		assert.match(exportSessionHtml(fx.sessionDir), /<b>\$0\.00<\/b>Cost/);
 		const stats = collectUsageStats({ days: 7, homeDir: fx.homeDir, codexSessionsDir: join(fx.root, "no-c"), claudeProjectsDir: join(fx.root, "no-cl") });
 		const row = formatUsageStatsReport(stats, false).find((line) => line.startsWith("FreeHandTS")) ?? "";
 		assert.match(row, /\$0\.00\s*$/);
@@ -163,7 +168,7 @@ test("persisted cost matrix preserves real zero, finite legacy cost, explicit fa
 		assert.equal(snap.costKnown, true);
 		assert.equal(snap.costUsd, 0.15);
 		assert.match(exportSessionMarkdown(fx.sessionDir), /\$0\.15 at API prices/);
-		assert.match(exportSessionHtml(fx.sessionDir), /\$0\.15 at API prices/);
+		assert.match(exportSessionHtml(fx.sessionDir), /<b>\$0\.15<\/b>Cost/);
 		const stats = collectUsageStats({ days: 7, homeDir: fx.homeDir, codexSessionsDir: join(fx.root, "no-c"), claudeProjectsDir: join(fx.root, "no-cl") });
 		const row = formatUsageStatsReport(stats, false).find((line) => line.startsWith("FreeHandTS")) ?? "";
 		assert.match(row, /\$0\.15\s*$/);
@@ -183,7 +188,7 @@ test("persisted cost matrix preserves real zero, finite legacy cost, explicit fa
 		const html = exportSessionHtml(fx.sessionDir);
 		assert.match(md, /cost unknown/);
 		assert.doesNotMatch(md, /\$0\.05|\$0\.00/);
-		assert.match(html, /cost unknown/);
+		assert.match(html, /<b>unknown<\/b>Cost/);
 		assert.doesNotMatch(html, /\$0\.05|\$0\.00/);
 		const stats = collectUsageStats({ days: 7, homeDir: fx.homeDir, codexSessionsDir: join(fx.root, "no-c"), claudeProjectsDir: join(fx.root, "no-cl") });
 		const row = formatUsageStatsReport(stats, false).find((line) => line.startsWith("FreeHandTS")) ?? "";
@@ -225,7 +230,7 @@ test("persisted cost matrix preserves real zero, finite legacy cost, explicit fa
 		assert.equal(snap.costKnown, true);
 		assert.equal(snap.costUsd, 0);
 		assert.match(exportSessionMarkdown(fx.sessionDir), /\$0\.00 at API prices/);
-		assert.match(exportSessionHtml(fx.sessionDir), /\$0\.00 at API prices/);
+		assert.match(exportSessionHtml(fx.sessionDir), /<b>\$0\.00<\/b>Cost/);
 		const stats = collectUsageStats({ days: 7, homeDir: fx.homeDir, codexSessionsDir: join(fx.root, "no-c"), claudeProjectsDir: join(fx.root, "no-cl") });
 		const row = formatUsageStatsReport(stats, false).find((line) => line.startsWith("FreeHandTS")) ?? "";
 		assert.match(row, /\$0\.00\s*$/);
@@ -240,7 +245,7 @@ test("persisted cost matrix preserves real zero, finite legacy cost, explicit fa
 		const html = exportSessionHtml(fx.sessionDir);
 		assert.doesNotMatch(md, /cost unknown/);
 		assert.doesNotMatch(md, /model calls/);
-		assert.doesNotMatch(html, /cost unknown/);
+		assert.doesNotMatch(html, /<b>unknown<\/b>Cost/);
 		const stats = collectUsageStats({ days: 7, homeDir: fx.homeDir, codexSessionsDir: join(fx.root, "no-c"), claudeProjectsDir: join(fx.root, "no-cl") });
 		const row = formatUsageStatsReport(stats, false).find((line) => line.startsWith("FreeHandTS")) ?? "";
 		assert.match(row, /\$0\.00\s*$/);

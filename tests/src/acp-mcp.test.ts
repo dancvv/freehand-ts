@@ -350,6 +350,8 @@ async function createAcpHarness(t: TestContext, opts?: AcpHarnessOptions) {
 		SystemRoot: process.env["SystemRoot"],
 		HOME: root,
 		FREEHANDTS_HOME: home,
+		FREEHANDTS_NO_SYSTEM_PROXY: "1",
+		NO_PROXY: "127.0.0.1,localhost",
 		LITERAL: "must-not-expand",
 	};
 
