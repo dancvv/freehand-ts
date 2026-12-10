@@ -669,6 +669,7 @@ function installWebBridge(): void {
 		recoverDraft: (id) => ipc.invoke(channels.recoverDraft, id),
 		saveDraft: (request) => ipc.invoke(channels.saveDraft, request),
 		addImage,
+		sessionImage: (sessionId, ref) => ipc.invoke(channels.sessionImage, { sessionId, ref }),
 		submit: (text) => ipc.invoke(channels.submit, text),
 		steer: (options) => ipc.invoke(channels.steer, options),
 		promoteFollowUp: (options) => ipc.invoke(channels.promoteFollowUp, options),

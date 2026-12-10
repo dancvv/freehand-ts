@@ -44,6 +44,7 @@ export const channels = {
 	watchExternal: "freehand:watch-external",
 	externalUpdate: "freehand:external-update",
 	addImage: "freehand:add-image",
+	sessionImage: "freehand:session-image",
 	steer: "freehand:steer",
 	promoteFollowUp: "freehand:promote-follow-up",
 	updateFollowUp: "freehand:update-follow-up",
@@ -402,8 +403,19 @@ export interface ToolOutputLog {
 	readonly truncated: boolean;
 }
 
+export type SessionImageRef =
+	| { readonly kind: "draft"; readonly hash: string; readonly name: string }
+	| { readonly kind: "stored"; readonly file: string; readonly name: string };
+
+export interface SessionImageData {
+	readonly mime: string;
+	readonly dataUrl: string;
+	readonly name: string;
+}
+
 export type Entry =
-	| { readonly kind: "user" | "assistant" | "reasoning" | "note" | "failure"; readonly text: string }
+	| { readonly kind: "user"; readonly text: string; readonly images?: readonly SessionImageRef[] }
+	| { readonly kind: "assistant" | "reasoning" | "note" | "failure"; readonly text: string }
 	| {
 			readonly kind: "tool";
 			readonly command: string;
@@ -553,6 +565,7 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 	recoverDraft(sessionId: string): Promise<Reply<ComposerDraft>>;
 	saveDraft(options: { sessionId: string; version: number; content: ComposerContent }): Promise<Reply<DraftSaved>>;
 	addImage(options: { sessionId: string; name: string; bytes: Uint8Array }): Promise<Reply<ImageReference>>;
+	sessionImage(sessionId: string, ref: SessionImageRef): Promise<Reply<SessionImageData>>;
 	submit(text: string | { sessionId: string; content: ComposerContent; draftOnly?: boolean }): Promise<Reply<void>>;
 	steer(options: { readonly sessionId: string; readonly content: ComposerContent; readonly nextTurn: boolean }): Promise<Reply<void>>;
 	promoteFollowUp(options: { readonly sessionId: string; readonly id: string }): Promise<Reply<void>>;

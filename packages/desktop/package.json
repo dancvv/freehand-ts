@@ -11,7 +11,8 @@
 		"test": "node --test test/*.test.mjs",
 		"smoke": "node test/smoke.mjs",
 		"smoke:workbench": "node test/workbench-package-smoke.mjs",
-		"smoke:markdown": "node test/message-content-smoke.mjs"
+		"smoke:markdown": "node test/message-content-smoke.mjs",
+		"smoke:rich-messages": "node test/rich-messages-smoke.mjs"
 	},
 	"dependencies": {
 		"@freehandts/cli": "0.1.7",
@@ -28,6 +29,7 @@
 		"electron": "45.6.0",
 		"marked": "18.4.0",
 		"playwright-core": "1.65.2",
-		"resedit": "3.1.1"
+		"resedit": "3.1.1",
+		"temml": "0.14.1"
 	}
 }
