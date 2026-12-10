@@ -1229,13 +1229,11 @@ test("selection viewport confines reads to regular session logs, rejects symlink
 	const entries = readSelectableSessionEntries(
 		sess,
 		{
-			callId: "live-1",
 			tool: "bash",
 			command: "echo active-outside",
 			description: "",
 			timeoutS: null,
 			outputPath: outsideFile,
-			startedAt: Date.now(),
 		},
 		{ onToolOutputRead: (p) => { opened.push(p); } },
 	);

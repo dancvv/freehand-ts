@@ -183,8 +183,9 @@ export function ensurePrivateHome(homeDir: string, options?: { readonly create?:
 	return homeDir;
 }
 
-export function freehandHome(): string {
-	return ensurePrivateHome(process.env["FREEHANDTS_HOME"] || join(homedir(), ".freehandts"));
+export function freehandHome({ initialize = true }: { initialize?: boolean } = {}): string {
+	const homeDir = process.env["FREEHANDTS_HOME"] || join(homedir(), ".freehandts");
+	return initialize ? ensurePrivateHome(homeDir) : homeDir;
 }
 
 export function baseModel(model: string): string {

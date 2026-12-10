@@ -2718,7 +2718,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 		stdout,
 		stderr,
 		cwd: resolve(customIo?.cwd ?? process.cwd()),
-		homeDir: resolve(customIo?.homeDir ?? freehandHome()),
+		homeDir: resolve(customIo?.homeDir ?? freehandHome({ initialize: parsed.subcommand !== "doctor" })),
 		providerFactory: customIo?.providerFactory,
 		cliEntryPath: customIo?.cliEntryPath ?? process.argv[1],
 	};
