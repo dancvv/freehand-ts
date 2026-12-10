@@ -8,7 +8,7 @@ import {
 import {
 	AcpMcpBroker, AcpMcpLeaseError, AcpMcpValidationError, alignTranscriptInlineImages, allSessions,
 	buildAcpMcpRefreshNote, discoverSlashCommands, expandSlashCommand, findSession, folderTrust, forEachJournalEvent,
-	hasPriorAcpMcpBinding, loadSettings, readBoundedSessionFile, readModelsCache, readSessionConfig, readTranscriptItems,
+	hasPriorAcpMcpBinding, loadSettings, readSessionRasterImage, readModelsCache, readSessionConfig, readTranscriptItems,
 	resolveSessionMcpServers, resolveTimelinePictures, safeReadBashOutput, sessionInfo, validateAcpMcpServers,
 	type InlineImageData, type McpServerSpec, type TimelineUserForInlineMatch,
 } from "@freehandts/host";
@@ -533,14 +533,6 @@ function extractTranscriptToolOutputsByCallId(session: FreehandSession): Map<str
 	return outputs;
 }
 
-function readStoredReplayImage(sessionDir: string, name: string): InlineImageData | null {
-	const data = readBoundedSessionFile(join(sessionDir, "images", name), MAX_REPLAY_IMAGE_BYTES + 1);
-	if (!data || data.length === 0 || data.length > MAX_REPLAY_IMAGE_BYTES) return null;
-	const mimeType = imageMime(data);
-	if (!mimeType) return null;
-	return { mimeType, data: data.toString("base64") };
-}
-
 function replayHistoryFromTranscript(session: FreehandSession): ReplayTimelineEvent[] {
 	const rawItems = effectiveReplayTranscriptItems(session);
 	let normalized: readonly JsonObject[];
@@ -763,7 +755,7 @@ function replayHistory(session: FreehandSession, emit: (value: JsonObject) => vo
 						const turnIndex = acceptedIndex++;
 						const picNames = resolvedPictures[turnIndex] ?? [];
 						for (const name of picNames) {
-							const img = readStoredReplayImage(session.sessionDir, name);
+							const img = readSessionRasterImage(session.sessionDir, name, MAX_REPLAY_IMAGE_BYTES);
 							if (img) {
 								emit({ sessionUpdate: "user_message_chunk", content: { type: "image", mimeType: img.mimeType, data: img.data } });
 								emittedImages += 1;

@@ -5,9 +5,8 @@ import {
 	lstatSync,
 	openSync,
 	readSync,
-	realpathSync,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
 	IMAGE_REMOVED_NOTE,
@@ -23,6 +22,7 @@ import {
 } from "@freehandts/core";
 import { alignMessageRecords, readMessageRecords, resolveTimelinePictures, type MatchableUserTurn } from "./message-records.js";
 import { normalizeTranscriptItems, sessionInfo } from "./session.js";
+import { resolveSessionOutputsDir, SESSION_TOOL_OUTPUT_FILE_RE } from "./session-log.js";
 
 const JOURNAL_CHUNK_BYTES = 64 * 1024;
 const MAX_JOURNAL_LINE_BYTES = 16 * 1024 * 1024;
@@ -31,7 +31,6 @@ const MAX_EXPORT_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_EXPORT_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_EXPORT_MD_OUTPUT_LINES = 60;
 const MAX_EXPORT_HTML_OUTPUT_LINES = 400;
-const OUTPUT_FILE_RE = /^t\d+_c\d+\.txt$/;
 
 const IMAGE_MIME_EXT: Readonly<Record<string, string>> = {
 	"image/png": ".png",
@@ -76,14 +75,6 @@ export interface ExportTimelineEntry {
 	readonly tokensBefore?: number;
 	readonly tokensAfterEst?: number;
 	readonly fallback?: boolean;
-}
-
-function canonicalOrResolved(path: string): string {
-	try {
-		return realpathSync(path);
-	} catch {
-		return resolve(path);
-	}
 }
 
 export function readBoundedSessionFile(filePath: string, maxBytes: number): Buffer | null {
@@ -253,13 +244,17 @@ function isImageRemovedPlaceholderBlock(block: JsonObject, inGeminiParts: boolea
 	return block["type"] === "input_text" || block["type"] === "text";
 }
 
+interface IndexedInlineImage extends InlineImageData {
+	readonly imageIndex: number;
+}
+
 interface ParsedTranscriptUserForInlineMatch {
 	readonly text: string;
 	readonly rawText: string;
 	readonly imagesCount: number;
 	readonly strippedText: string;
 	readonly strippedImageBlocks: number;
-	readonly inlineImages: readonly InlineImageData[];
+	readonly inlineImages: readonly IndexedInlineImage[];
 }
 
 function parseTranscriptUserForInlineMatch(item: JsonObject, maxImageBytes: number): ParsedTranscriptUserForInlineMatch {
@@ -277,12 +272,12 @@ function parseTranscriptUserForInlineMatch(item: JsonObject, maxImageBytes: numb
 	const inGeminiParts = geminiBlocks !== null;
 	const literalParts: string[] = [];
 	const strippedParts: string[] = [];
-	const inlineImages: InlineImageData[] = [];
+	const inlineImages: IndexedInlineImage[] = [];
 	let imagesCount = 0;
 	let strippedImageBlocks = 0;
 	for (const block of blocks) {
 		if (!isJsonObject(block)) continue;
-		if (!inGeminiParts && block["type"] === "tool_result") continue;
+		if (block["type"] === "tool_result" || isJsonObject(block["functionResponse"])) continue;
 		if (typeof block["text"] === "string") {
 			literalParts.push(block["text"]);
 			if (isImageRemovedPlaceholderBlock(block, inGeminiParts)) {
@@ -295,28 +290,32 @@ function parseTranscriptUserForInlineMatch(item: JsonObject, maxImageBytes: numb
 		if (!inGeminiParts) {
 			if (block["type"] === "input_image") {
 				imagesCount += 1;
+				if (!maxImageBytes) continue;
 				if (typeof block["image_url"] === "string") {
 					const parsed = parseDataUrlImage(block["image_url"], maxImageBytes);
-					if (parsed) inlineImages.push(parsed);
+					if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
 				}
 			} else if (block["type"] === "image_url") {
 				imagesCount += 1;
+				if (!maxImageBytes) continue;
 				if (isJsonObject(block["image_url"]) && typeof block["image_url"]["url"] === "string") {
 					const parsed = parseDataUrlImage(block["image_url"]["url"], maxImageBytes);
-					if (parsed) inlineImages.push(parsed);
+					if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
 				}
 			} else if (block["type"] === "image") {
 				imagesCount += 1;
+				if (!maxImageBytes) continue;
 				if (isJsonObject(block["source"]) && block["source"]["type"] === "base64" && typeof block["source"]["data"] === "string") {
 					const parsed = decodeBase64Image(block["source"]["data"], maxImageBytes);
-					if (parsed) inlineImages.push(parsed);
+					if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
 				}
 			}
 		} else if (isJsonObject(block["inlineData"])) {
 			imagesCount += 1;
+			if (!maxImageBytes) continue;
 			if (typeof block["inlineData"]["data"] === "string") {
 				const parsed = decodeBase64Image(block["inlineData"]["data"], maxImageBytes);
-				if (parsed) inlineImages.push(parsed);
+				if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
 			}
 		}
 	}
@@ -361,13 +360,12 @@ function transcriptUserMatches(entry: MatchableUserTurn, item: ParsedTranscriptU
 	return false;
 }
 
-export function alignTranscriptInlineImages(
+export function alignTranscriptUserItems(
 	items: readonly JsonObject[],
 	timelineUsers: readonly TimelineUserForInlineMatch[],
-	maxImageBytes = MAX_EXPORT_IMAGE_BYTES,
-): ReadonlyArray<readonly InlineImageData[]> {
+): readonly (number | null)[] {
 	if (timelineUsers.length === 0 || items.length === 0) {
-		return timelineUsers.map(() => []);
+		return timelineUsers.map(() => null);
 	}
 	const normalizedEntries = timelineUsers.map((entry) => {
 		const text = normalizeUserMatchText(entry.rawText ?? entry.text ?? "");
@@ -384,10 +382,10 @@ export function alignTranscriptInlineImages(
 	const allowHarness = normalizedEntries.some((entry) => entry.text.startsWith("[harness]"));
 	const allowEmptyNoImage = normalizedEntries.some((entry) => entry.text.length === 0 && (entry.images ?? 0) === 0);
 
-	const transcriptUsers: ParsedTranscriptUserForInlineMatch[] = [];
-	for (const item of items) {
+	const transcriptUsers: (ParsedTranscriptUserForInlineMatch & { itemIndex: number })[] = [];
+	for (const [itemIndex, item] of items.entries()) {
 		if (item["role"] !== "user" || isToolResponseUserItem(item)) continue;
-		const parsed = parseTranscriptUserForInlineMatch(item, maxImageBytes);
+		const parsed = parseTranscriptUserForInlineMatch(item, 0);
 		const isHarness =
 			parsed.strippedImageBlocks === 0 &&
 			parsed.text !== IMAGE_REMOVED_NOTE &&
@@ -396,33 +394,45 @@ export function alignTranscriptInlineImages(
 		if (parsed.text.length === 0 && parsed.imagesCount === 0 && parsed.strippedImageBlocks === 0 && !allowEmptyNoImage) {
 			continue;
 		}
-		transcriptUsers.push(parsed);
+		transcriptUsers.push({ ...parsed, itemIndex });
 	}
 	if (transcriptUsers.length === 0) {
-		return timelineUsers.map(() => []);
+		return timelineUsers.map(() => null);
 	}
 	const alignment = alignMessageRecords(normalizedEntries, transcriptUsers, {
 		matches: transcriptUserMatches,
 	});
 	return timelineUsers.map((entry, idx) => {
-		if (entry.contextOnly) return [];
+		if (entry.contextOnly) return null;
 		const aligned = alignment.users[idx];
-		if (!aligned || aligned.ambiguous || aligned.record === null) return [];
-		return aligned.record.inlineImages;
+		if (!aligned || aligned.ambiguous || aligned.record === null) return null;
+		return aligned.record.itemIndex;
+	});
+}
+
+export function readTranscriptInlineImages(item: JsonObject, maxBytes: number): readonly IndexedInlineImage[] {
+	if (item["role"] !== "user" || isToolResponseUserItem(item)) return [];
+	return parseTranscriptUserForInlineMatch(item, maxBytes).inlineImages;
+}
+
+export function alignTranscriptInlineImages(
+	items: readonly JsonObject[],
+	timelineUsers: readonly TimelineUserForInlineMatch[],
+	maxImageBytes = MAX_EXPORT_IMAGE_BYTES,
+): ReadonlyArray<readonly InlineImageData[]> {
+	return alignTranscriptUserItems(items, timelineUsers).map((index) => {
+		if (index === null) return [];
+		return readTranscriptInlineImages(items[index]!, maxImageBytes).map(({ mimeType, data }) => ({ mimeType, data }));
 	});
 }
 
 export function safeReadBashOutput(sessionDir: string, source: unknown, command: string): string {
 	if (typeof source !== "string" || !source) return "";
-	const outputsDir = canonicalOrResolved(join(sessionDir, "log", "outputs"));
-	const resolvedSource = resolve(source);
-	const fileName = basename(resolvedSource);
-	if (!OUTPUT_FILE_RE.test(fileName)) return "";
-	const targetPath = dirname(resolvedSource) === outputsDir
-		? resolvedSource
-		: join(outputsDir, fileName);
-	if (dirname(targetPath) !== outputsDir) return "";
-	const text = readBoundedText(targetPath, MAX_EXPORT_OUTPUT_BYTES);
+	const fileName = basename(source);
+	if (!SESSION_TOOL_OUTPUT_FILE_RE.test(fileName)) return "";
+	const outputsDir = resolveSessionOutputsDir(sessionDir);
+	if (!outputsDir) return "";
+	const text = readBoundedText(join(outputsDir, fileName), MAX_EXPORT_OUTPUT_BYTES);
 	if (text === null) return "";
 	const prefix = `$ ${command}\n`;
 	if (command && text.startsWith(prefix)) {
@@ -728,12 +738,24 @@ function renderSafeMarkdownHtml(markdown: string): string {
 	return out.join("\n");
 }
 
-function renderEmbeddedImage(imagePath: string): string {
-	const data = readBoundedSessionFile(imagePath, MAX_EXPORT_IMAGE_BYTES + 1);
-	if (!data || data.length === 0 || data.length > MAX_EXPORT_IMAGE_BYTES) return "";
-	const mime = imageMime(data);
-	if (!mime) return "";
-	return `<img class="att" alt="${escapeHtml(basename(imagePath))}" src="data:${mime};base64,${data.toString("base64")}">`;
+export function readSessionRasterImage(sessionDir: string, name: string, maxBytes: number): InlineImageData | null {
+	if (!/^[A-Za-z0-9._-]{1,128}$/.test(name) || name.includes("..")) return null;
+	const dir = join(sessionDir, "images");
+	try {
+		if (!lstatSync(sessionDir).isDirectory() || !lstatSync(dir).isDirectory()) return null;
+	} catch {
+		return null;
+	}
+	const bytes = readBoundedSessionFile(join(dir, name), maxBytes + 1);
+	if (!bytes?.length || bytes.length > maxBytes) return null;
+	const mimeType = imageMime(bytes);
+	return mimeType ? { mimeType, data: bytes.toString("base64") } : null;
+}
+
+function renderEmbeddedImage(sessionDir: string, name: string): string {
+	const image = readSessionRasterImage(sessionDir, name, MAX_EXPORT_IMAGE_BYTES);
+	if (!image) return "";
+	return `<img class="att" alt="${escapeHtml(name)}" src="data:${image.mimeType};base64,${image.data}">`;
 }
 
 function renderInlineImage(image: InlineImageData, index: number): string {
@@ -894,7 +916,7 @@ export function renderSessionHtmlExport(sessionDir: string): string {
 			if (!entry.queued) {
 				const names = resolvedPictures[acceptedIndex++] ?? [];
 				for (const name of names) {
-					pics += renderEmbeddedImage(join(sessionDir, "images", name));
+					pics += renderEmbeddedImage(sessionDir, name);
 				}
 			}
 			if (!pics) {

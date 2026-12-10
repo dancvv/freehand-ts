@@ -60,6 +60,8 @@ const steerGateFile = join(root, "steer-gate.ok");
 const model = "gpt-6.1-sol";
 const problems = [];
 const consoleErrors = [];
+const expiredImageUrls = new Set();
+const offlineImageUrls = new Set();
 const remoteRequests = [];
 const assetResponses = new Map();
 
@@ -271,7 +273,7 @@ try {
 		const page = await context.newPage();
 		page.on("pageerror", (error) => problems.push(error));
 		page.on("console", (msg) => {
-			if (msg.type() === "error") consoleErrors.push(msg.text());
+			if (msg.type() === "error") consoleErrors.push({ text: msg.text(), url: msg.location().url });
 		});
 		page.on("request", (request) => {
 			const url = request.url();
@@ -398,6 +400,11 @@ try {
 
 	// Complete the rich math + assistant images reply
 	let expiredTicket;
+	page.on("response", (response) => {
+		if (expiredTicket && response.status() === 401 && new URL(response.url()).pathname === "/api/artifact-image") {
+			expiredImageUrls.add(response.url());
+		}
+	});
 	await page.route("**/api/artifact-image?**", async (route) => {
 		if (!expiredTicket) {
 			expiredTicket = new URL(route.request().url()).searchParams.get("ticket");
@@ -717,6 +724,7 @@ try {
 			? route.request().postDataJSON()?.value?.ref?.file : undefined;
 		if (file === firstImageFile) firstReads += 1;
 		if (offline && file === secondImageFile) {
+			offlineImageUrls.add(route.request().url());
 			await route.abort("internetdisconnected");
 		} else {
 			await route.continue();
@@ -894,7 +902,13 @@ try {
 		}
 	}
 	assert.deepEqual(remoteRequests, [], `unexpected remote requests: ${remoteRequests.join(", ")}`);
-	assert.deepEqual(consoleErrors, [], `browser console errors: ${consoleErrors.join("; ")}`);
+	assert.ok(expiredImageUrls.size >= 1 && expiredImageUrls.size <= 2);
+	assert.ok(offlineImageUrls.size >= 1);
+	const unexpectedConsoleErrors = consoleErrors.filter(({ text, url }) =>
+		!(expiredImageUrls.has(url) && text.includes("401 (Unauthorized)")) &&
+		!(offlineImageUrls.has(url) && text.includes("ERR_INTERNET_DISCONNECTED"))
+	);
+	assert.deepEqual(unexpectedConsoleErrors.map(({ text }) => text), []);
 	assert.deepEqual(problems, [], `page/server errors: ${problems.map(String).join("; ")}`);
 
 	await fresh3.context.close();
