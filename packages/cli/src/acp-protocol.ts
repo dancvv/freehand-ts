@@ -461,7 +461,7 @@ function terminalContent(terminalId: string): JsonObject[] {
 }
 
 function errorResult(name: string, result: string): boolean {
-	return /^(?:\[error\b|error:|unknown tool )/i.test(result)
+	return /^(?:\[(?:error|interrupted|cancelled|canceled)\b|error:|unknown tool |the response was cut off before this call was complete)/i.test(result)
 		|| (result.startsWith(name + ": ") && /^(?:the tool call failed|arguments |missing or invalid argument|blocked by hook|timeout_s)/.test(result.slice(name.length + 2)));
 }
 

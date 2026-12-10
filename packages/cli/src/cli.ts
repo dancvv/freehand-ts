@@ -1823,16 +1823,22 @@ async function handleCheckCommand(
 	);
 	io.stdout.write(`  model for the run: ${model} (reasoning effort ${effort}, max 4 turns, isolated temp workspace)\n`);
 
+	const expectedCommand = "echo freehandts-check && cat check_token.txt";
 	const token = `check-${randomBytes(6).toString("hex")}`;
 	const checkTask =
 		`This is a connectivity check of the FreeHandTS harness. Call the bash tool with command ` +
-		`'echo freehandts-check && cat check_token.txt' right now, then reply with its output.`;
+		`'${expectedCommand}' right now, then reply with its output.`;
 
 	const tempRoot = mkdtempSync(join(tmpdir(), "freehandts-check-"));
 	const sdir = join(tempRoot, "session");
 	const work = join(tempRoot, "work");
 	const streamEvents = new Map<string, number>();
 	const observedToolOutputs: string[] = [];
+	const disallowedTools: string[] = [];
+	const recordDisallowed = (label: string) => {
+		if (!disallowedTools.includes(label)) disallowedTools.push(label);
+	};
+	let validDiagnosticCalls = 0;
 	let rc = 1;
 	let meta: {
 		status: string;
@@ -1896,9 +1902,27 @@ async function handleCheckCommand(
 			...(io.providerFactory ? { providerFactory: io.providerFactory } : {}),
 		});
 		agent.loadConfig();
+		agent.preBashHook = (cmd: string) => {
+			if (cmd.trim() !== expectedCommand) {
+				recordDisallowed(`bash: ${cmd.trim() || "(empty)"}`);
+				return `only '${expectedCommand}' is allowed during fht check`;
+			}
+			return null;
+		};
 		agent.observer = (ev: ObserverEvent) => {
 			if (ev.kind === "stream") {
 				streamEvents.set(ev.event.kind, (streamEvents.get(ev.event.kind) ?? 0) + 1);
+			} else if (ev.kind === "tool_start") {
+				if (ev.name !== "bash") {
+					recordDisallowed(ev.name);
+				} else {
+					const cmd = typeof ev.args["command"] === "string" ? ev.args["command"].trim() : "";
+					if (cmd !== expectedCommand) {
+						recordDisallowed(`bash: ${cmd || "(missing command)"}`);
+					} else {
+						validDiagnosticCalls += 1;
+					}
+				}
 			} else if (ev.kind === "tool_end" && ev.name === "bash") {
 				observedToolOutputs.push(ev.result);
 			}
@@ -1937,6 +1961,25 @@ async function handleCheckCommand(
 				return rawItems;
 			}
 		})();
+		for (const item of normalized) {
+			if (item["type"] !== "function_call") continue;
+			const name = typeof item["name"] === "string" ? item["name"] : "(unknown)";
+			if (name !== "bash") {
+				recordDisallowed(name);
+				continue;
+			}
+			let parsedArgs: unknown;
+			try {
+				parsedArgs = JSON.parse(String(item["arguments"] ?? "{}"));
+			} catch {
+				recordDisallowed("bash: (invalid arguments)");
+				continue;
+			}
+			const cmd = isJsonObject(parsedArgs) && typeof parsedArgs["command"] === "string" ? parsedArgs["command"].trim() : "";
+			if (cmd !== expectedCommand) {
+				recordDisallowed(`bash: ${cmd || "(missing command)"}`);
+			}
+		}
 		transcriptOutputs = normalized
 			.filter((item) => item["type"] === "function_call_output" && typeof item["output"] === "string")
 			.map((item) => String(item["output"]));
@@ -1959,13 +2002,25 @@ async function handleCheckCommand(
 			? `streaming: ${completedResponses} completed responses, ${totalStreamEvents} events`
 			: `provider responses: ${meta.model_calls} model calls`,
 	);
+	const guardPassed = disallowedTools.length === 0;
+	if (!guardPassed) {
+		report(false, `diagnostic tool guard: rejected unexpected tool call (${disallowedTools.join(", ").slice(0, 240)})`);
+	}
 	const allOutputs = [...observedToolOutputs, ...transcriptOutputs];
 	const toolMatched =
+		guardPassed &&
 		meta.bash_calls >= 1 &&
+		validDiagnosticCalls >= 1 &&
 		allOutputs.some((output) => output.includes("freehandts-check") && output.includes(token));
 	report(toolMatched, "function tool call (bash) accepted and executed in isolated workspace");
-	const followUpPassed = done && meta.model_calls >= 2 && summary.length > 0;
-	report(followUpPassed, `follow-up turn after tool result accepted (${meta.model_calls} model calls)`);
+	const tokenEchoed = summary.includes(token);
+	const followUpPassed = done && guardPassed && meta.model_calls >= 2 && tokenEchoed;
+	report(
+		followUpPassed,
+		tokenEchoed
+			? `follow-up turn after tool result echoed check token (${meta.model_calls} model calls)`
+			: `follow-up turn after tool result did not echo the check token (${meta.model_calls} model calls)`,
+	);
 	io.stdout.write(
 		`  tokens: input ${meta.input_tokens.toLocaleString("en-US")} (cached ${meta.cached_tokens.toLocaleString("en-US")}), output ${meta.output_tokens.toLocaleString("en-US")}\n`,
 	);

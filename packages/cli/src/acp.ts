@@ -8,10 +8,11 @@ import {
 	ModelError, withoutContextPrefix, type JsonObject, type ReasoningEffort, type TurnResult,
 } from "@freehandts/core";
 import {
-	ACP_MCP_MAX_BYTES, AcpMcpBroker, AcpMcpLeaseError, AcpMcpValidationError, allSessions, buildAcpMcpRefreshNote,
-	discoverSlashCommands, expandSlashCommand, findSession, folderTrust, hasPriorAcpMcpBinding, loadSettings,
-	readBoundedSessionFile, readModelsCache, readSessionConfig, resolveSessionMcpServers, resolveTimelinePictures,
-	safeReadBashOutput, sessionInfo, validateAcpMcpServers, type McpServerSpec,
+	ACP_MCP_MAX_BYTES, AcpMcpBroker, AcpMcpLeaseError, AcpMcpValidationError, alignTranscriptInlineImages, allSessions,
+	buildAcpMcpRefreshNote, discoverSlashCommands, expandSlashCommand, findSession, folderTrust, forEachJournalEvent,
+	hasPriorAcpMcpBinding, loadSettings, readBoundedSessionFile, readModelsCache, readSessionConfig, readTranscriptItems,
+	resolveSessionMcpServers, resolveTimelinePictures, safeReadBashOutput, sessionInfo, validateAcpMcpServers,
+	type InlineImageData, type McpServerSpec, type TimelineUserForInlineMatch,
 } from "@freehandts/host";
 import { CLIENT_COMMAND_CATALOG } from "@freehandts/host/client-ux";
 import { FreehandSession, type OpenSessionOptions } from "@freehandts/sdk";
@@ -492,14 +493,8 @@ function configOptions(session: FreehandSession, homeDir: string): JsonObject[] 
 	});
 }
 
-const MAX_REPLAY_JOURNAL_BYTES = 16 * 1024 * 1024;
 const MAX_REPLAY_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_REPLAY_TOOL_OUTPUT_CHARS = 20_000;
-
-interface ReplayImageData {
-	readonly mimeType: string;
-	readonly data: string;
-}
 
 type ReplayTimelineEvent =
 	| {
@@ -510,8 +505,9 @@ type ReplayTimelineEvent =
 		readonly queued: boolean;
 		readonly contextOnly: boolean;
 		readonly images: number;
+		readonly imagesKnown: boolean;
 		readonly imageStart: number;
-		readonly inlineImages?: readonly ReplayImageData[];
+		readonly inlineImages?: readonly InlineImageData[];
 	}
 	| { readonly kind: "assistant"; readonly text: string }
 	| { readonly kind: "reasoning"; readonly text: string }
@@ -541,7 +537,7 @@ function formatReplayBashResult(sessionDir: string, event: JsonObject, command: 
 	return output || trailer || "Completed";
 }
 
-function parseDataUrlImage(url: string): ReplayImageData | null {
+function parseDataUrlImage(url: string): InlineImageData | null {
 	const match = /^data:([^;,]+);base64,(.+)$/s.exec(url);
 	if (!match?.[1] || !match[2]) return null;
 	try {
@@ -555,40 +551,67 @@ function parseDataUrlImage(url: string): ReplayImageData | null {
 	}
 }
 
-function extractTranscriptInlineImagesByUserTurn(session: FreehandSession): Array<{ readonly text: string; readonly images: readonly ReplayImageData[] }> {
+function effectiveReplayTranscriptItems(session: FreehandSession): readonly JsonObject[] {
+	const disk = readTranscriptItems(session.sessionDir);
+	return disk.length > 0 ? disk : session.agent.items;
+}
+
+function extractTranscriptToolOutputsByCallId(session: FreehandSession): Map<string, string> {
+	const rawItems = effectiveReplayTranscriptItems(session);
+	const outputs = new Map<string, string>();
+	const record = (callId: unknown, output: unknown) => {
+		if (typeof callId !== "string" || !callId || outputs.has(callId)) return;
+		if (typeof output === "string") {
+			outputs.set(callId, output);
+		} else if (Array.isArray(output)) {
+			const text = output
+				.map((part) => (isJsonObject(part) && typeof part["text"] === "string" ? part["text"] : ""))
+				.filter(Boolean)
+				.join("\n");
+			if (text) outputs.set(callId, text);
+		}
+	};
 	let normalized: readonly JsonObject[];
 	try {
-		normalized = convertTranscript(session.agent.items, session.agent.cfg.provider, "openai-responses");
+		normalized = convertTranscript(rawItems, session.agent.cfg.provider, "openai-responses");
 	} catch {
-		normalized = session.agent.items;
+		normalized = rawItems;
 	}
-	const turns: Array<{ readonly text: string; readonly images: readonly ReplayImageData[] }> = [];
 	for (const item of normalized) {
-		if (item["role"] !== "user") continue;
-		const content = item["content"];
-		const images: ReplayImageData[] = [];
-		let text = "";
-		if (typeof content === "string") {
-			text = content;
-		} else if (Array.isArray(content)) {
-			for (const block of content) {
-				if (!isJsonObject(block)) continue;
-				if (typeof block["text"] === "string") text += block["text"];
-				else if (block["type"] === "input_image" && typeof block["image_url"] === "string") {
-					const parsed = parseDataUrlImage(block["image_url"]);
-					if (parsed) images.push(parsed);
+		if (item["type"] === "function_call_output") {
+			record(item["call_id"], item["output"]);
+		}
+	}
+	for (const item of rawItems) {
+		if (item["type"] === "function_call_output") {
+			record(item["call_id"], item["output"]);
+		} else if (item["role"] === "tool") {
+			record(item["tool_call_id"], item["content"]);
+		} else if (item["role"] === "user" && Array.isArray(item["content"])) {
+			for (const block of item["content"]) {
+				if (isJsonObject(block) && block["type"] === "tool_result") {
+					record(block["tool_use_id"], block["content"]);
+				}
+			}
+		} else if (item["role"] === "user" && Array.isArray(item["parts"])) {
+			for (const part of item["parts"]) {
+				if (isJsonObject(part) && isJsonObject(part["functionResponse"])) {
+					const fr = part["functionResponse"];
+					const resp = fr["response"];
+					const text = isJsonObject(resp) && typeof resp["result"] === "string"
+						? resp["result"]
+						: typeof resp === "string"
+							? resp
+							: "";
+					if (text) record(fr["id"], text);
 				}
 			}
 		}
-		if (text.trimStart().startsWith("[harness]")) continue;
-		const cleaned = withoutContextPrefix(text).trim();
-		if (!cleaned && images.length === 0) continue;
-		turns.push({ text: cleaned, images });
 	}
-	return turns;
+	return outputs;
 }
 
-function readStoredReplayImage(sessionDir: string, name: string): ReplayImageData | null {
+function readStoredReplayImage(sessionDir: string, name: string): InlineImageData | null {
 	const data = readBoundedSessionFile(join(sessionDir, "images", name), MAX_REPLAY_IMAGE_BYTES + 1);
 	if (!data || data.length === 0 || data.length > MAX_REPLAY_IMAGE_BYTES) return null;
 	const mimeType = imageMime(data);
@@ -597,11 +620,12 @@ function readStoredReplayImage(sessionDir: string, name: string): ReplayImageDat
 }
 
 function replayHistoryFromTranscript(session: FreehandSession): ReplayTimelineEvent[] {
+	const rawItems = effectiveReplayTranscriptItems(session);
 	let normalized: readonly JsonObject[];
 	try {
-		normalized = convertTranscript(session.agent.items, session.agent.cfg.provider, "openai-responses");
+		normalized = convertTranscript(rawItems, session.agent.cfg.provider, "openai-responses");
 	} catch {
-		normalized = session.agent.items;
+		normalized = rawItems;
 	}
 	const entries: ReplayTimelineEvent[] = [];
 	const calls = new Map<string, { name: string; args: JsonObject }>();
@@ -610,7 +634,7 @@ function replayHistoryFromTranscript(session: FreehandSession): ReplayTimelineEv
 		if (item["role"] === "user" || item["role"] === "assistant") {
 			const content = item["content"];
 			let rawText = "";
-			const inlineImages: ReplayImageData[] = [];
+			const inlineImages: InlineImageData[] = [];
 			if (typeof content === "string") {
 				rawText = content;
 			} else if (Array.isArray(content)) {
@@ -637,6 +661,7 @@ function replayHistoryFromTranscript(session: FreehandSession): ReplayTimelineEv
 					queued: false,
 					contextOnly: false,
 					images: inlineImages.length,
+					imagesKnown: true,
 					imageStart,
 					inlineImages,
 				});
@@ -661,7 +686,6 @@ function replayHistoryFromTranscript(session: FreehandSession): ReplayTimelineEv
 }
 
 function replayHistory(session: FreehandSession, emit: (value: JsonObject) => void): void {
-	const rawBuf = readBoundedSessionFile(join(session.agent.logDir, "journal.jsonl"), MAX_REPLAY_JOURNAL_BYTES);
 	const entries: ReplayTimelineEvent[] = [];
 	const userStartIndices: number[] = [];
 	const calls = new Map<string, { name: string; args: JsonObject }>();
@@ -682,121 +706,153 @@ function replayHistory(session: FreehandSession, emit: (value: JsonObject) => vo
 		}
 	};
 
-	if (rawBuf !== null) {
-		for (const line of rawBuf.toString("utf8").split(/\r?\n/)) {
-			if (!line.trim()) continue;
-			let event: unknown;
-			try { event = JSON.parse(line); } catch { continue; }
-			if (!isJsonObject(event)) continue;
-			if (event.kind === "rewind") {
-				sawRewind = true;
-				const users = typeof event.users === "number" && Number.isInteger(event.users) && event.users >= 0 ? event.users : 0;
-				const cut = users < userStartIndices.length ? (userStartIndices[users] ?? entries.length) : entries.length;
-				entries.length = cut;
-				userStartIndices.length = Math.min(users, userStartIndices.length);
-				rebuildOpenCalls();
-			} else if (event.kind === "user") {
-				const rawText = typeof event.text === "string" ? event.text : "";
-				const contextOnly = Boolean(event.context_only);
-				const queued = Boolean(event.queued);
-				const images = !contextOnly && !queued && typeof event.images === "number" && Number.isInteger(event.images) && event.images > 0
-					? event.images
-					: 0;
-				const imageStart = imageCursor;
+	forEachJournalEvent(join(session.agent.logDir, "journal.jsonl"), (event) => {
+		if (event.kind === "rewind") {
+			sawRewind = true;
+			const users = typeof event.users === "number" && Number.isInteger(event.users) && event.users >= 0 ? event.users : 0;
+			const cut = users < userStartIndices.length ? (userStartIndices[users] ?? entries.length) : entries.length;
+			entries.length = cut;
+			userStartIndices.length = Math.min(users, userStartIndices.length);
+			rebuildOpenCalls();
+		} else if (event.kind === "user") {
+			const rawText = typeof event.text === "string" ? event.text : "";
+			const contextOnly = Boolean(event.context_only);
+			const queued = !contextOnly && Boolean(event.queued || event.steered);
+			const imagesKnown = !contextOnly && typeof event.images === "number" && Number.isInteger(event.images) && event.images >= 0;
+			const images = imagesKnown ? (event.images as number) : 0;
+			const imageStart = imageCursor;
+			if (!contextOnly && !queued) {
 				imageCursor += images;
-				if (!contextOnly && !queued) userStartIndices.push(entries.length);
-				const text = contextOnly ? rawText : withoutContextPrefix(rawText).trim();
-				entries.push({
-					kind: "user",
-					text,
-					rawText,
-					ts: typeof event.ts === "number" && Number.isFinite(event.ts) ? event.ts : null,
-					queued,
-					contextOnly,
-					images,
-					imageStart,
-				});
-			} else if (event.kind === "assistant" && typeof event.text === "string" && event.text) {
-				entries.push({ kind: "assistant", text: event.text });
-			} else if (event.kind === "reasoning" && typeof event.text === "string" && event.text) {
-				entries.push({ kind: "reasoning", text: event.text });
-			} else if (event.kind === "tool_call" && typeof event.tool === "string") {
-				const callId = typeof event.call_id === "string" && event.call_id ? event.call_id : `replay_call_${++syntheticCallSeq}`;
-				let args: unknown;
-				try { args = typeof event.args === "string" ? JSON.parse(event.args) : event.args; } catch { args = {}; }
-				const call = { name: event.tool, args: isJsonObject(args) ? args : {} };
-				calls.set(callId, call);
-				entries.push({ kind: "tool_start", callId, ...call });
-			} else if (event.kind === "tool_result" || event.kind === "tool_error") {
-				let callId = typeof event.call_id === "string" && event.call_id ? event.call_id : undefined;
-				let call = callId ? calls.get(callId) : undefined;
-				if (!call && typeof event.tool === "string") {
-					for (const [id, candidate] of calls) {
-						if (candidate.name === event.tool) {
-							callId = id;
-							call = candidate;
-							break;
-						}
+				userStartIndices.push(entries.length);
+			}
+			const text = contextOnly ? rawText : withoutContextPrefix(rawText).trim();
+			entries.push({
+				kind: "user",
+				text,
+				rawText,
+				ts: typeof event.ts === "number" && Number.isFinite(event.ts) ? event.ts : null,
+				queued,
+				contextOnly,
+				images,
+				imagesKnown,
+				imageStart,
+			});
+		} else if (event.kind === "assistant" && typeof event.text === "string" && event.text) {
+			entries.push({ kind: "assistant", text: event.text });
+		} else if (event.kind === "reasoning" && typeof event.text === "string" && event.text) {
+			entries.push({ kind: "reasoning", text: event.text });
+		} else if (event.kind === "tool_call" && typeof event.tool === "string") {
+			const callId = typeof event.call_id === "string" && event.call_id ? event.call_id : `replay_call_${++syntheticCallSeq}`;
+			let args: unknown;
+			try { args = typeof event.args === "string" ? JSON.parse(event.args) : event.args; } catch { args = {}; }
+			const call = { name: event.tool, args: isJsonObject(args) ? args : {} };
+			calls.set(callId, call);
+			entries.push({ kind: "tool_start", callId, ...call });
+		} else if (event.kind === "tool_result" || event.kind === "tool_error") {
+			let callId = typeof event.call_id === "string" && event.call_id ? event.call_id : undefined;
+			let call = callId ? calls.get(callId) : undefined;
+			if (!call && typeof event.tool === "string") {
+				for (const [id, candidate] of calls) {
+					if (candidate.name === event.tool) {
+						callId = id;
+						call = candidate;
+						break;
 					}
 				}
-				if (!callId || !call) continue;
-				calls.delete(callId);
-				let result: string;
-				if (event.kind === "tool_error") {
-					result = typeof event.error === "string" ? event.error : "Tool error";
-				} else if (call.name === "bash") {
-					const command = typeof call.args.command === "string" ? call.args.command : "";
-					result = formatReplayBashResult(session.sessionDir, event, command);
-				} else if (typeof event.error === "string") {
-					result = event.error;
-				} else if (typeof event.result === "string") {
-					result = event.result;
-				} else if (typeof event.output === "string") {
-					result = event.output;
-				} else {
-					result = "Completed";
-				}
-				entries.push({ kind: "tool_end", callId, ...call, result });
-			} else if (event.kind === "interrupt") {
-				calls.clear();
-				entries.push({ kind: "interrupt" });
 			}
+			if (!callId || !call) return;
+			calls.delete(callId);
+			let result: string;
+			if (event.kind === "tool_error") {
+				result = typeof event.error === "string" ? event.error : "Tool error";
+			} else if (call.name === "bash") {
+				const command = typeof call.args.command === "string" ? call.args.command : "";
+				result = formatReplayBashResult(session.sessionDir, event, command);
+			} else if (typeof event.error === "string") {
+				result = event.error;
+			} else if (typeof event.result === "string") {
+				result = event.result;
+			} else if (typeof event.output === "string") {
+				result = event.output;
+			} else {
+				result = "Completed";
+			}
+			entries.push({ kind: "tool_end", callId, ...call, result });
+		} else if (event.kind === "interrupt") {
+			calls.clear();
+			entries.push({ kind: "interrupt" });
 		}
-	}
+	});
 
 	const finalEntries = entries.length === 0 && !sawRewind ? replayHistoryFromTranscript(session) : entries;
 	const acceptedUsers = finalEntries.filter((entry): entry is Extract<ReplayTimelineEvent, { kind: "user" }> =>
 		entry.kind === "user" && !entry.queued && !entry.contextOnly,
 	);
 	const resolvedPictures = resolveTimelinePictures(session.sessionDir, acceptedUsers);
-	const needsInlineFallback = acceptedUsers.some((entry, idx) =>
-		entry.images > 0 && (resolvedPictures[idx]?.length ?? 0) === 0 && !entry.inlineImages?.length,
-	);
-	const transcriptUsers = needsInlineFallback ? extractTranscriptInlineImagesByUserTurn(session) : [];
+
+	const allTimelineUsers: TimelineUserForInlineMatch[] = [];
+	const timelineUserIndexByEntry = new Map<number, number>();
+	let needsInlineFallback = false;
+	let acceptedScan = 0;
+	const closedCallIds = new Set<string>();
+	let hasUnclosedToolStart = false;
+	for (const entry of finalEntries) {
+		if (entry.kind === "tool_end") closedCallIds.add(entry.callId);
+	}
+	for (let i = 0; i < finalEntries.length; i += 1) {
+		const entry = finalEntries[i]!;
+		if (entry.kind === "user") {
+			timelineUserIndexByEntry.set(i, allTimelineUsers.length);
+			allTimelineUsers.push({
+				text: entry.text,
+				rawText: entry.rawText,
+				images: entry.images,
+				imagesKnown: entry.imagesKnown,
+				contextOnly: entry.contextOnly,
+				queued: entry.queued,
+			});
+			if (!entry.contextOnly) {
+				const storedCount = entry.queued ? 0 : (resolvedPictures[acceptedScan++]?.length ?? 0);
+				if (storedCount === 0 && !entry.inlineImages?.length && (entry.images > 0 || entry.queued || !entry.imagesKnown)) {
+					needsInlineFallback = true;
+				}
+			}
+		} else if (entry.kind === "tool_start" && !closedCallIds.has(entry.callId)) {
+			hasUnclosedToolStart = true;
+		}
+	}
+	const inlineImagesByUser = needsInlineFallback
+		? alignTranscriptInlineImages(effectiveReplayTranscriptItems(session), allTimelineUsers, MAX_REPLAY_IMAGE_BYTES)
+		: [];
+	const transcriptToolOutputs = hasUnclosedToolStart ? extractTranscriptToolOutputsByCallId(session) : new Map<string, string>();
 
 	const translator = new AcpTurnTranslator({ terminalOutput: false, sessionCompaction: false, cwd: session.workdir });
 	let acceptedIndex = 0;
-	for (const entry of finalEntries) {
+	for (let i = 0; i < finalEntries.length; i += 1) {
+		const entry = finalEntries[i]!;
 		switch (entry.kind) {
 			case "user": {
 				if (entry.text) {
 					emit({ sessionUpdate: "user_message_chunk", content: { type: "text", text: entry.text } });
 				}
-				if (!entry.queued && !entry.contextOnly) {
-					const turnIndex = acceptedIndex++;
-					const picNames = resolvedPictures[turnIndex] ?? [];
+				if (!entry.contextOnly) {
 					let emittedImages = 0;
-					for (const name of picNames) {
-						const img = readStoredReplayImage(session.sessionDir, name);
-						if (img) {
-							emit({ sessionUpdate: "user_message_chunk", content: { type: "image", mimeType: img.mimeType, data: img.data } });
-							emittedImages += 1;
+					if (!entry.queued) {
+						const turnIndex = acceptedIndex++;
+						const picNames = resolvedPictures[turnIndex] ?? [];
+						for (const name of picNames) {
+							const img = readStoredReplayImage(session.sessionDir, name);
+							if (img) {
+								emit({ sessionUpdate: "user_message_chunk", content: { type: "image", mimeType: img.mimeType, data: img.data } });
+								emittedImages += 1;
+							}
 						}
 					}
-					if (emittedImages === 0 && entry.images > 0) {
+					if (emittedImages === 0) {
+						const userIdx = timelineUserIndexByEntry.get(i);
 						const fallback = entry.inlineImages?.length
 							? entry.inlineImages
-							: (transcriptUsers[turnIndex]?.text === entry.text ? transcriptUsers[turnIndex]?.images ?? [] : []);
+							: (userIdx !== undefined ? (inlineImagesByUser[userIdx] ?? []) : []);
 						for (const img of fallback) {
 							emit({ sessionUpdate: "user_message_chunk", content: { type: "image", mimeType: img.mimeType, data: img.data } });
 						}
@@ -810,9 +866,16 @@ function replayHistory(session: FreehandSession, emit: (value: JsonObject) => vo
 			case "reasoning":
 				emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: entry.text } });
 				break;
-			case "tool_start":
+			case "tool_start": {
 				for (const value of translator.translate({ type: "tool_start", callId: entry.callId, name: entry.name, args: entry.args, outputPath: null })) emit(value);
+				if (!closedCallIds.has(entry.callId)) {
+					const backfilled = transcriptToolOutputs.get(entry.callId);
+					if (backfilled !== undefined) {
+						for (const value of translator.translate({ type: "tool_end", callId: entry.callId, name: entry.name, args: entry.args, result: backfilled })) emit(value);
+					}
+				}
 				break;
+			}
 			case "tool_end":
 				for (const value of translator.translate({ type: "tool_end", callId: entry.callId, name: entry.name, args: entry.args, result: entry.result })) emit(value);
 				break;
@@ -821,7 +884,7 @@ function replayHistory(session: FreehandSession, emit: (value: JsonObject) => vo
 				break;
 		}
 	}
-	for (const value of translator.closeOpenTools("completed")) emit(value);
+	for (const value of translator.closeOpenTools("failed", "Tool call did not complete.")) emit(value);
 }
 
 function watchOutput(path: string, emit: (chunk: string) => void) {
