@@ -1,11 +1,20 @@
 #!/usr/bin/env node
-import { SandboxUnavailableError } from "@freehandts/host";
-import { runCli } from "./cli.js";
+import { tryRunAcpCli } from "./acp-entry.js";
 
-try {
-	process.exitCode = await runCli(process.argv.slice(2));
-} catch (error) {
-	if (!(error instanceof SandboxUnavailableError)) throw error;
-	process.stderr.write(`${error.message}\n`);
-	process.exitCode = 2;
+const argv = process.argv.slice(2);
+const acpExit = await tryRunAcpCli(argv);
+if (acpExit !== null) {
+	process.exitCode = acpExit;
+} else {
+	const [{ SandboxUnavailableError }, { runCli }] = await Promise.all([
+		import("@freehandts/host"),
+		import("./cli.js"),
+	]);
+	try {
+		process.exitCode = await runCli(argv);
+	} catch (error) {
+		if (!(error instanceof SandboxUnavailableError)) throw error;
+		process.stderr.write(`${error.message}\n`);
+		process.exitCode = 2;
+	}
 }
