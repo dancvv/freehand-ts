@@ -8,7 +8,9 @@ import {
 	realpathSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
+	IMAGE_REMOVED_NOTE,
 	convertTranscript,
 	imageMime,
 	isJsonObject,
@@ -19,16 +21,38 @@ import {
 	type MutableJsonObject,
 	type ProviderName,
 } from "@freehandts/core";
-import { readMessageRecords, resolveTimelinePictures } from "./message-records.js";
+import { alignMessageRecords, readMessageRecords, resolveTimelinePictures, type MatchableUserTurn } from "./message-records.js";
 import { normalizeTranscriptItems, sessionInfo } from "./session.js";
 
-const MAX_JOURNAL_BYTES = 16 * 1024 * 1024;
-const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+const JOURNAL_CHUNK_BYTES = 64 * 1024;
+const MAX_JOURNAL_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 const MAX_EXPORT_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_EXPORT_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_EXPORT_MD_OUTPUT_LINES = 60;
 const MAX_EXPORT_HTML_OUTPUT_LINES = 400;
 const OUTPUT_FILE_RE = /^t\d+_c\d+\.txt$/;
+
+const IMAGE_MIME_EXT: Readonly<Record<string, string>> = {
+	"image/png": ".png",
+	"image/jpeg": ".jpg",
+	"image/gif": ".gif",
+	"image/webp": ".webp",
+};
+
+export interface InlineImageData {
+	readonly mimeType: string;
+	readonly data: string;
+}
+
+export interface TimelineUserForInlineMatch {
+	readonly text?: string;
+	readonly rawText?: string;
+	readonly images?: number;
+	readonly imagesKnown?: boolean;
+	readonly contextOnly?: boolean;
+	readonly queued?: boolean;
+}
 
 export interface ExportTimelineEntry {
 	readonly kind: "user" | "shared" | "assistant" | "bash" | "edit" | "compaction" | "compaction_failed" | "interrupt" | "refusal";
@@ -37,6 +61,7 @@ export interface ExportTimelineEntry {
 	readonly ts?: number | null;
 	readonly queued?: boolean;
 	readonly images?: number;
+	readonly imagesKnown?: boolean;
 	readonly imageStart?: number;
 	readonly command?: string;
 	readonly description?: string;
@@ -111,6 +136,282 @@ function parseJsonLine(raw: string): JsonObject | null {
 	}
 }
 
+export function forEachJournalEvent(journalPath: string, onEvent: (ev: JsonObject) => void): boolean {
+	try {
+		const lst = lstatSync(journalPath);
+		if (!lst.isFile() || lst.isSymbolicLink()) return false;
+		const fd = openSync(journalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+		try {
+			const st = fstatSync(fd);
+			if (!st.isFile()) return false;
+			const buf = Buffer.allocUnsafe(JOURNAL_CHUNK_BYTES);
+			const decoder = new StringDecoder("utf8");
+			let carry = "";
+			let droppingOversizedLine = false;
+			const flushLine = (rawLine: string) => {
+				const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+				if (!line.trim()) return;
+				const ev = parseJsonLine(line);
+				if (ev) onEvent(ev);
+			};
+			const processChunk = (text: string) => {
+				let start = 0;
+				while (start < text.length) {
+					const nl = text.indexOf("\n", start);
+					if (nl === -1) {
+						const tail = text.slice(start);
+						if (!droppingOversizedLine) {
+							if (carry.length + tail.length > MAX_JOURNAL_LINE_BYTES) {
+								carry = "";
+								droppingOversizedLine = true;
+							} else {
+								carry += tail;
+							}
+						}
+						break;
+					}
+					const seg = text.slice(start, nl);
+					if (droppingOversizedLine) {
+						droppingOversizedLine = false;
+						carry = "";
+					} else if (carry.length + seg.length <= MAX_JOURNAL_LINE_BYTES) {
+						flushLine(carry + seg);
+						carry = "";
+					} else {
+						carry = "";
+					}
+					start = nl + 1;
+				}
+			};
+			let offset = 0;
+			while (true) {
+				const n = readSync(fd, buf, 0, buf.length, offset);
+				if (n <= 0) break;
+				offset += n;
+				processChunk(decoder.write(buf.subarray(0, n)));
+			}
+			const remaining = decoder.end();
+			if (remaining) processChunk(remaining);
+			if (!droppingOversizedLine && carry) flushLine(carry);
+			return true;
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		return false;
+	}
+}
+
+function normalizeUserMatchText(text: string): string {
+	return withoutContextPrefix(text).replace(/\r\n?/g, "\n").trim();
+}
+
+function decodeBase64Image(rawBase64: string, maxBytes: number): InlineImageData | null {
+	try {
+		const cleaned = rawBase64.replace(/\s+/g, "");
+		if (!cleaned) return null;
+		const estimatedBytes = Math.floor((cleaned.length * 3) / 4) - (cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0);
+		if (estimatedBytes <= 0 || estimatedBytes > maxBytes) return null;
+		const bytes = Buffer.from(cleaned, "base64");
+		if (bytes.length === 0 || bytes.length > maxBytes) return null;
+		const mimeType = imageMime(bytes);
+		if (!mimeType) return null;
+		return { mimeType, data: bytes.toString("base64") };
+	} catch {
+		return null;
+	}
+}
+
+function parseDataUrlImage(url: string, maxBytes: number): InlineImageData | null {
+	const match = /^data:([^;,]+);base64,(.+)$/s.exec(url);
+	if (!match?.[1] || !match[2]) return null;
+	return decodeBase64Image(match[2], maxBytes);
+}
+
+function isToolResponseUserItem(item: JsonObject): boolean {
+	if (item["role"] !== "user") return false;
+	const content = item["content"];
+	if (Array.isArray(content) && content.length > 0) {
+		if (content.every((block) => isJsonObject(block) && block["type"] === "tool_result")) {
+			return true;
+		}
+	}
+	const geminiParts = item["parts"];
+	if (Array.isArray(geminiParts) && geminiParts.length > 0) {
+		if (geminiParts.every((block) => isJsonObject(block) && isJsonObject(block["functionResponse"]))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isImageRemovedPlaceholderBlock(block: JsonObject, inGeminiParts: boolean): boolean {
+	if (block["text"] !== IMAGE_REMOVED_NOTE) return false;
+	if (inGeminiParts) {
+		return !("functionResponse" in block) && !("inlineData" in block);
+	}
+	return block["type"] === "input_text" || block["type"] === "text";
+}
+
+interface ParsedTranscriptUserForInlineMatch {
+	readonly text: string;
+	readonly rawText: string;
+	readonly imagesCount: number;
+	readonly strippedText: string;
+	readonly strippedImageBlocks: number;
+	readonly inlineImages: readonly InlineImageData[];
+}
+
+function parseTranscriptUserForInlineMatch(item: JsonObject, maxImageBytes: number): ParsedTranscriptUserForInlineMatch {
+	const content = item["content"];
+	if (typeof content === "string") {
+		const text = normalizeUserMatchText(content);
+		return { text, rawText: content, imagesCount: 0, strippedText: text, strippedImageBlocks: 0, inlineImages: [] };
+	}
+	const contentBlocks = Array.isArray(content) ? content : null;
+	const geminiBlocks = contentBlocks === null && Array.isArray(item["parts"]) ? item["parts"] : null;
+	const blocks = contentBlocks ?? geminiBlocks;
+	if (!blocks) {
+		return { text: "", rawText: "", imagesCount: 0, strippedText: "", strippedImageBlocks: 0, inlineImages: [] };
+	}
+	const inGeminiParts = geminiBlocks !== null;
+	const literalParts: string[] = [];
+	const strippedParts: string[] = [];
+	const inlineImages: InlineImageData[] = [];
+	let imagesCount = 0;
+	let strippedImageBlocks = 0;
+	for (const block of blocks) {
+		if (!isJsonObject(block)) continue;
+		if (!inGeminiParts && block["type"] === "tool_result") continue;
+		if (typeof block["text"] === "string") {
+			literalParts.push(block["text"]);
+			if (isImageRemovedPlaceholderBlock(block, inGeminiParts)) {
+				strippedImageBlocks += 1;
+			} else {
+				strippedParts.push(block["text"]);
+			}
+			continue;
+		}
+		if (!inGeminiParts) {
+			if (block["type"] === "input_image") {
+				imagesCount += 1;
+				if (typeof block["image_url"] === "string") {
+					const parsed = parseDataUrlImage(block["image_url"], maxImageBytes);
+					if (parsed) inlineImages.push(parsed);
+				}
+			} else if (block["type"] === "image_url") {
+				imagesCount += 1;
+				if (isJsonObject(block["image_url"]) && typeof block["image_url"]["url"] === "string") {
+					const parsed = parseDataUrlImage(block["image_url"]["url"], maxImageBytes);
+					if (parsed) inlineImages.push(parsed);
+				}
+			} else if (block["type"] === "image") {
+				imagesCount += 1;
+				if (isJsonObject(block["source"]) && block["source"]["type"] === "base64" && typeof block["source"]["data"] === "string") {
+					const parsed = decodeBase64Image(block["source"]["data"], maxImageBytes);
+					if (parsed) inlineImages.push(parsed);
+				}
+			}
+		} else if (isJsonObject(block["inlineData"])) {
+			imagesCount += 1;
+			if (typeof block["inlineData"]["data"] === "string") {
+				const parsed = decodeBase64Image(block["inlineData"]["data"], maxImageBytes);
+				if (parsed) inlineImages.push(parsed);
+			}
+		}
+	}
+	const rawText = literalParts.join(" ");
+	return {
+		text: normalizeUserMatchText(rawText),
+		rawText,
+		imagesCount,
+		strippedText: normalizeUserMatchText(strippedParts.join(" ")),
+		strippedImageBlocks,
+		inlineImages,
+	};
+}
+
+function matchesTranscriptTextAndImages(
+	entry: MatchableUserTurn,
+	text: string,
+	imagesCount: number,
+): boolean {
+	if (entry.images !== undefined && imagesCount > entry.images) return false;
+	const entryText = entry.text ?? "";
+	if (entryText.length === 0) {
+		if (text.length !== 0) return false;
+		return entry.images === undefined || entry.images === 0 || imagesCount > 0;
+	}
+	return entryText === text;
+}
+
+function transcriptUserMatches(entry: MatchableUserTurn, item: ParsedTranscriptUserForInlineMatch): boolean {
+	if (matchesTranscriptTextAndImages(entry, item.text, item.imagesCount)) return true;
+	if (item.strippedImageBlocks === 0) return false;
+	if (matchesTranscriptTextAndImages(entry, item.strippedText, item.imagesCount + item.strippedImageBlocks)) {
+		return true;
+	}
+	if (item.strippedImageBlocks >= 2 && item.strippedText.length === 0) {
+		return matchesTranscriptTextAndImages(
+			entry,
+			IMAGE_REMOVED_NOTE,
+			item.imagesCount + item.strippedImageBlocks - 1,
+		);
+	}
+	return false;
+}
+
+export function alignTranscriptInlineImages(
+	items: readonly JsonObject[],
+	timelineUsers: readonly TimelineUserForInlineMatch[],
+	maxImageBytes = MAX_EXPORT_IMAGE_BYTES,
+): ReadonlyArray<readonly InlineImageData[]> {
+	if (timelineUsers.length === 0 || items.length === 0) {
+		return timelineUsers.map(() => []);
+	}
+	const normalizedEntries = timelineUsers.map((entry) => {
+		const text = normalizeUserMatchText(entry.rawText ?? entry.text ?? "");
+		const images = entry.contextOnly
+			? 0
+			: entry.imagesKnown
+				? (entry.images ?? 0)
+				: undefined;
+		return {
+			text,
+			...(images !== undefined ? { images } : {}),
+		};
+	});
+	const allowHarness = normalizedEntries.some((entry) => entry.text.startsWith("[harness]"));
+	const allowEmptyNoImage = normalizedEntries.some((entry) => entry.text.length === 0 && (entry.images ?? 0) === 0);
+
+	const transcriptUsers: ParsedTranscriptUserForInlineMatch[] = [];
+	for (const item of items) {
+		if (item["role"] !== "user" || isToolResponseUserItem(item)) continue;
+		const parsed = parseTranscriptUserForInlineMatch(item, maxImageBytes);
+		const isHarness =
+			parsed.strippedImageBlocks === 0 &&
+			parsed.text !== IMAGE_REMOVED_NOTE &&
+			parsed.rawText.trimStart().startsWith("[harness]");
+		if (!allowHarness && isHarness) continue;
+		if (parsed.text.length === 0 && parsed.imagesCount === 0 && parsed.strippedImageBlocks === 0 && !allowEmptyNoImage) {
+			continue;
+		}
+		transcriptUsers.push(parsed);
+	}
+	if (transcriptUsers.length === 0) {
+		return timelineUsers.map(() => []);
+	}
+	const alignment = alignMessageRecords(normalizedEntries, transcriptUsers, {
+		matches: transcriptUserMatches,
+	});
+	return timelineUsers.map((entry, idx) => {
+		if (entry.contextOnly) return [];
+		const aligned = alignment.users[idx];
+		if (!aligned || aligned.ambiguous || aligned.record === null) return [];
+		return aligned.record.inlineImages;
+	});
+}
+
 export function safeReadBashOutput(sessionDir: string, source: unknown, command: string): string {
 	if (typeof source !== "string" || !source) return "";
 	const outputsDir = canonicalOrResolved(join(sessionDir, "log", "outputs"));
@@ -131,7 +432,7 @@ export function safeReadBashOutput(sessionDir: string, source: unknown, command:
 	return nl >= 0 ? text.slice(nl + 1) : text;
 }
 
-function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "user" | "assistant"; readonly text: string; readonly rawText?: string }> {
+function readSafeTranscriptItems(sessionDir: string): JsonObject[] {
 	const raw = readBoundedText(join(sessionDir, "transcript.json"), MAX_TRANSCRIPT_BYTES);
 	if (!raw) return [];
 	let parsed: unknown;
@@ -140,8 +441,15 @@ function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "
 	} catch {
 		return [];
 	}
-	const items = normalizeTranscriptItems(parsed);
-	if (!items) return [];
+	return normalizeTranscriptItems(parsed) ?? [];
+}
+
+function extractTranscriptMessages(
+	sessionDir: string,
+	rawItems?: readonly JsonObject[],
+): Array<{ readonly role: "user" | "assistant"; readonly text: string; readonly rawText?: string; readonly images?: number }> {
+	const items = rawItems ?? readSafeTranscriptItems(sessionDir);
+	if (items.length === 0) return [];
 	const cfg = readSafeJsonObject(join(sessionDir, "config.json"));
 	const provider: ProviderName = cfg && isProviderName(cfg["provider"]) ? cfg["provider"] : "openai-responses";
 	let normalized: readonly JsonObject[];
@@ -151,10 +459,23 @@ function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "
 		normalized = items;
 	}
 
-	const messages: Array<{ readonly role: "user" | "assistant"; readonly text: string; readonly rawText?: string }> = [];
+	const messages: Array<{ readonly role: "user" | "assistant"; readonly text: string; readonly rawText?: string; readonly images?: number }> = [];
 	for (const item of normalized) {
 		const role = item["role"];
 		if (role !== "user" && role !== "assistant") continue;
+		if (role === "user") {
+			if (isToolResponseUserItem(item)) continue;
+			const parsed = parseTranscriptUserForInlineMatch(item, MAX_EXPORT_IMAGE_BYTES);
+			const isHarness =
+				parsed.strippedImageBlocks === 0 &&
+				parsed.text !== IMAGE_REMOVED_NOTE &&
+				parsed.rawText.trimStart().startsWith("[harness]");
+			if (isHarness) continue;
+			if (parsed.text || parsed.imagesCount > 0) {
+				messages.push({ role, text: parsed.text, rawText: parsed.rawText, images: parsed.imagesCount });
+			}
+			continue;
+		}
 		const content = item["content"];
 		let text = "";
 		if (typeof content === "string") {
@@ -168,16 +489,14 @@ function extractTranscriptMessages(sessionDir: string): Array<{ readonly role: "
 				.map((part) => (isJsonObject(part) && typeof part["text"] === "string" ? part["text"] : ""))
 				.join("");
 		}
-		if (role === "user" && text.trimStart().startsWith("[harness]")) continue;
-		const cleaned = (role === "user" ? withoutContextPrefix(text) : text).trim();
-		if (cleaned) messages.push(role === "user" ? { role, text: cleaned, rawText: text } : { role, text: cleaned });
+		const cleaned = text.trim();
+		if (cleaned) messages.push({ role, text: cleaned });
 	}
 	return messages;
 }
 
 export function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntry[] {
 	const journalPath = join(sessionDir, "log", "journal.jsonl");
-	const raw = readBoundedText(journalPath, MAX_JOURNAL_BYTES);
 	const out: ExportTimelineEntry[] = [];
 	const userStartIndices: number[] = [];
 	let imageCursor = 0;
@@ -201,98 +520,102 @@ export function buildRewindAwareTimeline(sessionDir: string): ExportTimelineEntr
 		pendingBash = null;
 	};
 
-	if (raw !== null) {
-		for (const line of raw.split(/\r?\n/)) {
-			if (!line.trim()) continue;
-			const ev = parseJsonLine(line);
-			if (!ev) continue;
-			const kind = ev["kind"];
-			if ((kind === "user" || kind === "interrupt" || kind === "assistant" || kind === "rewind") && pendingBash) {
-				flushPending(kind === "interrupt");
-			}
-			if (kind === "rewind") {
-				sawRewind = true;
-				const users = typeof ev["users"] === "number" && Number.isInteger(ev["users"]) && ev["users"] >= 0 ? ev["users"] : 0;
-				const cut = users < userStartIndices.length ? (userStartIndices[users] ?? out.length) : out.length;
-				out.length = cut;
-				userStartIndices.length = Math.min(users, userStartIndices.length);
-				pendingBash = null;
-			} else if (kind === "user") {
-				const rawText = typeof ev["text"] === "string" ? ev["text"] : "";
-				if (ev["context_only"]) {
-					out.push({ kind: "shared", text: rawText });
-				} else {
-					const queued = Boolean(ev["queued"]);
-					if (!queued) userStartIndices.push(out.length);
-					const images =
-						!queued && typeof ev["images"] === "number" && Number.isInteger(ev["images"]) && ev["images"] > 0
-							? ev["images"]
-							: 0;
-					const imageStart = imageCursor;
-					imageCursor += images;
-					out.push({
-						kind: "user",
-						text: withoutContextPrefix(rawText).trim(),
-						rawText,
-						ts: typeof ev["ts"] === "number" ? ev["ts"] : null,
-						queued,
-						images,
-						imageStart,
-					});
-				}
-			} else if (kind === "assistant" && typeof ev["text"] === "string" && ev["text"]) {
-				out.push({ kind: "assistant", text: ev["text"] });
-			} else if (kind === "tool_call") {
-				flushPending(false);
-				if (ev["tool"] === "bash") {
-					const args = parseJsonLine(typeof ev["args"] === "string" ? ev["args"] : "{}") ?? {};
-					pendingBash = {
-						command: typeof args["command"] === "string" ? args["command"] : "",
-						description: typeof args["description"] === "string" ? args["description"] : "",
-					};
-				}
-			} else if ((kind === "tool_result" || kind === "tool_error") && ev["tool"] === "bash" && pendingBash) {
-				const output = kind === "tool_error"
-					? (typeof ev["error"] === "string" ? ev["error"] : "")
-					: safeReadBashOutput(sessionDir, ev["output"], pendingBash.command);
-				out.push({
-					kind: "bash",
-					command: pendingBash.command,
-					description: pendingBash.description,
-					exitCode: typeof ev["exit_code"] === "number" ? ev["exit_code"] : (kind === "tool_error" ? 1 : 0),
-					killed: Boolean(ev["killed"]),
-					durationS: typeof ev["duration_s"] === "number" ? ev["duration_s"] : null,
-					output,
-					error: kind === "tool_error" && typeof ev["error"] === "string" ? ev["error"] : undefined,
-				});
-				pendingBash = null;
-			} else if (kind === "transcript_edit") {
-				out.push({
-					kind: "edit",
-					you: ev["when"] === "between turns",
-					itemsBefore: typeof ev["items_before"] === "number" ? ev["items_before"] : undefined,
-					itemsAfter: typeof ev["items_after"] === "number" ? ev["items_after"] : undefined,
-				});
-			} else if (kind === "compaction" || kind === "compaction_failed") {
-				out.push({
-					kind,
-					tokensBefore: typeof ev["tokens_before"] === "number" ? ev["tokens_before"] : undefined,
-					tokensAfterEst: typeof ev["estimated_tokens_after"] === "number" ? ev["estimated_tokens_after"] : undefined,
-					fallback: ev["fallback"] === true ? true : undefined,
-					error: typeof ev["error"] === "string" ? ev["error"] : undefined,
-				});
-			} else if (kind === "interrupt") {
-				out.push({ kind: "interrupt" });
-			} else if (kind === "refusal") {
-				out.push({ kind: "refusal" });
-			}
+	const readJournal = forEachJournalEvent(journalPath, (ev) => {
+		const kind = ev["kind"];
+		if ((kind === "user" || kind === "interrupt" || kind === "assistant" || kind === "rewind") && pendingBash) {
+			flushPending(kind === "interrupt");
 		}
-		flushPending(false);
-	}
+		if (kind === "rewind") {
+			sawRewind = true;
+			const users = typeof ev["users"] === "number" && Number.isInteger(ev["users"]) && ev["users"] >= 0 ? ev["users"] : 0;
+			const cut = users < userStartIndices.length ? (userStartIndices[users] ?? out.length) : out.length;
+			out.length = cut;
+			userStartIndices.length = Math.min(users, userStartIndices.length);
+			pendingBash = null;
+		} else if (kind === "user") {
+			const rawText = typeof ev["text"] === "string" ? ev["text"] : "";
+			if (ev["context_only"]) {
+				out.push({ kind: "shared", text: rawText, rawText });
+			} else {
+				const queued = Boolean(ev["queued"] || ev["steered"]);
+				if (!queued) userStartIndices.push(out.length);
+				const imagesRaw = ev["images"];
+				const imagesKnown = typeof imagesRaw === "number" && Number.isInteger(imagesRaw) && imagesRaw >= 0;
+				const images = imagesKnown ? imagesRaw : 0;
+				const imageStart = imageCursor;
+				if (!queued) imageCursor += images;
+				out.push({
+					kind: "user",
+					text: withoutContextPrefix(rawText).trim(),
+					rawText,
+					ts: typeof ev["ts"] === "number" ? ev["ts"] : null,
+					queued,
+					images,
+					imagesKnown,
+					imageStart,
+				});
+			}
+		} else if (kind === "assistant" && typeof ev["text"] === "string" && ev["text"]) {
+			out.push({ kind: "assistant", text: ev["text"] });
+		} else if (kind === "tool_call") {
+			flushPending(false);
+			if (ev["tool"] === "bash") {
+				const args = parseJsonLine(typeof ev["args"] === "string" ? ev["args"] : "{}") ?? {};
+				pendingBash = {
+					command: typeof args["command"] === "string" ? args["command"] : "",
+					description: typeof args["description"] === "string" ? args["description"] : "",
+				};
+			}
+		} else if ((kind === "tool_result" || kind === "tool_error") && ev["tool"] === "bash" && pendingBash) {
+			const output = kind === "tool_error"
+				? (typeof ev["error"] === "string" ? ev["error"] : "")
+				: safeReadBashOutput(sessionDir, ev["output"], pendingBash.command);
+			out.push({
+				kind: "bash",
+				command: pendingBash.command,
+				description: pendingBash.description,
+				exitCode: typeof ev["exit_code"] === "number" ? ev["exit_code"] : (kind === "tool_error" ? 1 : 0),
+				killed: Boolean(ev["killed"]),
+				durationS: typeof ev["duration_s"] === "number" ? ev["duration_s"] : null,
+				output,
+				error: kind === "tool_error" && typeof ev["error"] === "string" ? ev["error"] : undefined,
+			});
+			pendingBash = null;
+		} else if (kind === "transcript_edit") {
+			out.push({
+				kind: "edit",
+				you: ev["when"] === "between turns",
+				itemsBefore: typeof ev["items_before"] === "number" ? ev["items_before"] : undefined,
+				itemsAfter: typeof ev["items_after"] === "number" ? ev["items_after"] : undefined,
+			});
+		} else if (kind === "compaction" || kind === "compaction_failed") {
+			out.push({
+				kind,
+				tokensBefore: typeof ev["tokens_before"] === "number" ? ev["tokens_before"] : undefined,
+				tokensAfterEst: typeof ev["estimated_tokens_after"] === "number" ? ev["estimated_tokens_after"] : undefined,
+				fallback: ev["fallback"] === true ? true : undefined,
+				error: typeof ev["error"] === "string" ? ev["error"] : undefined,
+			});
+		} else if (kind === "interrupt") {
+			out.push({ kind: "interrupt" });
+		} else if (kind === "refusal") {
+			out.push({ kind: "refusal" });
+		}
+	});
+	if (readJournal) flushPending(false);
 
 	if (out.length === 0 && !sawRewind) {
 		for (const msg of extractTranscriptMessages(sessionDir)) {
-			out.push(msg.rawText !== undefined ? { kind: msg.role, text: msg.text, rawText: msg.rawText } : { kind: msg.role, text: msg.text });
+			out.push(
+				msg.rawText !== undefined
+					? {
+						kind: msg.role,
+						text: msg.text,
+						rawText: msg.rawText,
+						...(msg.images !== undefined && msg.images > 0 ? { images: msg.images, imagesKnown: true } : { imagesKnown: false }),
+					}
+					: { kind: msg.role, text: msg.text },
+			);
 		}
 	}
 
@@ -413,6 +736,12 @@ function renderEmbeddedImage(imagePath: string): string {
 	return `<img class="att" alt="${escapeHtml(basename(imagePath))}" src="data:${mime};base64,${data.toString("base64")}">`;
 }
 
+function renderInlineImage(image: InlineImageData, index: number): string {
+	const ext = IMAGE_MIME_EXT[image.mimeType] ?? ".img";
+	const alt = `image-${String(index + 1).padStart(2, "0")}${ext}`;
+	return `<img class="att" alt="${escapeHtml(alt)}" src="data:${image.mimeType};base64,${image.data}">`;
+}
+
 function clipOutputLines(raw: string, maxLines: number): string[] {
 	const trimmed = raw.replace(/\n+$/, "");
 	if (!trimmed) return [];
@@ -521,16 +850,58 @@ export function renderSessionHtmlExport(sessionDir: string): string {
 	const records = readMessageRecords(sessionDir);
 	const acceptedUsers = timeline.filter((entry) => entry.kind === "user" && !entry.queued);
 	const resolvedPictures = resolveTimelinePictures(sessionDir, acceptedUsers, records);
+	const allTimelineUsers: TimelineUserForInlineMatch[] = [];
+	const timelineUserIndexByEntry = new Map<number, number>();
+	let needsInlineFallback = false;
+	let acceptedScan = 0;
+	for (let i = 0; i < timeline.length; i += 1) {
+		const entry = timeline[i]!;
+		if (entry.kind === "shared") {
+			timelineUserIndexByEntry.set(i, allTimelineUsers.length);
+			allTimelineUsers.push({
+				text: entry.text,
+				rawText: entry.rawText ?? entry.text,
+				images: 0,
+				imagesKnown: true,
+				contextOnly: true,
+			});
+		} else if (entry.kind === "user") {
+			timelineUserIndexByEntry.set(i, allTimelineUsers.length);
+			allTimelineUsers.push({
+				text: entry.text,
+				rawText: entry.rawText ?? entry.text,
+				images: entry.images,
+				imagesKnown: entry.imagesKnown,
+				contextOnly: false,
+				queued: entry.queued,
+			});
+			const storedCount = entry.queued ? 0 : (resolvedPictures[acceptedScan++]?.length ?? 0);
+			if (storedCount === 0 && ((entry.images ?? 0) > 0 || entry.queued || entry.imagesKnown === false)) {
+				needsInlineFallback = true;
+			}
+		}
+	}
+	const inlineImagesByUser = needsInlineFallback
+		? alignTranscriptInlineImages(readSafeTranscriptItems(sessionDir), allTimelineUsers, MAX_EXPORT_IMAGE_BYTES)
+		: [];
 	let acceptedIndex = 0;
 	const parts: string[] = [];
 
-	for (const entry of timeline) {
+	for (let i = 0; i < timeline.length; i += 1) {
+		const entry = timeline[i]!;
 		if (entry.kind === "user") {
 			let pics = "";
 			if (!entry.queued) {
 				const names = resolvedPictures[acceptedIndex++] ?? [];
 				for (const name of names) {
 					pics += renderEmbeddedImage(join(sessionDir, "images", name));
+				}
+			}
+			if (!pics) {
+				const userIdx = timelineUserIndexByEntry.get(i);
+				const inlineList = userIdx !== undefined ? (inlineImagesByUser[userIdx] ?? []) : [];
+				for (let k = 0; k < inlineList.length; k += 1) {
+					pics += renderInlineImage(inlineList[k]!, k);
 				}
 			}
 			const label = `You${entry.queued ? " · sent while the model worked" : ""}`;

@@ -40,7 +40,7 @@ async function fixture(t: TestContext, respond: (res: ServerResponse, count: num
 			cwd, timeout: 15_000, killSignal: "SIGKILL",
 			env: {
 				PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, USERPROFILE: root,
-				FREEHANDTS_HOME: home, ...options.env,
+				FREEHANDTS_HOME: home, FREEHANDTS_NO_SYSTEM_PROXY: "1", NO_PROXY: "127.0.0.1,localhost", ...options.env,
 			},
 			stdio: ["pipe", "pipe", "pipe"],
 		});

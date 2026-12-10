@@ -574,13 +574,23 @@ export function searchSessionLibrary(
 			} catch {
 				continue;
 			}
-			// Quick raw pre-check before parsing JSONL / transcript.
-			const journalRaw = readBoundedText(join(dir, "log", "journal.jsonl"), MAX_JOURNAL_SEARCH_BYTES);
-			const transcriptRaw = journalRaw === null ? readBoundedText(join(dir, "transcript.json"), MAX_TRANSCRIPT_BYTES) : null;
-			const rawCandidate = journalRaw ?? transcriptRaw;
-			if (!rawCandidate) continue;
-			const rawLower = rawCandidate.toLowerCase();
-			if (!terms.every((term) => rawLower.includes(term))) continue;
+			// Quick raw pre-check before parsing JSONL / transcript when the journal fits in the fast bound.
+			const journalFile = join(dir, "log", "journal.jsonl");
+			let journalOversized = false;
+			try {
+				const jst = lstatSync(journalFile);
+				journalOversized = jst.isFile() && !jst.isSymbolicLink() && jst.size > MAX_JOURNAL_SEARCH_BYTES;
+			} catch {
+				journalOversized = false;
+			}
+			if (!journalOversized) {
+				const journalRaw = readBoundedText(journalFile, MAX_JOURNAL_SEARCH_BYTES);
+				const transcriptRaw = journalRaw === null ? readBoundedText(join(dir, "transcript.json"), MAX_TRANSCRIPT_BYTES) : null;
+				const rawCandidate = journalRaw ?? transcriptRaw;
+				if (!rawCandidate) continue;
+				const rawLower = rawCandidate.toLowerCase();
+				if (!terms.every((term) => rawLower.includes(term))) continue;
+			}
 
 			const timeline = buildRewindAwareTimeline(dir);
 			const bodyTexts = timeline
