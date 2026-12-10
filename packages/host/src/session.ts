@@ -1967,10 +1967,11 @@ export function newSessionConfig(
 		readonly interactive: boolean;
 		readonly overrides?: JsonObject;
 		readonly homeDir?: string;
+		readonly settings?: JsonObject;
 	},
 ): MutableJsonObject {
 	const homeDir = options.homeDir ?? freehandHome();
-	const settings = loadSettings(homeDir);
+	const settings = options.settings ?? loadSettings(homeDir);
 	const overrides = options.overrides ?? {};
 	const baseGw = gatewaySetting(settings);
 	const baseProv: ProviderName = isProviderName(settings["provider"]) ? settings["provider"] : "openai-responses";

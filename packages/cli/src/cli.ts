@@ -26,6 +26,7 @@ import {
 	isProviderName,
 	loginWithChatGpt,
 	parseAgentConfig,
+	planSignsConfig,
 	resolveConnectionCredentials,
 	resolveShellBinary,
 	TraceReader,
@@ -34,6 +35,7 @@ import {
 	validateCredentialTarget,
 	VERBATIM_PROMPT,
 	withFileLock,
+	type AgentConfig,
 	type JsonObject,
 	type ModelProvider,
 	type MutableJsonObject,
@@ -43,6 +45,7 @@ import {
 } from "@freehandts/core";
 import {
 	allSessions,
+	applyProfileToTopLevel,
 	attachHooks,
 	buildContextBlock,
 	callAcpMcpTool,
@@ -81,7 +84,9 @@ import {
 	nativeSandbox,
 	newSessionConfig,
 	normalizeEffortInput,
+	planActivateConnection,
 	planSwitchProviderProfile,
+	probeRemoteModels,
 	readSessionConfig,
 	readSettings,
 	readTranscriptItems,
@@ -89,6 +94,8 @@ import {
 	resolveSessionMcpServers,
 	resumeConfig,
 	runAcpMcpWorker,
+	safeProbeError,
+	sameConnectionService,
 	savedModelsForConfig,
 	SERVICES,
 	SESSION_BOUND_OVERRIDES,
@@ -1783,6 +1790,62 @@ function handleDoctorCommand(io: Required<Pick<CliIo, "stdout" | "cwd" | "homeDi
 	return ok ? 0 : 1;
 }
 
+function checkConnectionSettings(settings: JsonObject, service: string | undefined, overrides: JsonObject): JsonObject {
+	const profiles = settings["connections"];
+	if (service?.startsWith("conn:")) return planActivateConnection(settings, service.slice(5)).nextSettings;
+	const active = settings["active_connection"];
+	const selected = typeof active === "string" && isJsonObject(profiles) && Object.hasOwn(profiles, active)
+		? planActivateConnection(settings, active).nextSettings : settings;
+	if (!service) return selected;
+
+	function savedMatch(matches: (config: JsonObject) => boolean): JsonObject | undefined {
+		if (matches(selected)) return selected;
+		const ids = Object.entries(isJsonObject(profiles) ? profiles : {})
+			.filter(([, entry]) => isJsonObject(entry) && isJsonObject(entry["config"]) && matches(entry["config"]))
+			.map(([id]) => id);
+		if (ids.length > 1) throw new SettingsError(`Choose a saved connection: ${ids.map((id) => `conn:${id}`).join(", ")}.`);
+		return ids[0] ? planActivateConnection(settings, ids[0]).nextSettings : undefined;
+	}
+
+	let profile: JsonObject;
+	if (isCloudService(service)) {
+		const spec = CLOUD_PRESETS[service];
+		const base = typeof overrides["api_base"] === "string" ? overrides["api_base"].replace(/\/+$/, "") : null;
+		const endpoint = base ? cloudEndpoint(base, spec.provider) : null;
+		if ((base && endpoint?.service !== service) || (overrides["provider"] && overrides["provider"] !== spec.provider)) {
+			throw new SettingsError(`Choose a valid ${spec.label} endpoint and protocol.`);
+		}
+		const saved = savedMatch((config) => {
+			const url = config["api_base"];
+			return !gatewaySetting(config) && typeof url === "string" && (!base || base === url.replace(/\/+$/, "")) &&
+				config["provider"] === spec.provider && cloudEndpoint(url, spec.provider)?.service === service;
+		});
+		if (saved) return saved;
+		const model = typeof overrides["model"] === "string" ? overrides["model"] : undefined;
+		if (spec.place === "resource" && (!endpoint || !model)) {
+			throw new SettingsError(`Use fht login ${service} first, or pass --api-base and --model with your deployment name.`);
+		}
+		profile = endpoint ? {
+			provider: spec.provider, api_base: base, api_key_env: endpoint.keyName,
+			auth: spec.key ? "api_key" : "google", model: model ?? spec.model,
+		} : cloudConnection(service, model ? { model } : {}, process.env).config;
+	} else {
+		const preset = Object.hasOwn(SERVICES, service) ? SERVICES[service] : undefined;
+		if (!preset) throw new SettingsError(`Unknown service ${JSON.stringify(service)}. Known: ${Object.keys(LOGIN_SERVICES).join(", ")}.`);
+		profile = {
+			provider: preset.provider, api_base: preset.api_base ?? getProvider(preset.provider).defaultApiBase,
+			api_key_env: preset.api_key_env, auth: "api_key", ...(preset.model ? { model: preset.model } : {}),
+		};
+		const saved = savedMatch((config) => sameConnectionService(config, profile));
+		if (saved) return saved;
+	}
+
+	const ephemeral = { ...settings };
+	applyProfileToTopLevel(ephemeral, profile);
+	delete ephemeral["active_connection"];
+	return ephemeral;
+}
+
 async function handleCheckCommand(
 	args: readonly string[],
 	io: Required<Pick<CliIo, "stdout" | "stderr" | "cwd" | "homeDir">> & Pick<CliIo, "providerFactory">,
@@ -1800,7 +1863,7 @@ async function handleCheckCommand(
 					`freehandts ${CORE_VERSION} check`,
 					"",
 					"Usage:",
-					"  freehandts check [service] [--provider NAME] [--api-base URL] [--api-key-env VAR] [--model SLUG] [--effort LEVEL] [--sandbox MODE]",
+					"  freehandts check [service|conn:ID] [--provider NAME] [--api-base URL] [--api-key-env VAR] [--model SLUG] [--effort LEVEL] [--sandbox MODE]",
 					"",
 					"Runs a bounded live provider diagnostic in an isolated temporary directory without modifying the current worktree.",
 					"Note: this sends live model requests to your configured provider and may incur API costs or plan usage.",
@@ -1863,35 +1926,23 @@ async function handleCheckCommand(
 		}
 	}
 
-	const preset = service ? SERVICES[service] : undefined;
-	if (service && !preset) {
-		io.stderr.write(`Unknown service ${JSON.stringify(service)}. Known: ${Object.keys(SERVICES).join(", ")}.\n`);
+	const overrides = { ...rootOverrides, ...subOverrides };
+	let cfg: MutableJsonObject;
+	let connection: AgentConfig;
+	try {
+		const settings = checkConnectionSettings(readSettings(io.homeDir), service, overrides);
+		cfg = newSessionConfig(io.cwd, { interactive: false, overrides, homeDir: io.homeDir, settings });
+		connection = parseAgentConfig(cfg);
+		validateCredentialTarget(connection);
+	} catch (error) {
+		io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
 		return 2;
 	}
-
-	const overrides: MutableJsonObject = {
-		...(preset ? {
-			provider: preset.provider,
-			...(preset.api_base ? { api_base: preset.api_base } : {}),
-			api_key_env: preset.api_key_env,
-			...(preset.model ? { model: preset.model } : {}),
-		} : {}),
-		...rootOverrides,
-		...subOverrides,
-	};
-	const cfg = newSessionConfig(io.cwd, { interactive: false, overrides, homeDir: io.homeDir });
-	const provName: ProviderName = isProviderName(cfg["provider"]) ? cfg["provider"] : "openai-responses";
-	const prov = getProvider(provName);
-	const apiBase = typeof cfg["api_base"] === "string" && cfg["api_base"] ? cfg["api_base"] : prov.defaultApiBase;
-	const apiKeyEnv = typeof cfg["api_key_env"] === "string" && cfg["api_key_env"] ? cfg["api_key_env"] : prov.defaultApiKeyEnv;
+	const provName = connection.provider;
+	const apiBase = connection.api_base || getProvider(provName).defaultApiBase;
 	const store = new AuthStore(io.homeDir);
-	const acct = store.activeAccount();
-	const useChatGpt =
-		provName === "openai-responses" &&
-		cfg["auth"] !== "none" &&
-		apiBase.replace(/\/+$/, "") === prov.defaultApiBase.replace(/\/+$/, "") &&
-		Boolean(acct?.refresh_token) &&
-		overrides["api_key_env"] === undefined;
+	const useChatGpt = planSignsConfig(connection, store);
+	const acct = useChatGpt ? store.activeAccount() : null;
 
 	if (!io.providerFactory) {
 		const prob = credentialsProblem(cfg, io.homeDir);
@@ -1917,16 +1968,14 @@ async function handleCheckCommand(
 	}
 
 	let listedSlugs: string[] = [];
-	if (!io.providerFactory && apiBase) {
+	const route = cloudEndpoint(apiBase, provName);
+	if (route && !hasCloudModelCatalog(route.service)) {
+		io.stdout.write(`  · ${cloudCatalogMessage(route.spec.label)}\n`);
+	} else if (!io.providerFactory && apiBase) {
+		let token: string | null = null;
 		try {
-			const token = useChatGpt
-				? await store.accessToken()
-				: cfg["auth"] === "none"
-					? ""
-					: store.resolveApiKey(apiKeyEnv);
-			const models = provName === "anthropic" || useChatGpt
-				? await refreshModelsCache({ token, apiBase, provider: provName, homeDir: io.homeDir, timeoutMs: 5_000 })
-				: await listRemoteModels(token, apiBase, 5_000);
+			token = (await resolveConnectionCredentials(connection, store, { signal: AbortSignal.timeout(5_000) })).token;
+			const models = await probeRemoteModels({ token, apiBase, provider: provName, homeDir: io.homeDir, timeoutMs: 5_000 });
 			listedSlugs = models.map((m) => m.slug).filter(Boolean);
 			if (listedSlugs.length > 0) {
 				report(true, `${listedSlugs.length} models listed (sample: ${listedSlugs.slice(0, 6).join(", ")})`);
@@ -1934,7 +1983,7 @@ async function handleCheckCommand(
 				io.stdout.write("  · model list returned 0 models\n");
 			}
 		} catch (err) {
-			io.stdout.write(`  · model list skipped (${err instanceof Error ? err.message : String(err)})\n`);
+			io.stdout.write(`  · model list skipped (${safeProbeError(err, [token])})\n`);
 		}
 	}
 
@@ -1999,9 +2048,6 @@ async function handleCheckCommand(
 
 		const runCfg: MutableJsonObject = {
 			...cfg,
-			provider: provName,
-			api_base: apiBase,
-			api_key_env: apiKeyEnv,
 			model,
 			reasoning_effort: effort,
 			workdir: work,
@@ -2010,7 +2056,6 @@ async function handleCheckCommand(
 			stream_max_retries: 1,
 			unbounded_connection_retries: false,
 			compaction: { enabled: false },
-			...(useChatGpt ? { auth: "chatgpt" } : {}),
 		};
 		writeFileSync(join(sdir, "config.json"), `${JSON.stringify(runCfg, null, 1)}\n`, "utf8");
 

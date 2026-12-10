@@ -146,6 +146,7 @@ fht mcp call files list_allowed_directories '{}'
 # Diagnostics, live provider check (incurs API usage/cost), trace verification, and storage cleanup
 fht doctor
 fht check
+fht check conn:my-connection
 fht trace SESSION_ID --verify
 fht gc --dry-run
 ```
