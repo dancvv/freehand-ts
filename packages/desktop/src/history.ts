@@ -1,16 +1,13 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { convertTranscript, imageMime, isProcessAlive, isJsonObject, withoutContextPrefix, type JsonObject, type ProviderName } from "@freehandts/core";
-import { alignMessageRecords } from "@freehandts/host";
+import { alignMessageRecords, readBoundedSessionJournal, readRegularFileSlice, resolveSessionToolOutputPath, SESSION_TOOL_OUTPUT_FILE_RE } from "@freehandts/host";
 import { listStoredImages, readMessageRecords } from "@freehandts/sdk";
 import type { Entry, SessionImageRef, ToolState } from "./protocol.js";
 
-const journalLimit = 2 * 1024 * 1024;
-const rewindJournalLimit = 32 * 1024 * 1024;
 export const TOOL_OUTPUT_PREVIEW_LIMIT = 40_000;
 const fullToolOutputLimit = 10 * 1024 * 1024;
 const MAX_STORED_IMAGE_BYTES = 20 * 1024 * 1024;
-const OUTPUT_FILE_RE = /^t\d+_c\d+\.txt$/;
 const SAFE_STORED_IMAGE_RE = /^[0-9a-zA-Z._-]{1,120}$/;
 
 export function normalizeToolDescription(value: unknown): string {
@@ -18,12 +15,7 @@ export function normalizeToolDescription(value: unknown): string {
 }
 
 export function validOutputFileName(directory: string, source: unknown): string | undefined {
-	if (typeof source !== "string") return undefined;
-	const outputDir = resolve(join(directory, "log", "outputs"));
-	const resolved = resolve(source);
-	if (dirname(resolved) !== outputDir) return undefined;
-	const name = basename(resolved);
-	return OUTPUT_FILE_RE.test(name) ? name : undefined;
+	return resolveSessionToolOutputPath(directory, source)?.fileName;
 }
 
 export function readToolOutputLog(directory: string, file: unknown): {
@@ -32,19 +24,18 @@ export function readToolOutputLog(directory: string, file: unknown): {
 	readonly bytes: number;
 	readonly truncated: boolean;
 } {
-	if (typeof file !== "string" || !OUTPUT_FILE_RE.test(file)) {
+	if (typeof file !== "string" || !SESSION_TOOL_OUTPUT_FILE_RE.test(file)) {
 		throw new Error("Invalid Bash log filename.");
 	}
-	const outputDir = resolve(join(directory, "log", "outputs"));
-	const target = resolve(join(outputDir, file));
-	if (dirname(target) !== outputDir) {
-		throw new Error("Invalid Bash log path.");
+	const loc = resolveSessionToolOutputPath(directory, join(directory, "log", "outputs", file));
+	if (!loc) {
+		throw new Error("This command's full log is no longer available.");
 	}
-	const result = readSlice(target, fullToolOutputLimit, "head");
+	const result = readRegularFileSlice(loc.path, fullToolOutputLimit, "head");
 	if (!result) {
 		throw new Error("This command's full log is no longer available.");
 	}
-	return { file, text: result.text, bytes: result.size, truncated: result.clipped };
+	return { file: loc.fileName, text: result.text, bytes: result.size, truncated: result.clipped };
 }
 
 export function readStoredSessionImage(
@@ -195,11 +186,7 @@ export function readHistoryReplay(options: {
 	readonly persistedStatus?: string;
 }): HistoryReplay {
 	const { directory, items, provider } = options;
-	const journalPath = join(directory, "log", "journal.jsonl");
-	let journal = readSlice(journalPath, journalLimit, "tail");
-	if (journal?.clipped && journal.text.includes('"rewind"')) {
-		journal = readSlice(journalPath, rewindJournalLimit, "tail");
-	}
+	const journal = readBoundedSessionJournal(directory);
 	const entries: Entry[] = [];
 	const storedImages = listStoredImages(directory);
 	let storedCursor = 0;
@@ -457,7 +444,7 @@ export function readHistoryReplay(options: {
 }
 
 export function liveOwner(directory: string): number | null {
-	const data = readSlice(join(directory, ".state", "session.lock"), 4096, "head");
+	const data = readRegularFileSlice(join(directory, ".state", "session.lock"), 4096, "head");
 	const lock = data && !data.clipped ? parseObject(data.text) : null;
 	const pid = lock?.["pid"];
 	return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && isProcessAlive(pid) ? pid : null;
@@ -559,38 +546,18 @@ export function readToolOutputPreview(
 	source: unknown,
 	command: string,
 ): { readonly text: string; readonly outputFile?: string; readonly truncated: boolean; readonly found: boolean } {
-	const outputFile = validOutputFileName(directory, source);
-	if (!outputFile || typeof source !== "string") return { text: "", truncated: false, found: false };
-	const output = readSlice(source, TOOL_OUTPUT_PREVIEW_LIMIT, "head");
+	const loc = resolveSessionToolOutputPath(directory, source);
+	if (!loc) return { text: "", truncated: false, found: false };
+	const output = readRegularFileSlice(loc.path, TOOL_OUTPUT_PREVIEW_LIMIT, "head");
 	if (!output) return { text: "", truncated: false, found: false };
 	const header = `$ ${command}\n`;
 	const text = (output.text.startsWith(header) ? output.text.slice(header.length) : output.text).trimEnd();
 	return {
 		text: output.clipped ? `${text}\n… Output shortened` : text,
-		outputFile,
+		outputFile: loc.fileName,
 		truncated: output.clipped,
 		found: true,
 	};
-}
-
-function readSlice(path: string, limit: number, edge: "head" | "tail"): { text: string; clipped: boolean; size: number } | null {
-	try {
-		if (!lstatSync(path).isFile()) return null;
-		const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-		try {
-			const stat = fstatSync(fd);
-			if (!stat.isFile()) return null;
-			const buffer = Buffer.alloc(Math.min(stat.size, limit));
-			const offset = edge === "tail" ? Math.max(0, stat.size - limit) : 0;
-			const length = readSync(fd, buffer, 0, buffer.length, offset);
-			const text = buffer.toString("utf8", 0, length);
-			return { text: offset ? text.slice(text.indexOf("\n") + 1) : text, clipped: stat.size > limit, size: stat.size };
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		return null;
-	}
 }
 
 function parseObject(raw: string): JsonObject | null {

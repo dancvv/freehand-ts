@@ -10,6 +10,7 @@ export * from "./project-files.js";
 export * from "./releases.js";
 export * from "./sandbox.js";
 export * from "./session-html-export.js";
+export * from "./session-log.js";
 export * from "./session.js";
 export * from "./snapshots.js";
 export * from "./user-commands.js";
