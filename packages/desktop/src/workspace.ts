@@ -59,13 +59,14 @@ import {
 	type AuthoritativeSessionRoot,
 	type WorkbenchStateSnapshot,
 } from "./project-workbench-main.js";
+import { CopilotAuthController } from "./copilot-auth.js";
 import { applySessionSettings, parseSettingsChange, probeDesktopConnection, readDefaultConnectionSummary, readDesktopSettings, requireBash, requireCredentials, resolveSessionConnectionScope, saveDefaults } from "./settings.js";
 import { readSuggestionTurn, SuggestionManager, writeSuggestionTurn } from "./suggestions.js";
 import type { SessionLibraryContext } from "./session-library-core.js";
 import type { UserShellSessionTarget } from "./user-shell-main.js";
 import { checkoutRef, ProjectFolderScope } from "./workspace-project-group.js";
 import { NavigationSessionCache, type ScannedSession } from "./navigation-session-cache.js";
-import type { ConnectionProbeResult, DefaultConnectionSummary, DesktopUpdate, Entry, FollowUp, HistoryPreview, Meter, ProjectGroup, ProjectPreview, ProjectRule, ProjectWorkbenchTarget, RecentSession, Settings, SuggestionResult, ToolOutputLog, ToolState, Update, Workspace, WorkspaceInstructions } from "./protocol.js";
+import type { ConnectionProbeResult, CopilotAuthState, DefaultConnectionSummary, DesktopUpdate, Entry, FollowUp, HistoryPreview, Meter, ProjectGroup, ProjectPreview, ProjectRule, ProjectWorkbenchTarget, RecentSession, Settings, SuggestionResult, ToolOutputLog, ToolState, Update, Workspace, WorkspaceInstructions } from "./protocol.js";
 
 const externalDraftNotice = "This session is already running in another FreeHandTS process. Your message is saved as a draft.";
 
@@ -122,6 +123,7 @@ export class DesktopWorkspace {
 	private readonly snapshotFailures = new Map<SessionId, string>();
 	private readonly activated = new Set<SessionId>();
 	private readonly suggestions: SuggestionManager;
+	private readonly copilotAuthController: CopilotAuthController;
 	private reconciling: Promise<void> = Promise.resolve();
 	private editing = false;
 	private savingRule = false;
@@ -157,6 +159,7 @@ export class DesktopWorkspace {
 			if (readSessionConfig(directory)["next_question"] !== true) return;
 			this.send({ revision: ++this.revision, sessionId: sid, change: { kind: "suggestion", suggestion } });
 		});
+		this.copilotAuthController = new CopilotAuthController(this.home);
 		void this.reconcileOrphanedWindowDrafts(loaded.windows);
 	}
 
@@ -672,6 +675,12 @@ export class DesktopWorkspace {
 				: this.selected;
 		const selectedSessionCfg = requestedId ? readSessionConfig(sessionPath(this.root, requestedId)) : null;
 		return await probeDesktopConnection(this.home, selectedSessionCfg, value, 5_000);
+	}
+
+	public async copilotAuth(value: unknown): Promise<CopilotAuthState> {
+		return await this.copilotAuthController.handle(value, () => {
+			this.revision += 1;
+		});
 	}
 
 	public suggest(value: unknown): SuggestionResult {
@@ -1363,6 +1372,7 @@ export class DesktopWorkspace {
 	}
 
 	public stopAll(): void {
+		this.copilotAuthController.dispose();
 		this.suggestions.cancelAll();
 		if (this.activeTurns.size === 0) return;
 		this.stoppingAll = true;

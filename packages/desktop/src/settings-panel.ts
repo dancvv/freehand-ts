@@ -13,6 +13,7 @@ import { WorkspaceDataPanel } from "./workspace-data-panel.js";
 import type {
 	Connection,
 	ConnectionProfile,
+	CopilotAuthState,
 	DesktopBridge,
 	McpServerView,
 	ProbeConnectionRequest,
@@ -82,6 +83,15 @@ export class SettingsPanel {
 	private readonly keyName = field("settings-key-name", HTMLInputElement);
 	private readonly key = field("settings-key", HTMLInputElement);
 	private readonly keyHint = field("settings-key-hint", HTMLElement);
+	private readonly copilotWrap = field("settings-copilot-wrap", HTMLElement);
+	private readonly copilotStatusEl = field("settings-copilot-status", HTMLElement);
+	private readonly copilotNoticeEl = field("settings-copilot-notice", HTMLElement);
+	private readonly copilotConsentWrap = field("settings-copilot-consent-wrap", HTMLElement);
+	private readonly copilotConsent = field("settings-copilot-consent", HTMLInputElement);
+	private readonly copilotDeviceEl = field("settings-copilot-device", HTMLElement);
+	private readonly copilotLoginBtn = field("settings-copilot-login", HTMLButtonElement);
+	private readonly copilotCancelBtn = field("settings-copilot-cancel", HTMLButtonElement);
+	private readonly copilotLogoutBtn = field("settings-copilot-logout", HTMLButtonElement);
 	private readonly testConnection = field("settings-test-connection", HTMLButtonElement);
 	private readonly probeStatus = field("settings-probe-status", HTMLElement);
 	private readonly modelListWrap = field("settings-model-list-wrap", HTMLElement);
@@ -152,6 +162,8 @@ export class SettingsPanel {
 	private saving = false;
 	private loadSeq = 0;
 	private probeSeq = 0;
+	private copilotState: CopilotAuthState | null = null;
+	private copilotPollTimer: ReturnType<typeof setTimeout> | null = null;
 
 	public constructor(private readonly api: DesktopBridge, private readonly onSaved: (view: Workspace) => void) {
 		this.workspaceData = new WorkspaceDataPanel(api, field("settings-workspace-data", HTMLElement), {
@@ -172,6 +184,8 @@ export class SettingsPanel {
 		});
 		this.dialog.addEventListener("close", () => {
 			this.loadSeq += 1;
+			this.stopCopilotPolling();
+			this.copilotConsent.checked = false;
 			this.resetProbeState();
 			this.key.value = "";
 			this.modelListFilter.value = "";
@@ -374,8 +388,31 @@ export class SettingsPanel {
 		for (const [id, spec] of Object.entries(CLOUD_PRESETS)) {
 			addPreset({ region: "Amazon Web Services", resource: "Microsoft Azure", project: "Google Cloud" }[spec.place], spec.label, id);
 		}
+		addPreset("GitHub", "GitHub Copilot", "copilot");
+		this.copilotConsent.addEventListener("change", () => this.renderCopilotControls());
+		this.copilotLoginBtn.addEventListener("click", () => { void this.startCopilotLogin(); });
+		this.copilotCancelBtn.addEventListener("click", () => { void this.cancelCopilotLogin(); });
+		this.copilotLogoutBtn.addEventListener("click", () => { void this.logoutCopilot(); });
 		this.cloudPreset.addEventListener("change", () => {
 			const service = this.cloudPreset.value;
+			if (service === "copilot") {
+				const provider = this.data?.providers.find((item) => item.name === "copilot");
+				if (!provider) return;
+				this.cloudFields.hidden = true;
+				this.profileName.value = "GitHub Copilot";
+				this.provider.value = "copilot";
+				this.model.value = "auto";
+				this.model.placeholder = "Model ID";
+				this.endpoint.value = provider.endpoint;
+				this.keyName.value = provider.keyName;
+				this.key.value = "";
+				this.auth.value = "auto";
+				for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) input.disabled = true;
+				this.resetProbeState();
+				this.updateTierVisibility();
+				this.describeKey();
+				return;
+			}
 			if (!isCloudService(service)) {
 				this.startNewProfile();
 				return;
@@ -425,8 +462,8 @@ export class SettingsPanel {
 			const provider = this.data?.providers.find((item) => item.name === this.provider.value);
 			if (!provider) return;
 			this.endpoint.value = provider.endpoint;
-			this.keyName.value = this.creatingProfile ? "" : provider.keyName;
-			this.model.value = "";
+			this.keyName.value = this.creatingProfile && provider.name !== "copilot" ? "" : provider.keyName;
+			this.model.value = provider.name === "copilot" ? "auto" : "";
 			this.auth.value = "auto";
 			this.key.value = "";
 			this.resetProbeState();
@@ -870,14 +907,21 @@ export class SettingsPanel {
 
 	private describeKey(): void {
 		const connection = this.creatingProfile ? undefined : this.connection();
-		const presetLocked = this.creatingProfile && isCloudService(this.cloudPreset.value);
+		const sdkAccount = this.provider.value === "copilot";
+		const presetLocked = this.creatingProfile && (isCloudService(this.cloudPreset.value) || this.cloudPreset.value === "copilot");
 		const fixed = this.existing || Boolean(connection?.gateway);
-		for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) {
-			input.disabled = fixed || presetLocked;
+		this.provider.disabled = fixed || presetLocked;
+		for (const input of [this.endpoint, this.auth, this.keyName]) {
+			input.disabled = fixed || presetLocked || sdkAccount;
 		}
-		this.key.disabled = this.auth.value === "google" || this.auth.value === "none" || this.auth.value === "chatgpt";
+		this.key.disabled = sdkAccount || this.auth.value === "google" || this.auth.value === "none" || this.auth.value === "chatgpt";
 		if (this.key.disabled) this.key.value = "";
-		if (this.auth.value === "google") {
+		if (sdkAccount) {
+			this.keyHint.textContent = t(
+				"Sign in with GitHub Copilot below (or set COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN), then test this connection.",
+				"在下方登录 GitHub Copilot（或设置 COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN），再测试此连接。",
+			);
+		} else if (this.auth.value === "google") {
 			this.keyHint.textContent = t(
 				"Uses Google Application Default Credentials. Run gcloud auth application-default login or configure a workload identity.",
 				"使用 Google 应用默认凭据。请运行 gcloud auth application-default login，或配置工作负载身份。",
@@ -893,6 +937,167 @@ export class SettingsPanel {
 			this.keyHint.textContent = "A key is saved on this device. Leave this field blank to keep it.";
 		} else {
 			this.keyHint.textContent = "Paste the key from your model service. FreeHandTS stores it on this device.";
+		}
+		this.renderCopilotControls();
+	}
+
+	private stopCopilotPolling(): void {
+		if (this.copilotPollTimer !== null) {
+			clearTimeout(this.copilotPollTimer);
+			this.copilotPollTimer = null;
+		}
+	}
+
+	private renderCopilotControls(): void {
+		const isCopilot = this.provider.value === "copilot";
+		this.copilotWrap.hidden = !isCopilot;
+		if (!isCopilot) {
+			this.stopCopilotPolling();
+			return;
+		}
+		const live = this.copilotState;
+		const summary = this.data?.copilot;
+		const available = live?.available ?? summary?.available ?? false;
+		const authenticated = live?.authenticated ?? summary?.authenticated ?? false;
+		const login = live?.login ?? summary?.login ?? "";
+		const envToken = live?.envToken ?? summary?.envToken ?? false;
+		const storageNotice = live?.storageNotice ?? summary?.storageNotice ?? "";
+		const installHint = live?.installHint ?? summary?.installHint ?? "";
+		const flow = live?.flow ?? { state: "idle" as const };
+
+		if (!available) {
+			this.copilotStatusEl.textContent = installHint || "Install @microsoft/copilot-sdk@2.0.8 to enable GitHub Copilot.";
+			this.copilotNoticeEl.textContent = "";
+			this.copilotConsentWrap.hidden = true;
+			this.copilotDeviceEl.hidden = true;
+			this.copilotLoginBtn.disabled = true;
+			this.copilotCancelBtn.hidden = true;
+			this.copilotLogoutBtn.hidden = true;
+			return;
+		}
+
+		this.copilotNoticeEl.textContent = storageNotice;
+		const inProgress = flow.state === "starting" || flow.state === "device-code";
+		this.copilotConsentWrap.hidden = inProgress;
+		this.copilotLoginBtn.disabled = inProgress || !this.copilotConsent.checked;
+		this.copilotCancelBtn.hidden = !inProgress;
+		this.copilotLogoutBtn.hidden = inProgress || !authenticated;
+
+		if (flow.state === "starting") {
+			this.copilotStatusEl.textContent = "Starting GitHub Copilot sign-in…";
+			this.copilotDeviceEl.hidden = true;
+		} else if (flow.state === "device-code") {
+			this.copilotStatusEl.textContent = "Waiting for GitHub authorization…";
+			this.copilotDeviceEl.hidden = false;
+			this.copilotDeviceEl.replaceChildren();
+			const lead = document.createTextNode("Open ");
+			const link = document.createElement("a");
+			link.href = flow.url;
+			link.target = "_blank";
+			link.rel = "noopener noreferrer";
+			link.textContent = flow.url;
+			const mid = document.createTextNode(" and enter code ");
+			const codeEl = document.createElement("strong");
+			codeEl.textContent = flow.code;
+			const tail = document.createTextNode(".");
+			this.copilotDeviceEl.append(lead, link, mid, codeEl, tail);
+		} else if (flow.state === "completed") {
+			this.copilotStatusEl.textContent = `Signed in with GitHub Copilot${flow.login ? ` as ${flow.login}` : ""}.`;
+			this.copilotDeviceEl.hidden = true;
+		} else if (flow.state === "error") {
+			this.copilotStatusEl.textContent = flow.message;
+			this.copilotDeviceEl.hidden = true;
+		} else if (authenticated) {
+			this.copilotStatusEl.textContent = login
+				? `GitHub Copilot: signed in as ${login}${envToken ? " (environment token active)" : ""}.`
+				: envToken
+					? "GitHub Copilot: environment token active."
+					: "GitHub Copilot: signed in.";
+			this.copilotDeviceEl.hidden = true;
+		} else {
+			this.copilotStatusEl.textContent = "Not signed in with GitHub Copilot.";
+			this.copilotDeviceEl.hidden = true;
+		}
+	}
+
+	private scheduleCopilotPoll(): void {
+		this.stopCopilotPolling();
+		this.copilotPollTimer = setTimeout(() => {
+			this.copilotPollTimer = null;
+			void this.pollCopilotLogin();
+		}, 1_000);
+	}
+
+	private async startCopilotLogin(): Promise<void> {
+		if (!this.copilotConsent.checked) {
+			this.showError("Confirm file storage before starting GitHub Copilot sign-in.");
+			return;
+		}
+		this.error.hidden = true;
+		const res = await this.api.copilotAuth({
+			action: "begin-login",
+			allowPlaintext: true,
+			makeDefault: this.creatingProfile ? this.profileDefault.checked : false,
+		});
+		if (!this.dialog.open) return;
+		if (!res.ok) {
+			this.showError(res.error);
+			return;
+		}
+		this.copilotState = res.data;
+		this.renderCopilotControls();
+		if (res.data.flow.state === "starting" || res.data.flow.state === "device-code") {
+			this.scheduleCopilotPoll();
+		} else if (res.data.flow.state === "completed") {
+			await this.refreshAfterCopilotAuth();
+		}
+	}
+
+	private async pollCopilotLogin(): Promise<void> {
+		if (!this.dialog.open) return;
+		const res = await this.api.copilotAuth({ action: "poll-login" });
+		if (!this.dialog.open) return;
+		if (!res.ok) {
+			this.showError(res.error);
+			return;
+		}
+		this.copilotState = res.data;
+		this.renderCopilotControls();
+		if (res.data.flow.state === "starting" || res.data.flow.state === "device-code") {
+			this.scheduleCopilotPoll();
+		} else if (res.data.flow.state === "completed") {
+			await this.refreshAfterCopilotAuth();
+		}
+	}
+
+	private async cancelCopilotLogin(): Promise<void> {
+		this.stopCopilotPolling();
+		const res = await this.api.copilotAuth({ action: "cancel-login" });
+		if (!this.dialog.open) return;
+		if (res.ok) {
+			this.copilotState = res.data;
+			this.renderCopilotControls();
+		}
+	}
+
+	private async logoutCopilot(): Promise<void> {
+		this.stopCopilotPolling();
+		this.error.hidden = true;
+		const res = await this.api.copilotAuth({ action: "logout" });
+		if (!this.dialog.open) return;
+		if (!res.ok) {
+			this.showError(res.error);
+			return;
+		}
+		this.copilotState = res.data;
+		this.copilotConsent.checked = false;
+		this.renderCopilotControls();
+	}
+
+	private async refreshAfterCopilotAuth(): Promise<void> {
+		const viewRes = await this.api.view();
+		if (viewRes.ok) {
+			this.onSaved(viewRes.data);
 		}
 	}
 

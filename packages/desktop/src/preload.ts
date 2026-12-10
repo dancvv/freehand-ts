@@ -66,6 +66,7 @@ const bridge: DesktopBridge = {
 	settings: () => ipcRenderer.invoke(channels.settings),
 	saveSettings: (change) => ipcRenderer.invoke(channels.saveSettings, change),
 	probeConnection: (request) => ipcRenderer.invoke(channels.probeConnection, request),
+	copilotAuth: (request) => ipcRenderer.invoke(channels.copilotAuth, request),
 	suggest: (request) => ipcRenderer.invoke(channels.suggest, request),
 	checkUpdates: () => ipcRenderer.invoke(channels.checkUpdates),
 	openReleaseUrl: (url) => ipcRenderer.invoke(channels.openReleaseUrl, url),

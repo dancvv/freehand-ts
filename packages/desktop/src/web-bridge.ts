@@ -581,6 +581,7 @@ function installWebBridge(): void {
 		settings: () => ipc.invoke(channels.settings),
 		saveSettings: (change) => ipc.invoke(channels.saveSettings, change),
 		probeConnection: (request) => ipc.invoke(channels.probeConnection, request),
+		copilotAuth: (request) => ipc.invoke(channels.copilotAuth, request),
 		suggest: (request) => ipc.invoke(channels.suggest, request),
 		checkUpdates: () => ipc.invoke(channels.checkUpdates) as ReturnType<DesktopBridge["checkUpdates"]>,
 		openReleaseUrl: async (url) => {

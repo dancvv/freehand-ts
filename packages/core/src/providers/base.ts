@@ -390,6 +390,7 @@ export class TimeoutError extends Error {
 }
 
 export interface ProviderSendContext {
+	readonly homeDir?: string;
 	readonly allowLocalImage?: (path: string) => boolean;
 	readonly cfg: AgentConfig;
 	readonly prompt: string;
@@ -407,7 +408,7 @@ export interface ProviderSendContext {
 	updateRequestEnds(messageCount: number): void;
 	registerSteer(fn: ((text: string) => boolean) | null): void;
 	fallbackHttp(detail: string): void;
-	setTransport?(transport: "http" | "websocket"): void;
+	setTransport?(transport: "http" | "websocket" | "copilot-sdk"): void;
 	markResponseStarted?(): void;
 	resetResponseStarted?(): void;
 	recordSending(body: JsonObject, key: string, cachePoints?: readonly number[]): void;

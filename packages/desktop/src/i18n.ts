@@ -172,6 +172,8 @@ const STATIC_COPY: readonly ElementCopy[] = [
 ];
 
 const DYNAMIC_PHRASES: Readonly<Record<string, string>> = {
+	"Sign in with GitHub Copilot below (or set COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN), then test this connection.":
+		"在下方登录 GitHub Copilot（或设置 COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN），再测试此连接。",
 	// Views & header
 	Tools: "工具",
 	Instructions: "指令",

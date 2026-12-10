@@ -5,9 +5,15 @@ import type { Readable, Writable } from "node:stream";
 import { ReadStream, WriteStream } from "node:tty";
 import {
 	AuthStore,
+	CancelledError,
 	CLOUD_PRESETS,
 	cloudConnection,
 	connectionApiKey,
+	COPILOT_CONNECTION,
+	copilotAvailable,
+	copilotInstallHint,
+	copilotLogin,
+	copilotStorageNotice,
 	CORE_VERSION,
 	DEFAULT_CONFIG,
 	getProvider,
@@ -1280,12 +1286,63 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				? (CLOUD_PRESETS[id].key ?? "Google Application Default Credentials")
 				: `${SERVICES[id]!.api_key_env} · ${SERVICES[id]!.model ?? defaultModelForProvider(SERVICES[id]!.provider) ?? "custom"}`,
 		}));
+		serviceItems.push({ id: "copilot", label: "GitHub Copilot", detail: "GitHub device sign-in" });
 		const chosen = await terminal.pickOverlay({
 			title: "Connect a model provider (shared with Desktop via ~/.freehandts)",
 			items: serviceItems,
 			hint: "↑↓ choose provider · Enter continue · Esc cancel",
 		});
 		if (chosen.kind !== "selected") return;
+		if (chosen.item.id === "copilot") {
+			if (!copilotAvailable(session.homeDir)) {
+				printRaw(`  ${styleText("!", { fg: palette.err, bold: true })} ${copilotInstallHint(session.homeDir)}`);
+				refresh();
+				return;
+			}
+			const { value: consentLine, aborted: consentAborted } = await runSubpromptSession("Allow file storage [y/N]> ", async () => {
+				printRaw(`  ${copilotStorageNotice(session.homeDir)}`);
+				printRaw("  Keep the sign-in in that file? [y/N] (Esc cancels):");
+				return await readSubpromptLine();
+			});
+			if (consentAborted || !/^(y|yes)$/i.test((consentLine ?? "").trim())) {
+				printRaw("  Nothing was saved.");
+				refresh();
+				return;
+			}
+			const { value: account, aborted } = await runSubpromptSession("GitHub Copilot (Esc cancels)> ", async (signal) => {
+				try {
+					return await copilotLogin(
+						session.homeDir,
+						(url, code) => printRaw(`  Open ${url} and enter ${code}.`),
+						{ allowPlaintext: true, signal },
+					);
+				} catch (err) {
+					if (err instanceof CancelledError) return null;
+					const detail = err instanceof Error ? err.message : "GitHub Copilot sign-in failed.";
+					printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} ${detail}`);
+					return null;
+				}
+			});
+			if (aborted || !account?.authenticated) {
+				if (aborted) terminal.flash("Login cancelled");
+				refresh();
+				return;
+			}
+			try {
+				await saveLoginConnection("copilot", "GitHub Copilot", COPILOT_CONNECTION, true, session.homeDir);
+				await applyConnectionToSessionAndDefaults(session, { kind: "activate", connectionId: "copilot" });
+			} catch (err) {
+				const detail = err instanceof Error ? err.message : String(err);
+				printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} Could not switch connection: ${detail}`);
+				refresh();
+				return;
+			}
+			printRaw(
+				`  ${styleText("✓", { fg: palette.ok, bold: true })} Connected to ${styleText("GitHub Copilot", { fg: palette.accent, bold: true })}${account.login ? ` (${account.login})` : ""}.`,
+			);
+			refresh();
+			return;
+		}
 		if (isCloudService(chosen.item.id)) {
 			const service = chosen.item.id;
 			const spec = CLOUD_PRESETS[service];
