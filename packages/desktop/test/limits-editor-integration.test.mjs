@@ -13,6 +13,7 @@ import {
 	validateExternalEditorTarget,
 } from "@freehandts/host";
 import { parseArtifactLinkLocation } from "../dist/project-file-path.js";
+import { SidebarPlanLimitsController } from "../dist/plan-limits-ui.js";
 import { readDesktopSettings, saveDefaults } from "../dist/settings.js";
 import { DesktopWorkspace } from "../dist/workspace.js";
 
@@ -45,6 +46,12 @@ rl.on("line", (line) => {
 		else write();
 	};
 	if (msg.method === "initialize") {
+		if (mode === "exit_after_init") {
+			process.stdout.write(JSON.stringify({ id: msg.id, result: { serverInfo: { name: "codex-app-server" } } }) + "\\n", () => {
+				process.exit(0);
+			});
+			return;
+		}
 		respond({ id: msg.id, result: { serverInfo: { name: "codex-app-server" } } });
 		return;
 	}
@@ -210,6 +217,15 @@ rl.on("line", (line) => {
 	});
 	assert.equal(closedEarly.state, "error");
 	assert.match(closedEarly.detail, /closed before answering/i);
+
+	// Subprocess exiting immediately after initialize reply (triggers EPIPE on stdin write) must not crash host
+	const epipeRes = await readChatgptPlanLimits({
+		fresh: true,
+		codexCommand: [process.execPath, fakeCodexScript],
+		env: { ...process.env, FAKE_CODEX_MODE: "exit_after_init" },
+	});
+	assert.equal(epipeRes.state, "error");
+	assert.match(epipeRes.detail, /closed before answering|EPIPE|ERR_STREAM_DESTROYED/i);
 
 	const startedAt = Date.now();
 	const timedOut = await readChatgptPlanLimits({
@@ -405,4 +421,78 @@ test("external editor validates workspace boundary, builds direct argv with wind
 		if (prevPath === undefined) delete process.env["PATH"];
 		else process.env["PATH"] = prevPath;
 	}
+});
+
+test("SidebarPlanLimitsController invalidates in-flight replies on logout/switch and refreshes immediately within 60s", async () => {
+	let clock = 1_000_000;
+	const pending = [];
+	const renderedStates = [];
+
+	const makeItem = (account, usedPercent) => ({
+		service: "chatgpt",
+		serviceName: "ChatGPT plan",
+		source: "Codex CLI",
+		manageUrl: "https://chatgpt.com/settings/usage",
+		account,
+		checkedAt: clock,
+		state: "ok",
+		plan: "plus",
+		windows: [{ id: "primary", minutes: 300, usedPercent, resetsAt: 1796487151 }],
+	});
+
+	const controller = new SidebarPlanLimitsController(
+		(opts) =>
+			new Promise((resolve) => {
+				pending.push({ opts, resolve });
+			}),
+		(state) => {
+			renderedStates.push(state);
+		},
+		() => clock,
+		60_000,
+	);
+
+	// 1. Account A starts fetching (delayed, cold load reuses server cache), then user logs out before reply arrives
+	const fetchA = controller.sync({ active: true, scopeKey: "signedin|connA|chatgpt|connA" });
+	assert.equal(pending.length, 1);
+	assert.equal(pending[0].opts.fresh, false);
+	assert.equal(controller.state().visible, true);
+	assert.equal(controller.state().loading, true);
+
+	await controller.sync({ active: false, scopeKey: "" });
+	assert.equal(controller.state().visible, false);
+	assert.equal(controller.state().item, null);
+
+	// Account A's delayed response arrives after logout -> MUST NOT repaint Account A
+	pending[0].resolve({ ok: true, data: { items: [makeItem("old-account@example.com", 20)] } });
+	await fetchA;
+	assert.equal(controller.state().visible, false);
+	assert.equal(controller.state().item, null);
+
+	// 2. Within 10 seconds (< 60s), user signs in / switches to Account B -> MUST fetch immediately (cache cleared)
+	clock += 10_000;
+	const fetchB = controller.sync({ active: true, scopeKey: "signedin|connB|chatgpt|connB" });
+	assert.equal(pending.length, 2, "Expected fresh fetch for Account B within 60s after logout");
+	assert.equal(pending[1].opts.fresh, true);
+	pending[1].resolve({ ok: true, data: { items: [makeItem("account-b@example.com", 35)] } });
+	await fetchB;
+	assert.equal(controller.state().visible, true);
+	assert.equal(controller.state().item?.account, "account-b@example.com");
+
+	// 3. Switch from Account B to Account C within 10s while a manual refresh for B is in flight
+	clock += 10_000;
+	const slowRefreshB = controller.sync({ active: true, scopeKey: "signedin|connB|chatgpt|connB" }, true);
+	assert.equal(pending.length, 3);
+	const fetchC = controller.sync({ active: true, scopeKey: "signedin|connC|chatgpt|connC" });
+	assert.equal(pending.length, 4);
+	assert.equal(pending[3].opts.fresh, true);
+	pending[3].resolve({ ok: true, data: { items: [makeItem("account-c@example.com", 10)] } });
+	await fetchC;
+	assert.equal(controller.state().item?.account, "account-c@example.com");
+
+	// Late Account B reply must NOT overwrite Account C
+	pending[2].resolve({ ok: true, data: { items: [makeItem("account-b@example.com", 90)] } });
+	await slowRefreshB;
+	assert.equal(controller.state().item?.account, "account-c@example.com");
+	assert.equal(controller.state().visible, true);
 });

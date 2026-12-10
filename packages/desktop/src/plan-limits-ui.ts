@@ -310,3 +310,103 @@ export function renderSidebarPlanLimits(
 	details.append(summary, body);
 	container.replaceChildren(details);
 }
+
+export interface SidebarPlanLimitsState {
+	readonly visible: boolean;
+	readonly loading: boolean;
+	readonly item: PlanLimitsItem | null;
+}
+
+export interface SidebarPlanLimitsContext {
+	readonly active: boolean;
+	readonly scopeKey: string;
+}
+
+export class SidebarPlanLimitsController {
+	private item: PlanLimitsItem | null = null;
+	private loading = false;
+	private checkedAt = 0;
+	private requestSeq = 0;
+	private visible = false;
+	private scopeKey = "";
+	private forceFreshOnNextActive = false;
+
+	public constructor(
+		private readonly fetchLimits: (options: { readonly fresh: boolean }) => Promise<{
+			readonly ok: boolean;
+			readonly data?: { readonly items: readonly PlanLimitsItem[] };
+		}>,
+		private readonly onRender: (state: SidebarPlanLimitsState) => void,
+		private readonly now: () => number = () => Date.now(),
+		private readonly cacheWindowMs = 60_000,
+	) {}
+
+	public state(): SidebarPlanLimitsState {
+		return {
+			visible: this.visible,
+			loading: this.loading,
+			item: this.item,
+		};
+	}
+
+	public repaint(): void {
+		this.onRender(this.state());
+	}
+
+	public async sync(context: SidebarPlanLimitsContext, fresh = false): Promise<void> {
+		if (!context.active) {
+			// Invalidate any in-flight request and reset cache timestamp/scope so a stale reply
+			// cannot repaint a logged-out account and a subsequent sign-in refreshes immediately.
+			if (this.scopeKey !== "" || this.loading || this.checkedAt !== 0) {
+				this.forceFreshOnNextActive = true;
+			}
+			this.requestSeq += 1;
+			this.visible = false;
+			this.loading = false;
+			this.item = null;
+			this.checkedAt = 0;
+			this.scopeKey = "";
+			this.repaint();
+			return;
+		}
+
+		const hadPreviousScope = this.scopeKey !== "";
+		const scopeChanged = context.scopeKey !== this.scopeKey;
+		this.visible = true;
+		if (scopeChanged) {
+			this.requestSeq += 1;
+			this.scopeKey = context.scopeKey;
+			this.item = null;
+			this.checkedAt = 0;
+		}
+
+		const shouldFetch = fresh || scopeChanged || this.checkedAt === 0 || this.now() - this.checkedAt >= this.cacheWindowMs;
+		if (!shouldFetch) {
+			this.repaint();
+			return;
+		}
+
+		const bypassServerCache = fresh || this.forceFreshOnNextActive || (scopeChanged && hadPreviousScope);
+		this.forceFreshOnNextActive = false;
+
+		const seq = ++this.requestSeq;
+		const expectedScope = this.scopeKey;
+		this.loading = true;
+		this.repaint();
+		try {
+			const reply = await this.fetchLimits({ fresh: bypassServerCache });
+			if (seq !== this.requestSeq || !this.visible || this.scopeKey !== expectedScope) return;
+			this.loading = false;
+			this.checkedAt = this.now();
+			if (reply.ok && reply.data) {
+				this.item = reply.data.items[0] ?? null;
+			}
+			this.repaint();
+		} catch {
+			if (seq !== this.requestSeq || !this.visible || this.scopeKey !== expectedScope) return;
+			this.loading = false;
+			this.repaint();
+		}
+	}
+}
+
