@@ -427,13 +427,16 @@ const sidebarPlanLimits = new SidebarPlanLimitsController(
 function paintSidebarPlanLimits(): void {
 	sidebarPlanLimits.repaint();
 }
-function syncSidebarPlanLimits(fresh = false): Promise<void> {
-	const active = Boolean(view.chatgptSignedIn || view.defaultConnection?.auth === "chatgpt");
+function currentPlanLimitsContext(): { readonly active: boolean; readonly scopeKey: string } {
+	const active = Boolean(view.chatgptAuthScope || view.chatgptSignedIn || view.defaultConnection?.auth === "chatgpt");
+	if (!active) return { active: false, scopeKey: "" };
 	const effectiveConnectionId = view.session?.meter.connectionId || view.defaultConnection?.connectionId || "";
-	const scopeKey = active
-		? `${view.chatgptSignedIn ? "signedin" : "conn"}|${view.defaultConnection?.connectionId ?? ""}|${view.defaultConnection?.auth ?? ""}|${effectiveConnectionId}`
-		: "";
-	return sidebarPlanLimits.sync({ active, scopeKey }, fresh);
+	const scopeKey = view.chatgptAuthScope
+		|| `${view.chatgptSignedIn ? "signedin" : "conn"}|${view.defaultConnection?.connectionId ?? ""}|${view.defaultConnection?.auth ?? ""}|${effectiveConnectionId}`;
+	return { active: true, scopeKey };
+}
+function syncSidebarPlanLimits(fresh = false): Promise<void> {
+	return sidebarPlanLimits.sync(currentPlanLimitsContext(), fresh);
 }
 
 let lastPhaseEnglish = "Loading workspace";
@@ -2098,6 +2101,7 @@ function render(next: Workspace) {
 	layout.viewWebPreview.hidden = !session;
 	layout.viewOpenEditor.hidden = !hasWorkbench;
 	void syncSidebarPlanLimits(false);
+	settings.syncPlanLimits(currentPlanLimitsContext());
 
 	let desiredView = activeViewId;
 	if (changedSession || changedFolder) {

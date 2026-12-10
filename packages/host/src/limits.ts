@@ -62,6 +62,7 @@ export type PlanLimitsItem =
 
 export interface ReadChatgptLimitsOptions {
 	readonly fresh?: boolean;
+	readonly cacheKey?: string;
 	readonly codexCommand?: readonly string[] | null;
 	readonly timeoutMs?: number;
 	readonly cacheTtlMs?: number;
@@ -84,13 +85,45 @@ interface InFlightEntry {
 	readonly promise: Promise<PlanLimitsItem>;
 }
 
+const MAX_LIMITS_CACHE_ENTRIES = 64;
 const limitsCache = new Map<string, CacheEntry>();
 const inFlightRequests = new Map<string, InFlightEntry>();
+const invalidatedGenerations = new Map<string, number>();
 let requestGeneration = 0;
+let minValidGeneration = 0;
+
+function normalizeLimitsCacheKey(raw?: string): string {
+	const trimmed = raw?.trim();
+	return trimmed ? trimmed : "chatgpt";
+}
+
+function pruneBoundedMap<K, V>(map: Map<K, V>, maxEntries: number): void {
+	while (map.size > maxEntries) {
+		const oldestKey = map.keys().next().value;
+		if (oldestKey === undefined) break;
+		map.delete(oldestKey);
+	}
+}
+
+export function invalidatePlanLimitsCache(cacheKey?: string): void {
+	if (cacheKey === undefined) {
+		clearPlanLimitsCache();
+		return;
+	}
+	const key = normalizeLimitsCacheKey(cacheKey);
+	const gen = ++requestGeneration;
+	limitsCache.delete(key);
+	inFlightRequests.delete(key);
+	invalidatedGenerations.delete(key);
+	invalidatedGenerations.set(key, gen);
+	pruneBoundedMap(invalidatedGenerations, MAX_LIMITS_CACHE_ENTRIES);
+}
 
 export function clearPlanLimitsCache(): void {
+	minValidGeneration = ++requestGeneration;
 	limitsCache.clear();
 	inFlightRequests.clear();
+	invalidatedGenerations.clear();
 }
 
 export function resolveCodexLaunch(
@@ -658,7 +691,7 @@ async function fetchChatgptLimitsUncached(options: ReadChatgptLimitsOptions): Pr
 }
 
 export function readChatgptPlanLimits(options: ReadChatgptLimitsOptions = {}): Promise<PlanLimitsItem> {
-	const cacheKey = "chatgpt";
+	const cacheKey = normalizeLimitsCacheKey(options.cacheKey);
 	const fresh = options.fresh === true;
 	const now = options.now ?? (() => Date.now());
 	const ttlMs = Math.max(0, options.cacheTtlMs ?? PLAN_LIMITS_CACHE_TTL_MS);
@@ -671,20 +704,29 @@ export function readChatgptPlanLimits(options: ReadChatgptLimitsOptions = {}): P
 	}
 
 	const existing = inFlightRequests.get(cacheKey);
-	if (existing && (!fresh || existing.fresh)) {
+	// Coalesce concurrent non-fresh callers on the same cacheKey (including attaching to an
+	// already-running fresh request for the same scope). Explicit `fresh: true` starts a new
+	// generation-tagged probe so an older in-flight request never masks a fresh check.
+	if (existing && !fresh) {
 		return existing.promise;
 	}
 
 	const generation = ++requestGeneration;
 	const promise = fetchChatgptLimitsUncached(options)
 		.then((value) => {
+			const invalidatedGen = invalidatedGenerations.get(cacheKey) ?? 0;
+			if (generation <= minValidGeneration || generation <= invalidatedGen) {
+				return value;
+			}
 			const prev = limitsCache.get(cacheKey);
 			if (!prev || generation >= prev.generation) {
+				limitsCache.delete(cacheKey);
 				limitsCache.set(cacheKey, {
 					checkedAt: value.checkedAt,
 					generation,
 					value,
 				});
+				pruneBoundedMap(limitsCache, MAX_LIMITS_CACHE_ENTRIES);
 			}
 			return value;
 		})

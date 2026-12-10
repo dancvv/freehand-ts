@@ -322,6 +322,18 @@ export interface SidebarPlanLimitsContext {
 	readonly scopeKey: string;
 }
 
+export interface PlanLimitsReplyPayload {
+	readonly items: readonly PlanLimitsItem[];
+	readonly scopeKey?: string;
+	readonly stale?: boolean;
+}
+
+export interface PlanLimitsFetchReply {
+	readonly ok: boolean;
+	readonly data?: PlanLimitsReplyPayload;
+	readonly error?: string;
+}
+
 export class SidebarPlanLimitsController {
 	private item: PlanLimitsItem | null = null;
 	private loading = false;
@@ -332,10 +344,7 @@ export class SidebarPlanLimitsController {
 	private forceFreshOnNextActive = false;
 
 	public constructor(
-		private readonly fetchLimits: (options: { readonly fresh: boolean }) => Promise<{
-			readonly ok: boolean;
-			readonly data?: { readonly items: readonly PlanLimitsItem[] };
-		}>,
+		private readonly fetchLimits: (options: { readonly fresh: boolean }) => Promise<PlanLimitsFetchReply>,
 		private readonly onRender: (state: SidebarPlanLimitsState) => void,
 		private readonly now: () => number = () => Date.now(),
 		private readonly cacheWindowMs = 60_000,
@@ -378,6 +387,12 @@ export class SidebarPlanLimitsController {
 			this.scopeKey = context.scopeKey;
 			this.item = null;
 			this.checkedAt = 0;
+			this.loading = false;
+		}
+
+		if (this.loading && !fresh && !scopeChanged) {
+			this.repaint();
+			return;
 		}
 
 		const shouldFetch = fresh || scopeChanged || this.checkedAt === 0 || this.now() - this.checkedAt >= this.cacheWindowMs;
@@ -396,6 +411,11 @@ export class SidebarPlanLimitsController {
 		try {
 			const reply = await this.fetchLimits({ fresh: bypassServerCache });
 			if (seq !== this.requestSeq || !this.visible || this.scopeKey !== expectedScope) return;
+			if (reply.ok && reply.data?.stale) {
+				this.loading = false;
+				this.repaint();
+				return;
+			}
 			this.loading = false;
 			this.checkedAt = this.now();
 			if (reply.ok && reply.data) {
@@ -406,6 +426,105 @@ export class SidebarPlanLimitsController {
 			if (seq !== this.requestSeq || !this.visible || this.scopeKey !== expectedScope) return;
 			this.loading = false;
 			this.repaint();
+		}
+	}
+}
+
+export interface SettingsPlanLimitsState {
+	readonly items: readonly PlanLimitsItem[];
+	readonly loading: boolean;
+	readonly error: string;
+}
+
+export class SettingsPlanLimitsController {
+	private items: readonly PlanLimitsItem[] = [];
+	private loading = false;
+	private error = "";
+	private requestSeq = 0;
+	private scopeKey = "";
+	private active = false;
+	private hasSeenScope = false;
+	private forceFreshOnNextLoad = false;
+
+	public constructor(
+		private readonly fetchLimits: (options: { readonly fresh: boolean }) => Promise<PlanLimitsFetchReply>,
+		private readonly onRender: (state: SettingsPlanLimitsState) => void,
+	) {}
+
+	public state(): SettingsPlanLimitsState {
+		return {
+			items: this.items,
+			loading: this.loading,
+			error: this.error,
+		};
+	}
+
+	public syncScope(context: SidebarPlanLimitsContext, options: { readonly open: boolean }): Promise<void> {
+		if (!context.active) {
+			if (this.active || this.scopeKey !== "" || this.loading || this.items.length > 0) {
+				this.forceFreshOnNextLoad = true;
+			}
+			this.requestSeq += 1;
+			this.active = false;
+			this.scopeKey = "";
+			this.loading = false;
+			this.error = "";
+			this.items = [];
+			this.onRender(this.state());
+			return Promise.resolve();
+		}
+
+		const scopeChanged = !this.active || context.scopeKey !== this.scopeKey;
+		if (!scopeChanged) {
+			return Promise.resolve();
+		}
+
+		const hadPriorScope = this.hasSeenScope;
+		this.hasSeenScope = true;
+		this.active = true;
+		this.scopeKey = context.scopeKey;
+		this.requestSeq += 1;
+		this.loading = false;
+		this.error = "";
+		this.items = [];
+		if (hadPriorScope) {
+			this.forceFreshOnNextLoad = true;
+		}
+		this.onRender(this.state());
+		if (options.open) {
+			return this.refresh(false);
+		}
+		return Promise.resolve();
+	}
+
+	public async refresh(fresh: boolean): Promise<void> {
+		const seq = ++this.requestSeq;
+		const expectedScope = this.scopeKey;
+		const bypassCache = fresh || this.forceFreshOnNextLoad;
+		this.forceFreshOnNextLoad = false;
+		this.loading = true;
+		this.error = "";
+		this.onRender(this.state());
+		try {
+			const reply = await this.fetchLimits({ fresh: bypassCache });
+			if (seq !== this.requestSeq || this.scopeKey !== expectedScope) return;
+			if (reply.ok && reply.data?.stale) {
+				this.loading = false;
+				this.onRender(this.state());
+				return;
+			}
+			this.loading = false;
+			if (!reply.ok) {
+				this.error = reply.error ?? "Failed to read plan limits.";
+			} else if (reply.data) {
+				this.items = reply.data.items;
+			}
+			this.onRender(this.state());
+		} catch (error) {
+			if (seq !== this.requestSeq || this.scopeKey !== expectedScope) return;
+			this.loading = false;
+			this.error = error instanceof Error ? error.message : String(error);
+			this.onRender(this.state());
 		}
 	}
 }

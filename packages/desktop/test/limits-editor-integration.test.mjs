@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { AuthStore } from "@freehandts/core";
 import {
 	buildExternalEditorArgs,
 	clearPlanLimitsCache,
@@ -13,7 +14,7 @@ import {
 	validateExternalEditorTarget,
 } from "@freehandts/host";
 import { parseArtifactLinkLocation } from "../dist/project-file-path.js";
-import { SidebarPlanLimitsController } from "../dist/plan-limits-ui.js";
+import { SettingsPlanLimitsController, SidebarPlanLimitsController } from "../dist/plan-limits-ui.js";
 import { readDesktopSettings, saveDefaults } from "../dist/settings.js";
 import { DesktopWorkspace } from "../dist/workspace.js";
 
@@ -495,4 +496,275 @@ test("SidebarPlanLimitsController invalidates in-flight replies on logout/switch
 	await slowRefreshB;
 	assert.equal(controller.state().item?.account, "account-c@example.com");
 	assert.equal(controller.state().visible, true);
+});
+
+test("Real controllers + DesktopWorkspace + host limits cache isolate manual refresh, logout/login, account switch, and cache lifecycle with mocked Codex JSONL subprocess only", async (t) => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "fh-limits-real-stack-")));
+	const home = join(root, "home");
+	const stateFile = join(home, "desktop-state.json");
+	const codexStateFile = join(root, "codex-state.json");
+	const codexCallsFile = join(root, "codex-calls.jsonl");
+	const fakeCodexScript = join(root, "fake-codex-stateful.mjs");
+	const prevHome = process.env["FREEHANDTS_HOME"];
+	t.after(async () => {
+		clearPlanLimitsCache();
+		if (prevHome === undefined) delete process.env["FREEHANDTS_HOME"];
+		else process.env["FREEHANDTS_HOME"] = prevHome;
+		await rm(root, { recursive: true, force: true });
+	});
+
+	await mkdir(home, { recursive: true });
+	await writeFile(
+		fakeCodexScript,
+		`import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import readline from "node:readline";
+const stateFile = ${JSON.stringify(codexStateFile)};
+const callsFile = ${JSON.stringify(codexCallsFile)};
+const snapshot = JSON.parse(readFileSync(stateFile, "utf8"));
+appendFileSync(callsFile, JSON.stringify({ tag: snapshot.tag, account: snapshot.account }) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let initialized = false;
+async function waitForGate(gateFile) {
+	if (!gateFile) return;
+	while (!existsSync(gateFile)) {
+		await new Promise((r) => setTimeout(r, 15));
+	}
+}
+rl.on("line", async (line) => {
+	if (!line.trim()) return;
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		process.stdout.write(JSON.stringify({ id: msg.id, result: { serverInfo: { name: "codex-app-server" } } }) + "\\n");
+		return;
+	}
+	if (msg.method === "initialized") {
+		initialized = true;
+		return;
+	}
+	if (!initialized) {
+		process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32002, message: "not initialized" } }) + "\\n");
+		return;
+	}
+	if (msg.method === "account/read") {
+		await waitForGate(snapshot.gateFile);
+		process.stdout.write(JSON.stringify({
+			id: msg.id,
+			result: {
+				account: { type: "chatgpt", email: snapshot.account, planType: snapshot.plan },
+			},
+		}) + "\\n");
+		return;
+	}
+	if (msg.method === "account/rateLimits/read") {
+		process.stdout.write(JSON.stringify({
+			id: msg.id,
+			result: {
+				rateLimitsByLimitId: {
+					codex: {
+						planType: snapshot.plan,
+						primary: { usedPercent: snapshot.usedPrimary, windowDurationMins: 300, resetsAt: 1796487151 },
+						secondary: { usedPercent: snapshot.usedSecondary ?? 40, windowDurationMins: 10080, resetsAt: 1797000000 },
+					},
+				},
+			},
+		}) + "\\n");
+	}
+});
+`,
+	);
+
+	const writeCodexState = (state) => writeFile(codexStateFile, JSON.stringify(state));
+	const readCodexCalls = async () => {
+		try {
+			const text = (await readFile(codexCallsFile, "utf8")).trim();
+			return text ? text.split("\n").map((line) => JSON.parse(line)) : [];
+		} catch {
+			return [];
+		}
+	};
+	const waitForCallCount = async (expected) => {
+		const deadline = Date.now() + 5_000;
+		while (Date.now() < deadline) {
+			if ((await readCodexCalls()).length >= expected) return;
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		throw new Error(`Timed out waiting for ${expected} Codex invocations`);
+	};
+
+	const authStore = new AuthStore(home);
+	const saveAccount = (subject, email, savedAt, secretSuffix) => {
+		authStore.save({
+			active: subject,
+			accounts: {
+				[subject]: {
+					subject,
+					email,
+					client_id: `client-${subject}`,
+					ext_agent_host_id: "urn:uuid:00000000-0000-4000-8000-000000000001",
+					access_token: `SECRET_ACCESS_${secretSuffix}`,
+					refresh_token: `SECRET_REFRESH_${secretSuffix}`,
+					id_token: `SECRET_ID_${secretSuffix}`,
+					plan_usage: true,
+					saved_at: savedAt,
+				},
+			},
+		});
+	};
+	const logoutAuth = () => {
+		authStore.save({ active: null, accounts: {} });
+	};
+
+	process.env["FREEHANDTS_HOME"] = home;
+	clearPlanLimitsCache();
+	saveAccount("sub-a", "alice@example.com", "2026-12-10T10:00:00.000Z", "TOKEN_A");
+	await writeCodexState({ tag: "A-init", account: "codex-alice@example.com", plan: "plus", usedPrimary: 10 });
+
+	let clock = 20_000_000;
+	const ws = new DesktopWorkspace(stateFile);
+	const fetchViaWorkspace = async (opts) => ({
+		ok: true,
+		data: await ws.planLimits(opts, {
+			codexCommand: [process.execPath, fakeCodexScript],
+			now: () => clock,
+			cacheTtlMs: 60_000,
+			timeoutMs: 5_000,
+		}),
+	});
+	const scopeFromView = () => {
+		const snap = ws.view();
+		const active = Boolean(snap.chatgptAuthScope || snap.chatgptSignedIn || snap.defaultConnection?.auth === "chatgpt");
+		return { active, scopeKey: active ? (snap.chatgptAuthScope ?? "") : "" };
+	};
+
+	const sidebar = new SidebarPlanLimitsController(fetchViaWorkspace, () => {}, () => clock, 60_000);
+	const settings = new SettingsPlanLimitsController(fetchViaWorkspace, () => {});
+
+	// Verify auth scope never leaks OAuth tokens
+	const scopeA = scopeFromView();
+	assert.equal(scopeA.active, true);
+	assert.ok(scopeA.scopeKey.includes("sub-a"));
+	assert.equal(scopeA.scopeKey.includes("SECRET_ACCESS_TOKEN_A"), false);
+	assert.equal(scopeA.scopeKey.includes("SECRET_REFRESH_TOKEN_A"), false);
+	assert.equal(scopeA.scopeKey.includes("SECRET_ID_TOKEN_A"), false);
+
+	// 1. Same-account concurrent non-fresh reads (Sidebar + Settings) coalesce into 1 Codex subprocess
+	await settings.syncScope(scopeA, { open: false });
+	await Promise.all([sidebar.sync(scopeA, false), settings.refresh(false)]);
+	assert.equal((await readCodexCalls()).length, 1);
+	assert.equal(sidebar.state().item?.account, "codex-alice@example.com");
+	assert.equal(sidebar.state().item?.source, "Codex CLI");
+	assert.equal(sidebar.state().item?.state, "ok");
+	assert.equal(sidebar.state().item?.windows[0].usedPercent, 10);
+	assert.equal(settings.state().items[0]?.account, "codex-alice@example.com");
+
+	// 2. Account A starts manual refresh (fresh:true) held on gateA -> logs out -> logs in as Account B
+	const gateA = join(root, "gate-a.txt");
+	await writeCodexState({ tag: "A-manual-slow", account: "codex-alice@example.com", plan: "plus", usedPrimary: 15, gateFile: gateA });
+	const slowManualA_sidebar = sidebar.sync(scopeA, true);
+	const slowManualA_settings = settings.refresh(true);
+	await waitForCallCount(2);
+
+	// Logout Account A while Account A's manual refresh is STILL IN FLIGHT
+	logoutAuth();
+	const scopeLoggedOut = scopeFromView();
+	assert.equal(scopeLoggedOut.active, false);
+	await Promise.all([
+		sidebar.sync(scopeLoggedOut, false),
+		settings.syncScope(scopeLoggedOut, { open: true }),
+	]);
+	assert.equal(sidebar.state().visible, false);
+	assert.equal(sidebar.state().item, null);
+	assert.deepEqual(settings.state().items, []);
+
+	// Login Account B immediately (within 5s) while Account A's fresh request is STILL IN FLIGHT
+	clock += 5_000;
+	saveAccount("sub-b", "bob@example.com", "2026-12-10T10:00:05.000Z", "TOKEN_B");
+	await writeCodexState({ tag: "B-fresh", account: "codex-bob@example.com", plan: "pro", usedPrimary: 44 });
+	const scopeB = scopeFromView();
+	assert.equal(scopeB.active, true);
+	assert.notEqual(scopeB.scopeKey, scopeA.scopeKey);
+	assert.equal(scopeB.scopeKey.includes("SECRET_REFRESH_TOKEN_B"), false);
+
+	// Account B MUST NOT reuse Account A's in-flight fresh Promise; both Sidebar and Settings show Account B
+	await Promise.all([
+		sidebar.sync(scopeB, false),
+		settings.syncScope(scopeB, { open: true }),
+	]);
+	assert.equal(sidebar.state().visible, true);
+	assert.equal(sidebar.state().item?.account, "codex-bob@example.com");
+	assert.equal(sidebar.state().item?.source, "Codex CLI");
+	assert.equal(sidebar.state().item?.state, "ok");
+	assert.equal(sidebar.state().item?.plan, "pro");
+	assert.equal(sidebar.state().item?.windows[0].usedPercent, 44);
+	assert.equal(settings.state().items[0]?.account, "codex-bob@example.com");
+	assert.equal(settings.state().items[0]?.state, "ok");
+	assert.equal(settings.state().items[0]?.windows[0].usedPercent, 44);
+
+	// Release Account A's slow manual refresh -> MUST NOT overwrite Account B in Sidebar, Settings, or host cache
+	await writeFile(gateA, "release");
+	await Promise.all([slowManualA_sidebar, slowManualA_settings]);
+	assert.equal(sidebar.state().item?.account, "codex-bob@example.com");
+	assert.equal(sidebar.state().item?.windows[0].usedPercent, 44);
+	assert.equal(settings.state().items[0]?.account, "codex-bob@example.com");
+	assert.equal(settings.state().items[0]?.windows[0].usedPercent, 44);
+
+	// Non-fresh host cache check for Account B hits B's cached value without spawning again
+	const callsBeforeCacheHit = (await readCodexCalls()).length;
+	const cachedB = await fetchViaWorkspace({ fresh: false });
+	assert.equal(cachedB.data.items[0]?.account, "codex-bob@example.com");
+	assert.equal(cachedB.data.items[0]?.windows[0].usedPercent, 44);
+	assert.equal((await readCodexCalls()).length, callsBeforeCacheHit);
+
+	// 3. Logout + re-login as the SAME Account B within 60s -> new auth generation invalidates cache and refreshes
+	logoutAuth();
+	await Promise.all([
+		sidebar.sync(scopeFromView(), false),
+		settings.syncScope(scopeFromView(), { open: true }),
+	]);
+	clock += 5_000;
+	saveAccount("sub-b", "bob@example.com", "2026-12-10T10:00:10.000Z", "TOKEN_B2");
+	await writeCodexState({ tag: "B-relogin", account: "codex-bob@example.com", plan: "pro", usedPrimary: 52 });
+	const scopeB2 = scopeFromView();
+	assert.notEqual(scopeB2.scopeKey, scopeB.scopeKey);
+	await Promise.all([
+		sidebar.sync(scopeB2, false),
+		settings.syncScope(scopeB2, { open: true }),
+	]);
+	assert.equal(sidebar.state().item?.windows[0].usedPercent, 52);
+	assert.equal(settings.state().items[0]?.windows[0].usedPercent, 52);
+
+	// 4. Direct Account B -> Account C switch (Settings closed during switch, then opened)
+	clock += 5_000;
+	saveAccount("sub-c", "carol@example.com", "2026-12-10T10:00:15.000Z", "TOKEN_C");
+	await writeCodexState({ tag: "C-direct", account: "codex-carol@example.com", plan: "plus", usedPrimary: 66 });
+	const scopeC = scopeFromView();
+	assert.notEqual(scopeC.scopeKey, scopeB2.scopeKey);
+	await settings.syncScope(scopeC, { open: false });
+	assert.deepEqual(settings.state().items, [], "Settings must clear old Account B items immediately on account switch");
+	await sidebar.sync(scopeC, false);
+	assert.equal(sidebar.state().item?.account, "codex-carol@example.com");
+	assert.equal(sidebar.state().item?.windows[0].usedPercent, 66);
+	await settings.refresh(false);
+	assert.equal(settings.state().items[0]?.account, "codex-carol@example.com");
+	assert.equal(settings.state().items[0]?.windows[0].usedPercent, 66);
+
+	// 5. Same-account TTL expiry (> 60s) and explicit fresh refresh bypassing an older in-flight fresh refresh
+	clock += 65_000;
+	await writeCodexState({ tag: "C-expired", account: "codex-carol@example.com", plan: "plus", usedPrimary: 70 });
+	await sidebar.sync(scopeC, false);
+	assert.equal(sidebar.state().item?.windows[0].usedPercent, 70);
+
+	const gateC = join(root, "gate-c.txt");
+	const callsBeforeOverlap = (await readCodexCalls()).length;
+	await writeCodexState({ tag: "C-slow-fresh", account: "codex-carol@example.com", plan: "plus", usedPrimary: 71, gateFile: gateC });
+	const slowFreshC = sidebar.sync(scopeC, true);
+	await waitForCallCount(callsBeforeOverlap + 1);
+	await writeCodexState({ tag: "C-newer-fresh", account: "codex-carol@example.com", plan: "plus", usedPrimary: 83 });
+	await sidebar.sync(scopeC, true);
+	assert.equal(sidebar.state().item?.windows[0].usedPercent, 83);
+	await writeFile(gateC, "release");
+	await slowFreshC;
+	assert.equal(sidebar.state().item?.windows[0].usedPercent, 83);
+	const cachedAfterOverlap = await fetchViaWorkspace({ fresh: false });
+	assert.equal(cachedAfterOverlap.data.items[0]?.windows[0].usedPercent, 83);
 });
