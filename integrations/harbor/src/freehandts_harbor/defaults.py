@@ -18,6 +18,15 @@ VERBATIM_PROMPT: str = PROMPT_FILE.read_text(encoding="utf-8")
 DEFAULT_CONFIG: dict[str, Any] = json.loads(DEFAULT_CONFIG_FILE.read_text(encoding="utf-8"))
 
 ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(KEY|SECRET|TOKEN(?!S)|PASSWORD|CREDENTIAL|AUTH)", re.IGNORECASE
+)
+HARNESS_INTERNAL_ENV_KEYS = frozenset({"FREEHANDTS_SESSION", "FREEHANDTS_HOME"})
+
+
+def is_sensitive_env_key(key: str) -> bool:
+    """Return True for env var names that typically carry credentials or tokens."""
+    return bool(SENSITIVE_ENV_KEY_RE.search(key))
 
 VALID_PROVIDERS = frozenset({"openai-responses", "anthropic", "gemini", "openai-chat"})
 VALID_AUTH_MODES = frozenset({"auto", "chatgpt", "google", "api_key", "none"})
@@ -348,6 +357,7 @@ def build_benchmark_config(
     model_api_key_name: str | None = None,
     model_api_format: Any = None,
     skip_model_parsing: bool = False,
+    extra_env: dict[str, str] | None = None,
     logger: logging.Logger | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Construct validated FreeHandTS ``config.json`` data for a Harbor trial.
@@ -431,6 +441,10 @@ def build_benchmark_config(
     if cfg.get("auth") != "none":
         for name in (cfg.get("api_key_env"), model_api_key_name):
             if isinstance(name, str) and name and name not in shielded:
+                shielded.append(name)
+    if extra_env:
+        for name in sorted(extra_env):
+            if isinstance(name, str) and name and is_sensitive_env_key(name) and name not in shielded:
                 shielded.append(name)
 
     if "shell_environment_policy" not in raw_overrides and shielded:
