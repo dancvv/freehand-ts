@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AuthStore, cloudConnection, CLOUD_PRESETS } from "@freehandts/core";
+import { AuthStore, cloudConnection, CLOUD_PRESETS, connectionApiKey } from "@freehandts/core";
 import { readSettings, writeSettings } from "@freehandts/host";
 import {
 	isConnectionReady,
@@ -86,10 +86,20 @@ test("desktop add/edit paths save all six cloud presets, preserve per-profile se
 	assert.equal(readSettings(home).connections.current.config.send_reasoning, false);
 
 	const auth = new AuthStore(home);
-	assert.equal(auth.resolveApiKey("FHT_CLOUD_BEDROCK_US_WEST_2"), "bedrock-west-secret");
-	assert.equal(auth.resolveApiKey("FHT_CLOUD_BEDROCK_OPENAI_EU_CENTRAL_1"), "bedrock-eu-secret");
-	assert.equal(auth.resolveApiKey("FHT_CLOUD_AZURE_TEAM_EAST"), "azure-east-secret");
-	assert.equal(auth.resolveApiKey("FHT_CLOUD_AZURE_CLAUDE_TEAM_WEST"), "foundry-west-secret");
+	const findByName = (name) => view.connections.find((c) => c.name === name);
+	const bedrockView = findByName("Amazon Bedrock (us-west-2)");
+	const bedrockOpenaiView = findByName("Bedrock (OpenAI API) (eu-central-1)");
+	const azureView = findByName("Azure OpenAI (team-east)");
+	const foundryView = findByName("Azure Foundry Claude (team-west)");
+	assert.ok(bedrockView && bedrockOpenaiView && azureView && foundryView);
+	assert.match(bedrockView.connection.keyName, /^FHT_CLOUD_BEDROCK_US_WEST_2__[A-Z0-9]+$/);
+	assert.match(bedrockOpenaiView.connection.keyName, /^FHT_CLOUD_BEDROCK_OPENAI_EU_CENTRAL_1__[A-Z0-9]+$/);
+	assert.match(azureView.connection.keyName, /^FHT_CLOUD_AZURE_TEAM_EAST__[A-Z0-9]+$/);
+	assert.match(foundryView.connection.keyName, /^FHT_CLOUD_AZURE_CLAUDE_TEAM_WEST__[A-Z0-9]+$/);
+	assert.equal(auth.resolveApiKey(bedrockView.connection.keyName), "bedrock-west-secret");
+	assert.equal(auth.resolveApiKey(bedrockOpenaiView.connection.keyName), "bedrock-eu-secret");
+	assert.equal(auth.resolveApiKey(azureView.connection.keyName), "azure-east-secret");
+	assert.equal(auth.resolveApiKey(foundryView.connection.keyName), "foundry-west-secret");
 
 	const vertexProfile = view.connections.find((c) => c.name === "Google Vertex AI (team-dev-global)");
 	assert.ok(vertexProfile);
@@ -141,8 +151,166 @@ test("desktop add/edit paths save all six cloud presets, preserve per-profile se
 			apiKey: "rotated-west-secret",
 		}),
 	);
-	assert.equal(auth.resolveApiKey("FHT_CLOUD_BEDROCK_US_WEST_2"), "rotated-west-secret");
-	assert.equal(auth.resolveApiKey("FHT_CLOUD_BEDROCK_OPENAI_EU_CENTRAL_1"), "bedrock-eu-secret");
+	assert.equal(auth.resolveApiKey(bedrockProfile.connection.keyName), "rotated-west-secret");
+	assert.equal(auth.resolveApiKey(bedrockOpenaiView.connection.keyName), "bedrock-eu-secret");
+});
+
+test("desktop isolates saved secrets for two same-region Bedrock accounts while preserving canonical and explicit shared env compatibility", async (t) => {
+	const home = sandbox(t);
+	environment(t, {
+		AWS_BEARER_TOKEN_BEDROCK: undefined,
+		TEAM_SHARED_BEDROCK_KEY: "team-shared-env-secret",
+		FREEHANDTS_NO_SYSTEM_PROXY: "1",
+	});
+	// Pre-populate a legacy canonical Bedrock us-east-1 profile (as created by CLI or earlier versions).
+	const east = cloudConnection("bedrock", { region: "us-east-1" }).config;
+	const auth = new AuthStore(home);
+	await auth.setApiKey("FHT_CLOUD_BEDROCK_US_EAST_1", "legacy-canonical-secret");
+	writeSettings(
+		{
+			provider: "openai-responses",
+			model: "gpt-6.1-sol",
+			auth: "none",
+			sandbox: "host",
+			active_connection: "current",
+			connections: {
+				current: {
+					name: "Default",
+					config: { provider: "openai-responses", model: "gpt-6.1-sol", auth: "none" },
+				},
+				"legacy-east": {
+					name: "Legacy Bedrock East",
+					config: { ...east, api_key_env: "FHT_CLOUD_BEDROCK_US_EAST_1" },
+				},
+			},
+		},
+		home,
+	);
+
+	// Add two distinct Bedrock accounts in the exact same region (us-east-1).
+	await saveDefaults(
+		home,
+		parseSettingsChange({
+			scope: "defaults",
+			connectionId: "",
+			connectionName: "Bedrock Account A",
+			provider: east.provider,
+			endpoint: east.api_base,
+			auth: "api_key",
+			keyName: east.api_key_env,
+			apiKey: "account-a-secret",
+			model: east.model,
+		}),
+	);
+	await saveDefaults(
+		home,
+		parseSettingsChange({
+			scope: "defaults",
+			connectionId: "",
+			connectionName: "Bedrock Account B",
+			provider: east.provider,
+			endpoint: east.api_base,
+			auth: "api_key",
+			apiKey: "account-b-secret",
+			model: east.model,
+		}),
+	);
+	// Add a third profile using an explicit shared vendor env var and a fourth using a custom shared env var.
+	await saveDefaults(
+		home,
+		parseSettingsChange({
+			scope: "defaults",
+			connectionId: "",
+			connectionName: "Bedrock Shared Vendor Env",
+			provider: east.provider,
+			endpoint: east.api_base,
+			auth: "api_key",
+			keyName: "AWS_BEARER_TOKEN_BEDROCK",
+			model: east.model,
+		}),
+	);
+	await saveDefaults(
+		home,
+		parseSettingsChange({
+			scope: "defaults",
+			connectionId: "",
+			connectionName: "Bedrock Custom Shared Env",
+			provider: east.provider,
+			endpoint: east.api_base,
+			auth: "api_key",
+			keyName: "TEAM_SHARED_BEDROCK_KEY",
+			model: east.model,
+		}),
+	);
+
+	const view = readDesktopSettings(home, null);
+	const legacy = view.connections.find((c) => c.id === "legacy-east");
+	const acctA = view.connections.find((c) => c.name === "Bedrock Account A");
+	const acctB = view.connections.find((c) => c.name === "Bedrock Account B");
+	const sharedVendor = view.connections.find((c) => c.name === "Bedrock Shared Vendor Env");
+	const sharedCustom = view.connections.find((c) => c.name === "Bedrock Custom Shared Env");
+	assert.ok(legacy && acctA && acctB && sharedVendor && sharedCustom);
+
+	assert.equal(legacy.connection.keyName, "FHT_CLOUD_BEDROCK_US_EAST_1");
+	assert.match(acctA.connection.keyName, /^FHT_CLOUD_BEDROCK_US_EAST_1__[A-Z0-9]+$/);
+	assert.match(acctB.connection.keyName, /^FHT_CLOUD_BEDROCK_US_EAST_1__[A-Z0-9]+$/);
+	assert.notEqual(acctA.connection.keyName, acctB.connection.keyName);
+	assert.equal(sharedVendor.connection.keyName, "AWS_BEARER_TOKEN_BEDROCK");
+	assert.equal(sharedCustom.connection.keyName, "TEAM_SHARED_BEDROCK_KEY");
+
+	// All three same-region secrets stay strictly isolated in AuthStore.
+	const settings = readSettings(home);
+	assert.equal(connectionApiKey(settings.connections["legacy-east"].config, auth), "legacy-canonical-secret");
+	assert.equal(connectionApiKey(settings.connections[acctA.id].config, auth), "account-a-secret");
+	assert.equal(connectionApiKey(settings.connections[acctB.id].config, auth), "account-b-secret");
+	assert.equal(connectionApiKey(settings.connections[sharedCustom.id].config, auth), "team-shared-env-secret");
+	assert.equal(sharedCustom.connection.keySource, "environment");
+
+	// Editing legacy canonical profile in-place keeps its canonical key compatibility.
+	await saveDefaults(
+		home,
+		parseSettingsChange({
+			scope: "defaults",
+			connectionId: "legacy-east",
+			model: "global.anthropic.claude-sonnet-5-5",
+		}),
+	);
+	assert.equal(readSettings(home).connections["legacy-east"].config.api_key_env, "FHT_CLOUD_BEDROCK_US_EAST_1");
+	assert.equal(auth.resolveApiKey("FHT_CLOUD_BEDROCK_US_EAST_1"), "legacy-canonical-secret");
+
+	// Cross-endpoint and cross-vendor credential reuse are still rejected.
+	await assert.rejects(
+		saveDefaults(
+			home,
+			parseSettingsChange({
+				scope: "defaults",
+				connectionId: "",
+				connectionName: "Stolen Region Key",
+				provider: east.provider,
+				endpoint: cloudConnection("bedrock", { region: "us-west-2" }).config.api_base,
+				auth: "api_key",
+				keyName: acctA.connection.keyName,
+				model: east.model,
+			}),
+		),
+		/different endpoint/,
+	);
+	await assert.rejects(
+		saveDefaults(
+			home,
+			parseSettingsChange({
+				scope: "defaults",
+				connectionId: "",
+				connectionName: "Wrong Vendor Key",
+				provider: east.provider,
+				endpoint: east.api_base,
+				auth: "api_key",
+				keyName: "AZURE_OPENAI_API_KEY",
+				model: east.model,
+			}),
+		),
+		/different endpoint/,
+	);
 });
 
 test("desktop validates cloud credential targets, refuses keys on Google ADC, and reports unavailable catalogs offline", async (t) => {
@@ -686,14 +854,19 @@ test("SettingsPanel UI adds, validates, probes, and edits cloud presets offline"
 	assert.equal(dom.get("settings-dialog").open, false);
 	assert.equal(savedCount, 2);
 
-	// 3. Re-open settings, select saved Vertex AI Claude profile, edit model, save.
+	// 3. Re-open settings, select saved Vertex AI Claude profile: cloud fields are visible & prefilled, edit model & location, save.
 	await panel.show("defaults");
 	const profileSelect = dom.get("settings-profile");
 	const vcOpt = profileSelect.options.find((o) => o.textContent.includes("Vertex AI Claude"));
 	assert.ok(vcOpt, "Expected saved Vertex AI Claude profile");
 	profileSelect.value = vcOpt.value;
 	profileSelect.dispatch("change");
-	assert.equal(dom.get("settings-cloud-wrap").hidden, true);
+	assert.equal(dom.get("settings-cloud-wrap").hidden, false);
+	assert.equal(dom.get("settings-cloud-fields").hidden, false);
+	assert.equal(presetSelect.value, "vertex-claude");
+	assert.equal(dom.get("settings-cloud-place").value, "team-dev");
+	assert.equal(dom.get("settings-cloud-location").value, "us-central1");
+	assert.equal(dom.get("settings-key-name").disabled, true);
 	assert.equal(dom.get("settings-key").disabled, true);
 	dom.get("settings-model").value = "claude-sonnet-5-5";
 	dom.get("settings-form").dispatch("submit");
@@ -701,10 +874,118 @@ test("SettingsPanel UI adds, validates, probes, and edits cloud presets offline"
 	assert.equal(dom.get("settings-dialog").open, false);
 	assert.equal(savedCount, 3);
 
+	// 4. Create two Bedrock profiles in the same region (us-east-1), then edit region to us-west-2 and reselect credentials.
+	await panel.show("defaults");
+	dom.get("settings-profile-new").dispatch("click");
+	presetSelect.value = "bedrock";
+	presetSelect.dispatch("change");
+	dom.get("settings-profile-name").value = "Bedrock Acct 1";
+	dom.get("settings-cloud-place").value = "us-east-1";
+	dom.get("settings-cloud-place").dispatch("input");
+	assert.equal(dom.get("settings-key-name").disabled, false);
+	dom.get("settings-key").value = "ui-bedrock-acct-1";
+	dom.get("settings-form").dispatch("submit");
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(dom.get("settings-dialog").open, false);
+	assert.equal(savedCount, 4);
+
+	await panel.show("defaults");
+	dom.get("settings-profile-new").dispatch("click");
+	presetSelect.value = "bedrock";
+	presetSelect.dispatch("change");
+	dom.get("settings-profile-name").value = "Bedrock Acct 2";
+	dom.get("settings-cloud-place").value = "us-east-1";
+	dom.get("settings-cloud-place").dispatch("input");
+	dom.get("settings-key").value = "ui-bedrock-acct-2";
+	dom.get("settings-form").dispatch("submit");
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(dom.get("settings-dialog").open, false);
+	assert.equal(savedCount, 5);
+
+	const beforeRegionEdit = readSettings(home);
+	const acct1Entry = Object.entries(beforeRegionEdit.connections).find(([, p]) => p.name === "Bedrock Acct 1");
+	const acct2Entry = Object.entries(beforeRegionEdit.connections).find(([, p]) => p.name === "Bedrock Acct 2");
+	assert.ok(acct1Entry && acct2Entry);
+	const acct1EastKey = acct1Entry[1].config.api_key_env;
+	const acct2EastKey = acct2Entry[1].config.api_key_env;
+	assert.notEqual(acct1EastKey, acct2EastKey);
+	assert.equal(new AuthStore(home).resolveApiKey(acct1EastKey), "ui-bedrock-acct-1");
+	assert.equal(new AuthStore(home).resolveApiKey(acct2EastKey), "ui-bedrock-acct-2");
+
+	// Edit Bedrock Acct 1 region us-east-1 -> us-west-2 (cloud fields prefilled; old key auto-cleared so save succeeds).
+	await panel.show("defaults");
+	profileSelect.value = acct1Entry[0];
+	profileSelect.dispatch("change");
+	assert.equal(dom.get("settings-cloud-wrap").hidden, false);
+	assert.equal(presetSelect.value, "bedrock");
+	assert.equal(dom.get("settings-cloud-place").value, "us-east-1");
+	assert.equal(dom.get("settings-key-name").value, acct1EastKey);
+	dom.get("settings-cloud-place").value = "us-west-2";
+	dom.get("settings-cloud-place").dispatch("input");
+	assert.equal(dom.get("settings-endpoint").value, "https://bedrock-runtime.us-west-2.amazonaws.com/anthropic");
+	assert.equal(dom.get("settings-key-name").value, "");
+	dom.get("settings-key").value = "ui-bedrock-acct-1-west";
+	dom.get("settings-form").dispatch("submit");
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(dom.get("settings-error").hidden, true, dom.get("settings-error").textContent);
+	assert.equal(dom.get("settings-dialog").open, false);
+	assert.equal(savedCount, 6);
+
+	// Edit Bedrock Acct 2 to explicitly reselect shared env var AWS_BEARER_TOKEN_BEDROCK.
+	await panel.show("defaults");
+	profileSelect.value = acct2Entry[0];
+	profileSelect.dispatch("change");
+	assert.equal(dom.get("settings-key-name").disabled, false);
+	dom.get("settings-key-name").value = "AWS_BEARER_TOKEN_BEDROCK";
+	dom.get("settings-key-name").dispatch("input");
+	dom.get("settings-form").dispatch("submit");
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(dom.get("settings-error").hidden, true, dom.get("settings-error").textContent);
+	assert.equal(dom.get("settings-dialog").open, false);
+	assert.equal(savedCount, 7);
+
+	// 5. Edit saved Azure OpenAI profile resource team-east -> team-west and deployment name.
+	const azureEntry = Object.entries(readSettings(home).connections).find(([, p]) => p.name === "Azure OpenAI");
+	assert.ok(azureEntry, "Expected saved Azure OpenAI profile");
+	const azureEastKey = azureEntry[1].config.api_key_env;
+	assert.equal(new AuthStore(home).resolveApiKey(azureEastKey), "ui-azure-secret");
+
+	await panel.show("defaults");
+	profileSelect.value = azureEntry[0];
+	profileSelect.dispatch("change");
+	assert.equal(dom.get("settings-cloud-wrap").hidden, false);
+	assert.equal(presetSelect.value, "azure");
+	assert.equal(dom.get("settings-cloud-place").value, "team-east");
+	dom.get("settings-cloud-place").value = "team-west";
+	dom.get("settings-cloud-place").dispatch("input");
+	assert.equal(dom.get("settings-endpoint").value, "https://team-west.openai.azure.com/openai/v1");
+	assert.equal(dom.get("settings-key-name").value, "");
+	dom.get("settings-model").value = "gpt-west-deploy";
+	dom.get("settings-key").value = "ui-azure-west-secret";
+	dom.get("settings-form").dispatch("submit");
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(dom.get("settings-error").hidden, true, dom.get("settings-error").textContent);
+	assert.equal(dom.get("settings-dialog").open, false);
+	assert.equal(savedCount, 8);
+
 	const finalSettings = readSettings(home);
+	const auth = new AuthStore(home);
 	assert.equal(finalSettings.send_reasoning, false);
 	assert.equal(finalSettings.connections[vcOpt.value].config.model, "claude-sonnet-5-5");
 	assert.equal(finalSettings.connections[vcOpt.value].config.auth, "google");
 	assert.equal(finalSettings.connections[vcOpt.value].config.api_key_env, null);
-	assert.equal(new AuthStore(home).resolveApiKey("FHT_CLOUD_AZURE_TEAM_EAST"), "ui-azure-secret");
+
+	const acct1WestCfg = finalSettings.connections[acct1Entry[0]].config;
+	assert.equal(acct1WestCfg.api_base, "https://bedrock-runtime.us-west-2.amazonaws.com/anthropic");
+	assert.match(acct1WestCfg.api_key_env, /^FHT_CLOUD_BEDROCK_US_WEST_2__[A-Z0-9]+$/);
+	assert.equal(auth.resolveApiKey(acct1WestCfg.api_key_env), "ui-bedrock-acct-1-west");
+	assert.equal(auth.resolveApiKey(acct1EastKey), "ui-bedrock-acct-1");
+	assert.equal(finalSettings.connections[acct2Entry[0]].config.api_key_env, "AWS_BEARER_TOKEN_BEDROCK");
+
+	const azureWestCfg = finalSettings.connections[azureEntry[0]].config;
+	assert.equal(azureWestCfg.api_base, "https://team-west.openai.azure.com/openai/v1");
+	assert.equal(azureWestCfg.model, "gpt-west-deploy");
+	assert.match(azureWestCfg.api_key_env, /^FHT_CLOUD_AZURE_TEAM_WEST__[A-Z0-9]+$/);
+	assert.equal(auth.resolveApiKey(azureWestCfg.api_key_env), "ui-azure-west-secret");
+	assert.equal(auth.resolveApiKey(azureEastKey), "ui-azure-secret");
 });
