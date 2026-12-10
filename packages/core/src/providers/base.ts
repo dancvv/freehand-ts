@@ -125,6 +125,11 @@ export function isValidAnthropicImageSource(
 	return false;
 }
 
+export async function responseErrorBody(response: Response, token: string | null): Promise<string> {
+	const body = await response.text();
+	return token ? body.replaceAll(token, "[redacted]").replaceAll(encodeURIComponent(token), "[redacted]") : body;
+}
+
 export class HTTPStatusError extends Error {
 	public readonly status: number;
 	public readonly body: string;
@@ -392,7 +397,7 @@ export interface ProviderSendContext {
 	readonly tools: readonly ToolSpec[];
 	readonly sessionId: string;
 	readonly token: string | null;
-	readonly credentialKind: "chatgpt" | "api_key" | "none";
+	readonly credentialKind: "chatgpt" | "api_key" | "google" | "none";
 	readonly signal: AbortSignal;
 	readonly steerable: boolean;
 	readonly wsDisabled: boolean;

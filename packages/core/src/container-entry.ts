@@ -1,3 +1,4 @@
+import { isMainThread } from "node:worker_threads";
 import { Agent } from "./agent.js";
 import { VERBATIM_PROMPT } from "./prompt.js";
 import { CancelledError, SessionBusyError } from "./providers/base.js";
@@ -37,7 +38,7 @@ const isDirectEntry =
 	process.argv[1] !== undefined &&
 	(process.argv[1].endsWith("container-entry.js") || process.argv[1].endsWith("freehandts-runtime.mjs"));
 
-if (isDirectEntry) {
+if (isMainThread && isDirectEntry) {
 	main().then(
 		(code) => process.exit(code),
 		() => process.exit(1),

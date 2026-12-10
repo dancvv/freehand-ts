@@ -10,10 +10,17 @@
 			"types": "./dist/index.d.ts",
 			"default": "./dist/index.js"
 		},
+		"./cloud-presets": {
+			"types": "./dist/cloud-presets.d.ts",
+			"default": "./dist/cloud-presets.js"
+		},
 		"./container-entry": {
 			"types": "./dist/container-entry.d.ts",
 			"default": "./dist/container-entry.js"
 		}
 	},
-	"files": ["dist", "THIRD_PARTY_NOTICES.md"]
+	"files": ["dist", "THIRD_PARTY_NOTICES.md"],
+	"optionalDependencies": {
+		"google-auth-library": "^11.3.4"
+	}
 }

@@ -235,6 +235,7 @@ export interface ProbeConnectionRequest {
 export interface ConnectionProbeResult {
 	readonly ok: boolean;
 	readonly count: number;
+	readonly unavailable?: boolean;
 	readonly models?: readonly string[];
 	readonly efforts?: Readonly<Record<string, readonly CanonicalEffort[]>>;
 	readonly error?: string;

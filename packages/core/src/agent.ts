@@ -16,6 +16,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AuthError, AuthStore, NeedLoginError, USAGE_URL, withFileLock } from "./auth.js";
 import { CallTrace, traceDir } from "./calltrace.js";
+import { resolveConnectionCredentials, type CredentialKind } from "./connection-auth.js";
 import {
 	buildCompactionPrompt,
 	COMPACTION_PREFIX,
@@ -488,18 +489,7 @@ function validateBashArguments(name: string, args: unknown): string | null {
 	return null;
 }
 
-export function planSignsConfig(cfg: AgentConfig, authStore: AuthStore): boolean {
-	if (cfg.provider !== "openai-responses") return false;
-	if (cfg.auth !== "auto") return cfg.auth === "chatgpt";
-	const defaultBase = "https://api.openai.com/v1";
-	if ((cfg.api_base || defaultBase).replace(/\/+$/, "") !== defaultBase) {
-		return false;
-	}
-	if (cfg.api_key_env && cfg.api_key_env !== "OPENAI_API_KEY" && authStore.resolveApiKey(cfg.api_key_env)) {
-		return false;
-	}
-	return authStore.hasLogin();
-}
+export { planSignsConfig } from "./connection-auth.js";
 
 export interface AgentOptions {
 	readonly sessionDir?: string;
@@ -1247,23 +1237,6 @@ export class Agent {
 		return resumed;
 	}
 
-	private async resolveCredentials(
-		forceRefresh: boolean = false,
-	): Promise<{ readonly token: string | null; readonly kind: "chatgpt" | "api_key" | "none" }> {
-		const activeCfg = this.summaryOverride ? this.summaryOverride.cfg : this.cfg;
-		if (planSignsConfig(activeCfg, this.authStore)) {
-			return { token: await this.authStore.accessToken(forceRefresh), kind: "chatgpt" };
-		}
-		if (activeCfg.auth === "auto" || activeCfg.auth === "api_key") {
-			const envName = activeCfg.api_key_env ?? this.provider.defaultApiKeyEnv;
-			const key = this.authStore.resolveApiKey(envName);
-			if (key) {
-				return { token: key, kind: "api_key" };
-			}
-		}
-		return { token: null, kind: "none" };
-	}
-
 	private onStreamEvent(event: StreamEvent): void {
 		this.checkCancel();
 		if (this.compacting) return;
@@ -1284,7 +1257,7 @@ export class Agent {
 		this.observe({ kind: "transport_fallback", message, detail: detail.slice(0, 2000) });
 	}
 
-	private async sendOnce(token: string | null, kind: "chatgpt" | "api_key" | "none"): Promise<NormalizedModelResponse> {
+	private async sendOnce(token: string | null, kind: CredentialKind): Promise<NormalizedModelResponse> {
 		const startedAt = performance.now();
 		let attemptStartedAt = startedAt;
 		this.activeReqNum = null;
@@ -1424,7 +1397,7 @@ export class Agent {
 	// Upstream runtime/agent.py:1153-1184: request layer retries only 5xx and network errors.
 	private async sendRequest(
 		token: string | null,
-		kind: "chatgpt" | "api_key" | "none",
+		kind: CredentialKind,
 	): Promise<NormalizedModelResponse> {
 		const reqLimit = Math.min(100, Math.max(0, this.cfg.request_max_retries));
 		for (let reqAttempt = 0; reqAttempt <= reqLimit; reqAttempt += 1) {
@@ -1536,15 +1509,18 @@ export class Agent {
 		while (true) {
 			this.checkCancel();
 			let token: string | null;
-			let kind: "chatgpt" | "api_key" | "none";
+			let kind: CredentialKind;
 			try {
-				const creds = await this.resolveCredentials(forceRefresh);
+				const creds = await resolveConnectionCredentials(this.summaryOverride?.cfg ?? this.cfg, this.authStore, {
+					forceRefresh,
+					signal: this.abortController.signal,
+				});
 				token = creds.token;
 				kind = creds.kind;
 			} catch (err) {
+				this.checkCancel();
 				if (err instanceof NeedLoginError) throw err;
 				if (err instanceof AuthError) {
-					this.checkCancel();
 					if (
 						retries >= streamLimit ||
 						!(await this.backoff(
@@ -1592,7 +1568,7 @@ export class Agent {
 				} else if (err instanceof HTTPStatusError) {
 					const me = new ModelError(err.status, err.body);
 					lastErr = me;
-					if (err.status === 401 && kind === "chatgpt" && !refreshed) {
+					if (err.status === 401 && (kind === "chatgpt" || (kind === "google" && !this.responseStarted)) && !refreshed) {
 						refreshed = true;
 						forceRefresh = true;
 						continue;
@@ -2106,6 +2082,9 @@ export class Agent {
 		const retried = exc.retriedSec > 0 ? `, still after retrying for ${Math.round(exc.retriedSec)}s` : "";
 		if (exc.status === 0) return `No answer from ${host}${retried}: ${detail}`;
 		if (exc.status === 401) {
+			if (this.meta.auth === "google") {
+				return `${host} did not accept the Google Cloud sign-in (HTTP 401): ${detail} Run gcloud auth application-default login or check workload identity permissions.`;
+			}
 			const isChatGpt = this.meta.auth === "chatgpt";
 			const envName = this.cfg.api_key_env ?? this.provider.defaultApiKeyEnv;
 			const fix = isChatGpt

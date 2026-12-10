@@ -15,7 +15,7 @@ import {
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { freehandHome } from "./pricing.js";
-import { extractErrorCode } from "./providers/base.js";
+import { extractErrorCode, withDefaultUserAgent } from "./providers/base.js";
 import { proxyFetch } from "./proxy.js";
 import { isJsonObject, type JsonObject, type MutableJsonObject } from "./types.js";
 
@@ -315,10 +315,10 @@ export class AuthStore {
 			try {
 				resp = await proxyFetch(`${authBase()}/api/accounts/oauth/token`, {
 					method: "POST",
-					headers: {
+					headers: withDefaultUserAgent({
 						"Content-Type": "application/x-www-form-urlencoded",
 						Accept: "application/json",
-					},
+					}),
 					body: body.toString(),
 					signal: AbortSignal.timeout(60_000),
 				});
@@ -541,10 +541,10 @@ export async function loginWithChatGpt(
 	});
 	const tokenResp = await proxyFetch(`${authBase()}/api/accounts/oauth/token`, {
 		method: "POST",
-		headers: {
+		headers: withDefaultUserAgent({
 			"Content-Type": "application/x-www-form-urlencoded",
 			Accept: "application/json",
-		},
+		}),
 		body: form.toString(),
 	});
 	const tokenRaw = await tokenResp.text();

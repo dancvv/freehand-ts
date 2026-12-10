@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { cloudEndpoint } from "../cloud-presets.js";
 import { extractPlainText } from "../compaction.js";
 import type { ToolSpec } from "../prompt.js";
 import { proxyFetch } from "../proxy.js";
@@ -10,6 +11,7 @@ import {
 	isValidAnthropicImageSource,
 	iterSse,
 	parseRetryAfter,
+	responseErrorBody,
 	sessionUuid,
 	StreamFailure,
 	StreamInterrupted,
@@ -133,6 +135,10 @@ function chatEffortFields(effort: ReasoningEffort, host: string, slug: string): 
 	const off = effort === "none" || effort === "off";
 	if (host.includes("openrouter.ai")) {
 		return { reasoning: { effort: off ? "none" : effort } };
+	}
+	if (host.endsWith(".mistral.ai") && slug.startsWith("deepseek-v4")) {
+		// Hosted DeepSeek takes Mistral's effort field, not the native DeepSeek thinking toggle.
+		return { reasoning_effort: off ? "none" : effort };
 	}
 	if (host.endsWith("deepseek.com") || /^deepseek-(?:reasoner|v3\.2|v4)/.test(slug)) {
 		if (off) return { thinking: { type: "disabled" } };
@@ -512,8 +518,9 @@ export class OpenAIChatProvider implements ModelProvider {
 			messages = markOpenRouterAnthropicCache(messages);
 		}
 
+		const isCloud = cloudEndpoint(cfg.api_base, this.name) !== null;
 		const body: Record<string, JsonValue> = {
-			model: deploymentName(cfg.model, cfg.accounts),
+			model: isCloud ? cfg.model : deploymentName(cfg.model, cfg.accounts),
 			messages,
 			tools: this.formatTools(ctx.tools),
 			stream: cfg.stream,
@@ -528,6 +535,7 @@ export class OpenAIChatProvider implements ModelProvider {
 		Object.assign(body, chatEffortFields(cfg.reasoning_effort, host, slug));
 		if (cfg.request_extra) {
 			Object.assign(body, cfg.request_extra);
+			if (isCloud) body["model"] = cfg.model;
 		}
 		return body;
 	}
@@ -577,6 +585,7 @@ export class OpenAIChatProvider implements ModelProvider {
 			const body = this.buildBody(ctx);
 			ctx.recordSending(body, "messages");
 			return await proxyFetch(url, {
+				...(cloudEndpoint(ctx.cfg.api_base, this.name) ? { redirect: "error" as const } : {}),
 				method: "POST",
 				headers: requestHeaders,
 				body: JSON.stringify(body),
@@ -586,13 +595,17 @@ export class OpenAIChatProvider implements ModelProvider {
 
 		let resp = await attemptPost();
 		if (!resp.ok) {
-			const errBody = await resp.text();
+			const errBody = await responseErrorBody(resp, ctx.token);
 			if (resp.status === 400 && errBody.includes("stream_options") && !ctx.noStreamOptions) {
 				ctx.recordAttemptFailure(new HTTPStatusError(resp.status, errBody, parseRetryAfter(resp.headers)));
 				ctx.setNoStreamOptions();
 				resp = await attemptPost();
 				if (!resp.ok) {
-					throw new HTTPStatusError(resp.status, await resp.text(), parseRetryAfter(resp.headers));
+					throw new HTTPStatusError(
+						resp.status,
+						await responseErrorBody(resp, ctx.token),
+						parseRetryAfter(resp.headers),
+					);
 				}
 			} else {
 				throw new HTTPStatusError(resp.status, errBody, parseRetryAfter(resp.headers));

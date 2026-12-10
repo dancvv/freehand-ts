@@ -23,6 +23,10 @@ const ARIA_TITLE: readonly CopyAttr[] = ["aria-label", "title"];
 const PLACEHOLDER_ARIA: readonly CopyAttr[] = ["placeholder", "aria-label"];
 
 const STATIC_COPY: readonly ElementCopy[] = [
+	{ selector: "#settings-cloud-heading", en: "Connection preset", zh: "连接预设" },
+	{ selector: "#settings-cloud-preset option[value='']", en: "Custom connection", zh: "自定义连接" },
+	{ selector: "#settings-cloud-location-label", en: "Vertex location", zh: "Vertex 位置" },
+	{ selector: "#settings-auth option[value='google']", en: "Google Application Default Credentials", zh: "Google 应用默认凭据" },
 	// Unified header bar
 	{ selector: "#toggle-sidebar", en: "Sidebar", zh: "侧边栏", attrs: ARIA_TITLE },
 	{ selector: ".product", en: "About FreeHandTS", zh: "关于 FreeHandTS", attrs: ARIA_TITLE },

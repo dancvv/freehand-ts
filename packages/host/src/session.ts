@@ -28,11 +28,15 @@ import {
 	AuthStore,
 	baseModel,
 	cachedPricing,
+	CLOUD_PRESETS,
+	cloudEndpoint,
+	connectionApiKey,
 	DEFAULT_CONFIG,
 	DISPLAY_NOTE,
 	INTERACTIVE_NOTE,
 	freehandHome,
 	getProvider,
+	hasCloudModelCatalog,
 	isJsonObject,
 	isProviderName,
 	normalizePersistedCost,
@@ -41,6 +45,8 @@ import {
 	parseSessionId,
 	PRICING,
 	proxyFetch,
+	resolveConnectionCredentials,
+	validateCredentialTarget,
 	VERBATIM_PROMPT,
 	withDefaultUserAgent,
 	withoutContextPrefix,
@@ -111,6 +117,7 @@ const USER_SETTINGS_KEYS = new Set([
 	"compaction",
 	"progress_updates",
 	"next_question",
+	"send_reasoning",
 	"context_window",
 	"max_output_tokens",
 	"max_turns",
@@ -133,6 +140,7 @@ const PROVIDER_SETTINGS_KEYS = new Set([
 	"model_options",
 	"service_tier",
 	"cache_control_mode",
+	"send_reasoning",
 ]);
 
 const CONNECTION_SETTINGS_KEYS = new Set([
@@ -261,6 +269,34 @@ export const SERVICES: Readonly<Record<string, ServicePreset>> = {
 		model: "mistral-large-4",
 	},
 };
+
+/** Presets shown by login clients. Template addresses are resolved only by cloudConnection. */
+export const LOGIN_SERVICES = {
+	...SERVICES,
+	...Object.fromEntries(
+		Object.entries(CLOUD_PRESETS).map(([id, { label, provider, key, api_base, model, place }]) => [
+			id,
+			{
+				label,
+				provider,
+				api_base,
+				model,
+				...(key ? { api_key_env: key } : { auth: "google" as const }),
+				...(place === "region" ? { region: "us-east-1" } : place === "resource" ? { deployment: true } : {}),
+			},
+		]),
+	),
+};
+
+export function fixedServiceConfig(spec: ServicePreset, keyName: string = spec.api_key_env) {
+	return {
+		provider: spec.provider,
+		api_base: spec.api_base ?? getProvider(spec.provider).defaultApiBase,
+		api_key_env: keyName,
+		auth: "api_key" as const,
+		model: spec.model ?? DEFAULT_MODELS_BY_PROVIDER[spec.provider] ?? "",
+	};
+}
 
 export const CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
 	"gpt-6.2-astra": 1_050_000,
@@ -529,6 +565,8 @@ function hasConfiguredFlatConnection(flat: JsonObject): boolean {
 function profileLabelForConfig(config: JsonObject): string {
 	if (gatewaySetting(config)) return "Gateway";
 	const [prov, base, env] = connectionIdentityBase(config);
+	const cloud = cloudEndpoint(base, prov);
+	if (cloud) return cloud.spec.label;
 	for (const spec of Object.values(SERVICES)) {
 		const specBase = normalizeEndpointUrl(spec.api_base ?? getProvider(spec.provider).defaultApiBase);
 		if (spec.provider === prov && specBase === base && spec.api_key_env === env) {
@@ -622,12 +660,13 @@ function validateTargetProfileConfig(profileConfig: JsonObject): void {
 		throw new SettingsError("Choose a default model before using this connection.");
 	}
 	try {
-		parseAgentConfig({
+		const parsed = parseAgentConfig({
 			...structuredClone(profileConfig),
 			provider: provName,
 			api_base: apiBase,
 			model,
 		});
+		validateCredentialTarget(parsed);
 	} catch (err) {
 		throw err instanceof SettingsError ? err : new SettingsError(err instanceof Error ? err.message : String(err));
 	}
@@ -669,11 +708,11 @@ export function planSwitchProviderProfile(data: JsonObject, target: SwitchProvid
 	}
 	const provider = getProvider(target.provider);
 	const apiBase = target.apiBase?.trim() || provider.defaultApiBase;
-	const apiKeyEnv = target.apiKeyEnv?.trim() || provider.defaultApiKeyEnv;
+	const apiKeyEnv = target.auth === "google" ? null : target.apiKeyEnv?.trim() || provider.defaultApiKeyEnv;
 	const identity: JsonObject = {
 		provider: target.provider,
 		...(apiBase ? { api_base: apiBase } : {}),
-		...(apiKeyEnv ? { api_key_env: apiKeyEnv } : {}),
+		...(target.auth === "google" ? { api_key_env: null } : apiKeyEnv ? { api_key_env: apiKeyEnv } : {}),
 		auth: target.auth ?? "api_key",
 	};
 	const requestedModel = target.model?.trim() || null;
@@ -741,6 +780,54 @@ export async function saveSetting(
 	}, homeDir);
 }
 
+export async function saveLoginConnection(
+	id: string,
+	name: string,
+	config: JsonObject,
+	makeDefault: boolean,
+	homeDir: string = freehandHome(),
+): Promise<void> {
+	validateCredentialTarget(parseAgentConfig(config));
+	await withSettingsLock(() => {
+		const settings = readSettings(homeDir);
+		syncConnection(settings);
+		const profiles: MutableJsonObject = isJsonObject(settings["connections"]) ? { ...settings["connections"] } : {};
+		const hadDefault = [...CONNECTION_SETTINGS_KEYS].some((key) => settings[key] !== undefined);
+		let active = typeof settings["active_connection"] === "string" ? settings["active_connection"] : null;
+		if (hadDefault && (!active || !isJsonObject(profiles[active]))) {
+			const previous = extractConnectionConfig(settings);
+			active = Object.hasOwn(profiles, "current") ? randomUUID() : "current";
+			profiles[active] = { name: profileLabelForConfig(previous), config: previous };
+		}
+		const existing = profiles[id];
+		if (!existing && Object.keys(profiles).length >= MAX_SAVED_CONNECTIONS) {
+			throw new Error(`At most ${MAX_SAVED_CONNECTIONS} connections may be saved.`);
+		}
+		const savedConfig =
+			isJsonObject(existing) && isJsonObject(existing["config"]) && sameConnectionIdentity(config, existing["config"])
+				? { ...existing["config"], ...config }
+				: config;
+		const parsed = parseAgentConfig(savedConfig);
+		const previousModels = isJsonObject(existing) ? readSavedModelsArray(existing["models"]) : null;
+		const models = cloudEndpoint(parsed.api_base, parsed.provider)
+			? [...new Set([...(previousModels ?? []), parsed.model])]
+			: previousModels;
+		profiles[id] = {
+			...(isJsonObject(existing) ? existing : {}),
+			name,
+			config: savedConfig,
+			...(models ? { models } : {}),
+		};
+		settings["connections"] = profiles;
+		if (makeDefault || !active || active === id) {
+			applyProfileToTopLevel(settings, savedConfig);
+			active = id;
+		}
+		settings["active_connection"] = active;
+		writeSettings(settings, homeDir);
+	}, homeDir);
+}
+
 export function gatewaySetting(settings: JsonObject): JsonObject | null {
 	const gw = settings["gateway"];
 	return isJsonObject(gw) && typeof gw["api_base"] === "string" && gw["api_base"] ? gw : null;
@@ -769,7 +856,7 @@ export function gatewayRoute(model: string, gw: JsonObject): MutableJsonObject {
 }
 
 function isAuthMode(value: unknown): value is AuthMode {
-	return value === "auto" || value === "api_key" || value === "none" || value === "chatgpt";
+	return value === "google" || value === "auto" || value === "api_key" || value === "none" || value === "chatgpt";
 }
 
 export function effectiveAuthMode(config: JsonObject): AuthMode {
@@ -783,7 +870,11 @@ export function connectionIdentityBase(config: JsonObject): readonly [ProviderNa
 		typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : prov.defaultApiBase,
 	);
 	const env =
-		typeof config["api_key_env"] === "string" && config["api_key_env"] ? config["api_key_env"] : prov.defaultApiKeyEnv;
+		config["auth"] === "google"
+			? ""
+			: typeof config["api_key_env"] === "string" && config["api_key_env"]
+				? config["api_key_env"]
+				: prov.defaultApiKeyEnv;
 	return [provName, base, env];
 }
 
@@ -1200,6 +1291,10 @@ export async function listRemoteModels(
 	timeoutMs: number = 15_000,
 	provider?: ProviderName,
 ): Promise<Array<{ readonly slug: string; readonly name: string; readonly context_window?: number }>> {
+	const route = provider ? cloudEndpoint(apiBase, provider) : null;
+	if (route && !hasCloudModelCatalog(route.service)) {
+		throw new Error(cloudCatalogMessage(route.spec.label));
+	}
 	const trimmedBase = apiBase.replace(/\/+$/, "");
 	const isNativeGemini =
 		provider === "gemini" ||
@@ -1259,12 +1354,17 @@ export interface RemoteModelSummary {
 }
 
 export async function probeRemoteModels(options: {
+	readonly homeDir?: string;
 	readonly token: string | null;
 	readonly apiBase: string;
 	readonly provider?: ProviderName;
 	readonly timeoutMs?: number;
 }): Promise<RemoteModelSummary[]> {
 	const provName = options.provider ?? "openai-responses";
+	const route = cloudEndpoint(options.apiBase, provName);
+	if (route && !hasCloudModelCatalog(route.service)) {
+		throw new Error(cloudCatalogMessage(route.spec.label));
+	}
 	const timeoutMs = options.timeoutMs ?? 15_000;
 	if (provName === "anthropic") {
 		const url = appendModelsPath(options.apiBase, "/v1/models");
@@ -1313,6 +1413,7 @@ export async function refreshModelsCache(options: {
 }): Promise<RemoteModelSummary[]> {
 	const homeDir = options.homeDir ?? freehandHome();
 	const fetchedList = await probeRemoteModels({
+		homeDir,
 		token: options.token,
 		apiBase: options.apiBase,
 		...(options.provider !== undefined ? { provider: options.provider } : {}),
@@ -1353,6 +1454,10 @@ export async function refreshModelsCache(options: {
 	}, homeDir);
 
 	return fetchedList;
+}
+
+export function cloudCatalogMessage(label: string): string {
+	return `${label} has no model-list endpoint. Choose a configured model or enter its ID. Deployment access is verified on the first request.`;
 }
 
 export interface ConnectionProbeResult {
@@ -1397,34 +1502,22 @@ export async function probeConnectionModels(options?: {
 	const provName: ProviderName = isProviderName(rawProv) ? rawProv : "openai-responses";
 	const prov = getProvider(provName);
 	const apiBase = typeof cfg["api_base"] === "string" && cfg["api_base"] ? cfg["api_base"] : prov.defaultApiBase;
-	const authMode = typeof cfg["auth"] === "string" ? cfg["auth"] : "auto";
-	const envName = typeof cfg["api_key_env"] === "string" && cfg["api_key_env"] ? cfg["api_key_env"] : prov.defaultApiKeyEnv;
-	const officialOpenAi =
-		provName === "openai-responses" &&
-		normalizeEndpointUrl(apiBase) === normalizeEndpointUrl(getProvider("openai-responses").defaultApiBase);
-	const store = new AuthStore(homeDir);
+	const parsed = parseAgentConfig({ ...cfg, provider: provName, api_base: apiBase });
 	let token: string | null = null;
 	try {
-		if (authMode === "none") {
-			token = null;
-		} else if (authMode === "chatgpt") {
-			if (!officialOpenAi) {
-				return { ok: false, count: 0, error: "ChatGPT sign-in uses the official OpenAI Responses connection." };
-			}
-			token = await store.accessToken();
-		} else if (
-			authMode === "auto" &&
-			officialOpenAi &&
-			!(envName !== "OPENAI_API_KEY" && store.resolveApiKey(envName)) &&
-			store.hasLogin()
-		) {
-			token = await store.accessToken();
-		} else {
-			token = store.resolveApiKey(envName);
+		const route = cloudEndpoint(apiBase, provName);
+		validateCredentialTarget(parsed);
+		if (route && !hasCloudModelCatalog(route.service)) {
+			return { ok: false, count: 0, error: cloudCatalogMessage(route.spec.label) };
 		}
+		token = (
+			await resolveConnectionCredentials(parsed, new AuthStore(homeDir), {
+				signal: AbortSignal.timeout(timeoutMs),
+			})
+		).token;
 		const listed =
 			options?.writeCache === false
-				? await probeRemoteModels({ token, apiBase, provider: provName, timeoutMs })
+				? await probeRemoteModels({ token, apiBase, provider: provName, homeDir, timeoutMs })
 				: await refreshModelsCache({
 						token,
 						apiBase,
@@ -1517,6 +1610,19 @@ export function credentialsProblem(cfg: JsonObject, homeDir: string = freehandHo
 	const provName: ProviderName = isProviderName(cfg["provider"]) ? cfg["provider"] : "openai-responses";
 	const prov = getProvider(provName);
 	const mode = typeof cfg["auth"] === "string" ? cfg["auth"] : "auto";
+	const parsed = parseAgentConfig(cfg);
+	try {
+		validateCredentialTarget(parsed);
+		const route = cloudEndpoint(parsed.api_base, provName);
+		if (mode === "google") return null;
+		if (route?.spec.key && mode === "api_key") {
+			return connectionApiKey(parsed, new AuthStore(homeDir))
+				? null
+				: `No key for ${route.spec.label}. Run fht login ${route.service} or set ${route.spec.key}.`;
+		}
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
 	const envName = typeof cfg["api_key_env"] === "string" && cfg["api_key_env"] ? cfg["api_key_env"] : prov.defaultApiKeyEnv;
 	if (mode === "none" || provName === "openai-chat") {
 		return null;

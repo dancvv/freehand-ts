@@ -2,13 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
 	AuthStore,
+	cloudEndpoint,
+	connectionApiKey,
 	DEFAULT_COMPACTION,
 	getProvider,
+	hasCloudModelCatalog,
 	isJsonObject,
 	isProviderName,
 	parseAgentConfig,
 	parseCompactionSettings,
 	parseServiceTier,
+	validateCredentialTarget,
 	type AuthMode,
 	type CompactionSettings,
 	type JsonObject,
@@ -22,6 +26,7 @@ import {
 	connectionIdentityBase,
 	CONTEXT_WINDOWS,
 	credentialsProblem,
+	cloudCatalogMessage,
 	DEFAULT_EFFORTS,
 	DEFAULT_SESSION_MODEL,
 	effectiveAuthMode,
@@ -88,6 +93,7 @@ const CONNECTION_CONFIG_KEYS = [
 	"model_options",
 	"service_tier",
 	"cache_control_mode",
+	"send_reasoning",
 ] as const;
 
 const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<ProviderName, string | null>> = {
@@ -208,6 +214,8 @@ export function sessionMatchesActiveProfile(sessionCfg: JsonObject, settings: Js
 function profileLabel(config: JsonObject): string {
 	if (gatewaySetting(config)) return "Gateway";
 	const [prov, base, env] = connectionIdentityBase(config);
+	const cloud = cloudEndpoint(base, prov);
+	if (cloud) return cloud.spec.label;
 	for (const spec of Object.values(SERVICES)) {
 		const specBase = (spec.api_base ?? getProvider(spec.provider).defaultApiBase).replace(/\/+$/, "");
 		if (spec.provider === prov && specBase === base && spec.api_key_env === env) {
@@ -976,7 +984,11 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 				model: change.model,
 				...(provider !== undefined ? { provider } : {}),
 				...(endpoint !== undefined || changingProvider ? { api_base: endpoint || service.defaultApiBase } : {}),
-				...(keyName !== undefined || changingProvider ? { api_key_env: keyName ?? service.defaultApiKeyEnv } : {}),
+				...(auth === "google"
+					? { api_key_env: null }
+					: keyName !== undefined || changingProvider
+						? { api_key_env: keyName ?? service.defaultApiKeyEnv }
+						: {}),
 				...(auth !== undefined ? { auth } : {}),
 				...(sandbox !== undefined ? { sandbox } : {}),
 			};
@@ -1043,6 +1055,7 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		}
 		if (auth !== undefined) {
 			baseConfig["auth"] = auth;
+			if (auth === "google") baseConfig["api_key_env"] = null;
 		}
 		const allowTiers = profileGateway !== null || nextProvider === "openai-responses";
 		applyTierFields(baseConfig, change, allowTiers);
@@ -1058,10 +1071,14 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		const name = change.connectionName ?? existingProfile?.name ?? profileLabel(baseConfig);
 		const keepModels =
 			existingProfile?.models !== undefined && sameConnectionService(existingProfile.config, baseConfig);
+		const cloud = cloudEndpoint(String(resolvedNext["api_base"] ?? ""), nextProvider);
+		const models = keepModels
+			? (cloud ? [...new Set([...existingProfile.models, change.model])] : existingProfile.models)
+			: (cloud ? [change.model] : undefined);
 		profiles[cid] = {
 			name,
 			config: baseConfig,
-			...(keepModels ? { models: existingProfile.models } : {}),
+			...(models !== undefined ? { models } : {}),
 		};
 		const nextSettings: MutableJsonObject = { ...settings };
 		nextSettings["active_connection"] = active;
@@ -1088,7 +1105,7 @@ export async function saveKey(home: string, config: JsonObject, key: string | un
 	const connection = parseAgentConfig(config);
 	const name = connection.api_key_env || getProvider(connection.provider).defaultApiKeyEnv;
 	if (!keyNamePattern.test(name)) throw new Error("This connection has an invalid key variable name.");
-	if (connection.auth === "none" || connection.auth === "chatgpt") {
+	if (connection.auth === "none" || connection.auth === "google" || connection.auth === "chatgpt") {
 		throw new Error("Choose API key or Automatic authentication before saving a key.");
 	}
 	await new AuthStore(home).setApiKey(name, key);
@@ -1124,13 +1141,17 @@ export function isConnectionReady(config: JsonObject, home: string): boolean {
 		return false;
 	}
 	const auth = new AuthStore(home);
-	const name = connection.api_key_env || getProvider(connection.provider).defaultApiKeyEnv;
 	const problem = credentialsProblem(config, home);
-	if (
-		problem ||
-		(connection.auth === "api_key" && !auth.resolveApiKey(name)) ||
-		(connection.auth === "chatgpt" && !auth.hasLogin())
-	) {
+	try {
+		validateCredentialTarget(connection);
+		if (
+			problem ||
+			(connection.auth === "api_key" && !connectionApiKey(connection, auth)) ||
+			(connection.auth === "chatgpt" && !auth.hasLogin())
+		) {
+			return false;
+		}
+	} catch {
 		return false;
 	}
 	return true;
@@ -1352,11 +1373,15 @@ export async function probeDesktopConnection(
 			provider: targetProvider,
 			api_base: targetApiBase,
 			auth: targetAuth,
-			api_key_env: targetKeyName || targetService.defaultApiKeyEnv,
+			api_key_env: targetAuth === "google" ? null : (targetKeyName || targetService.defaultApiKeyEnv),
 			model: request?.model || (typeof baseline?.["model"] === "string" && baseline["model"] ? baseline["model"] : "probe"),
 		});
 		if (!targetApiBase) {
 			return { ok: false, count: 0, error: "Enter the API address for this connection." };
+		}
+		const route = cloudEndpoint(targetApiBase, targetProvider);
+		if (route && !hasCloudModelCatalog(route.service)) {
+			return { ok: false, count: 0, unavailable: true, error: cloudCatalogMessage(route.spec.label) };
 		}
 
 		const normalizedTarget = normalizeEndpointUrl(targetApiBase);
@@ -1430,7 +1455,12 @@ export async function probeDesktopConnection(
 			) {
 				token = await store.accessToken();
 			} else {
-				token = targetKeyName ? store.resolveApiKey(targetKeyName) : null;
+				token = targetKeyName
+					? connectionApiKey(
+							{ provider: targetProvider, api_base: targetApiBase, auth: targetAuth, api_key_env: targetKeyName },
+							store,
+						)
+					: null;
 				if (targetAuth === "api_key" && !token) {
 					return {
 						ok: false,
@@ -1459,9 +1489,8 @@ export async function probeDesktopConnection(
 export function requireCredentials(config: JsonObject, home: string): void {
 	const connection = parseAgentConfig(config);
 	const auth = new AuthStore(home);
-	const name = connection.api_key_env || getProvider(connection.provider).defaultApiKeyEnv;
 	const problem = credentialsProblem(config, home);
-	if (problem || (connection.auth === "api_key" && !auth.resolveApiKey(name)) ||
+	if (problem || (connection.auth === "api_key" && !connectionApiKey(connection, auth)) ||
 		(connection.auth === "chatgpt" && !auth.hasLogin())) {
 		throw new SettingsRequiredError("This session needs credentials. Set its API key or open a new session with another connection.", "session");
 	}
@@ -1469,6 +1498,7 @@ export function requireCredentials(config: JsonObject, home: string): void {
 
 function checkConnection(raw: JsonObject): void {
 	const config = parseAgentConfig(raw);
+	validateCredentialTarget(config);
 	if (config.provider === "openai-chat" && !raw["api_base"]) {
 		throw new Error("Enter the API address for this OpenAI-compatible service.");
 	}
@@ -1497,9 +1527,21 @@ function readModelOptionsView(raw: JsonObject): Readonly<Record<string, ModelOpt
 function connectionView(raw: JsonObject, store: AuthStore, tierSource: JsonObject): Connection {
 	const config = parseAgentConfig(raw);
 	const provider = getProvider(config.provider);
-	const keyName = config.api_key_env || provider.defaultApiKeyEnv;
+	const keyName = config.auth === "google" ? "" : config.api_key_env || provider.defaultApiKeyEnv;
 	const rawEndpoint = typeof raw["api_base"] === "string" ? raw["api_base"] : provider.defaultApiBase;
-	const key = store.resolveApiKey(keyName);
+	const route = cloudEndpoint(config.api_base, config.provider);
+	let key: string | null = null;
+	if (config.auth !== "google") {
+		if (route?.keyName === keyName) {
+			try {
+				key = connectionApiKey(config, store);
+			} catch {
+				key = null;
+			}
+		} else {
+			key = store.resolveApiKey(keyName);
+		}
+	}
 	const endpoint = (key && rawEndpoint.includes(key)) ? "" : safeEndpoint(rawEndpoint);
 	const rawTier = tierSource["service_tier"];
 	const serviceTier = typeof rawTier === "string" && rawTier.length > 0 ? rawTier : null;
@@ -1510,7 +1552,7 @@ function connectionView(raw: JsonObject, store: AuthStore, tierSource: JsonObjec
 		endpointHidden: Boolean(rawEndpoint && !endpoint),
 		auth: config.auth,
 		keyName,
-		keySource: process.env[keyName]?.trim() ? "environment" : key ? "saved" : "missing",
+		keySource: (process.env[keyName]?.trim() || (key && !store.apiKeys()[keyName])) ? "environment" : key ? "saved" : "missing",
 		gateway: gatewaySetting(raw) !== null,
 		serviceTier,
 		modelOptions: readModelOptionsView(tierSource),
@@ -1529,7 +1571,7 @@ function safeEndpoint(value: string): string {
 }
 
 function isAuthentication(value: unknown): value is AuthMode {
-	return value === "auto" || value === "api_key" || value === "none" || value === "chatgpt";
+	return value === "google" || value === "auto" || value === "api_key" || value === "none" || value === "chatgpt";
 }
 
 function collectKnownModels(home: string): string[] {

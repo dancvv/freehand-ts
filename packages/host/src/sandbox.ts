@@ -12,6 +12,7 @@ import {
 	HostBashExecutor,
 	filterEnv,
 	freehandHome,
+	googleCredentialFile,
 	killProcessTree,
 	type BashExecutionRequest,
 	type BashExecutionResult,
@@ -76,9 +77,18 @@ function escapeSbplString(s: string): string {
 
 export function defaultDeniedReadPaths(homeDir: string = freehandHome()): string[] {
 	const userHome = homedir();
+	const adc = resolve(googleCredentialFile());
+	let credentialFile: string[] = [];
+	try {
+		// A mistaken directory in GOOGLE_APPLICATION_CREDENTIALS must not hide the entire project.
+		if (statSync(adc).isFile()) credentialFile = [adc];
+	} catch {
+		// No readable credentials at this path.
+	}
 	return [
 		join(homeDir, "auth.json"),
 		join(homeDir, "auth.lock"),
+		...credentialFile,
 		join(homeDir, "sandbox-policies"),
 		join(homeDir, "ui"),
 		join(homeDir, "config.json"),
