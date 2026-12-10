@@ -1,4 +1,6 @@
+import type { PlanLimitsItem } from "@freehandts/host";
 import { el as node, errorMessage } from "./dom.js";
+import { renderSettingsPlanLimitsBlock } from "./plan-limits-ui.js";
 import type { DesktopBridge } from "./protocol.js";
 import type {
 	ConfigHealthEntry,
@@ -27,6 +29,10 @@ export interface WorkspaceDataPanelCallbacks {
 
 export class WorkspaceDataPanel {
 	private snapshot: WorkspaceDataSnapshot | null = null;
+	private planLimitsItems: readonly PlanLimitsItem[] = [];
+	private planLimitsLoading = false;
+	private planLimitsError = "";
+	private planLimitsSeq = 0;
 	private requestSeq = 0;
 	private busy = false;
 	private statusText = "";
@@ -51,6 +57,7 @@ export class WorkspaceDataPanel {
 	public async refresh(): Promise<void> {
 		const seq = ++this.requestSeq;
 		this.renderLoading();
+		void this.refreshPlanLimits(false);
 		try {
 			const reply = await this.api.workspaceDataSnapshot();
 			if (seq !== this.requestSeq) return;
@@ -65,6 +72,29 @@ export class WorkspaceDataPanel {
 			if (seq !== this.requestSeq) return;
 			this.setStatus(errorMessage(error), "error");
 			this.render();
+		}
+	}
+
+	public async refreshPlanLimits(fresh: boolean): Promise<void> {
+		const seq = ++this.planLimitsSeq;
+		this.planLimitsLoading = true;
+		this.planLimitsError = "";
+		if (this.snapshot) this.render();
+		try {
+			const reply = await this.api.planLimits({ fresh });
+			if (seq !== this.planLimitsSeq) return;
+			this.planLimitsLoading = false;
+			if (!reply.ok) {
+				this.planLimitsError = reply.error;
+			} else {
+				this.planLimitsItems = reply.data.items;
+			}
+			if (this.snapshot) this.render();
+		} catch (error) {
+			if (seq !== this.planLimitsSeq) return;
+			this.planLimitsLoading = false;
+			this.planLimitsError = errorMessage(error);
+			if (this.snapshot) this.render();
 		}
 	}
 
@@ -113,6 +143,13 @@ export class WorkspaceDataPanel {
 			return;
 		}
 
+		frag.append(
+			renderSettingsPlanLimitsBlock(this.planLimitsItems, {
+				loading: this.planLimitsLoading,
+				error: this.planLimitsError,
+				onRefresh: () => void this.refreshPlanLimits(true),
+			}),
+		);
 		frag.append(this.renderWorkspacesSection(this.snapshot.workspaces));
 		frag.append(this.renderDraftsSection());
 		frag.append(this.renderHealthSection());

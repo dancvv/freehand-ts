@@ -143,6 +143,52 @@ export function parseArtifactReference(
 	return { raw: normalized, absolute: false };
 }
 
+export interface ParsedArtifactLinkLocation {
+	readonly path: string;
+	readonly line: number | null;
+}
+
+const HASH_LINE_SUFFIX_RE = /#L(\d{1,7})(?:C\d{1,6})?(?:-L?\d{1,7}(?:C\d{1,6})?)?$/iu;
+const COLON_LINE_SUFFIX_RE = /:(\d{1,7})(?::\d{1,6})?$/u;
+
+export function parseArtifactLinkLocation(
+	href: string,
+	platform: NodeJS.Platform = defaultPlatform(),
+): ParsedArtifactLinkLocation | null {
+	if (typeof href !== "string" || href.length === 0 || href.length > MAX_ARTIFACT_PATH_LENGTH) {
+		return null;
+	}
+	if (CONTROL_CHAR_PATTERN.test(href)) return null;
+
+	let candidate = href;
+	let line: number | null = null;
+	const hashMatch = HASH_LINE_SUFFIX_RE.exec(candidate);
+	if (hashMatch?.[1]) {
+		const parsedLine = Number(hashMatch[1]);
+		if (Number.isSafeInteger(parsedLine) && parsedLine >= 1) {
+			line = parsedLine;
+			candidate = candidate.slice(0, hashMatch.index);
+		}
+	} else {
+		const colonMatch = COLON_LINE_SUFFIX_RE.exec(candidate);
+		if (colonMatch?.[1] && colonMatch.index > 0) {
+			const prefix = candidate.slice(0, colonMatch.index);
+			// Avoid stripping drive letters like C:\foo or URI schemes like http:80
+			if (!(platform === "win32" && /^[a-zA-Z]$/u.test(prefix))) {
+				const parsedLine = Number(colonMatch[1]);
+				if (Number.isSafeInteger(parsedLine) && parsedLine >= 1) {
+					line = parsedLine;
+					candidate = prefix;
+				}
+			}
+		}
+	}
+
+	const parsed = parseArtifactReference(candidate, { platform, allowParentTraversal: false });
+	if (!parsed) return null;
+	return { path: parsed.raw, line };
+}
+
 export function markdownArtifactPath(href: string, platform: NodeJS.Platform = defaultPlatform()): string | null {
 	const parsed = parseArtifactReference(href, { platform, allowParentTraversal: false });
 	return parsed ? parsed.raw : null;

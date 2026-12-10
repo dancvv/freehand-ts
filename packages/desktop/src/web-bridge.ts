@@ -19,27 +19,125 @@ import type { DraftExportResult } from "./workspace-data-protocol.js";
 
 type Listener = (event: IpcRendererEvent, payload: unknown) => void;
 
+const WEB_AUTH_TOKEN_KEY = "freehand_web_auth_token";
+const AUTH_REQUIRED_MESSAGE =
+	"Authentication required. Open the tokenized URL printed by `fht web` to sign in to this local workspace.";
+
+function bootstrapWebAuthToken(): string {
+	let fromHash = "";
+	try {
+		const rawHash = window.location.hash;
+		if (rawHash.startsWith("#") && rawHash.length > 1) {
+			const params = new URLSearchParams(rawHash.slice(1));
+			if (params.has("token")) {
+				fromHash = (params.get("token") ?? "").trim();
+				params.delete("token");
+				const rest = params.toString();
+				const cleanUrl = `${window.location.pathname}${window.location.search}${rest ? `#${rest}` : ""}`;
+				window.history.replaceState(null, "", cleanUrl);
+				if (fromHash) {
+					try {
+						window.sessionStorage.setItem(WEB_AUTH_TOKEN_KEY, fromHash);
+					} catch {
+						/* storage restricted: keep token in memory only */
+					}
+					return fromHash;
+				}
+			}
+		}
+	} catch {
+		/* ignore malformed location hash */
+	}
+	try {
+		return (window.sessionStorage.getItem(WEB_AUTH_TOKEN_KEY) ?? "").trim();
+	} catch {
+		return fromHash;
+	}
+}
+
+type TicketRequestBody =
+	| { readonly scope: "events"; readonly windowId: string }
+	| {
+			readonly scope: "artifact-download" | "artifact-image" | "artifact-pdf";
+			readonly sessionId: string;
+			readonly path: string;
+			readonly windowId: string;
+			readonly held?: string;
+	  };
+
+type TicketReply =
+	| { readonly ok: true; readonly ticket: string; readonly expiresInMs: number }
+	| { readonly ok: false; readonly status: number; readonly error: string };
+
 class HttpIpcRenderer {
 	private readonly listeners = new Map<string, Set<Listener>>();
+	private readonly masterToken: string;
 	private eventSource: EventSource | null = null;
 	private readonly windowIdPromise: Promise<string>;
 	private resolvedWindowId: string | null = null;
 	private disposed = false;
+	private connecting = false;
 	private lastEventId: string | null = null;
 	private hadError = false;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private reconnectDelayMs = 500;
 
-	public constructor(windowIdPromise: Promise<string>) {
+	public constructor(windowIdPromise: Promise<string>, masterToken: string) {
+		this.masterToken = masterToken;
 		this.windowIdPromise = windowIdPromise.then((id) => {
 			this.resolvedWindowId = id;
 			return id;
 		});
-		void this.connectEvents(false);
+		if (this.masterToken) {
+			void this.connectEvents(false);
+		}
+	}
+
+	public getAuthHeader(): string | null {
+		return this.masterToken ? `Bearer ${this.masterToken}` : null;
 	}
 
 	public getWindowId(): Promise<string> {
 		return this.windowIdPromise;
+	}
+
+	public async requestTicket(body: TicketRequestBody): Promise<TicketReply> {
+		if (!this.masterToken) {
+			return { ok: false, status: 401, error: AUTH_REQUIRED_MESSAGE };
+		}
+		try {
+			const response = await fetch("/api/ticket", {
+				method: "POST",
+				credentials: "omit",
+				headers: {
+					Authorization: `Bearer ${this.masterToken}`,
+					"Content-Type": "application/json",
+					"X-Freehand-Window-Id": body.windowId,
+				},
+				body: JSON.stringify(body),
+			});
+			const parsed = (await response.json().catch(() => null)) as
+				| { ok?: boolean; ticket?: string; expiresInMs?: number; error?: string }
+				| null;
+			if (response.ok && parsed?.ok && typeof parsed.ticket === "string" && parsed.ticket) {
+				return {
+					ok: true,
+					ticket: parsed.ticket,
+					expiresInMs: typeof parsed.expiresInMs === "number" ? parsed.expiresInMs : 60_000,
+				};
+			}
+			return {
+				ok: false,
+				status: response.status,
+				error: parsed?.error || (response.status === 401 ? AUTH_REQUIRED_MESSAGE : `Ticket request failed (${response.status}).`),
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				status: 0,
+				error: error instanceof Error ? error.message : "Could not reach local FreeHandTS web server.",
+			};
+		}
 	}
 
 	public disconnectEvents(): void {
@@ -90,10 +188,26 @@ class HttpIpcRenderer {
 	}
 
 	private async connectEvents(isReconnect: boolean): Promise<void> {
+		if (!this.masterToken || this.eventSource || this.disposed || this.connecting) return;
+		this.connecting = true;
+		let windowId: string;
+		let ticketReply: TicketReply;
+		try {
+			windowId = await this.windowIdPromise;
+			if (this.eventSource || this.disposed) return;
+			ticketReply = await this.requestTicket({ scope: "events", windowId });
+		} finally {
+			this.connecting = false;
+		}
 		if (this.eventSource || this.disposed) return;
-		const windowId = await this.windowIdPromise;
-		if (this.eventSource || this.disposed) return;
-		const params = new URLSearchParams({ windowId });
+		if (!ticketReply.ok) {
+			this.hadError = true;
+			if (ticketReply.status !== 401) {
+				this.scheduleReconnect();
+			}
+			return;
+		}
+		const params = new URLSearchParams({ windowId, ticket: ticketReply.ticket });
 		if (isReconnect) {
 			if (this.lastEventId) params.set("lastEventId", this.lastEventId);
 			else params.set("resync", "1");
@@ -125,22 +239,25 @@ class HttpIpcRenderer {
 		es.onerror = () => {
 			if (this.disposed || this.eventSource !== es) return;
 			this.hadError = true;
-			if (es.readyState === EventSource.CLOSED) {
-				es.close();
-				this.eventSource = null;
-				this.scheduleReconnect();
-			}
+			// Always close and mint a fresh single-use SSE ticket on reconnect instead of reusing a consumed ticket.
+			es.close();
+			this.eventSource = null;
+			this.scheduleReconnect();
 		};
 		this.eventSource = es;
 	}
 
 	public async invoke(channel: string, value?: unknown): Promise<Reply<unknown>> {
+		if (!this.masterToken) {
+			return { ok: false, error: AUTH_REQUIRED_MESSAGE };
+		}
 		try {
 			const windowId = this.resolvedWindowId ?? (await this.windowIdPromise);
 			const response = await fetch(`/api/rpc/${encodeURIComponent(channel)}`, {
 				method: "POST",
-				credentials: "same-origin",
+				credentials: "omit",
 				headers: {
+					Authorization: `Bearer ${this.masterToken}`,
 					"Content-Type": "application/json",
 					"X-Freehand-Window-Id": windowId,
 				},
@@ -153,6 +270,9 @@ class HttpIpcRenderer {
 				} catch {
 					/* clipboard permission denied or unavailable */
 				}
+			}
+			if (response.status === 401) {
+				return { ok: false, error: AUTH_REQUIRED_MESSAGE };
 			}
 			const raw = (await response.json()) as Reply<unknown>;
 			if (raw && typeof raw === "object" && "ok" in raw) {
@@ -298,15 +418,20 @@ function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
 
 async function downloadBrowserSessionExport(
 	windowId: string,
+	authHeader: string | null,
 	sessionId: string,
 	format: SessionExportFormat,
 ): Promise<Reply<SessionExportResult>> {
+	if (!authHeader) return { ok: false, error: AUTH_REQUIRED_MESSAGE };
 	try {
 		const params = new URLSearchParams({ sessionId, format, windowId });
 		const response = await fetch(`/api/session-export?${params.toString()}`, {
 			method: "GET",
-			credentials: "same-origin",
-			headers: { "X-Freehand-Window-Id": windowId },
+			credentials: "omit",
+			headers: {
+				Authorization: authHeader,
+				"X-Freehand-Window-Id": windowId,
+			},
 		});
 		if (!response.ok) {
 			const errText = (await response.text()).trim();
@@ -337,13 +462,20 @@ async function downloadBrowserSessionExport(
 	}
 }
 
-async function downloadBrowserDraftsExport(windowId: string): Promise<Reply<DraftExportResult>> {
+async function downloadBrowserDraftsExport(
+	windowId: string,
+	authHeader: string | null,
+): Promise<Reply<DraftExportResult>> {
+	if (!authHeader) return { ok: false, error: AUTH_REQUIRED_MESSAGE };
 	try {
 		const params = new URLSearchParams({ windowId });
 		const response = await fetch(`/api/drafts-export?${params.toString()}`, {
 			method: "GET",
-			credentials: "same-origin",
-			headers: { "X-Freehand-Window-Id": windowId },
+			credentials: "omit",
+			headers: {
+				Authorization: authHeader,
+				"X-Freehand-Window-Id": windowId,
+			},
 		});
 		if (!response.ok) {
 			const errText = (await response.text()).trim();
@@ -447,6 +579,7 @@ async function navigateInTab<T>(url: string, approval: Reply<T>): Promise<Reply<
 function installWebBridge(): void {
 	if (typeof window === "undefined" || "freehand" in window) return;
 	document.documentElement.dataset.freehandClient = "web";
+	const masterToken = bootstrapWebAuthToken();
 	let activeClaim: WebWindowIdClaim | null = null;
 	let unloaded = false;
 	const windowIdPromise = claimBrowserWebWindowId().then((claim) => {
@@ -454,7 +587,7 @@ function installWebBridge(): void {
 		if (unloaded) claim.release();
 		return claim.windowId;
 	});
-	const httpIpc = new HttpIpcRenderer(windowIdPromise);
+	const httpIpc = new HttpIpcRenderer(windowIdPromise, masterToken);
 	globalThis.addEventListener("pagehide", () => {
 		unloaded = true;
 		activeClaim?.release();
@@ -488,11 +621,11 @@ function installWebBridge(): void {
 		...createWorkspaceDataBridge(ipc),
 		sessionLibraryExport: async (sessionId, format) => {
 			const activeWindowId = await httpIpc.getWindowId();
-			return downloadBrowserSessionExport(activeWindowId, sessionId, format);
+			return downloadBrowserSessionExport(activeWindowId, httpIpc.getAuthHeader(), sessionId, format);
 		},
 		workspaceDataExportDrafts: async () => {
 			const activeWindowId = await httpIpc.getWindowId();
-			return downloadBrowserDraftsExport(activeWindowId);
+			return downloadBrowserDraftsExport(activeWindowId, httpIpc.getAuthHeader());
 		},
 		composerPickFiles: (sessionId) => pickBrowserFiles(sessionId, addImage),
 		gitOpenExternalUrl: async (url) => {
@@ -559,9 +692,23 @@ function installWebBridge(): void {
 		artifactAction: async (sessionId, path, action) => {
 			if (action === "save-as") {
 				const activeWindowId = await httpIpc.getWindowId();
-				const url = `/api/artifact-download?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path)}&windowId=${encodeURIComponent(activeWindowId)}`;
+				const ticketReply = await httpIpc.requestTicket({
+					scope: "artifact-download",
+					sessionId,
+					path,
+					windowId: activeWindowId,
+				});
+				if (!ticketReply.ok) {
+					return { ok: false, error: ticketReply.error };
+				}
+				const params = new URLSearchParams({
+					sessionId,
+					path,
+					windowId: activeWindowId,
+					ticket: ticketReply.ticket,
+				});
 				const link = document.createElement("a");
-				link.href = url;
+				link.href = `/api/artifact-download?${params.toString()}`;
 				link.download = "";
 				document.body.append(link);
 				link.click();
@@ -576,6 +723,8 @@ function installWebBridge(): void {
 		workspaceInstructions: (target) => ipc.invoke(channels.workspaceInstructions, { target }),
 		workspaceReadRule: (target) => ipc.invoke(channels.workspaceReadRule, { target }),
 		workspaceSaveRule: (target, expected, text) => ipc.invoke(channels.workspaceSaveRule, { target, expected, text }),
+		openInEditor: (request) => ipc.invoke(channels.openInEditor, request),
+		planLimits: (options) => ipc.invoke(channels.planLimits, options),
 		modelContext: (sessionId) => ipc.invoke(channels.modelContext, sessionId),
 		toolOutput: (sessionId, file) => ipc.invoke(channels.toolOutput, { sessionId, file }),
 		settings: () => ipc.invoke(channels.settings),

@@ -42,6 +42,9 @@ const STATIC_COPY: readonly ElementCopy[] = [
 	{ selector: "#view-git", en: "Git & worktrees", zh: "Git 与工作树", attrs: ARIA_TITLE },
 	{ selector: "#view-web-preview > span", en: "Web preview", zh: "网页预览" },
 	{ selector: "#view-web-preview", en: "Web preview", zh: "网页预览", attrs: ARIA_TITLE },
+	{ selector: "#view-open-editor > span", en: "Open in editor", zh: "在编辑器中打开" },
+	{ selector: "#view-open-editor", en: "Open in editor", zh: "在编辑器中打开", attrs: ARIA_TITLE },
+	{ selector: "#sidebar-plan-limits", en: "Plan limits", zh: "订阅额度", attrs: ["aria-label"] },
 	{ selector: "#view-terminal > span", en: "Terminal", zh: "终端" },
 	{ selector: "#view-terminal", en: "Terminal", zh: "终端", attrs: ["aria-label"] },
 	{ selector: "#toggle-split-pane > span", en: "Split", zh: "分屏" },
@@ -155,6 +158,8 @@ const STATIC_COPY: readonly ElementCopy[] = [
 	{ selector: 'label[for="ui-language"]', en: "Language", zh: "界面语言" },
 	{ selector: 'label[for="keymap-scheme"]', en: "Keyboard shortcuts", zh: "键盘快捷键" },
 	{ selector: 'label[for="tool-visibility"]', en: "Tool calls in chat", zh: "对话中的工具调用" },
+	{ selector: 'label[for="preferred-editor"]', en: "Open files in", zh: "外部编辑器" },
+	{ selector: "#preferred-editor", en: "Open files in", zh: "外部编辑器", attrs: ["aria-label"] },
 	{ selector: "#settings-controls > h3", en: "Model connection", zh: "模型连接" },
 	{ selector: "#settings-test-connection", en: "Test connection", zh: "测试连接" },
 	{ selector: "#settings-model-list-label", en: "Model list", zh: "模型列表" },
@@ -306,6 +311,14 @@ const DYNAMIC_PHRASES: Readonly<Record<string, string>> = {
 	"Open release page": "打开发布页面",
 	"View on npm": "在 npm 查看",
 	"Could not check for updates.": "无法检查更新。",
+
+	// Plan limits & external editors
+	"Plan limits": "订阅额度",
+	"ChatGPT plan": "ChatGPT 订阅",
+	"Open in editor": "在编辑器中打开",
+	"Open files in": "外部编辑器",
+	"Check again": "重新检查",
+	"Manage usage ↗": "管理用量 ↗",
 };
 
 let currentLanguage: UiLanguage = "en";

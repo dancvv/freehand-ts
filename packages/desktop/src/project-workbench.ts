@@ -22,6 +22,7 @@ export interface ProjectWorkbenchOptions {
 	readonly insertPath: (path: string, target: ProjectWorkbenchTarget) => boolean;
 	readonly onNewSession: () => void;
 	readonly onBackToDraft: () => void;
+	readonly onOpenInEditor?: (target: ProjectWorkbenchTarget, path: string, line?: number) => void;
 }
 
 interface RootPathRefs {
@@ -164,6 +165,7 @@ export class ProjectWorkbench {
 			initialState: this.state,
 			insertPath: options.insertPath,
 			onNewSession: options.onNewSession,
+			...(options.onOpenInEditor ? { onOpenInEditor: options.onOpenInEditor } : {}),
 		});
 		options.filesPanel.replaceChildren(filesRoot);
 

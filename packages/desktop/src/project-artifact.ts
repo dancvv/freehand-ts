@@ -742,3 +742,59 @@ export async function readArtifactExportBytes(rawPath: unknown, roots: ArtifactR
 		throw new Error("This file could not be read for export.");
 	}
 }
+
+export async function readArtifactImageBytes(rawPath: unknown, roots: ArtifactRoots): Promise<{
+	readonly resolved: ResolvedArtifact;
+	readonly mime: string;
+	readonly bytes: Buffer;
+}> {
+	const resolved = await resolveArtifactFile(rawPath, roots);
+	const ext = extname(resolved.path).toLowerCase();
+	if (!IMAGE_EXTENSIONS.has(ext)) {
+		throw new Error("Not a supported raster image.");
+	}
+	if (resolved.size > MAX_REPLY_IMAGE_BYTES) {
+		throw new Error("This image is too large to preview.");
+	}
+	let data: { readonly bytes: Buffer; readonly size: number };
+	try {
+		data = await readBoundedBytes(resolved.path, MAX_REPLY_IMAGE_BYTES);
+	} catch (error) {
+		if (error instanceof RangeError) {
+			throw new Error("This image is too large to preview.");
+		}
+		throw new Error("This image could not be read.");
+	}
+	const mime = imageMime(data.bytes);
+	if (!mime) {
+		throw new Error("This file's contents do not match a supported raster image.");
+	}
+	return { resolved, mime, bytes: data.bytes };
+}
+
+export async function readArtifactPdfBytes(rawPath: unknown, roots: ArtifactRoots): Promise<{
+	readonly resolved: ResolvedArtifact;
+	readonly bytes: Buffer;
+}> {
+	const resolved = await resolveArtifactFile(rawPath, roots);
+	const ext = extname(resolved.path).toLowerCase();
+	if (ext !== ".pdf") {
+		throw new Error("Not a PDF document.");
+	}
+	if (resolved.size > MAX_PDF_PREVIEW_BYTES) {
+		throw new Error("PDF preview is limited to 30 MB.");
+	}
+	let data: { readonly bytes: Buffer; readonly size: number };
+	try {
+		data = await readBoundedBytes(resolved.path, MAX_PDF_PREVIEW_BYTES);
+	} catch (error) {
+		if (error instanceof RangeError) {
+			throw new Error("PDF preview is limited to 30 MB.");
+		}
+		throw new Error("This PDF could not be read.");
+	}
+	if (data.bytes.length < 5 || !data.bytes.subarray(0, 5).equals(PDF_MAGIC)) {
+		throw new Error("This file does not look like a valid PDF document.");
+	}
+	return { resolved, bytes: data.bytes };
+}
