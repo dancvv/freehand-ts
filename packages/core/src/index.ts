@@ -30,3 +30,6 @@ export * from "./proxy.js";
 export * from "./providers/index.js";
 export * from "./shellenv.js";
 export * from "./types.js";
+export * from "./cloud-presets.js";
+export * from "./connection-auth.js";
+export { googleCredentialFile } from "./google-adc.js";

@@ -9,17 +9,26 @@ import {
 	AuthError,
 	AuthStore,
 	CancelledError,
+	CLOUD_PRESETS,
+	cloudConnection,
+	cloudEndpoint,
+	connectionApiKey,
 	CORE_VERSION,
 	DEFAULT_OAUTH_PORT,
 	freehandHome,
 	getProvider,
+	hasCloudModelCatalog,
+	isCloudService,
 	isJsonObject,
 	isProviderName,
 	loginWithChatGpt,
+	parseAgentConfig,
+	resolveConnectionCredentials,
 	resolveShellBinary,
 	TraceReader,
 	traceDir,
 	USAGE_URL,
+	validateCredentialTarget,
 	withFileLock,
 	type JsonObject,
 	type ModelProvider,
@@ -41,6 +50,7 @@ import {
 	createBashExecutor,
 	createSession,
 	credentialsProblem,
+	cloudCatalogMessage,
 	DEFAULT_SESSION_MODEL,
 	discoverSkills,
 	exportSessionHtml,
@@ -56,6 +66,7 @@ import {
 	listAcpMcpTools,
 	listRemoteModels,
 	loadSettings,
+	LOGIN_SERVICES,
 	lookupModelMetadata,
 	McpClient,
 	McpError,
@@ -72,8 +83,10 @@ import {
 	resolveSessionMcpServers,
 	resumeConfig,
 	runAcpMcpWorker,
+	savedModelsForConfig,
 	SERVICES,
 	SESSION_BOUND_OVERRIDES,
+	saveLoginConnection,
 	saveSetting,
 	servePersistentMcpDaemon,
 	SettingsError,
@@ -156,6 +169,20 @@ function readSecret(stream: Readable, promptText: string, errOut: Writable): Pro
 			resolvePromise("");
 		});
 	});
+}
+
+async function readCloudField(input: Readable, output: Writable, label: string, fallback = ""): Promise<string> {
+	const rl = createInterface({ input, output, terminal: true, historySize: 0 });
+	try {
+		const answer = await new Promise<string>((resolvePromise, rejectPromise) => {
+			rl.once("SIGINT", () => rl.close());
+			rl.once("close", () => rejectPromise(new Error("Sign-in cancelled.")));
+			rl.question(`${label}${fallback ? ` [${fallback}]` : ""}: `, resolvePromise);
+		});
+		return answer.trim() || fallback;
+	} finally {
+		rl.close();
+	}
 }
 
 function whichBinary(name: string): string | null {
@@ -262,7 +289,10 @@ function printHelp(out: Writable): void {
 			"Commands:",
 			"  acp [--help]             Run Agent Client Protocol (ACP v1) server over stdio",
 			"  web [dir] [--port N] [--host ADDR] [--no-open]  Launch local browser workspace (no Python required)",
-			"  login [service]          Sign in with ChatGPT or save an API key (openai, anthropic, gemini-native, ...)",
+			"  login [service]          Connect ChatGPT, Bedrock, Azure, Vertex or an API-key service",
+			"  login bedrock[-openai] [--region REGION]  Configure Amazon Bedrock",
+			"  login azure[-claude] --resource NAME --deployment NAME  Configure Azure",
+			"  login vertex[-claude] --project ID [--location LOCATION]  Use Google ADC",
 			"  logout [service]         Remove saved credentials",
 			"  status                   Show configured sign-in and API keys",
 			"  models [--sync]          List available models or sync pricing/windows from catalog",
@@ -750,6 +780,7 @@ async function handleLoginCommand(
 	io: Required<Pick<CliIo, "stdin" | "stdout" | "stderr" | "homeDir">>,
 ): Promise<number> {
 	let service = "chatgpt";
+	const places: Record<string, string> = {};
 	let keyEnv: string | null = null;
 	let makeDefault = false;
 	let newAccount = false;
@@ -764,6 +795,13 @@ async function handleLoginCommand(
 		else if (a === "--key-env" && args[i + 1]) {
 			keyEnv = args[i + 1]!;
 			i += 1;
+		} else if (["--region", "--resource", "--project", "--location", "--deployment", "--model"].includes(a)) {
+			const value = args[++i];
+			if (!value || value.startsWith("--")) {
+				io.stderr.write(`Missing value for ${a}.\n`);
+				return 2;
+			}
+			places[a.slice(2)] = value;
 		} else if (a === "--port" && args[i + 1]) {
 			port = Number(args[i + 1]);
 			i += 1;
@@ -773,10 +811,56 @@ async function handleLoginCommand(
 	}
 
 	const store = new AuthStore(io.homeDir);
+	if (isCloudService(service)) {
+		try {
+			const spec = CLOUD_PRESETS[service];
+			const allowed = new Set<string>([
+				spec.place,
+				"model",
+				...(spec.place === "project" ? ["location"] : spec.place === "resource" ? ["deployment"] : []),
+			]);
+			const extra = Object.keys(places).find((option) => !allowed.has(option));
+			if (extra) throw new Error(`--${extra} does not apply to ${spec.label}.`);
+			if ((io.stdin as { isTTY?: boolean }).isTTY) {
+				if (!places[spec.place]) {
+					const fallback =
+						spec.place === "project"
+							? process.env["GOOGLE_CLOUD_PROJECT"] || process.env["CLOUDSDK_CORE_PROJECT"] || process.env["GCLOUD_PROJECT"] || ""
+							: spec.place === "region"
+								? process.env["AWS_REGION"] || process.env["AWS_DEFAULT_REGION"] || "us-east-1"
+								: "";
+					places[spec.place] = await readCloudField(io.stdin, io.stderr, `${spec.label} ${spec.place}`, fallback);
+				}
+				if (spec.place === "resource" && !places["deployment"] && !places["model"]) {
+					places["deployment"] = await readCloudField(io.stdin, io.stderr, "Deployment name", spec.model);
+				}
+			}
+			const { id, name, config } = cloudConnection(service, places, process.env);
+			if (keyEnv && (config.auth === "google" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyEnv))) {
+				throw new Error("Choose a valid API key variable for a key-based connection.");
+			}
+			const nextConfig = keyEnv ? { ...config, api_key_env: keyEnv } : config;
+			validateCredentialTarget(nextConfig);
+			configuredSandboxMode(io.homeDir);
+			if (nextConfig.auth === "google") {
+				await resolveConnectionCredentials(nextConfig, store, { signal: AbortSignal.timeout(20_000) });
+			} else if (!connectionApiKey(nextConfig, store)) {
+				const key = await readSecret(io.stdin, `${name} API key (not shown): `, io.stderr);
+				if (!key) throw new Error("No key given; nothing was saved.");
+				await store.setApiKey(nextConfig.api_key_env!, key);
+			}
+			await saveLoginConnection(id, name, nextConfig, makeDefault, io.homeDir);
+			io.stdout.write(`Saved ${name} with model ${nextConfig.model}.\n`);
+			return 0;
+		} catch (error) {
+			io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+			return 1;
+		}
+	}
 	if (keyEnv || service !== "chatgpt") {
 		const preset = SERVICES[service];
 		if (!keyEnv && !preset) {
-			io.stderr.write(`Unknown service ${JSON.stringify(service)}. Known: chatgpt, ${Object.keys(SERVICES).join(", ")}.\n`);
+			io.stderr.write(`Unknown service ${JSON.stringify(service)}. Known: chatgpt, ${Object.keys(LOGIN_SERVICES).join(", ")}.\n`);
 			return 2;
 		}
 		const targetEnv = keyEnv ?? preset!.api_key_env;
@@ -878,6 +962,32 @@ async function handleLogoutCommand(
 	const keyEnvIdx = args.indexOf("--key-env");
 	const keyEnv = keyEnvIdx >= 0 ? args[keyEnvIdx + 1] : undefined;
 
+	if (isCloudService(service)) {
+		if (!CLOUD_PRESETS[service].key) {
+			io.stdout.write("Vertex uses Google Application Default Credentials. Manage them with gcloud auth application-default.\n");
+			return 0;
+		}
+		const places: Record<string, string> = { deployment: "unused" };
+		for (const place of ["region", "resource"]) {
+			const index = args.indexOf(`--${place}`);
+			if (index >= 0 && args[index + 1]) places[place] = args[index + 1]!;
+		}
+		try {
+			const active = parseAgentConfig(loadSettings(io.homeDir));
+			const route = cloudEndpoint(active.api_base, active.provider);
+			const name =
+				keyEnv ||
+				(!places["region"] && !places["resource"] && route?.service === service
+					? active.api_key_env
+					: cloudConnection(service, places, process.env).config.api_key_env);
+			const removed = name ? await store.setApiKey(name, null) : false;
+			io.stdout.write(removed ? `Removed saved ${name}.\n` : "No saved key for this deployment.\n");
+			return 0;
+		} catch (error) {
+			io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+			return 1;
+		}
+	}
 	if (keyEnv || service !== "chatgpt") {
 		const preset = SERVICES[service];
 		const targetEnv = keyEnv ?? preset?.api_key_env;
@@ -901,7 +1011,7 @@ async function handleLogoutCommand(
 	return 0;
 }
 
-function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir">>): number {
+async function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir">>): Promise<number> {
 	const store = new AuthStore(io.homeDir);
 	const acct = store.activeAccount();
 	const signedIn = Boolean(acct?.refresh_token);
@@ -915,6 +1025,7 @@ function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir">>): n
 	const saved = store.apiKeys();
 	const allEnvNames = new Set<string>([
 		...Object.values(SERVICES).map((s) => s.api_key_env),
+		...Object.values(CLOUD_PRESETS).flatMap((s) => (s.key ? [s.key] : [])),
 		...Object.keys(saved),
 	]);
 	const found: Array<readonly [string, string]> = [];
@@ -929,10 +1040,21 @@ function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir">>): n
 		io.stdout.write("No API keys configured.\n");
 	}
 	const settings = loadSettings(io.homeDir);
+	let googleSignedIn = false;
+	if (settings["auth"] === "google") {
+		try {
+			const cfg = parseAgentConfig(settings);
+			await resolveConnectionCredentials(cfg, store, { signal: AbortSignal.timeout(5_000) });
+			googleSignedIn = true;
+			io.stdout.write("Google Application Default Credentials: available.\n");
+		} catch {
+			io.stdout.write("Google Application Default Credentials: unavailable. Run gcloud auth application-default login or configure a workload identity.\n");
+		}
+	}
 	const prov = typeof settings["provider"] === "string" ? settings["provider"] : "openai-responses";
 	io.stdout.write(`Default provider: ${prov}${gatewaySetting(settings) ? " (via gateway)" : ""}\n`);
 	io.stdout.write(`Credentials path: ${store.path}\n`);
-	return signedIn || found.length > 0 ? 0 : 1;
+	return googleSignedIn || signedIn || found.length > 0 ? 0 : 1;
 }
 
 async function handleModelsCommand(
@@ -956,18 +1078,19 @@ async function handleModelsCommand(
 			return 1;
 		}
 	}
-	const syncOnly = args.includes("--sync");
 	const provIdx = args.indexOf("--provider");
 	const explicitProv = provIdx >= 0 ? args[provIdx + 1] : undefined;
 	const settings = loadSettings(io.homeDir);
 	const rawName = explicitProv ?? settings["provider"] ?? "openai-responses";
 	const provName: ProviderName = isProviderName(rawName) ? rawName : "openai-responses";
 	const prov = getProvider(provName);
+	const sameProtocol = !explicitProv || explicitProv === (settings["provider"] ?? "openai-responses");
+	const connection = sameProtocol ? settings : {};
 	const base =
-		typeof settings["api_base"] === "string" && settings["api_base"] ? settings["api_base"] : prov.defaultApiBase;
+		typeof connection["api_base"] === "string" && connection["api_base"] ? connection["api_base"] : prov.defaultApiBase;
 	const envName =
-		typeof settings["api_key_env"] === "string" && settings["api_key_env"]
-			? settings["api_key_env"]
+		typeof connection["api_key_env"] === "string" && connection["api_key_env"]
+			? connection["api_key_env"]
 			: prov.defaultApiKeyEnv;
 	const store = new AuthStore(io.homeDir);
 	const formatCaps = (slug: string, cw?: number): string => {
@@ -981,23 +1104,28 @@ async function handleModelsCommand(
 		return parts.length > 0 ? `  [${parts.join(", ")}]` : "";
 	};
 	try {
-		const token =
-			provName === "openai-responses" && store.hasLogin()
-				? await store.accessToken()
-				: store.resolveApiKey(envName);
-		if (syncOnly || provName === "anthropic" || (provName === "openai-responses" && store.hasLogin())) {
-			const models = await refreshModelsCache({ token, apiBase: base, provider: provName, homeDir: io.homeDir, timeoutMs: 5_000 });
-			if (syncOnly) {
-				io.stdout.write(`Synced ${models.length} model(s) from ${base} into models.json.\n`);
-				return 0;
+		const cfg = parseAgentConfig({ ...connection, provider: provName, api_base: base, api_key_env: envName });
+		validateCredentialTarget(cfg);
+		const route = cloudEndpoint(base, provName);
+		if (route && !hasCloudModelCatalog(route.service)) {
+			io.stderr.write(`${cloudCatalogMessage(route.spec.label)}\n`);
+			const saved =
+				savedModelsForConfig({ ...settings, connection_id: settings["active_connection"] }, io.homeDir, settings) ?? [];
+			for (const model of new Set([cfg.model, ...saved])) {
+				io.stdout.write(`${model}\n`);
 			}
+			return 0;
+		}
+		const { token, kind } = await resolveConnectionCredentials(cfg, store);
+		if (provName === "anthropic" || kind === "chatgpt") {
+			const models = await refreshModelsCache({ token, apiBase: base, provider: provName, homeDir: io.homeDir, timeoutMs: 5_000 });
 			for (const m of models) {
 				const label = m.slug === m.display_name ? m.slug : `${m.slug}  (${m.display_name})`;
 				io.stdout.write(`${label}${formatCaps(m.slug, m.context_window)}\n`);
 			}
 			return 0;
 		}
-		const models = await listRemoteModels(token, base, 5_000);
+		const models = await listRemoteModels(token, base, 5_000, provName);
 		for (const m of models) {
 			const label = m.slug === m.name ? m.slug : `${m.slug}  (${m.name})`;
 			io.stdout.write(`${label}${formatCaps(m.slug, m.context_window)}\n`);
@@ -1935,7 +2063,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 			case "logout":
 				return await handleLogoutCommand(parsed.subArgs, io);
 			case "status":
-				return handleStatusCommand(io);
+				return await handleStatusCommand(io);
 			case "models":
 				return await handleModelsCommand(parsed.subArgs, io);
 			case "sessions":

@@ -11,6 +11,7 @@ const WEB_OUT = join(DIST, "web");
 const DESKTOP_DIST = join(ROOT, "packages", "desktop", "dist");
 
 const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+const corePkg = JSON.parse(readFileSync(join(ROOT, "packages", "core", "package.json"), "utf8"));
 const desktopPkg = JSON.parse(readFileSync(join(ROOT, "packages", "desktop", "package.json"), "utf8"));
 const version = rootPkg.version;
 const nodeEngine = rootPkg.engines?.node;
@@ -43,7 +44,7 @@ await build({
 	outdir: DIST,
 	outExtension: { ".js": ".mjs" },
 	chunkNames: "chunks/[name]-[hash]",
-	external: ["node:*"],
+	external: ["node:*", "google-auth-library"],
 });
 
 // Ensure executable shebang on dist/bin.mjs (avoid duplicating if esbuild preserved it).
@@ -63,7 +64,7 @@ await build({
 	target: "node22",
 	format: "esm",
 	outfile: join(WEB_OUT, "web-server.mjs"),
-	external: ["node:*", "electron", "@lydell/node-pty"],
+	external: ["node:*", "electron", "@lydell/node-pty", "google-auth-library"],
 	banner: {
 		js: `/*!\n${notices.slice(0, 1200)}\n*/`,
 	},
@@ -436,6 +437,7 @@ const manifest = {
 		node: nodeEngine,
 	},
 	optionalDependencies: {
+		...(corePkg.optionalDependencies ?? {}),
 		"@lydell/node-pty": ptyVersion,
 	},
 	peerDependencies: {

@@ -105,9 +105,43 @@ async function stageApp(resources) {
 			await copyDist(source, destination);
 			staged.add(name);
 			await copyDependencies(dependency.dependencies);
+			for (const optionalName of Object.keys(dependency.optionalDependencies ?? {})) {
+				if (optionalName === "google-auth-library" && !staged.has(optionalName)) {
+					await stageExternalDependencyClosure(optionalName, join(app, "node_modules"), staged);
+				}
+			}
 		}
 	}
 	await copyDependencies(dependencies);
+}
+
+async function stageExternalDependencyClosure(rootName, nodeModulesDir, staged) {
+	const lock = await readJson(join(repo, "package-lock.json"));
+	const queue = [rootName];
+	while (queue.length > 0) {
+		const pkgName = queue.shift();
+		if (staged.has(pkgName)) continue;
+		const lockKey = `node_modules/${pkgName}`;
+		const pin = lock.packages?.[lockKey];
+		if (!pin?.version) {
+			throw new Error(`Missing lockfile entry for runtime dependency ${pkgName}.`);
+		}
+		const source = join(repo, "node_modules", pkgName);
+		const pkgManifest = await readJson(join(source, "package.json"));
+		if (pkgManifest.name !== pkgName || pkgManifest.version !== pin.version) {
+			throw new Error(`Version mismatch staging ${pkgName}: expected ${pin.version}, found ${pkgManifest.version}.`);
+		}
+		const destination = join(nodeModulesDir, pkgName);
+		await mkdir(dirname(destination), { recursive: true });
+		await cp(source, destination, {
+			recursive: true,
+			filter: (entryPath) => basename(entryPath) !== "node_modules",
+		});
+		staged.add(pkgName);
+		for (const depName of Object.keys(pkgManifest.dependencies ?? {})) {
+			if (!staged.has(depName)) queue.push(depName);
+		}
+	}
 }
 
 async function stagePty(destination, version) {

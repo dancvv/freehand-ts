@@ -1,3 +1,4 @@
+import { cloudEndpoint } from "../cloud-presets.js";
 import { proxyFetch, resolveProxyForUrl } from "../proxy.js";
 import {
 	CancelledError,
@@ -7,6 +8,7 @@ import {
 	IMAGE_REMOVED_NOTE,
 	iterSse,
 	parseRetryAfter,
+	responseErrorBody,
 	sessionUuid,
 	StreamFailure,
 	StreamInterrupted,
@@ -303,7 +305,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			reasoning["summary"] = cfg.reasoning_summary;
 		}
 		const body: Record<string, JsonValue> = {
-			model: deploymentName(cfg.model, cfg.accounts),
+			model: cloudEndpoint(cfg.api_base, this.name) ? cfg.model : deploymentName(cfg.model, cfg.accounts),
 			instructions: ctx.prompt,
 			input: sendableItems(ctx.items),
 			tools: ctx.tools as unknown as readonly JsonValue[],
@@ -327,7 +329,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 
 	private isSteerable(ctx: ProviderSendContext): boolean {
 		const setting = ctx.cfg.mid_turn_steering;
-		if (setting === false || !ctx.steerable || ctx.wsDisabled) {
+		if (cloudEndpoint(ctx.cfg.api_base, this.name) || setting === false || !ctx.steerable || ctx.wsDisabled) {
 			return false;
 		}
 		if (setting === true) {
@@ -397,13 +399,20 @@ export class OpenAIResponsesProvider implements ModelProvider {
 		ctx.resetResponseStarted?.();
 		ctx.recordSending(body, "input");
 		const resp = await proxyFetch(url, {
+			...(cloudEndpoint(ctx.cfg.api_base, this.name) || ctx.credentialKind === "chatgpt"
+				? { redirect: "error" as const }
+				: {}),
 			method: "POST",
 			headers: requestHeaders,
 			body: JSON.stringify(body),
 			signal: ctx.signal,
 		});
 		if (!resp.ok) {
-			throw new HTTPStatusError(resp.status, await resp.text(), parseRetryAfter(resp.headers));
+			throw new HTTPStatusError(
+				resp.status,
+				await responseErrorBody(resp, ctx.token),
+				parseRetryAfter(resp.headers),
+			);
 		}
 		ctx.markResponseStarted?.();
 		const ctype = resp.headers.get("content-type") ?? "";

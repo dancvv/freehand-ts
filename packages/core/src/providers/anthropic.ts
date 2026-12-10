@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { cloudEndpoint } from "../cloud-presets.js";
 import { imageMime } from "../media.js";
 import { markCachePoints } from "../calltrace.js";
 import type { ToolSpec } from "../prompt.js";
@@ -14,6 +15,7 @@ import {
 	iterSse,
 	parseDataUrl,
 	parseRetryAfter,
+	responseErrorBody,
 	sessionUuid,
 	StreamFailure,
 	StreamInterrupted,
@@ -447,6 +449,11 @@ export class AnthropicProvider implements ModelProvider {
 		const { cfg } = ctx;
 		const apiBase = this.normalizedApiBase(cfg);
 		const direct = isDirectAnthropicHost(apiBase);
+		const cloud = cloudEndpoint(apiBase, this.name);
+		const vertex = cloud?.service === "vertex-claude";
+		if (vertex && !/^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,299}$/.test(cfg.model)) {
+			throw new Error("Enter a Vertex Claude model ID.");
+		}
 		if (!ctx.token && direct) {
 			throw new HTTPStatusError(
 				401,
@@ -467,7 +474,9 @@ export class AnthropicProvider implements ModelProvider {
 		const modelTakesSystem = takesMidConversationSystem(cfg.model);
 
 		const baseParams: Record<string, JsonValue> = {
-			model: deploymentName(cfg.model, cfg.accounts),
+			...(vertex
+				? { anthropic_version: "vertex-2023-10-16" }
+				: { model: cloud ? cfg.model : deploymentName(cfg.model, cfg.accounts) }),
 			max_tokens: maxTokens,
 			stream: cfg.stream,
 		};
@@ -486,13 +495,18 @@ export class AnthropicProvider implements ModelProvider {
 			baseParams["tool_choice"] = { type: "auto", disable_parallel_tool_use: true };
 		}
 
-		const url = apiBase.endsWith("/v1") ? `${apiBase}/messages` : `${apiBase}/v1/messages`;
+		const url = vertex
+			? `${apiBase}/publishers/anthropic/models/${cfg.model}:${cfg.stream ? "streamRawPredict" : "rawPredict"}`
+			: apiBase.endsWith("/v1")
+				? `${apiBase}/messages`
+				: `${apiBase}/v1/messages`;
 		const headers: Record<string, string> = {
 			"Content-Type": "application/json",
-			"anthropic-version": "2023-06-01",
+			...(!vertex ? { "anthropic-version": "2023-06-01" } : {}),
 		};
 		if (ctx.token) {
-			headers["x-api-key"] = ctx.token;
+			if (vertex) headers["Authorization"] = `Bearer ${ctx.token}`;
+			else headers["x-api-key"] = ctx.token;
 		}
 		if (cfg.prompt_cache_key && ctx.sessionId) {
 			headers["x-session-id"] = sessionUuid(ctx.sessionId);
@@ -518,9 +532,10 @@ export class AnthropicProvider implements ModelProvider {
 			const points = computeAnthropicCachePoints(ctx.requestEnds, cacheMessages, blockCache ? 2 : 1, blockCache);
 			ctx.recordSending(params, "messages", points);
 			const body = points.length > 0 ? { ...params, messages: markCachePoints(cacheMessages, points) } : params;
-			const response = await proxyFetch(blockCache ? url : `${url}?beta=true`, {
+			const response = await proxyFetch(cloud || blockCache ? url : `${url}?beta=true`, {
 				method: "POST",
-				headers: withDefaultUserAgent(blockCache ? {
+				...(cloud ? { redirect: "error" as const } : {}),
+				headers: withDefaultUserAgent(blockCache && !vertex ? {
 					...headers,
 					"anthropic-beta": "prompt-caching-2024-07-31,fine-grained-tool-streaming-2025-05-14",
 				} : headers),
@@ -528,7 +543,11 @@ export class AnthropicProvider implements ModelProvider {
 				signal: ctx.signal,
 			});
 			if (!response.ok) {
-				throw new HTTPStatusError(response.status, await response.text(), parseRetryAfter(response.headers));
+				throw new HTTPStatusError(
+					response.status,
+					await responseErrorBody(response, ctx.token),
+					parseRetryAfter(response.headers),
+				);
 			}
 			return response;
 		};

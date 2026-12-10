@@ -695,6 +695,7 @@ export class TerminalPrompt {
 	private historyDraft: DraftInput = { text: "", plainRefs: [] };
 	private plainRefs: PlainRefSpan[] = [];
 	private subprompt: string | null = null;
+	private secretSubprompt = false;
 	private parkedDraft: { line: string; cursor: number; plainRefs: PlainRefSpan[] } | null = null;
 	private actions: TerminalActions | null = null;
 	private liveMenu: { choices: readonly MenuCandidate[]; word: string; index: number; navigated: boolean } | null = null;
@@ -715,7 +716,7 @@ export class TerminalPrompt {
 			},
 		});
 		Object.defineProperty(silent, "columns", { get: () => this.columns });
-		this.reader = createInterface({ input: new PassThrough(), output: silent, terminal: true, escapeCodeTimeout: 60 });
+		this.reader = createInterface({ input: new PassThrough(), output: silent, terminal: true, historySize: 0, escapeCodeTimeout: 60 });
 		this.wasRaw = input.isRaw;
 		emitKeypressEvents(this.keyStream, this.reader);
 		input.setRawMode(true);
@@ -806,8 +807,9 @@ export class TerminalPrompt {
 		this.setDock(lines.slice(0, -1), lines.at(-1) ?? "");
 	}
 
-	public setSubprompt(label: string | null): void {
-		if (this.subprompt === label) return;
+	public setSubprompt(label: string | null, secret = false): void {
+		if (this.subprompt === label && this.secretSubprompt === secret) return;
+		this.secretSubprompt = secret;
 		const wasSubprompt = this.subprompt !== null;
 		if (!wasSubprompt && label !== null) {
 			this.parkedDraft = {
@@ -1277,6 +1279,10 @@ export class TerminalPrompt {
 			let contPrefixW: number;
 
 			if (this.subprompt !== null) {
+				if (this.secretSubprompt) {
+					displayText = "";
+					displayCursor = 0;
+				}
 				firstPrefix = styleText(this.subprompt, { fg: this.palette.accent, bold: true });
 				firstPrefixW = cellWidth(this.subprompt);
 				contPrefix = " ".repeat(firstPrefixW);

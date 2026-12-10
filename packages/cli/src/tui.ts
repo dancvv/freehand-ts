@@ -5,12 +5,17 @@ import type { Readable, Writable } from "node:stream";
 import { ReadStream, WriteStream } from "node:tty";
 import {
 	AuthStore,
+	CLOUD_PRESETS,
+	cloudConnection,
+	connectionApiKey,
 	CORE_VERSION,
 	DEFAULT_CONFIG,
 	getProvider,
+	isCloudService,
 	isJsonObject,
 	isProviderName,
 	parseAgentConfig,
+	resolveConnectionCredentials,
 	SessionBusyError,
 	type MutableJsonObject,
 	type ProviderName,
@@ -36,6 +41,7 @@ import {
 	gatewayRoute,
 	gatewaySetting,
 	loadSettings,
+	LOGIN_SERVICES,
 	lookupModelMetadata,
 	modelChanges,
 	modelEfforts,
@@ -46,6 +52,7 @@ import {
 	readSessionConfig,
 	readSettings,
 	savedModelsForConfig,
+	saveLoginConnection,
 	saveSetting,
 	SERVICES,
 	sessionMatchesActiveConnection,
@@ -507,7 +514,7 @@ async function applyConnectionToSessionAndDefaults(
 			saved["provider"] = provName;
 			saved["model"] = model;
 			if (saved["auth"] === undefined) saved["auth"] = "auto";
-			if (saved["api_key_env"] === undefined) saved["api_key_env"] = prov.defaultApiKeyEnv;
+			if (saved["api_key_env"] === undefined && saved["auth"] !== "google") saved["api_key_env"] = prov.defaultApiKeyEnv;
 			if (route) {
 				Object.assign(saved, route);
 				if (provName === "anthropic" && saved["cache_control_mode"] === undefined) {
@@ -1146,6 +1153,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 	const runSubpromptSession = async <T>(
 		label: string,
 		run: (signal: AbortSignal) => Promise<T | null>,
+		secret = false,
 	): Promise<{ readonly value: T | null; readonly aborted: boolean }> => {
 		const existingAbort = inSubprompt ? subpromptAbort : null;
 		const controller = existingAbort ?? new AbortController();
@@ -1153,7 +1161,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			inSubprompt = true;
 			subpromptQueue.length = 0;
 			subpromptAbort = controller;
-			terminal?.setSubprompt(label);
+			terminal?.setSubprompt(label, secret);
 		}
 		let value: T | null = null;
 		try {
@@ -1265,10 +1273,12 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			print("Run `freehandts login <service>` to save an API key.");
 			return;
 		}
-		const serviceItems: OverlayPickerItem[] = Object.entries(SERVICES).map(([id, spec]) => ({
+		const serviceItems: OverlayPickerItem[] = Object.entries(LOGIN_SERVICES).map(([id, spec]) => ({
 			id,
 			label: spec.label,
-			detail: `${spec.api_key_env} · ${spec.model ?? defaultModelForProvider(spec.provider) ?? "custom"}`,
+			detail: isCloudService(id)
+				? (CLOUD_PRESETS[id].key ?? "Google Application Default Credentials")
+				: `${SERVICES[id]!.api_key_env} · ${SERVICES[id]!.model ?? defaultModelForProvider(SERVICES[id]!.provider) ?? "custom"}`,
 		}));
 		const chosen = await terminal.pickOverlay({
 			title: "Connect a model provider (shared with Desktop via ~/.freehandts)",
@@ -1276,12 +1286,66 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			hint: "↑↓ choose provider · Enter continue · Esc cancel",
 		});
 		if (chosen.kind !== "selected") return;
+		if (isCloudService(chosen.item.id)) {
+			const service = chosen.item.id;
+			const spec = CLOUD_PRESETS[service];
+			const store = new AuthStore(session.homeDir);
+			const { value, aborted } = await runSubpromptSession(`${spec.place}> `, async (signal) => {
+				const region = process.env["AWS_REGION"] || process.env["AWS_DEFAULT_REGION"] || "us-east-1";
+				const project =
+					process.env["GOOGLE_CLOUD_PROJECT"] || process.env["CLOUDSDK_CORE_PROJECT"] || process.env["GCLOUD_PROJECT"] || "";
+				const fallback = spec.place === "region" ? region : spec.place === "project" ? project : "";
+				printRaw(`Enter the ${spec.place}${fallback ? ` [${fallback}]` : ""}:`);
+				const place = await readSubpromptLine();
+				if (place === null) return null;
+				const places: Record<string, string> = { [spec.place]: place.trim() || fallback };
+				if (spec.place === "resource") {
+					printRaw(`Enter the deployment name [${spec.model}]:`);
+					const deployment = await readSubpromptLine();
+					if (deployment === null) return null;
+					places["deployment"] = deployment.trim() || spec.model;
+				} else if (spec.place === "project") {
+					printRaw("Enter the location [global]:");
+					const location = await readSubpromptLine();
+					if (location === null) return null;
+					places["location"] = location.trim() || "global";
+				}
+				const target = cloudConnection(service, places);
+				if (target.config.auth === "google") {
+					await resolveConnectionCredentials(target.config, store, { signal });
+				} else if (!connectionApiKey(target.config, store)) {
+					terminal?.setSubprompt("API key> ", true);
+					printRaw(`Enter the API key for ${target.name} (hidden):`);
+					const key = (await readSubpromptLine())?.trim();
+					if (!key || signal.aborted) return null;
+					await store.setApiKey(target.config.api_key_env!, key);
+				}
+				return target;
+			});
+			if (!value || aborted) return;
+			try {
+				await saveLoginConnection(value.id, value.name, value.config, true, session.homeDir);
+				await applyConnectionToSessionAndDefaults(session, { kind: "activate", connectionId: value.id });
+			} catch (err) {
+				const detail = err instanceof Error ? err.message : String(err);
+				printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} Could not switch connection: ${detail}`);
+				refresh();
+				return;
+			}
+			printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Connected to ${styleText(value.name, { fg: palette.accent, bold: true })} (${session.agent.cfg.model}).`);
+			refresh();
+			return;
+		}
 		const spec = SERVICES[chosen.item.id];
 		if (!spec) return;
-		const { value: key, aborted } = await runSubpromptSession(`${spec.api_key_env}> `, async () => {
-			printRaw(`  ${styleText(`Paste API key for ${spec.label} (saved with mode 0600, Esc cancels):`, { fg: palette.dim })}`);
-			return await readSubpromptLine();
-		});
+		const { value: key, aborted } = await runSubpromptSession(
+			`${spec.api_key_env}> `,
+			async () => {
+				printRaw(`  ${styleText(`Paste API key for ${spec.label} (saved with mode 0600, Esc cancels):`, { fg: palette.dim })}`);
+				return await readSubpromptLine();
+			},
+			true,
+		);
 		if (aborted || !key?.trim()) {
 			terminal.flash("Login cancelled");
 			return;

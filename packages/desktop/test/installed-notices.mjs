@@ -24,6 +24,7 @@ export async function verifyInstalledNotices(app, platform, arch) {
 		["dist/xterm-LICENSE.txt", join(repo, "node_modules/@xterm/xterm/LICENSE")],
 		["dist/xterm-addon-fit-LICENSE.txt", join(repo, "node_modules/@xterm/addon-fit/LICENSE")],
 		["node_modules/@lydell/node-pty/LICENSE", join(repo, "node_modules/@lydell/node-pty/LICENSE")],
+		["node_modules/google-auth-library/LICENSE", join(repo, "node_modules/google-auth-library/LICENSE")],
 	];
 	for (const workspace of ["core", "host", "cli", "sdk"]) {
 		copies.push([`node_modules/@freehandts/${workspace}/LICENSE`, join(repo, "packages", workspace, "LICENSE")]);

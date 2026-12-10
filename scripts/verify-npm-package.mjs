@@ -17,10 +17,12 @@ const execFileAsync = promisify(execFile);
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PKG_DIR = join(ROOT, "dist", "npm-package");
 const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+const corePkg = JSON.parse(readFileSync(join(ROOT, "packages", "core", "package.json"), "utf8"));
 const desktopPkg = JSON.parse(readFileSync(join(ROOT, "packages", "desktop", "package.json"), "utf8"));
 const expectedVersion = rootPkg.version;
 const expectedNodeEngine = rootPkg.engines.node;
 const expectedPtyVersion = desktopPkg.dependencies["@lydell/node-pty"];
+const expectedGoogleAuthVersion = corePkg.optionalDependencies?.["google-auth-library"];
 const windows = process.platform === "win32";
 const npmCli = process.env.npm_execpath || (windows
 	? join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")
@@ -741,7 +743,10 @@ try {
 	assert.equal(pkgManifest.type, "module");
 	assert.equal(pkgManifest.engines?.node, expectedNodeEngine);
 	assert.equal(pkgManifest.dependencies, undefined, "Published package must keep zero required dependencies");
-	assert.deepEqual(pkgManifest.optionalDependencies, { "@lydell/node-pty": expectedPtyVersion });
+	assert.deepEqual(pkgManifest.optionalDependencies, {
+		"google-auth-library": expectedGoogleAuthVersion,
+		"@lydell/node-pty": expectedPtyVersion,
+	});
 	assert.deepEqual(pkgManifest.peerDependencies, { "@types/node": ">=22.0.0" });
 	assert.deepEqual(pkgManifest.peerDependenciesMeta, { "@types/node": { optional: true } });
 	assert.deepEqual(pkgManifest.bin, { freehandts: "dist/bin.mjs", fht: "dist/bin.mjs" });
@@ -768,6 +773,7 @@ try {
 		omitInstallDir,
 	);
 	assert.equal(existsSync(join(omitInstallDir, "node_modules", "@lydell")), false, "Expected @lydell to be omitted with --omit=optional");
+	assert.equal(existsSync(join(omitInstallDir, "node_modules", "google-auth-library")), false, "Expected google-auth-library to be omitted with --omit=optional");
 	assert.equal(existsSync(join(omitInstallDir, "node_modules", "@types")), false, "Expected optional peer @types/node not to be installed automatically");
 	assert.equal(existsSync(join(omitInstallDir, "node_modules", "@freehandts")), false, "Expected zero workspace @freehandts packages in installed prefix");
 

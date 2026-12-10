@@ -446,6 +446,13 @@
 							</label>
 						</div>
 					</div>
+					<div id="settings-cloud-wrap" hidden>
+						<label><span id="settings-cloud-heading">Connection preset</span><select id="settings-cloud-preset"><option value="">Custom connection</option></select></label>
+						<div class="settings-grid" id="settings-cloud-fields" hidden>
+							<label><span id="settings-cloud-place-label"></span><input id="settings-cloud-place" maxlength="64" spellcheck="false"></label>
+							<label id="settings-cloud-location-wrap" hidden><span id="settings-cloud-location-label">Vertex location</span><input id="settings-cloud-location" maxlength="32" spellcheck="false" placeholder="global"></label>
+						</div>
+					</div>
 					<div class="settings-grid">
 						<label>Model ID<input id="settings-model" maxlength="300" spellcheck="false" required></label>
 						<label>API protocol
@@ -467,6 +474,7 @@
 								<option value="api_key">API key</option>
 								<option value="none">No authentication</option>
 								<option value="chatgpt">Existing ChatGPT sign-in</option>
+								<option value="google">Google Application Default Credentials</option>
 							</select>
 						</label>
 						<label>Key variable<input id="settings-key-name" maxlength="101" spellcheck="false"></label>

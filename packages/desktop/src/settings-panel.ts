@@ -1,3 +1,4 @@
+import { CLOUD_PRESETS, cloudConnection, isCloudService } from "@freehandts/core/cloud-presets";
 import type { AuthMode, CompactionSettings } from "@freehandts/core";
 import type { SandboxMode } from "@freehandts/host";
 import { activeUiLanguage, t } from "./i18n.js";
@@ -92,6 +93,13 @@ export class SettingsPanel {
 	private readonly modelListSave = field("settings-model-list-save", HTMLButtonElement);
 	private readonly modelListReset = field("settings-model-list-reset", HTMLButtonElement);
 	private readonly modelListChecklist = field("settings-model-list-checklist", HTMLElement);
+	private readonly cloudWrap = field("settings-cloud-wrap", HTMLElement);
+	private readonly cloudPreset = field("settings-cloud-preset", HTMLSelectElement);
+	private readonly cloudFields = field("settings-cloud-fields", HTMLElement);
+	private readonly cloudPlaceLabel = field("settings-cloud-place-label", HTMLElement);
+	private readonly cloudPlace = field("settings-cloud-place", HTMLInputElement);
+	private readonly cloudLocationWrap = field("settings-cloud-location-wrap", HTMLElement);
+	private readonly cloudLocation = field("settings-cloud-location", HTMLInputElement);
 	private readonly tierWrap = field("settings-tier-wrap", HTMLElement);
 	private readonly serviceTier = field("settings-service-tier", HTMLSelectElement);
 	private readonly modelTiersWrap = field("settings-model-tiers-wrap", HTMLElement);
@@ -352,6 +360,54 @@ export class SettingsPanel {
 				},
 			);
 		});
+		const vendorGroups = new Map<string, HTMLOptGroupElement>();
+		const addPreset = (vendor: string, label: string, id: string) => {
+			let group = vendorGroups.get(vendor);
+			if (!group) {
+				group = document.createElement("optgroup");
+				group.label = vendor;
+				vendorGroups.set(vendor, group);
+				this.cloudPreset.append(group);
+			}
+			group.append(new Option(label, id));
+		};
+		for (const [id, spec] of Object.entries(CLOUD_PRESETS)) {
+			addPreset({ region: "Amazon Web Services", resource: "Microsoft Azure", project: "Google Cloud" }[spec.place], spec.label, id);
+		}
+		this.cloudPreset.addEventListener("change", () => {
+			const service = this.cloudPreset.value;
+			if (!isCloudService(service)) {
+				this.startNewProfile();
+				return;
+			}
+			const spec = CLOUD_PRESETS[service];
+			this.cloudFields.hidden = false;
+			this.cloudPlaceLabel.textContent = {
+				resource: t("Azure resource name", "Azure 资源名称"),
+				region: t("AWS region", "AWS 区域"),
+				project: t("Google Cloud project ID", "Google Cloud 项目 ID"),
+			}[spec.place];
+			this.cloudPlace.value = spec.place === "region" ? "us-east-1" : "";
+			this.cloudLocationWrap.hidden = spec.place !== "project";
+			this.cloudLocation.value = "global";
+			this.model.value = spec.place === "resource" ? "" : spec.model;
+			this.model.placeholder =
+				spec.place === "resource"
+					? t(`Deployment name (e.g. ${spec.model})`, `部署名称（例如 ${spec.model}）`)
+					: "Model ID";
+			this.profileName.value = spec.label;
+			this.provider.value = spec.provider;
+			this.auth.value = spec.key ? "api_key" : "google";
+			this.key.value = "";
+			for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) input.disabled = true;
+			this.updateTierVisibility();
+			this.updateCloudFields(false);
+			this.describeKey();
+			this.cloudPlace.focus();
+		});
+		for (const input of [this.cloudPlace, this.cloudLocation]) {
+			input.addEventListener("input", () => this.updateCloudFields(false));
+		}
 		this.auth.addEventListener("change", () => {
 			this.resetProbeState();
 			this.describeKey();
@@ -535,9 +591,33 @@ export class SettingsPanel {
 		}
 	}
 
+	private updateCloudFields(validate: boolean): void {
+		if (!this.creatingProfile || !isCloudService(this.cloudPreset.value)) return;
+		this.resetProbeState();
+		const service = this.cloudPreset.value;
+		const place = CLOUD_PRESETS[service].place;
+		try {
+			const { config } = cloudConnection(service, {
+				[place]: this.cloudPlace.value.trim(),
+				location: this.cloudLocation.value.trim() || "global",
+				model: this.model.value.trim() || (validate && place === "resource" ? "" : CLOUD_PRESETS[service].model),
+			});
+			this.endpoint.value = config.api_base;
+			this.keyName.value = config.api_key_env ?? "";
+		} catch (error) {
+			this.endpoint.value = "";
+			this.keyName.value = "";
+			if (validate) throw error;
+		}
+	}
+
 	private startNewProfile(): void {
 		if (!this.data || this.existing) return;
 		this.creatingProfile = true;
+		this.cloudWrap.hidden = false;
+		this.cloudPreset.value = "";
+		this.cloudFields.hidden = true;
+		this.model.placeholder = "";
 		this.error.hidden = true;
 		this.modelListFilter.value = "";
 		this.modelListManufacturer.value = "";
@@ -571,6 +651,8 @@ export class SettingsPanel {
 		const connection = this.connection();
 		if (!connection || !this.data) return;
 		const profile = this.selectedProfile();
+		this.cloudWrap.hidden = true;
+		this.model.placeholder = "";
 		const fixed = this.existing || connection.gateway;
 		this.scopeHint.textContent = this.existing
 			? "This session keeps its saved connection. You can change its model, key, compaction, or suggestions."
@@ -788,9 +870,19 @@ export class SettingsPanel {
 
 	private describeKey(): void {
 		const connection = this.creatingProfile ? undefined : this.connection();
-		this.key.disabled = this.auth.value === "none" || this.auth.value === "chatgpt";
+		const presetLocked = this.creatingProfile && isCloudService(this.cloudPreset.value);
+		const fixed = this.existing || Boolean(connection?.gateway);
+		for (const input of [this.provider, this.endpoint, this.auth, this.keyName]) {
+			input.disabled = fixed || presetLocked;
+		}
+		this.key.disabled = this.auth.value === "google" || this.auth.value === "none" || this.auth.value === "chatgpt";
 		if (this.key.disabled) this.key.value = "";
-		if (this.auth.value === "chatgpt") {
+		if (this.auth.value === "google") {
+			this.keyHint.textContent = t(
+				"Uses Google Application Default Credentials. Run gcloud auth application-default login or configure a workload identity.",
+				"使用 Google 应用默认凭据。请运行 gcloud auth application-default login，或配置工作负载身份。",
+			);
+		} else if (this.auth.value === "chatgpt") {
 			this.keyHint.textContent = this.data?.signedIn ? "This device has a saved ChatGPT sign-in." :
 				"No ChatGPT sign-in is saved. For a new connection, choose API key.";
 		} else if (this.auth.value === "none") {
@@ -869,10 +961,16 @@ export class SettingsPanel {
 	}
 
 	private async apply(): Promise<void> {
+		try {
+			this.updateCloudFields(true);
+		} catch (error) {
+			this.showError(error);
+			return;
+		}
 		const original = this.connection();
 		if ((!original && !this.creatingProfile) || !this.data || this.saving) return;
 		const chosenProvider = this.data.providers.find(({ name }) => name === this.provider.value)?.name;
-		const authModes: readonly AuthMode[] = ["auto", "api_key", "none", "chatgpt"];
+		const authModes: readonly AuthMode[] = ["auto", "api_key", "none", "chatgpt", "google"];
 		const auth = authModes.find((mode) => mode === this.auth.value);
 		const sandboxModes: readonly SandboxMode[] = ["native", "docker", "host"];
 		const sandbox = sandboxModes.find((mode) => mode === this.sandbox.value);
@@ -976,7 +1074,7 @@ export class SettingsPanel {
 			};
 		}
 		const chosenProvider = this.data.providers.find(({ name }) => name === this.provider.value)?.name;
-		const authModes: readonly AuthMode[] = ["auto", "api_key", "none", "chatgpt"];
+		const authModes: readonly AuthMode[] = ["auto", "api_key", "none", "chatgpt", "google"];
 		const auth = authModes.find((mode) => mode === this.auth.value);
 		const endpointTrimmed = this.endpoint.value.trim();
 		const preserveHidden = !this.creatingProfile
@@ -996,6 +1094,12 @@ export class SettingsPanel {
 	}
 
 	private async runConnectionProbe(): Promise<void> {
+		try {
+			this.updateCloudFields(true);
+		} catch (error) {
+			this.showError(error);
+			return;
+		}
 		const request = this.buildProbeRequest();
 		if (!request) return;
 		const seq = ++this.probeSeq;
@@ -1011,7 +1115,12 @@ export class SettingsPanel {
 			}
 			this.probeStatus.textContent = res.data.ok
 				? `Connected · ${res.data.count} model(s) discovered`
-				: `Connection check failed: ${res.data.error ?? "unreachable"}`;
+				: res.data.unavailable
+					? t(
+							res.data.error ?? "Model list unavailable.",
+							"此服务不提供模型列表。可选择已配置的模型或输入模型 ID，首次请求将验证部署权限。",
+						)
+					: `Connection check failed: ${res.data.error ?? "unreachable"}`;
 			if (res.data.ok && Array.isArray(res.data.models) && !this.existing && !this.creatingProfile) {
 				const profile = this.selectedProfile();
 				if (profile && targetConnectionId === profile.id && this.matchesSavedProfileIdentity(profile)) {

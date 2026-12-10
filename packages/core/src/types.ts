@@ -35,7 +35,7 @@ export function parseConnectionId(raw: string): ConnectionId {
 }
 
 export type ProviderName = "openai-responses" | "anthropic" | "gemini" | "openai-chat";
-export type AuthMode = "auto" | "chatgpt" | "api_key" | "none";
+export type AuthMode = "auto" | "chatgpt" | "google" | "api_key" | "none";
 export type ReasoningEffort = "none" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ReasoningSummaryMode = "auto" | "concise" | "detailed" | null;
 export type MidTurnSteeringMode = "auto" | boolean;
@@ -322,6 +322,7 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 	if (
 		raw["auth"] === "auto" ||
 		raw["auth"] === "chatgpt" ||
+		raw["auth"] === "google" ||
 		raw["auth"] === "api_key" ||
 		raw["auth"] === "none"
 	) {
@@ -435,6 +436,9 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 	}
 	if (typeof raw["include_tool_description"] === "boolean") {
 		cfg.include_tool_description = raw["include_tool_description"];
+	}
+	if (cfg.auth === "google" && raw["gateway"]) {
+		throw new Error("Google ADC requires a direct Vertex AI endpoint.");
 	}
 	return cfg;
 }

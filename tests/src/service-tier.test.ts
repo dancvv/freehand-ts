@@ -413,13 +413,14 @@ test("Responses tier reaches wire over HTTP, WebSocket, and WS-to-HTTP fallback 
 				const srv = await startResponsesServer(t, {
 					...(transport === "fallback" ? { wsRefuseStatus: 404 } : {}),
 				});
+				const isChatGpt = auth === "chatgpt";
 				const sessionDir = join(root, "session");
 				mkdirSync(sessionDir, { recursive: true });
 				writeFileSync(
 					join(sessionDir, "config.json"),
 					JSON.stringify({
 						provider: "openai-responses",
-						api_base: srv.url,
+						api_base: isChatGpt ? "https://api.openai.com/v1" : srv.url,
 						model: "fake",
 						auth,
 						service_tier: tier,
@@ -435,7 +436,19 @@ test("Responses tier reaches wire over HTTP, WebSocket, and WS-to-HTTP fallback 
 					"utf8",
 				);
 
-				const agent = new Agent({ sessionDir, homeDir, logToStderr: false, steerable: transport !== "http" });
+				const redirectProvider = () => {
+					const inner = new OpenAIResponsesProvider();
+					return Object.assign(Object.create(OpenAIResponsesProvider.prototype), inner, {
+						send: (ctx: ProviderSendContext) => inner.send({ ...ctx, cfg: { ...ctx.cfg, api_base: srv.url } }),
+					}) as OpenAIResponsesProvider;
+				};
+				const agent = new Agent({
+					sessionDir,
+					homeDir,
+					logToStderr: false,
+					steerable: transport !== "http",
+					...(isChatGpt ? { providerFactory: redirectProvider } : {}),
+				});
 				agent.start();
 				const result = await agent.submit("hello");
 				assert.deepEqual(result, { status: "replied", summary: "ok" });
@@ -478,13 +491,14 @@ test("Rejected service_tier fails once without retry, downgrade, or credential s
 		const { root, cwd, homeDir } = makeSandbox(t, `fh-reject-http-${auth}-`);
 		seedCredentials(homeDir);
 		const srv = await startResponsesServer(t, { httpStatus: 400, httpError: rejection });
+		const isChatGpt = auth === "chatgpt";
 		const sessionDir = join(root, "session");
 		mkdirSync(sessionDir, { recursive: true });
 		writeFileSync(
 			join(sessionDir, "config.json"),
 			JSON.stringify({
 				provider: "openai-responses",
-				api_base: srv.url,
+				api_base: isChatGpt ? "https://api.openai.com/v1" : srv.url,
 				model: "fake",
 				auth,
 				service_tier: "priority",
@@ -496,7 +510,18 @@ test("Rejected service_tier fails once without retry, downgrade, or credential s
 		);
 		writeFileSync(join(sessionDir, "task.md"), "Test rejection.", "utf8");
 
-		const agent = new Agent({ sessionDir, homeDir, logToStderr: false });
+		const redirectProvider = () => {
+			const inner = new OpenAIResponsesProvider();
+			return Object.assign(Object.create(OpenAIResponsesProvider.prototype), inner, {
+				send: (ctx: ProviderSendContext) => inner.send({ ...ctx, cfg: { ...ctx.cfg, api_base: srv.url } }),
+			}) as OpenAIResponsesProvider;
+		};
+		const agent = new Agent({
+			sessionDir,
+			homeDir,
+			logToStderr: false,
+			...(isChatGpt ? { providerFactory: redirectProvider } : {}),
+		});
 		const code = await agent.runHeadless();
 		assert.notEqual(code, 0);
 		assert.equal(srv.httpRequests.length, 1);
@@ -515,7 +540,7 @@ test("Rejected service_tier fails once without retry, downgrade, or credential s
 		join(sessionDir, "config.json"),
 		JSON.stringify({
 			provider: "openai-responses",
-			api_base: wsSrv.url,
+			api_base: "https://api.openai.com/v1",
 			model: "fake",
 			auth: "chatgpt",
 			service_tier: "priority",
@@ -524,7 +549,18 @@ test("Rejected service_tier fails once without retry, downgrade, or credential s
 		}),
 		"utf8",
 	);
-	const wsAgent = new Agent({ sessionDir, homeDir, logToStderr: false, steerable: true });
+	const wsAgent = new Agent({
+		sessionDir,
+		homeDir,
+		logToStderr: false,
+		steerable: true,
+		providerFactory: () => {
+			const inner = new OpenAIResponsesProvider();
+			return Object.assign(Object.create(OpenAIResponsesProvider.prototype), inner, {
+				send: (ctx: ProviderSendContext) => inner.send({ ...ctx, cfg: { ...ctx.cfg, api_base: wsSrv.url } }),
+			}) as OpenAIResponsesProvider;
+		},
+	});
 	wsAgent.start();
 	const wsResult = await wsAgent.submit("Test WS rejection.");
 	assert.equal(wsResult.status, "error");
