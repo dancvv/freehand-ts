@@ -8,6 +8,7 @@ import {
 	modelMatchesSearch,
 	syncManufacturerSelect,
 } from "./model-manufacturer.js";
+import type { SidebarPlanLimitsContext } from "./plan-limits-ui.js";
 import { WorkspaceDataPanel } from "./workspace-data-panel.js";
 import type {
 	Connection,
@@ -407,6 +408,10 @@ export class SettingsPanel {
 		initialFocus?.focus({ preventScroll: true });
 		void this.workspaceData.refresh();
 		await this.loadSettings(scope, options, initialFocus);
+	}
+
+	public syncPlanLimits(context: SidebarPlanLimitsContext): void {
+		void this.workspaceData.syncPlanLimitsScope(context, this.dialog.open);
 	}
 
 	private activateSection(sectionId: SettingsSectionId, scroll = true): HTMLButtonElement | null {

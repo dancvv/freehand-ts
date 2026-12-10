@@ -195,6 +195,8 @@ export type OpenInEditorResult = OpenInExternalEditorResult;
 
 export interface PlanLimitsResponse {
 	readonly items: readonly PlanLimitsItem[];
+	readonly scopeKey?: string;
+	readonly stale?: boolean;
 }
 
 export interface WorkspaceInstructions {
@@ -496,6 +498,7 @@ export interface Workspace {
 	readonly revision: number;
 	readonly defaultConnection?: DefaultConnectionSummary;
 	readonly chatgptSignedIn?: boolean;
+	readonly chatgptAuthScope?: string;
 	readonly project: string | null;
 	readonly projects: readonly string[];
 	readonly projectGroups: readonly ProjectGroup[];
