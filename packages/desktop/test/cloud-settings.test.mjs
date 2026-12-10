@@ -92,10 +92,10 @@ test("desktop add/edit paths save all six cloud presets, preserve per-profile se
 	const azureView = findByName("Azure OpenAI (team-east)");
 	const foundryView = findByName("Azure Foundry Claude (team-west)");
 	assert.ok(bedrockView && bedrockOpenaiView && azureView && foundryView);
-	assert.match(bedrockView.connection.keyName, /^FHT_CLOUD_BEDROCK_US_WEST_2__[A-Z0-9]+$/);
-	assert.match(bedrockOpenaiView.connection.keyName, /^FHT_CLOUD_BEDROCK_OPENAI_EU_CENTRAL_1__[A-Z0-9]+$/);
-	assert.match(azureView.connection.keyName, /^FHT_CLOUD_AZURE_TEAM_EAST__[A-Z0-9]+$/);
-	assert.match(foundryView.connection.keyName, /^FHT_CLOUD_AZURE_CLAUDE_TEAM_WEST__[A-Z0-9]+$/);
+	assert.match(bedrockView.connection.keyName, /^FHT_CLOUD_BEDROCK_US_WEST_2__[A-Z0-9_]+$/);
+	assert.match(bedrockOpenaiView.connection.keyName, /^FHT_CLOUD_BEDROCK_OPENAI_EU_CENTRAL_1__[A-Z0-9_]+$/);
+	assert.match(azureView.connection.keyName, /^FHT_CLOUD_AZURE_TEAM_EAST__[A-Z0-9_]+$/);
+	assert.match(foundryView.connection.keyName, /^FHT_CLOUD_AZURE_CLAUDE_TEAM_WEST__[A-Z0-9_]+$/);
 	assert.equal(auth.resolveApiKey(bedrockView.connection.keyName), "bedrock-west-secret");
 	assert.equal(auth.resolveApiKey(bedrockOpenaiView.connection.keyName), "bedrock-eu-secret");
 	assert.equal(auth.resolveApiKey(azureView.connection.keyName), "azure-east-secret");
@@ -252,8 +252,8 @@ test("desktop isolates saved secrets for two same-region Bedrock accounts while 
 	assert.ok(legacy && acctA && acctB && sharedVendor && sharedCustom);
 
 	assert.equal(legacy.connection.keyName, "FHT_CLOUD_BEDROCK_US_EAST_1");
-	assert.match(acctA.connection.keyName, /^FHT_CLOUD_BEDROCK_US_EAST_1__[A-Z0-9]+$/);
-	assert.match(acctB.connection.keyName, /^FHT_CLOUD_BEDROCK_US_EAST_1__[A-Z0-9]+$/);
+	assert.match(acctA.connection.keyName, /^FHT_CLOUD_BEDROCK_US_EAST_1__[A-Z0-9_]+$/);
+	assert.match(acctB.connection.keyName, /^FHT_CLOUD_BEDROCK_US_EAST_1__[A-Z0-9_]+$/);
 	assert.notEqual(acctA.connection.keyName, acctB.connection.keyName);
 	assert.equal(sharedVendor.connection.keyName, "AWS_BEARER_TOKEN_BEDROCK");
 	assert.equal(sharedCustom.connection.keyName, "TEAM_SHARED_BEDROCK_KEY");
@@ -977,7 +977,7 @@ test("SettingsPanel UI adds, validates, probes, and edits cloud presets offline"
 
 	const acct1WestCfg = finalSettings.connections[acct1Entry[0]].config;
 	assert.equal(acct1WestCfg.api_base, "https://bedrock-runtime.us-west-2.amazonaws.com/anthropic");
-	assert.match(acct1WestCfg.api_key_env, /^FHT_CLOUD_BEDROCK_US_WEST_2__[A-Z0-9]+$/);
+	assert.match(acct1WestCfg.api_key_env, /^FHT_CLOUD_BEDROCK_US_WEST_2__[A-Z0-9_]+$/);
 	assert.equal(auth.resolveApiKey(acct1WestCfg.api_key_env), "ui-bedrock-acct-1-west");
 	assert.equal(auth.resolveApiKey(acct1EastKey), "ui-bedrock-acct-1");
 	assert.equal(finalSettings.connections[acct2Entry[0]].config.api_key_env, "AWS_BEARER_TOKEN_BEDROCK");
@@ -985,7 +985,156 @@ test("SettingsPanel UI adds, validates, probes, and edits cloud presets offline"
 	const azureWestCfg = finalSettings.connections[azureEntry[0]].config;
 	assert.equal(azureWestCfg.api_base, "https://team-west.openai.azure.com/openai/v1");
 	assert.equal(azureWestCfg.model, "gpt-west-deploy");
-	assert.match(azureWestCfg.api_key_env, /^FHT_CLOUD_AZURE_TEAM_WEST__[A-Z0-9]+$/);
+	assert.match(azureWestCfg.api_key_env, /^FHT_CLOUD_AZURE_TEAM_WEST__[A-Z0-9_]+$/);
 	assert.equal(auth.resolveApiKey(azureWestCfg.api_key_env), "ui-azure-west-secret");
 	assert.equal(auth.resolveApiKey(azureEastKey), "ui-azure-secret");
+});
+
+test("desktop splits shared legacy canonical keys on edit, avoids case/separator ID key collisions, and preserves saved-only gateways", async (t) => {
+	const home = sandbox(t);
+	environment(t, {
+		AWS_BEARER_TOKEN_BEDROCK: undefined,
+		TEAM_SHARED_KEY: undefined,
+		FREEHANDTS_NO_SYSTEM_PROXY: "1",
+	});
+	const east = cloudConnection("bedrock", { region: "us-east-1" }).config;
+	const auth = new AuthStore(home);
+	await auth.setApiKey("FHT_CLOUD_BEDROCK_US_EAST_1", "legacy-shared-secret");
+	await auth.setApiKey("TEAM_SHARED_KEY", "explicit-shared-initial");
+
+	writeSettings(
+		{
+			active_connection: "gw-demo",
+			sandbox: "host",
+			connections: {
+				"gw-demo": {
+					name: "Demo Gateway",
+					models: ["claude-opus-5-5", "gpt-5.4"],
+					config: {
+						gateway: { api_base: "https://gw.demo.local/v1", api_key_env: "GW_DEMO_KEY" },
+						model: "claude-opus-5-5",
+					},
+				},
+				"legacy-a": {
+					name: "Legacy A",
+					config: { ...east, api_key_env: "FHT_CLOUD_BEDROCK_US_EAST_1" },
+				},
+				"legacy-b": {
+					name: "Legacy B",
+					config: { ...east, api_key_env: "FHT_CLOUD_BEDROCK_US_EAST_1" },
+				},
+				"shared-a": {
+					name: "Shared Explicit A",
+					config: { ...east, api_key_env: "TEAM_SHARED_KEY" },
+				},
+				"shared-b": {
+					name: "Shared Explicit B",
+					config: { ...east, api_key_env: "TEAM_SHARED_KEY" },
+				},
+				"team-a": {
+					name: "Team Hyphen",
+					config: { ...east, api_key_env: "AWS_BEARER_TOKEN_BEDROCK" },
+				},
+				team_a: {
+					name: "Team Underscore",
+					config: { ...east, api_key_env: "AWS_BEARER_TOKEN_BEDROCK" },
+				},
+				TeamA: {
+					name: "Team Upper",
+					config: { ...east, api_key_env: "AWS_BEARER_TOKEN_BEDROCK" },
+				},
+				teama: {
+					name: "Team Lower",
+					config: { ...east, api_key_env: "AWS_BEARER_TOKEN_BEDROCK" },
+				},
+			},
+		},
+		home,
+	);
+
+	// 1. Saved-only active_connection=gw-demo renders as gateway in readDesktopSettings and survives featureOnly reasoningEffort edit.
+	const initialView = readDesktopSettings(home, null);
+	assert.equal(initialView.activeConnection, "gw-demo");
+	assert.equal(initialView.defaults.gateway, true);
+	assert.equal(initialView.defaults.model, "claude-opus-5-5");
+	await saveDefaults(home, parseSettingsChange({ scope: "defaults", reasoningEffort: "medium" }));
+	const afterEffort = readSettings(home);
+	assert.deepEqual(afterEffort.connections["gw-demo"].config.gateway, {
+		api_base: "https://gw.demo.local/v1",
+		api_key_env: "GW_DEMO_KEY",
+	});
+	assert.equal(afterEffort.connections["gw-demo"].config.model, "claude-opus-5-5");
+	assert.equal(afterEffort.connections["gw-demo"].config.reasoning_effort, "medium");
+	assert.deepEqual(afterEffort.connections["gw-demo"].models, ["claude-opus-5-5", "gpt-5.4"]);
+
+	// 2. Two legacy same-endpoint profiles sharing canonical FHT_CLOUD_BEDROCK_US_EAST_1 isolate on key edit.
+	await saveDefaults(
+		home,
+		parseSettingsChange({
+			scope: "defaults",
+			connectionId: "legacy-b",
+			model: east.model,
+			apiKey: "legacy-b-rotated-secret",
+		}),
+	);
+	const afterBEdit = readSettings(home);
+	const legacyAKey = afterBEdit.connections["legacy-a"].config.api_key_env;
+	const legacyBKey = afterBEdit.connections["legacy-b"].config.api_key_env;
+	assert.equal(legacyAKey, "FHT_CLOUD_BEDROCK_US_EAST_1");
+	assert.match(legacyBKey, /^FHT_CLOUD_BEDROCK_US_EAST_1__[A-Z0-9_]+$/);
+	assert.notEqual(legacyAKey, legacyBKey);
+	assert.equal(connectionApiKey(afterBEdit.connections["legacy-a"].config, auth), "legacy-shared-secret");
+	assert.equal(connectionApiKey(afterBEdit.connections["legacy-b"].config, auth), "legacy-b-rotated-secret");
+
+	// Editing legacy-a afterwards keeps both accounts isolated.
+	await saveDefaults(
+		home,
+		parseSettingsChange({
+			scope: "defaults",
+			connectionId: "legacy-a",
+			model: east.model,
+			apiKey: "legacy-a-rotated-secret",
+		}),
+	);
+	const afterAEdit = readSettings(home);
+	assert.equal(connectionApiKey(afterAEdit.connections["legacy-a"].config, auth), "legacy-a-rotated-secret");
+	assert.equal(connectionApiKey(afterAEdit.connections["legacy-b"].config, auth), "legacy-b-rotated-secret");
+
+	// 3. Explicit shared env var (TEAM_SHARED_KEY) stays shared when edited.
+	await saveDefaults(
+		home,
+		parseSettingsChange({
+			scope: "defaults",
+			connectionId: "shared-b",
+			model: east.model,
+			apiKey: "explicit-shared-updated",
+		}),
+	);
+	const afterShared = readSettings(home);
+	assert.equal(afterShared.connections["shared-a"].config.api_key_env, "TEAM_SHARED_KEY");
+	assert.equal(afterShared.connections["shared-b"].config.api_key_env, "TEAM_SHARED_KEY");
+	assert.equal(connectionApiKey(afterShared.connections["shared-a"].config, auth), "explicit-shared-updated");
+	assert.equal(connectionApiKey(afterShared.connections["shared-b"].config, auth), "explicit-shared-updated");
+
+	// 4. Colliding legal profile IDs (team-a / team_a, TeamA / teama) with auto keyName ("") get strictly distinct isolated secrets.
+	const ids = ["team-a", "team_a", "TeamA", "teama"];
+	for (const id of ids) {
+		await saveDefaults(
+			home,
+			parseSettingsChange({
+				scope: "defaults",
+				connectionId: id,
+				model: east.model,
+				keyName: "",
+				apiKey: `secret-for-${id}`,
+			}),
+		);
+	}
+	const afterCollisions = readSettings(home);
+	const allocatedKeys = ids.map((id) => afterCollisions.connections[id].config.api_key_env);
+	assert.equal(new Set(allocatedKeys).size, 4, `expected 4 unique keys, got ${JSON.stringify(allocatedKeys)}`);
+	for (const id of ids) {
+		assert.match(afterCollisions.connections[id].config.api_key_env, /^FHT_CLOUD_BEDROCK_US_EAST_1__[A-Z0-9_]+$/);
+		assert.equal(connectionApiKey(afterCollisions.connections[id].config, auth), `secret-for-${id}`);
+	}
 });

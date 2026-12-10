@@ -60,6 +60,7 @@ import {
 	forkSession,
 	formatMcpToolResultText,
 	formatUsageStatsReport,
+	gatewayRoute,
 	gatewaySetting,
 	hasPriorAcpMcpBinding,
 	isMcpProxyAlive,
@@ -80,6 +81,7 @@ import {
 	readSessionConfig,
 	readSettings,
 	refreshModelsCache,
+	resolveActiveConnectionSettings,
 	resolveSessionMcpServers,
 	resumeConfig,
 	runAcpMcpWorker,
@@ -973,7 +975,7 @@ async function handleLogoutCommand(
 			if (index >= 0 && args[index + 1]) places[place] = args[index + 1]!;
 		}
 		try {
-			const active = parseAgentConfig(loadSettings(io.homeDir));
+			const active = parseAgentConfig(resolveActiveConnectionSettings(loadSettings(io.homeDir)));
 			const route = cloudEndpoint(active.api_base, active.provider);
 			const name =
 				keyEnv ||
@@ -1023,9 +1025,19 @@ async function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir"
 		io.stdout.write("Not signed in with ChatGPT (`freehandts login`).\n");
 	}
 	const saved = store.apiKeys();
+	const settings = resolveActiveConnectionSettings(loadSettings(io.homeDir));
+	const gw = gatewaySetting(settings);
+	const activeKeyNames: string[] = [];
+	if (typeof settings["api_key_env"] === "string" && settings["api_key_env"]) {
+		activeKeyNames.push(settings["api_key_env"]);
+	}
+	if (gw && typeof gw["api_key_env"] === "string" && gw["api_key_env"]) {
+		activeKeyNames.push(gw["api_key_env"]);
+	}
 	const allEnvNames = new Set<string>([
 		...Object.values(SERVICES).map((s) => s.api_key_env),
 		...Object.values(CLOUD_PRESETS).flatMap((s) => (s.key ? [s.key] : [])),
+		...activeKeyNames,
 		...Object.keys(saved),
 	]);
 	const found: Array<readonly [string, string]> = [];
@@ -1039,7 +1051,6 @@ async function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir"
 	if (found.length === 0) {
 		io.stdout.write("No API keys configured.\n");
 	}
-	const settings = loadSettings(io.homeDir);
 	let googleSignedIn = false;
 	if (settings["auth"] === "google") {
 		try {
@@ -1051,8 +1062,13 @@ async function handleStatusCommand(io: Required<Pick<CliIo, "stdout" | "homeDir"
 			io.stdout.write("Google Application Default Credentials: unavailable. Run gcloud auth application-default login or configure a workload identity.\n");
 		}
 	}
-	const prov = typeof settings["provider"] === "string" ? settings["provider"] : "openai-responses";
-	io.stdout.write(`Default provider: ${prov}${gatewaySetting(settings) ? " (via gateway)" : ""}\n`);
+	const gwModel = typeof settings["model"] === "string" && settings["model"] ? settings["model"] : DEFAULT_SESSION_MODEL;
+	const prov = gw
+		? String(gatewayRoute(gwModel, gw)["provider"] ?? "openai-responses")
+		: typeof settings["provider"] === "string"
+			? settings["provider"]
+			: "openai-responses";
+	io.stdout.write(`Default provider: ${prov}${gw ? " (via gateway)" : ""}\n`);
 	io.stdout.write(`Credentials path: ${store.path}\n`);
 	return googleSignedIn || signedIn || found.length > 0 ? 0 : 1;
 }
@@ -1080,12 +1096,16 @@ async function handleModelsCommand(
 	}
 	const provIdx = args.indexOf("--provider");
 	const explicitProv = provIdx >= 0 ? args[provIdx + 1] : undefined;
-	const settings = loadSettings(io.homeDir);
-	const rawName = explicitProv ?? settings["provider"] ?? "openai-responses";
+	const rawSettings = loadSettings(io.homeDir);
+	const settings = resolveActiveConnectionSettings(rawSettings);
+	const gw = gatewaySetting(settings);
+	const gwModel = typeof settings["model"] === "string" && settings["model"] ? settings["model"] : DEFAULT_SESSION_MODEL;
+	const routed = gw ? { ...settings, ...gatewayRoute(gwModel, gw) } : settings;
+	const rawName = explicitProv ?? routed["provider"] ?? "openai-responses";
 	const provName: ProviderName = isProviderName(rawName) ? rawName : "openai-responses";
 	const prov = getProvider(provName);
-	const sameProtocol = !explicitProv || explicitProv === (settings["provider"] ?? "openai-responses");
-	const connection = sameProtocol ? settings : {};
+	const sameProtocol = !explicitProv || explicitProv === (routed["provider"] ?? "openai-responses");
+	const connection = sameProtocol ? routed : {};
 	const base =
 		typeof connection["api_base"] === "string" && connection["api_base"] ? connection["api_base"] : prov.defaultApiBase;
 	const envName =
@@ -1110,7 +1130,7 @@ async function handleModelsCommand(
 		if (route && !hasCloudModelCatalog(route.service)) {
 			io.stderr.write(`${cloudCatalogMessage(route.spec.label)}\n`);
 			const saved =
-				savedModelsForConfig({ ...settings, connection_id: settings["active_connection"] }, io.homeDir, settings) ?? [];
+				savedModelsForConfig({ ...settings, connection_id: rawSettings["active_connection"] }, io.homeDir, rawSettings) ?? [];
 			for (const model of new Set([cfg.model, ...saved])) {
 				io.stdout.write(`${model}\n`);
 			}
