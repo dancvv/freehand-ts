@@ -508,6 +508,9 @@ export class AnthropicProvider implements ModelProvider {
 			if (vertex) headers["Authorization"] = `Bearer ${ctx.token}`;
 			else headers["x-api-key"] = ctx.token;
 		}
+		if (vertex && ctx.credentialKind === "google" && ctx.googleQuotaProject) {
+			headers["x-goog-user-project"] = ctx.googleQuotaProject;
+		}
 		if (cfg.prompt_cache_key && ctx.sessionId) {
 			headers["x-session-id"] = sessionUuid(ctx.sessionId);
 		}

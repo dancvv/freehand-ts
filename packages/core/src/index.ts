@@ -32,4 +32,4 @@ export * from "./shellenv.js";
 export * from "./types.js";
 export * from "./cloud-presets.js";
 export * from "./connection-auth.js";
-export { googleCredentialFile } from "./google-adc.js";
+export { googleCredentialFile, type GoogleAdcCredentials } from "./google-adc.js";

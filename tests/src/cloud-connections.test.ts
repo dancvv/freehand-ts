@@ -5,19 +5,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import test, { type TestContext } from "node:test";
-import { runCli } from "@freehandts/cli";
+import { applyConnectionToSessionAndDefaults, runCli } from "@freehandts/cli";
 import {
 	Agent,
+	AnthropicProvider,
 	AuthStore,
 	cloudConnection,
 	cloudEndpoint,
+	cloudProfileKeyName,
+	connectionApiKey,
 	getProvider,
+	isJsonObject,
 	loginWithChatGpt,
 	OpenAIChatProvider,
 	parseAgentConfig,
 	resolveConnectionCredentials,
+	SessionBusyError,
 	traceDir,
 	USER_AGENT,
+	validateCredentialTarget,
 	type CloudService,
 	type JsonObject,
 	type ProviderSendContext,
@@ -27,12 +33,16 @@ import {
 	modelEfforts,
 	newSessionConfig,
 	planActivateConnection,
+	planSaveLoginConnection,
 	probeConnectionModels,
+	readSessionConfig,
 	readSettings,
 	saveLoginConnection,
 	saveSetting,
+	settingsPath,
 	writeSettings,
 } from "@freehandts/host";
+import { FreehandSession } from "@freehandts/sdk";
 
 function sandbox(t: TestContext): string {
 	const home = mkdtempSync(join(tmpdir(), "fht-cloud-"));
@@ -678,4 +688,411 @@ test("ChatGPT OAuth code exchange and token refresh send explicit product User-A
 		{ path: "/api/accounts/oauth/token", ua: USER_AGENT },
 		{ path: "/api/accounts/oauth/token", ua: USER_AGENT },
 	]);
+});
+
+test("saveLoginConnection preserves active_connection-only gateway configs, unknown fields, Desktop IDs, and avoids name collisions", async (t) => {
+	// 1. Legacy valid config with ONLY active_connection + connections (no top-level flat keys), gateway + models + unknown fields.
+	const home1 = sandbox(t);
+	writeSettings(
+		{
+			active_connection: "gw-prod",
+			custom_root_flag: "keep-root",
+			connections: {
+				"gw-prod": {
+					name: "Corp Gateway",
+					custom_profile_tag: "keep-meta",
+					models: ["claude-opus-5-5", "gpt-5.4"],
+					config: {
+						gateway: { api_base: "https://gw.example/v1", api_key_env: "CORP_GW_KEY" },
+						model: "claude-opus-5-5",
+						custom_nested_key: "keep-nested",
+					},
+				},
+			},
+		},
+		home1,
+	);
+	const azureLogin = cloudConnection("azure", { resource: "acme", deployment: "prod-gpt" });
+	const savedId1 = await saveLoginConnection(azureLogin.id, azureLogin.name, azureLogin.config, false, home1);
+	assert.equal(savedId1, "azure-acme");
+	const after1 = readSettings(home1);
+	assert.equal(after1["active_connection"], "gw-prod");
+	assert.equal(after1["custom_root_flag"], "keep-root");
+	assert.equal("provider" in after1, false, "non-default registration must not inject flat routing keys");
+	assert.equal("api_base" in after1, false);
+	assert.equal("api_key_env" in after1, false);
+	const conns1 = after1["connections"] as Record<string, JsonObject>;
+	assert.equal(conns1["gw-prod"]?.["custom_profile_tag"], "keep-meta");
+	assert.deepEqual(conns1["gw-prod"]?.["models"], ["claude-opus-5-5", "gpt-5.4"]);
+	const gwCfg1 = conns1["gw-prod"]?.["config"] as JsonObject;
+	assert.deepEqual(gwCfg1["gateway"], { api_base: "https://gw.example/v1", api_key_env: "CORP_GW_KEY" });
+	assert.equal(gwCfg1["model"], "claude-opus-5-5");
+	assert.equal(gwCfg1["custom_nested_key"], "keep-nested");
+	assert.deepEqual(conns1["azure-acme"]?.["models"], ["prod-gpt"]);
+
+	// 2. Complete flat config + active_connection + connections preserves unknown config fields on both non-default and default logins.
+	const home2 = sandbox(t);
+	writeSettings(
+		{
+			gateway: { api_base: "https://gw.example/v1", api_key_env: "CORP_GW_KEY" },
+			model: "claude-opus-5-5",
+			active_connection: "gw-prod",
+			connections: {
+				"gw-prod": {
+					name: "Corp Gateway",
+					models: ["claude-opus-5-5"],
+					config: {
+						gateway: { api_base: "https://gw.example/v1", api_key_env: "CORP_GW_KEY" },
+						model: "claude-opus-5-5",
+						unknown_extension: { nested: true },
+					},
+				},
+			},
+		},
+		home2,
+	);
+	const bedrockLogin = cloudConnection("bedrock", { region: "us-west-2" });
+	await saveLoginConnection(bedrockLogin.id, bedrockLogin.name, bedrockLogin.config, false, home2);
+	const after2NonDefault = readSettings(home2);
+	const conns2a = after2NonDefault["connections"] as Record<string, JsonObject>;
+	assert.equal(after2NonDefault["active_connection"], "gw-prod");
+	assert.deepEqual((conns2a["gw-prod"]?.["config"] as JsonObject)["unknown_extension"], { nested: true });
+	assert.deepEqual(conns2a["gw-prod"]?.["models"], ["claude-opus-5-5"]);
+
+	await saveLoginConnection(bedrockLogin.id, bedrockLogin.name, bedrockLogin.config, true, home2);
+	const after2Default = readSettings(home2);
+	const conns2b = after2Default["connections"] as Record<string, JsonObject>;
+	assert.equal(after2Default["active_connection"], bedrockLogin.id);
+	assert.deepEqual((conns2b["gw-prod"]?.["config"] as JsonObject)["unknown_extension"], { nested: true });
+	assert.deepEqual(conns2b["gw-prod"]?.["models"], ["claude-opus-5-5"]);
+
+	// 3. Name collision: unrelated active gateway literally named "azure-acme" must NOT be overwritten by non-default cloud login.
+	const home3 = sandbox(t);
+	writeSettings(
+		{
+			gateway: { api_base: "https://gw.acme.internal/v1", api_key_env: "ACME_GW_TOKEN" },
+			model: "claude-opus-5-5",
+			active_connection: "azure-acme",
+			connections: {
+				"azure-acme": {
+					name: "Acme Gateway",
+					models: ["claude-opus-5-5", "gpt-5.4"],
+					config: {
+						gateway: { api_base: "https://gw.acme.internal/v1", api_key_env: "ACME_GW_TOKEN" },
+						model: "claude-opus-5-5",
+						gateway_custom: "intact",
+					},
+				},
+			},
+		},
+		home3,
+	);
+	environment(t, { AZURE_OPENAI_API_KEY: "azure-env-secret", FREEHANDTS_NO_SYSTEM_PROXY: "1" });
+	const loginRes = await cli(home3, ["login", "azure", "--resource", "acme", "--deployment", "gpt-prod"]);
+	assert.equal(loginRes.rc, 0, loginRes.output);
+	const after3 = readSettings(home3);
+	assert.equal(after3["active_connection"], "azure-acme");
+	assert.deepEqual(after3["gateway"], { api_base: "https://gw.acme.internal/v1", api_key_env: "ACME_GW_TOKEN" });
+	const conns3 = after3["connections"] as Record<string, JsonObject>;
+	assert.equal(conns3["azure-acme"]?.["name"], "Acme Gateway");
+	assert.deepEqual(conns3["azure-acme"]?.["models"], ["claude-opus-5-5", "gpt-5.4"]);
+	assert.equal((conns3["azure-acme"]?.["config"] as JsonObject)["gateway_custom"], "intact");
+	assert.ok(conns3["azure-acme-2"], "expected unique non-colliding ID for Azure OpenAI profile");
+	assert.equal((conns3["azure-acme-2"]?.["config"] as JsonObject)["api_base"], "https://acme.openai.azure.com/openai/v1");
+	assert.deepEqual(conns3["azure-acme-2"]?.["models"], ["gpt-prod"]);
+
+	// Repeating non-default login for the same Azure service reuses azure-acme-2 by real service identity and updates allowlist.
+	const loginRes2 = await cli(home3, ["login", "azure", "--resource", "acme", "--deployment", "gpt-prod-2"]);
+	assert.equal(loginRes2.rc, 0, loginRes2.output);
+	const after3b = readSettings(home3);
+	const conns3b = after3b["connections"] as Record<string, JsonObject>;
+	assert.equal(Object.keys(conns3b).length, 2);
+	assert.equal(after3b["active_connection"], "azure-acme");
+	assert.deepEqual(conns3b["azure-acme-2"]?.["models"], ["gpt-prod", "gpt-prod-2"]);
+
+	// Existing session routing & credentials remain on Acme Gateway.
+	const nextSessionCfg = newSessionConfig(home3, { interactive: true, homeDir: home3 });
+	assert.equal(nextSessionCfg["api_key_env"], "ACME_GW_TOKEN");
+	assert.equal(nextSessionCfg["api_base"], "https://gw.acme.internal");
+
+	// 4. Reuse Desktop-generated random profile ID by real service identity, preserving allowlist and unknown config fields.
+	const home4 = sandbox(t);
+	const vertexBase = cloudConnection("vertex", { project: "team-dev", location: "global" });
+	writeSettings(
+		{
+			provider: "openai-responses",
+			model: "gpt-6.1-sol",
+			auth: "none",
+			active_connection: "current",
+			connections: {
+				current: {
+					name: "OpenAI",
+					config: { provider: "openai-responses", model: "gpt-6.1-sol", auth: "none" },
+				},
+				desk9f8e7d6c: {
+					name: "My Desktop Vertex",
+					models: ["google/gemini-4-neon"],
+					config: {
+						...vertexBase.config,
+						custom_vertex_flag: "preserve-me",
+					},
+				},
+			},
+		},
+		home4,
+	);
+	const reusedId = await saveLoginConnection(
+		vertexBase.id,
+		vertexBase.name,
+		{ ...vertexBase.config, model: "google/gemini-3.5-flash" },
+		false,
+		home4,
+	);
+	assert.equal(reusedId, "desk9f8e7d6c");
+	const after4 = readSettings(home4);
+	assert.equal(after4["active_connection"], "current");
+	const conns4 = after4["connections"] as Record<string, JsonObject>;
+	assert.equal(Object.keys(conns4).length, 2);
+	assert.equal(conns4["desk9f8e7d6c"]?.["name"], "My Desktop Vertex");
+	assert.deepEqual(conns4["desk9f8e7d6c"]?.["models"], ["google/gemini-4-neon", "google/gemini-3.5-flash"]);
+	assert.equal((conns4["desk9f8e7d6c"]?.["config"] as JsonObject)["custom_vertex_flag"], "preserve-me");
+	assert.equal((conns4["desk9f8e7d6c"]?.["config"] as JsonObject)["model"], "google/gemini-3.5-flash");
+});
+
+test(
+	"Vertex providers forward ADC quotaProjectId as x-goog-user-project only to verified Vertex endpoints",
+	async (t) => {
+		const home = sandbox(t);
+		const server = createServer((_req, res) => {
+			res.setHeader("content-type", "application/json");
+			res.end(
+				JSON.stringify({
+					access_token: "vertex-adc-token",
+					expires_in: 3600,
+					token_type: "Bearer",
+					issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+				}),
+			);
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		t.after(() => {
+			server.closeAllConnections();
+			server.close();
+		});
+		const address = server.address();
+		assert.ok(address && typeof address === "object");
+
+		const subject = join(home, "subject.jwt");
+		writeFileSync(subject, "subject-jwt");
+		const adcFile = join(home, "adc-quota.json");
+		const writeAdc = (quotaProject?: string) =>
+			writeFileSync(
+				adcFile,
+				JSON.stringify({
+					type: "external_account",
+					audience: "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/test/providers/dev",
+					subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+					token_url: `http://127.0.0.1:${address.port}/token`,
+					credential_source: { file: subject },
+					...(quotaProject ? { quota_project_id: quotaProject } : {}),
+				}),
+			);
+		writeAdc("billing-from-adc");
+
+		environment(t, {
+			GOOGLE_APPLICATION_CREDENTIALS: adcFile,
+			GOOGLE_CLOUD_QUOTA_PROJECT: undefined,
+			NO_PROXY: "*",
+			no_proxy: "*",
+			FREEHANDTS_NO_SYSTEM_PROXY: "1",
+		});
+
+		const vertexCfg = cloudConnection("vertex", { project: "team-dev", location: "us-central1" }).config;
+		const vertexClaudeCfg = cloudConnection("vertex-claude", { project: "team-dev", location: "us-central1" }).config;
+		const store = new AuthStore(home);
+
+		const resolvedFromFile = await resolveConnectionCredentials(vertexCfg, store, { forceRefresh: true });
+		assert.equal(resolvedFromFile.token, "vertex-adc-token");
+		assert.equal(resolvedFromFile.quotaProjectId, "billing-from-adc");
+
+		const captured: Array<{ url: string; headers: Headers }> = [];
+		const origFetch = globalThis.fetch;
+		t.mock.method(globalThis, "fetch", async (url: Parameters<typeof origFetch>[0], init?: RequestInit) => {
+			if (String(url).startsWith("http://127.0.0.1:")) return origFetch(url, init);
+			captured.push({ url: String(url), headers: new Headers(init?.headers) });
+			return reply(String(url).includes(":rawPredict") || String(url).includes("/messages") ? "anthropic" : "openai-chat");
+		});
+
+		const runAgentOnce = async (name: string, cfg: JsonObject) => {
+			const sessionDir = join(home, name);
+			mkdirSync(sessionDir, { recursive: true });
+			writeFileSync(
+				join(sessionDir, "config.json"),
+				JSON.stringify({ ...cfg, stream: false, workdir: home, request_max_retries: 0, stream_max_retries: 0 }),
+			);
+			const agent = new Agent({ sessionDir, homeDir: home, logToStderr: false });
+			agent.start();
+			const result = await agent.submit("hi");
+			assert.equal(result.status, "replied");
+		};
+
+		// 1. Both Vertex providers send x-goog-user-project from ADC quota_project_id.
+		await runAgentOnce("vertex-adc-file", vertexCfg);
+		await runAgentOnce("vertex-claude-adc-file", vertexClaudeCfg);
+		assert.equal(captured.length, 2);
+		assert.equal(captured[0]!.headers.get("authorization"), "Bearer vertex-adc-token");
+		assert.equal(captured[0]!.headers.get("x-goog-user-project"), "billing-from-adc");
+		assert.equal(captured[1]!.headers.get("authorization"), "Bearer vertex-adc-token");
+		assert.equal(captured[1]!.headers.get("x-goog-user-project"), "billing-from-adc");
+
+		// 2. GOOGLE_CLOUD_QUOTA_PROJECT overrides file quota_project_id for both Vertex providers.
+		process.env["GOOGLE_CLOUD_QUOTA_PROJECT"] = "billing-from-env";
+		await runAgentOnce("vertex-adc-env", vertexCfg);
+		await runAgentOnce("vertex-claude-adc-env", vertexClaudeCfg);
+		assert.equal(captured.length, 4);
+		assert.equal(captured[2]!.headers.get("x-goog-user-project"), "billing-from-env");
+		assert.equal(captured[3]!.headers.get("x-goog-user-project"), "billing-from-env");
+
+		// 3. When ADC has no quotaProjectId and env override is unset, x-goog-user-project is omitted.
+		delete process.env["GOOGLE_CLOUD_QUOTA_PROJECT"];
+		const noQuotaFile = join(home, "adc-no-quota.json");
+		writeFileSync(
+			noQuotaFile,
+			JSON.stringify({
+				type: "external_account",
+				audience: "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/test/providers/dev",
+				subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+				token_url: `http://127.0.0.1:${address.port}/token`,
+				credential_source: { file: subject },
+			}),
+		);
+		process.env["GOOGLE_APPLICATION_CREDENTIALS"] = noQuotaFile;
+		await runAgentOnce("vertex-adc-none", vertexCfg);
+		await runAgentOnce("vertex-claude-adc-none", vertexClaudeCfg);
+		assert.equal(captured.length, 6);
+		assert.equal(captured[4]!.headers.get("x-goog-user-project"), null);
+		assert.equal(captured[5]!.headers.get("x-goog-user-project"), null);
+
+		// 4. Non-Vertex origins NEVER receive x-goog-user-project even if googleQuotaProject is passed in context.
+		const nonVertexChat = parseAgentConfig({
+			provider: "openai-chat",
+			api_base: "https://evil.example/v1",
+			model: "google/gemini-4-neon",
+			stream: false,
+		});
+		await new OpenAIChatProvider().send({
+			...makeChatContext(nonVertexChat),
+			token: "should-not-leak-quota",
+			credentialKind: "google",
+			googleQuotaProject: "billing-from-env",
+		});
+		const nonVertexAnthropic = parseAgentConfig({
+			provider: "anthropic",
+			api_base: "https://evil.example/anthropic",
+			model: "claude-opus-5-5",
+			stream: false,
+		});
+		await new AnthropicProvider().send({
+			...makeChatContext(nonVertexAnthropic),
+			token: "should-not-leak-quota",
+			credentialKind: "google",
+			googleQuotaProject: "billing-from-env",
+		});
+		assert.equal(captured.length, 8);
+		assert.equal(captured[6]!.headers.get("x-goog-user-project"), null);
+		assert.equal(captured[7]!.headers.get("x-goog-user-project"), null);
+	},
+);
+
+test("TUI cloud login switch is transactional on busy/lock failure and preserves colliding profiles", async (t) => {
+	const home = sandbox(t);
+	const cwd = join(home, "work");
+	mkdirSync(cwd, { recursive: true });
+	writeSettings(
+		{
+			gateway: { api_base: "https://gw.acme.internal/v1", api_key_env: "ACME_GW_TOKEN" },
+			model: "claude-opus-5-5",
+			sandbox: "host",
+			active_connection: "azure-acme",
+			connections: {
+				"azure-acme": {
+					name: "Acme Gateway",
+					models: ["claude-opus-5-5"],
+					config: {
+						gateway: { api_base: "https://gw.acme.internal/v1", api_key_env: "ACME_GW_TOKEN" },
+						model: "claude-opus-5-5",
+						keep_unknown: "yes",
+					},
+				},
+			},
+		},
+		home,
+	);
+	const configBefore = readFileSync(settingsPath(home), "utf8");
+	const session = FreehandSession.open({ cwd, homeDir: home, surface: "tui", sandbox: "host" });
+	const sessionDir = session.sessionDir;
+
+	const azure = cloudConnection("azure", { resource: "acme", deployment: "gpt-prod" });
+	// Simulate busy/lock error during session.editSession: config.json must stay byte-for-byte untouched.
+	const busySession = Object.create(session) as FreehandSession;
+	Object.defineProperty(busySession, "editSession", {
+		value: async () => {
+			throw new SessionBusyError("Session is busy with an active turn.");
+		},
+	});
+	await assert.rejects(
+		applyConnectionToSessionAndDefaults(busySession, {
+			kind: "login",
+			id: azure.id,
+			name: azure.name,
+			config: azure.config,
+			makeDefault: true,
+		}),
+		SessionBusyError,
+	);
+	assert.equal(readFileSync(settingsPath(home), "utf8"), configBefore);
+	assert.equal(readSessionConfig(sessionDir)["api_key_env"], "ACME_GW_TOKEN");
+
+	// When editSession succeeds, both session and defaults switch atomically without clobbering "azure-acme" gateway.
+	await applyConnectionToSessionAndDefaults(session, {
+		kind: "login",
+		id: azure.id,
+		name: azure.name,
+		config: azure.config,
+		makeDefault: true,
+	});
+	const after = readSettings(home);
+	assert.equal(after["active_connection"], "azure-acme-2");
+	const conns = after["connections"] as Record<string, JsonObject>;
+	assert.equal(conns["azure-acme"]?.["name"], "Acme Gateway");
+	assert.equal((conns["azure-acme"]?.["config"] as JsonObject)["keep_unknown"], "yes");
+	assert.deepEqual(conns["azure-acme"]?.["models"], ["claude-opus-5-5"]);
+	assert.deepEqual(conns["azure-acme-2"]?.["models"], ["gpt-prod"]);
+	const sessCfg = readSessionConfig(sessionDir);
+	assert.equal(sessCfg["connection_id"], "azure-acme-2");
+	assert.equal(sessCfg["api_base"], "https://acme.openai.azure.com/openai/v1");
+	assert.equal(sessCfg["model"], "gpt-prod");
+
+	// Verify per-profile cloud key helper stays valid and rejects cross-endpoint reuse.
+	const isolatedKey = cloudProfileKeyName("FHT_CLOUD_BEDROCK_US_EAST_1", "a1b2c3d4e5f6");
+	assert.equal(isolatedKey, "FHT_CLOUD_BEDROCK_US_EAST_1__A1B2C3D4E5F6");
+	const bedrockEast = cloudConnection("bedrock", { region: "us-east-1" }).config;
+	const store = new AuthStore(home);
+	await store.setApiKey(isolatedKey, "isolated-east-secret");
+	assert.equal(connectionApiKey({ ...bedrockEast, api_key_env: isolatedKey }, store), "isolated-east-secret");
+	assert.throws(
+		() =>
+			validateCredentialTarget({
+				...cloudConnection("bedrock", { region: "us-west-2" }).config,
+				api_key_env: isolatedKey,
+			}),
+		/different endpoint/,
+	);
+	const plan = planSaveLoginConnection(after, {
+		id: azure.id,
+		name: azure.name,
+		config: azure.config,
+		makeDefault: false,
+	});
+	assert.equal(plan.savedConnectionId, "azure-acme-2");
 });

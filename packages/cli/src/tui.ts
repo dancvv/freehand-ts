@@ -17,6 +17,7 @@ import {
 	parseAgentConfig,
 	resolveConnectionCredentials,
 	SessionBusyError,
+	validateCredentialTarget,
 	type MutableJsonObject,
 	type ProviderName,
 	type JsonObject,
@@ -47,12 +48,12 @@ import {
 	modelEfforts,
 	normalizeEffortInput,
 	planActivateConnection,
+	planSaveLoginConnection,
 	planSwitchProviderProfile,
 	readModelsCache,
 	readSessionConfig,
 	readSettings,
 	savedModelsForConfig,
-	saveLoginConnection,
 	saveSetting,
 	SERVICES,
 	sessionMatchesActiveConnection,
@@ -61,6 +62,7 @@ import {
 	SnapshotConflict,
 	SnapshotError,
 	SnapshotStalePreviewError,
+	type LoginConnectionTarget,
 	type SwitchProviderTarget,
 	withSettingsLock,
 	writeSessionConfig,
@@ -478,11 +480,12 @@ export function availableModelItems(session: FreehandSession): OverlayPickerItem
 	return items;
 }
 
-type ConnectionApplyPatch =
+export type ConnectionApplyPatch =
 	| { readonly kind: "activate"; readonly connectionId: string }
-	| ({ readonly kind: "service" } & SwitchProviderTarget);
+	| ({ readonly kind: "service" } & SwitchProviderTarget)
+	| ({ readonly kind: "login" } & LoginConnectionTarget);
 
-async function applyConnectionToSessionAndDefaults(
+export async function applyConnectionToSessionAndDefaults(
 	session: FreehandSession,
 	patch: ConnectionApplyPatch,
 ): Promise<void> {
@@ -491,7 +494,9 @@ async function applyConnectionToSessionAndDefaults(
 		const plan =
 			patch.kind === "activate"
 				? planActivateConnection(data, patch.connectionId)
-				: planSwitchProviderProfile(data, patch);
+				: patch.kind === "login"
+					? planSaveLoginConnection(data, patch)
+					: planSwitchProviderProfile(data, patch);
 
 		await session.editSession(() => {
 			const saved: MutableJsonObject = { ...readSessionConfig(session.sessionDir) };
@@ -537,6 +542,7 @@ async function applyConnectionToSessionAndDefaults(
 			saved["model_defaults"] = defaults;
 			Object.assign(saved, modelChanges(saved, model, session.homeDir));
 			const next = parseAgentConfig(saved);
+			validateCredentialTarget(next);
 			if (!next.api_base) {
 				throw new Error(`Provide an API base for ${provName} in a new session or use a configured gateway.`);
 			}
@@ -1324,8 +1330,13 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			});
 			if (!value || aborted) return;
 			try {
-				await saveLoginConnection(value.id, value.name, value.config, true, session.homeDir);
-				await applyConnectionToSessionAndDefaults(session, { kind: "activate", connectionId: value.id });
+				await applyConnectionToSessionAndDefaults(session, {
+					kind: "login",
+					id: value.id,
+					name: value.name,
+					config: value.config,
+					makeDefault: true,
+				});
 			} catch (err) {
 				const detail = err instanceof Error ? err.message : String(err);
 				printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} Could not switch connection: ${detail}`);
