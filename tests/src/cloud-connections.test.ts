@@ -29,6 +29,7 @@ import {
 	type ProviderSendContext,
 } from "@freehandts/core";
 import {
+	createSession,
 	defaultDeniedReadPaths,
 	modelEfforts,
 	newSessionConfig,
@@ -37,6 +38,7 @@ import {
 	probeConnectionModels,
 	readSessionConfig,
 	readSettings,
+	savedModelsForConfig,
 	saveLoginConnection,
 	saveSetting,
 	settingsPath,
@@ -1073,9 +1075,26 @@ test("TUI cloud login switch is transactional on busy/lock failure and preserves
 	assert.equal(sessCfg["api_base"], "https://acme.openai.azure.com/openai/v1");
 	assert.equal(sessCfg["model"], "gpt-prod");
 
-	// Verify per-profile cloud key helper stays valid and rejects cross-endpoint reuse.
+	// Verify per-profile cloud key helper stays valid, distinguishes case/punctuation collisions, and rejects cross-endpoint reuse.
 	const isolatedKey = cloudProfileKeyName("FHT_CLOUD_BEDROCK_US_EAST_1", "a1b2c3d4e5f6");
-	assert.equal(isolatedKey, "FHT_CLOUD_BEDROCK_US_EAST_1__A1B2C3D4E5F6");
+	assert.match(isolatedKey, /^FHT_CLOUD_BEDROCK_US_EAST_1__[A-Z0-9_]+$/);
+	assert.notEqual(
+		cloudProfileKeyName("FHT_CLOUD_BEDROCK_US_EAST_1", "team-a"),
+		cloudProfileKeyName("FHT_CLOUD_BEDROCK_US_EAST_1", "team_a"),
+	);
+	assert.notEqual(
+		cloudProfileKeyName("FHT_CLOUD_BEDROCK_US_EAST_1", "TeamA"),
+		cloudProfileKeyName("FHT_CLOUD_BEDROCK_US_EAST_1", "teama"),
+	);
+	assert.notEqual(
+		cloudProfileKeyName("FHT_CLOUD_BEDROCK_US_EAST_1", "_foo"),
+		cloudProfileKeyName("FHT_CLOUD_BEDROCK_US_EAST_1", "foo"),
+	);
+	const longAzureBase = cloudConnection("azure-claude", { resource: "a".repeat(63), deployment: "dep" }).config.api_key_env!;
+	const longKey1 = cloudProfileKeyName(longAzureBase, `${"x".repeat(70)}-1`);
+	const longKey2 = cloudProfileKeyName(longAzureBase, `${"x".repeat(70)}_1`);
+	assert.ok(longKey1.length <= 100 && longKey2.length <= 100);
+	assert.notEqual(longKey1, longKey2);
 	const bedrockEast = cloudConnection("bedrock", { region: "us-east-1" }).config;
 	const store = new AuthStore(home);
 	await store.setApiKey(isolatedKey, "isolated-east-secret");
@@ -1095,4 +1114,190 @@ test("TUI cloud login switch is transactional on busy/lock failure and preserves
 		makeDefault: false,
 	});
 	assert.equal(plan.savedConnectionId, "azure-acme-2");
+});
+
+test("saved-only active_connection gateway routes newSessionConfig, createSession, offline gateway, status/doctor, and saveSetting without wiping config", async (t) => {
+	const home = sandbox(t);
+	const cwd = join(home, "work");
+	mkdirSync(cwd, { recursive: true });
+
+	const received: Array<{ url: string; apiKey: string | undefined; model: unknown }> = [];
+	const gwServer = createServer(async (req, res) => {
+		const chunks: Buffer[] = [];
+		for await (const chunk of req) chunks.push(Buffer.from(chunk));
+		const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as JsonObject;
+		received.push({
+			url: req.url ?? "",
+			apiKey: typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined,
+			model: body["model"],
+		});
+		res.setHeader("content-type", "application/json");
+		res.end(JSON.stringify({ content: [{ type: "text", text: "gw-ok" }], stop_reason: "end_turn" }));
+	});
+	await new Promise<void>((resolve) => gwServer.listen(0, "127.0.0.1", resolve));
+	t.after(() => {
+		gwServer.closeAllConnections();
+		gwServer.close();
+	});
+	const addr = gwServer.address();
+	assert.ok(addr && typeof addr === "object");
+	const gwBase = `http://127.0.0.1:${addr.port}/v1`;
+	const gwAnthropicBase = `http://127.0.0.1:${addr.port}`;
+
+	environment(t, {
+		GW_DEMO_KEY: "gw-demo-secret",
+		AZURE_OPENAI_API_KEY: "azure-side-secret",
+		OPENAI_API_KEY: undefined,
+		NO_PROXY: "*",
+		no_proxy: "*",
+		FREEHANDTS_NO_SYSTEM_PROXY: "1",
+	});
+
+	// Legacy valid config with ONLY active_connection + connections (no top-level flat connection keys).
+	writeSettings(
+		{
+			active_connection: "gw-demo",
+			sandbox: "host",
+			connections: {
+				"gw-demo": {
+					name: "Demo Gateway",
+					models: ["claude-opus-5-5", "claude-sonnet-5-5"],
+					config: {
+						gateway: { api_base: gwBase, api_key_env: "GW_DEMO_KEY" },
+						model: "claude-opus-5-5",
+						custom_gw_ext: "keep-me",
+					},
+				},
+			},
+		},
+		home,
+	);
+	const rawBeforeReads = readFileSync(settingsPath(home), "utf8");
+
+	// 1. Before non-default cloud login: newSessionConfig, createSession, Agent, status, and doctor all route via gw-demo.
+	const cfgBefore = newSessionConfig(cwd, { interactive: true, homeDir: home });
+	assert.equal(cfgBefore["connection_id"], "gw-demo");
+	assert.equal(cfgBefore["provider"], "anthropic");
+	assert.equal(cfgBefore["model"], "claude-opus-5-5");
+	assert.equal(cfgBefore["api_base"], gwAnthropicBase);
+	assert.equal(cfgBefore["api_key_env"], "GW_DEMO_KEY");
+	assert.deepEqual(cfgBefore["gateway"], { api_base: gwBase, api_key_env: "GW_DEMO_KEY" });
+	assert.deepEqual(savedModelsForConfig(cfgBefore, home), ["claude-opus-5-5", "claude-sonnet-5-5"]);
+	assert.equal(readFileSync(settingsPath(home), "utf8"), rawBeforeReads, "reading newSessionConfig must not mutate config.json");
+
+	// Caller-supplied settings override on newSessionConfig also resolves active_connection cleanly.
+	const explicitSettingsCfg = newSessionConfig(cwd, {
+		interactive: true,
+		homeDir: home,
+		settings: {
+			active_connection: "gw-demo",
+			connections: {
+				"gw-demo": {
+					name: "Demo Gateway",
+					config: {
+						gateway: { api_base: gwBase, api_key_env: "GW_DEMO_KEY" },
+						model: "claude-sonnet-5-5",
+					},
+				},
+			},
+		},
+	});
+	assert.equal(explicitSettingsCfg["model"], "claude-sonnet-5-5");
+	assert.equal(explicitSettingsCfg["api_base"], gwAnthropicBase);
+
+	const createdBefore = createSession({ cwd, homeDir: home, surface: "tui", sandbox: "host", overrides: { stream: false } });
+	const agentBefore = new Agent({ sessionDir: createdBefore.dir, homeDir: home, logToStderr: false });
+	agentBefore.start();
+	const resBefore = await agentBefore.submit("ping before");
+	assert.equal(resBefore.status, "replied");
+	assert.equal(received.length, 1);
+	assert.equal(received[0]!.apiKey, "gw-demo-secret");
+	assert.equal(received[0]!.model, "claude-opus-5-5");
+
+	const statusRes = await cli(home, ["status"]);
+	assert.equal(statusRes.rc, 0, statusRes.output);
+	assert.match(statusRes.output, /API key GW_DEMO_KEY: environment/);
+	assert.match(statusRes.output, /Default provider: anthropic \(via gateway\)/);
+
+	const doctorRes = await cli(home, ["doctor"]);
+	assert.equal(doctorRes.rc, 0, doctorRes.output);
+	assert.match(doctorRes.output, /credentials\s+configured/);
+
+	// 2. After non-default `fht login azure`: newSessionConfig and createSession STILL route via gw-demo.
+	const loginRes = await cli(home, ["login", "azure", "--resource", "acme", "--deployment", "prod-gpt"]);
+	assert.equal(loginRes.rc, 0, loginRes.output);
+	const cfgAfterLogin = newSessionConfig(cwd, { interactive: true, homeDir: home });
+	assert.equal(cfgAfterLogin["connection_id"], "gw-demo");
+	assert.equal(cfgAfterLogin["provider"], "anthropic");
+	assert.equal(cfgAfterLogin["model"], "claude-opus-5-5");
+	assert.equal(cfgAfterLogin["api_base"], gwAnthropicBase);
+	assert.equal(cfgAfterLogin["api_key_env"], "GW_DEMO_KEY");
+	assert.deepEqual(cfgAfterLogin["gateway"], { api_base: gwBase, api_key_env: "GW_DEMO_KEY" });
+
+	const createdAfter = createSession({ cwd, homeDir: home, surface: "tui", sandbox: "host", overrides: { stream: false } });
+	const agentAfter = new Agent({ sessionDir: createdAfter.dir, homeDir: home, logToStderr: false });
+	agentAfter.start();
+	const resAfter = await agentAfter.submit("ping after");
+	assert.equal(resAfter.status, "replied");
+	assert.equal(received.length, 2);
+	assert.equal(received[1]!.apiKey, "gw-demo-secret");
+	assert.equal(received[1]!.model, "claude-opus-5-5");
+
+	// 3. saveSetting("reasoning_effort", "medium") and saveSetting("model", "claude-sonnet-5-5") on saved-only gateway
+	// preserve gateway, model, custom fields, and models allowlist; explicit clear still works.
+	await saveSetting("reasoning_effort", "medium", home);
+	const afterEffort = readSettings(home);
+	const gwAfterEffort = (afterEffort["connections"] as Record<string, JsonObject>)["gw-demo"]!;
+	assert.deepEqual((gwAfterEffort["config"] as JsonObject)["gateway"], { api_base: gwBase, api_key_env: "GW_DEMO_KEY" });
+	assert.equal((gwAfterEffort["config"] as JsonObject)["model"], "claude-opus-5-5");
+	assert.equal((gwAfterEffort["config"] as JsonObject)["reasoning_effort"], "medium");
+	assert.equal((gwAfterEffort["config"] as JsonObject)["custom_gw_ext"], "keep-me");
+	assert.deepEqual(gwAfterEffort["models"], ["claude-opus-5-5", "claude-sonnet-5-5"]);
+	assert.equal(newSessionConfig(cwd, { interactive: true, homeDir: home })["reasoning_effort"], "medium");
+
+	await saveSetting("model", "claude-sonnet-5-5", home);
+	const afterModel = readSettings(home);
+	const gwAfterModel = (afterModel["connections"] as Record<string, JsonObject>)["gw-demo"]!;
+	assert.deepEqual((gwAfterModel["config"] as JsonObject)["gateway"], { api_base: gwBase, api_key_env: "GW_DEMO_KEY" });
+	assert.equal((gwAfterModel["config"] as JsonObject)["model"], "claude-sonnet-5-5");
+	assert.deepEqual(gwAfterModel["models"], ["claude-opus-5-5", "claude-sonnet-5-5"]);
+
+	await saveSetting("reasoning_effort", undefined, home);
+	const afterClear = readSettings(home);
+	assert.equal("reasoning_effort" in afterClear, false);
+	assert.equal("reasoning_effort" in ((afterClear["connections"] as Record<string, JsonObject>)["gw-demo"]!["config"] as JsonObject), false);
+	assert.deepEqual(((afterClear["connections"] as Record<string, JsonObject>)["gw-demo"]!["config"] as JsonObject)["gateway"], {
+		api_base: gwBase,
+		api_key_env: "GW_DEMO_KEY",
+	});
+	assert.deepEqual((afterClear["connections"] as Record<string, JsonObject>)["gw-demo"]!["models"], [
+		"claude-opus-5-5",
+		"claude-sonnet-5-5",
+	]);
+
+	// 4. Flat-first precedence remains intact when top-level flat connection keys are explicitly present.
+	const flatWinsHome = sandbox(t);
+	writeSettings(
+		{
+			provider: "anthropic",
+			api_base: "https://api.anthropic.com",
+			model: "claude-sonnet-5-5",
+			active_connection: "gw-demo",
+			connections: {
+				"gw-demo": {
+					name: "Demo Gateway",
+					config: {
+						gateway: { api_base: gwBase, api_key_env: "GW_DEMO_KEY" },
+						model: "claude-opus-5-5",
+					},
+				},
+			},
+		},
+		flatWinsHome,
+	);
+	const flatWinsCfg = newSessionConfig(cwd, { interactive: true, homeDir: flatWinsHome });
+	assert.equal(flatWinsCfg["gateway"], null);
+	assert.equal(flatWinsCfg["provider"], "anthropic");
+	assert.equal(flatWinsCfg["api_base"], "https://api.anthropic.com");
+	assert.equal(flatWinsCfg["model"], "claude-sonnet-5-5");
 });
