@@ -1,5 +1,5 @@
 import { emptyContent, maxImages, messageFor, type ComposerContent, type ComposerDraft } from "./composer-types.js";
-import { attachedImages, content as parseContent, listWindowDraftSlots, readDraft, recoverDraft, saveDraft, storeImage, takeWindowDraft } from "./composer-store.js";
+import { attachedImages, content as parseContent, listWindowDraftSlots, readDraft, readDraftImage, recoverDraft, saveDraft, storeImage, takeWindowDraft } from "./composer-store.js";
 import { countUniqueFileAttachments, MAX_FILE_ATTACHMENTS, mergeFileAttachments, splitMessageFiles } from "./composer-files-format.js";
 import { expandSlashCommand, type ComposerSessionContext } from "./composer-files-main.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -16,6 +16,7 @@ import {
 	normalizeToolDescription,
 	readHistory,
 	readHistoryReplay,
+	readStoredSessionImage,
 	readToolOutputLog,
 	readToolOutputPreview,
 	validOutputFileName,
@@ -65,7 +66,7 @@ import type { SessionLibraryContext } from "./session-library-core.js";
 import type { UserShellSessionTarget } from "./user-shell-main.js";
 import { checkoutRef, ProjectFolderScope } from "./workspace-project-group.js";
 import { NavigationSessionCache, type ScannedSession } from "./navigation-session-cache.js";
-import type { ConnectionProbeResult, DefaultConnectionSummary, DesktopUpdate, Entry, FollowUp, HistoryPreview, Meter, ProjectGroup, ProjectPreview, ProjectRule, ProjectWorkbenchTarget, RecentSession, Settings, SuggestionResult, ToolOutputLog, ToolState, Update, Workspace, WorkspaceInstructions } from "./protocol.js";
+import type { ConnectionProbeResult, DefaultConnectionSummary, DesktopUpdate, Entry, FollowUp, HistoryPreview, Meter, ProjectGroup, ProjectPreview, ProjectRule, ProjectWorkbenchTarget, RecentSession, SessionImageData, SessionImageRef, Settings, SuggestionResult, ToolOutputLog, ToolState, Update, Workspace, WorkspaceInstructions } from "./protocol.js";
 
 const externalDraftNotice = "This session is already running in another FreeHandTS process. Your message is saved as a draft.";
 
@@ -974,6 +975,24 @@ export class DesktopWorkspace {
 		return storeImage(sessionPath(this.root, desktopSessionId(value.sessionId)), value.name, value.bytes, this.home);
 	}
 
+	public readSessionImage(value: unknown): SessionImageData {
+		if (!isJsonObject(value)) throw new Error("Invalid session image request.");
+		const sessionDir = sessionPath(this.root, desktopSessionId(value["sessionId"]));
+		const ref = parseSessionImageRef(value["ref"]);
+		switch (ref.kind) {
+			case "draft": {
+				const loaded = readDraftImage(sessionDir, ref.hash, this.home);
+				return { mime: loaded.mime, dataUrl: loaded.dataUrl, name: ref.name };
+			}
+			case "stored":
+				return readStoredSessionImage(sessionDir, ref.file);
+			default: {
+				const _exhaustive: never = ref;
+				return _exhaustive;
+			}
+		}
+	}
+
 	public composerSession(value: unknown): ComposerSessionContext {
 		const id = desktopSessionId(value);
 		const sessionDir = sessionPath(this.root, id);
@@ -1579,7 +1598,7 @@ export class DesktopWorkspace {
 		let failure: string | null = null;
 		try {
 			const publishAcceptedStart = () => {
-				if (request.kind === "submit") this.publish(turn, { kind: "entry", entry: { kind: "user", text: visibleMessage(request.content) } });
+				if (request.kind === "submit") this.publish(turn, { kind: "entry", entry: userEntryForContent(request.content) });
 				this.publish(turn, { kind: "phase", text: request.kind === "retry" ? "Retrying reply" : "Starting turn" });
 				this.publish(turn, { kind: "follow-ups", items: this.followUps(turn.id) });
 			};
@@ -1624,7 +1643,10 @@ export class DesktopWorkspace {
 					if (delivered) turn.queuedOffsets.delete(delivered.id);
 					this.saveState();
 					this.publish(turn, { kind: "follow-ups", items: this.followUps(turn.id) });
-					this.publish(turn, { kind: "entry", entry: { kind: "user", text: delivered?.content ? visibleMessage(delivered.content) : event.text } });
+					this.publish(turn, {
+						kind: "entry",
+						entry: delivered?.content ? userEntryForContent(delivered.content) : { kind: "user", text: event.text },
+					});
 					this.publish(turn, { kind: "entry", entry: { kind: "note", text: event.steered ? "Delivered to the active response" : "Delivered at the next model request" } });
 				}
 				if (event.type === "turn_result") {
@@ -1785,8 +1807,37 @@ function applyUpdate(turn: LiveTurn, change: LiveUpdate): void {
 	}
 }
 
-function visibleMessage(body: ComposerContent): string {
-	return [messageFor(body), ...body.images.map(({ name }) => `[Image: ${name}]`)].filter(Boolean).join("\n");
+function parseSessionImageRef(value: unknown): SessionImageRef {
+	if (!isJsonObject(value)) throw new Error("Invalid session image reference.");
+	const kind = value["kind"];
+	const rawName = value["name"];
+	const name = typeof rawName === "string" && rawName.length <= 255 ? rawName : "";
+	if (kind === "draft") {
+		const hash = value["hash"];
+		if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) {
+			throw new Error("Invalid draft image reference.");
+		}
+		return { kind: "draft", hash, name: name || "image" };
+	}
+	if (kind === "stored") {
+		const file = value["file"];
+		if (typeof file !== "string" || !/^[0-9a-zA-Z._-]{1,120}$/.test(file) || file.includes("..")) {
+			throw new Error("Invalid stored image reference.");
+		}
+		return { kind: "stored", file, name: name || file };
+	}
+	throw new Error("Invalid session image reference.");
+}
+
+function userEntryForContent(body: ComposerContent): Extract<Entry, { kind: "user" }> {
+	if (body.images.length > 0) {
+		return {
+			kind: "user",
+			text: messageFor(body) || "(see the image)",
+			images: body.images.map(({ hash, name }) => ({ kind: "draft" as const, hash, name })),
+		};
+	}
+	return { kind: "user", text: messageFor(body) };
 }
 
 function submitRequest(body: ComposerContent): Extract<TurnRequest, { kind: "submit" }> {

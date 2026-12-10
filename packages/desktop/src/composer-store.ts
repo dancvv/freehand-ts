@@ -335,6 +335,23 @@ export function storeImage(directory: string, name: unknown, bytes: unknown, hom
 	return result;
 }
 
+export function readDraftImage(
+	directory: string,
+	hash: unknown,
+	homeDir?: string,
+): { readonly mime: string; readonly dataUrl: string } {
+	if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) {
+		throw new Error("Invalid draft image reference.");
+	}
+	const dir = sessionUiDirectory(directory, "drafts", homeDir);
+	const data = readBounded(imagePath(dir, hash), maxImageBytes);
+	const mime = imageMime(data);
+	if (!mime || createHash("sha256").update(data).digest("hex") !== hash) {
+		throw new Error("This draft image is unavailable.");
+	}
+	return { mime, dataUrl: `data:${mime};base64,${data.toString("base64")}` };
+}
+
 export function attachedImages(directory: string, images: readonly ImageReference[], homeDir?: string): ResponseImagePart[] {
 	return images.map(({ hash }) => {
 		const data = readBounded(imagePath(sessionUiDirectory(directory, "drafts", homeDir), hash), maxImageBytes);

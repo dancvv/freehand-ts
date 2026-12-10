@@ -83,6 +83,7 @@ const webAssets = [
 	"xterm.css",
 	"app-icon.png",
 	"marked-LICENSE.txt",
+	"temml-LICENSE.txt",
 	"xterm-LICENSE.txt",
 	"xterm-addon-fit-LICENSE.txt",
 ];

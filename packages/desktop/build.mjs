@@ -47,6 +47,7 @@ await Promise.all([
 	copyFile(here("assets/app-icon.png"), here("dist/app-icon.png")),
 	...files.map((name) => copyFile(here(`src/${name}`), here(`dist/${name}`))),
 	copyFile(new URL("LICENSE", import.meta.resolve("marked/package.json")), here("dist/marked-LICENSE.txt")),
+	copyFile(new URL("LICENSE", import.meta.resolve("temml/package.json")), here("dist/temml-LICENSE.txt")),
 	copyFile(new URL("LICENSE", import.meta.resolve("@xterm/xterm/package.json")), here("dist/xterm-LICENSE.txt")),
 	copyFile(new URL("LICENSE", import.meta.resolve("@xterm/addon-fit/package.json")), here("dist/xterm-addon-fit-LICENSE.txt")),
 	copyFile(new URL("css/xterm.css", import.meta.resolve("@xterm/xterm/package.json")), here("dist/xterm.css")),

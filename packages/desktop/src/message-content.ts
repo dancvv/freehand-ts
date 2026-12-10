@@ -1,7 +1,16 @@
 import { Marked, type MarkedToken, type Token } from "marked";
 import { button } from "./dom.js";
+import { openImageLightbox, type LightboxImageItem, type OpenImageLightboxOptions } from "./image-lightbox.js";
+import {
+	extractMathFromMarkdown,
+	renderMathElement,
+	serializeMathSelectionForCopy,
+	type ExtractedMath,
+} from "./math-markdown.js";
 import { markdownArtifactPath } from "./project-file-path.js";
 import type { ArtifactImage, DesktopBridge, Entry, Reply } from "./protocol.js";
+
+export { openImageLightbox, type LightboxImageItem, type OpenImageLightboxOptions };
 
 export interface MessageActions {
 	readonly copy: DesktopBridge["copyCode"];
@@ -12,9 +21,24 @@ export interface MessageActions {
 	readonly session: string | undefined;
 }
 
+interface MathRenderContext {
+	readonly expressions: readonly ExtractedMath[];
+	readonly placeholderRe: RegExp;
+}
+
+interface InlineImageHandle {
+	readonly label: string;
+	readonly path: string;
+	getLoaded: () => { readonly dataUrl: string; readonly displayPath: string } | null;
+	loadDataUrl: () => Promise<string>;
+}
+
 const markdown = new Marked({ gfm: true });
 const rendered = new WeakMap<HTMLElement, string>();
 const waitingForSelection = new WeakMap<HTMLElement, () => void>();
+const copyBoundElements = new WeakSet<HTMLElement>();
+const inlineImageHandles = new WeakMap<HTMLElement, InlineImageHandle>();
+
 const builtins = new Set<string>([
 	"blockquote", "br", "checkbox", "code", "codespan", "def", "del", "em", "escape",
 	"heading", "hr", "html", "image", "link", "list", "list_item", "paragraph", "space", "strong", "table", "text",
@@ -22,6 +46,22 @@ const builtins = new Set<string>([
 
 function isBuiltin(token: Token): token is MarkedToken {
 	return builtins.has(token.type);
+}
+
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function bindMathCopyHandler(element: HTMLElement): void {
+	if (copyBoundElements.has(element)) return;
+	copyBoundElements.add(element);
+	element.addEventListener("copy", (event) => {
+		const selection = element.ownerDocument.getSelection();
+		const serialized = serializeMathSelectionForCopy(selection, element);
+		if (serialized === null || !event.clipboardData) return;
+		event.clipboardData.setData("text/plain", serialized);
+		event.preventDefault();
+	});
 }
 
 export function hasTextSelection(element: HTMLElement): boolean {
@@ -34,8 +74,20 @@ export function hasTextSelection(element: HTMLElement): boolean {
 export function renderSafeMarkdown(element: HTMLElement, source: string, actions?: MessageActions): void {
 	const fragment = document.createDocumentFragment();
 	try {
-		appendTokens(fragment, markdown.lexer(source), actions);
+		const extracted = extractMathFromMarkdown(source);
+		const mathCtx: MathRenderContext | undefined =
+			extracted.expressions.length > 0
+				? {
+						expressions: extracted.expressions,
+						placeholderRe: new RegExp(
+							`${escapeRegExp(extracted.sentinelPrefix)}(\\d+)${escapeRegExp(extracted.sentinelSuffix)}`,
+							"g",
+						),
+					}
+				: undefined;
+		appendTokens(fragment, markdown.lexer(extracted.text), actions, mathCtx);
 		element.classList.add("markdown");
+		bindMathCopyHandler(element);
 	} catch {
 		fragment.replaceChildren(document.createTextNode(source));
 		element.classList.remove("markdown");
@@ -117,14 +169,111 @@ export function renderMessageTimeline(options: {
 	return rows;
 }
 
-function appendTokens(parent: ParentNode, tokens: readonly Token[], actions: MessageActions | undefined): void {
-	for (const token of tokens) {
-		const child = renderToken(token, actions);
-		if (child !== null) parent.append(child);
+function appendTextWithMath(
+	parent: ParentNode,
+	text: string,
+	mathCtx: MathRenderContext | undefined,
+): void {
+	if (!text) return;
+	if (!mathCtx) {
+		parent.append(document.createTextNode(text));
+		return;
+	}
+	mathCtx.placeholderRe.lastIndex = 0;
+	let cursor = 0;
+	let match: RegExpExecArray | null;
+	while ((match = mathCtx.placeholderRe.exec(text)) !== null) {
+		if (match.index > cursor) {
+			parent.append(document.createTextNode(text.slice(cursor, match.index)));
+		}
+		const expr = mathCtx.expressions[Number(match[1])];
+		if (expr) {
+			parent.append(renderMathElement(expr));
+		} else {
+			parent.append(document.createTextNode(match[0]));
+		}
+		cursor = match.index + match[0].length;
+	}
+	if (cursor < text.length) {
+		parent.append(document.createTextNode(text.slice(cursor)));
 	}
 }
 
-function renderToken(token: Token, actions: MessageActions | undefined): Node | string | null {
+function renderParagraph(
+	tokens: readonly Token[],
+	actions: MessageActions | undefined,
+	mathCtx: MathRenderContext | undefined,
+): Node {
+	if (!mathCtx) return contentElement("p", tokens, actions, undefined);
+	const temp = document.createDocumentFragment();
+	appendTokens(temp, tokens, actions, mathCtx);
+
+	// Split paragraph cleanly around any block-level display math (<div class="math display">)
+	// so block math is never nested inside <p> while preserving surrounding inline content.
+	const nodes = Array.from(temp.childNodes);
+	const hasBlockMath = nodes.some(
+		(node) => node instanceof HTMLElement && node.tagName === "DIV" && node.classList.contains("math"),
+	);
+	if (!hasBlockMath) {
+		const p = document.createElement("p");
+		p.append(temp);
+		return p;
+	}
+
+	const out = document.createDocumentFragment();
+	let inlineBuf: Node[] = [];
+	const flushParagraph = () => {
+		const meaningful = inlineBuf.some((n) => n.nodeType !== Node.TEXT_NODE || (n.textContent ?? "").trim().length > 0);
+		if (meaningful) {
+			// Trim stray single leading/trailing newlines left at the boundary around block math.
+			const first = inlineBuf[0];
+			if (first?.nodeType === Node.TEXT_NODE && first.textContent) {
+				first.textContent = first.textContent.replace(/^\n+/, "");
+			}
+			const last = inlineBuf.at(-1);
+			if (last?.nodeType === Node.TEXT_NODE && last.textContent) {
+				last.textContent = last.textContent.replace(/\n+$/, "");
+			}
+			const p = document.createElement("p");
+			p.append(...inlineBuf);
+			out.append(p);
+		}
+		inlineBuf = [];
+	};
+	for (const node of nodes) {
+		if (node instanceof HTMLElement && node.tagName === "DIV" && node.classList.contains("math")) {
+			flushParagraph();
+			out.append(node);
+		} else {
+			inlineBuf.push(node);
+		}
+	}
+	flushParagraph();
+	return out;
+}
+
+function appendTokens(
+	parent: ParentNode,
+	tokens: readonly Token[],
+	actions: MessageActions | undefined,
+	mathCtx: MathRenderContext | undefined,
+): void {
+	for (const token of tokens) {
+		const child = renderToken(token, actions, mathCtx);
+		if (child === null) continue;
+		if (typeof child === "string") {
+			appendTextWithMath(parent, child, mathCtx);
+		} else {
+			parent.append(child);
+		}
+	}
+}
+
+function renderToken(
+	token: Token,
+	actions: MessageActions | undefined,
+	mathCtx: MathRenderContext | undefined,
+): Node | string | null {
 	if (!isBuiltin(token)) return token.raw;
 	switch (token.type) {
 		case "space":
@@ -134,16 +283,21 @@ function renderToken(token: Token, actions: MessageActions | undefined): Node | 
 		case "hr":
 			return document.createElement(token.type);
 		case "heading":
-			return contentElement("h" + token.depth, token.tokens, actions);
+			return contentElement("h" + token.depth, token.tokens, actions, mathCtx);
 		case "paragraph":
-			return contentElement("p", token.tokens, actions);
+			return renderParagraph(token.tokens, actions, mathCtx);
 		case "text":
-			return token.tokens ? contentElement("span", token.tokens, actions) : token.text;
+			if (token.tokens) {
+				const fragment = document.createDocumentFragment();
+				appendTokens(fragment, token.tokens, actions, mathCtx);
+				return fragment;
+			}
+			return token.text;
 		case "blockquote":
 		case "strong":
 		case "em":
 		case "del":
-			return contentElement(token.type, token.tokens, actions);
+			return contentElement(token.type, token.tokens, actions, mathCtx);
 		case "escape":
 			return token.text;
 		case "html":
@@ -158,7 +312,7 @@ function renderToken(token: Token, actions: MessageActions | undefined): Node | 
 		case "list": {
 			const list = token.ordered ? document.createElement("ol") : document.createElement("ul");
 			if (list instanceof HTMLOListElement && typeof token.start === "number") list.start = token.start;
-			list.append(...token.items.map((item) => contentElement("li", item.tokens, actions)));
+			list.append(...token.items.map((item) => contentElement("li", item.tokens, actions, mathCtx)));
 			return list;
 		}
 		case "checkbox": {
@@ -172,7 +326,7 @@ function renderToken(token: Token, actions: MessageActions | undefined): Node | 
 		case "table": {
 			const row = (cells: typeof token.header, cell: "th" | "td") => {
 				const tr = document.createElement("tr");
-				tr.append(...cells.map(({ tokens }) => contentElement(cell, tokens, actions)));
+				tr.append(...cells.map(({ tokens }) => contentElement(cell, tokens, actions, mathCtx)));
 				return tr;
 			};
 			const scroll = document.createElement("div");
@@ -207,13 +361,18 @@ function renderToken(token: Token, actions: MessageActions | undefined): Node | 
 			return inlineImage(actions, actions.session, path, label);
 		}
 		case "list_item":
-			return contentElement("li", token.tokens, actions);
+			return contentElement("li", token.tokens, actions, mathCtx);
 	}
 }
 
-function contentElement(tag: string, tokens: readonly Token[], actions: MessageActions | undefined): HTMLElement {
+function contentElement(
+	tag: string,
+	tokens: readonly Token[],
+	actions: MessageActions | undefined,
+	mathCtx: MathRenderContext | undefined,
+): HTMLElement {
 	const element = document.createElement(tag);
-	appendTokens(element, tokens, actions);
+	appendTokens(element, tokens, actions, mathCtx);
 	return element;
 }
 
@@ -264,6 +423,36 @@ function codeBlock(source: string, language: string | undefined, actions: Messag
 	return block;
 }
 
+function collectReplyLightboxGroup(
+	figure: HTMLElement,
+	fallbackItem: LightboxImageItem,
+): { readonly images: readonly LightboxImageItem[]; readonly initialIndex: number } {
+	const scope = figure.closest<HTMLElement>("article.message.assistant, .preview-markdown, .markdown");
+	if (!scope) {
+		return { images: [fallbackItem], initialIndex: 0 };
+	}
+	const figures = Array.from(scope.querySelectorAll<HTMLElement>("figure.markdown-image-figure"));
+	const items: LightboxImageItem[] = [];
+	let initialIndex = -1;
+	for (const candidate of figures) {
+		const handle = inlineImageHandles.get(candidate);
+		if (!handle) continue;
+		const loaded = handle.getLoaded();
+		if (candidate === figure) {
+			initialIndex = items.length;
+		}
+		items.push({
+			...(loaded ? { dataUrl: loaded.dataUrl } : { load: handle.loadDataUrl }),
+			label: handle.label,
+			displayPath: loaded?.displayPath ?? handle.path,
+		});
+	}
+	if (initialIndex < 0 || items.length === 0) {
+		return { images: [fallbackItem], initialIndex: 0 };
+	}
+	return { images: items, initialIndex };
+}
+
 function inlineImage(actions: MessageActions, session: string, path: string, label: string): HTMLElement {
 	const figure = document.createElement("figure");
 	figure.className = "markdown-image-figure";
@@ -283,27 +472,45 @@ function inlineImage(actions: MessageActions, session: string, path: string, lab
 	figure.append(trigger);
 
 	let loaded: { readonly dataUrl: string; readonly displayPath: string } | null = null;
+	let loadPromise: Promise<{ readonly dataUrl: string; readonly displayPath: string }> | null = null;
+
+	const load = (): Promise<{ readonly dataUrl: string; readonly displayPath: string }> => {
+		if (loadPromise) return loadPromise;
+		loadPromise = (async () => {
+			if (actions.loadImage) {
+				const reply = await actions.loadImage(session, path);
+				if (!reply.ok) throw new Error(reply.error);
+				return { dataUrl: reply.data.dataUrl, displayPath: reply.data.displayPath };
+			}
+			const reply = await actions.preview(session, path);
+			if (!reply.ok) throw new Error(reply.error);
+			if (reply.data.kind !== "image") throw new Error("That file is not a supported raster image.");
+			return { dataUrl: reply.data.dataUrl, displayPath: path };
+		})();
+		return loadPromise;
+	};
+
+	const handle: InlineImageHandle = {
+		label,
+		path,
+		getLoaded: () => loaded,
+		loadDataUrl: async () => (await load()).dataUrl,
+	};
+	inlineImageHandles.set(figure, handle);
+
 	trigger.addEventListener("click", () => {
 		if (!loaded) return;
-		openImageLightbox({
+		const group = collectReplyLightboxGroup(figure, {
 			dataUrl: loaded.dataUrl,
 			label,
 			displayPath: loaded.displayPath,
+		});
+		openImageLightbox({
+			images: group.images,
+			initialIndex: group.initialIndex,
 			returnFocusTo: trigger,
 		});
 	});
-
-	const load = async (): Promise<{ readonly dataUrl: string; readonly displayPath: string }> => {
-		if (actions.loadImage) {
-			const reply = await actions.loadImage(session, path);
-			if (!reply.ok) throw new Error(reply.error);
-			return { dataUrl: reply.data.dataUrl, displayPath: reply.data.displayPath };
-		}
-		const reply = await actions.preview(session, path);
-		if (!reply.ok) throw new Error(reply.error);
-		if (reply.data.kind !== "image") throw new Error("That file is not a supported raster image.");
-		return { dataUrl: reply.data.dataUrl, displayPath: path };
-	};
 
 	void load().then((result) => {
 		if (!figure.isConnected) return;
@@ -327,95 +534,6 @@ function inlineImage(actions: MessageActions, session: string, path: string, lab
 	});
 
 	return figure;
-}
-
-export function openImageLightbox(options: {
-	readonly dataUrl: string;
-	readonly label: string;
-	readonly displayPath: string;
-	readonly returnFocusTo: HTMLElement | null;
-}): void {
-	const existing = document.getElementById("image-lightbox");
-	if (existing instanceof HTMLDialogElement) existing.close();
-
-	const dialog = document.createElement("dialog");
-	dialog.id = "image-lightbox";
-	dialog.className = "image-lightbox";
-	dialog.setAttribute("aria-label", "Image preview");
-
-	let scale = 1;
-	const img = document.createElement("img");
-	img.className = "image-lightbox-img";
-	img.alt = options.label;
-	img.src = options.dataUrl;
-
-	const zoomLevel = document.createElement("span");
-	zoomLevel.className = "image-lightbox-zoom";
-	const applyZoom = (next: number) => {
-		scale = Math.min(4, Math.max(0.5, Number(next.toFixed(2))));
-		img.style.transform = scale === 1 ? "" : `scale(${scale})`;
-		zoomLevel.textContent = `${Math.round(scale * 100)}%`;
-	};
-
-	const header = document.createElement("header");
-	header.className = "image-lightbox-header";
-	const titleWrap = document.createElement("div");
-	titleWrap.className = "image-lightbox-title";
-	const title = document.createElement("strong");
-	title.textContent = options.label;
-	const subtitle = document.createElement("code");
-	subtitle.textContent = options.displayPath;
-	titleWrap.append(title, subtitle);
-
-	const controls = document.createElement("div");
-	controls.className = "image-lightbox-controls";
-	const zoomOut = button("−", "markdown-copy");
-	zoomOut.setAttribute("aria-label", "Zoom out");
-	zoomOut.addEventListener("click", () => applyZoom(scale - 0.25));
-	const zoomReset = button("Reset", "markdown-copy");
-	zoomReset.setAttribute("aria-label", "Reset zoom");
-	zoomReset.addEventListener("click", () => applyZoom(1));
-	const zoomIn = button("+", "markdown-copy");
-	zoomIn.setAttribute("aria-label", "Zoom in");
-	zoomIn.addEventListener("click", () => applyZoom(scale + 0.25));
-	const close = button("Close preview", "markdown-copy");
-	close.addEventListener("click", () => dialog.close());
-	controls.append(zoomOut, zoomLevel, zoomIn, zoomReset, close);
-	header.append(titleWrap, controls);
-
-	const stage = document.createElement("div");
-	stage.className = "image-lightbox-stage";
-	stage.append(img);
-
-	dialog.append(header, stage);
-	dialog.addEventListener("click", (event) => {
-		if (event.target === dialog || event.target === stage) dialog.close();
-	});
-	dialog.addEventListener("keydown", (event) => {
-		if (event.key === "Escape") {
-			event.stopPropagation();
-		} else if (event.key === "+" || event.key === "=") {
-			event.preventDefault();
-			applyZoom(scale + 0.25);
-		} else if (event.key === "-") {
-			event.preventDefault();
-			applyZoom(scale - 0.25);
-		} else if (event.key === "0") {
-			event.preventDefault();
-			applyZoom(1);
-		}
-	});
-	dialog.addEventListener("close", () => {
-		dialog.remove();
-		if (options.returnFocusTo?.isConnected) {
-			options.returnFocusTo.focus({ preventScroll: true });
-		}
-	}, { once: true });
-
-	applyZoom(1);
-	document.body.append(dialog);
-	dialog.showModal();
-	close.focus({ preventScroll: true });
 }
 
 function openFallbackPreview(actions: MessageActions, session: string, path: string, label: string): void {
