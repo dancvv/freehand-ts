@@ -21,37 +21,29 @@ export interface SessionToolOutputLocation {
 	readonly fileName: string;
 }
 
-/**
- * Resolves `<sessionDir>/log` only when it is a real directory (not a symlink) inside
- * the canonicalized session directory.
- */
-export function resolveSessionLogDir(sessionDir: string): string | null {
-	if (!sessionDir) return null;
-	let realSession: string;
+function regularDirectory(path: string): boolean {
 	try {
-		const sessionStat = lstatSync(sessionDir, { throwIfNoEntry: false });
-		if (!sessionStat?.isDirectory()) return null;
-		realSession = realpathSync(sessionDir);
+		return lstatSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+export function resolveSessionLogDir(sessionDir: string): string | null {
+	if (!sessionDir || !regularDirectory(sessionDir)) return null;
+	try {
+		const logDir = join(realpathSync(sessionDir), "log");
+		return regularDirectory(logDir) ? logDir : null;
 	} catch {
 		return null;
 	}
-	const logDir = join(realSession, "log");
-	const logStat = lstatSync(logDir, { throwIfNoEntry: false });
-	if (!logStat || !logStat.isDirectory() || logStat.isSymbolicLink()) return null;
-	return logDir;
 }
 
-/**
- * Resolves `<sessionDir>/log/outputs` only when both `log` and `outputs` are real directories
- * (never symlinks) inside the current session.
- */
 export function resolveSessionOutputsDir(sessionDir: string): string | null {
 	const logDir = resolveSessionLogDir(sessionDir);
 	if (!logDir) return null;
 	const outDir = join(logDir, "outputs");
-	const outStat = lstatSync(outDir, { throwIfNoEntry: false });
-	if (!outStat || !outStat.isDirectory() || outStat.isSymbolicLink()) return null;
-	return outDir;
+	return regularDirectory(outDir) ? outDir : null;
 }
 
 /**
