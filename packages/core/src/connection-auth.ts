@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { AuthStore, NeedLoginError } from "./auth.js";
 import { CLOUD_PRESETS, cloudEndpoint, isCloudKeyForEndpoint } from "./cloud-presets.js";
 import { abortable, googleAdcCredentials, type GoogleAdcCredentials } from "./google-adc.js";
@@ -47,6 +48,21 @@ export function validateCredentialTarget(cfg: Connection): void {
 	) {
 		throw new Error("The saved cloud key belongs to a different endpoint. Choose the key for this connection.");
 	}
+}
+
+export function cloudProfileKeyName(baseKeyName: string, profileId: string): string {
+	const tag = createHash("sha256").update(profileId).digest("hex").slice(0, 12).toUpperCase();
+	const maxSuffix = Math.max(4, 100 - baseKeyName.length - 2);
+	if (maxSuffix <= 12) {
+		return `${baseKeyName}__${tag.slice(0, maxSuffix)}`;
+	}
+	const rawPrefix = profileId
+		.toUpperCase()
+		.replace(/[^A-Z0-9]+/g, "_")
+		.replace(/^_+|_+$/g, "");
+	const prefixBudget = Math.min(16, maxSuffix - 13);
+	const prefix = rawPrefix.slice(0, prefixBudget).replace(/_+$/, "");
+	return prefix ? `${baseKeyName}__${prefix}_${tag}` : `${baseKeyName}__${tag}`;
 }
 
 export function connectionApiKey(cfg: Connection, store: AuthStore): string | null {
