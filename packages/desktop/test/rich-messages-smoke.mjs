@@ -185,7 +185,9 @@ try {
 	process.env.FREEHANDTS_HOME = home;
 	process.env.FREEHANDTS_NO_SYSTEM_PROXY = "1";
 
+	let ticketClock = Date.now();
 	webServer = await startWebServer({
+		ticketOptions: { now: () => ticketClock },
 		host: "127.0.0.1",
 		port: 0,
 		projectDir: project,
@@ -313,6 +315,14 @@ try {
 	assert.equal(await firstAssistant.locator("math").count(), 0);
 
 	// Complete the rich math + assistant images reply
+	let expiredTicket;
+	await page.route("**/api/artifact-image?**", async (route) => {
+		if (!expiredTicket) {
+			expiredTicket = new URL(route.request().url()).searchParams.get("ticket");
+			ticketClock += 301_000;
+		}
+		await route.continue();
+	});
 	holdFirstReply.resolve();
 	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15000 });
 
@@ -402,7 +412,10 @@ try {
 
 	// 4. Verify assistant grouped images (strictly scoped to assistant reply, not user images)
 	const assistantImages = firstAssistant.locator(".markdown-image-trigger img.markdown-inline-image");
+	await firstAssistant.locator(".markdown-image-trigger").first().scrollIntoViewIfNeeded();
 	await expect(assistantImages).toHaveCount(2);
+	assert.ok(expiredTicket, "the first image GET exercised ticket expiry");
+	assert.ok((await assistantImages.evaluateAll((imgs) => imgs.map((img) => img.naturalWidth))).every((w) => w > 0));
 	await firstAssistant.locator(".markdown-image-trigger").first().click();
 	await expect(lightbox).toBeVisible();
 	await expect(lightbox.locator(".image-lightbox-count")).toHaveText("1 / 2");
@@ -452,6 +465,7 @@ try {
 
 	// Turn 1 restored images remain grouped (3 images)
 	await expect(page.locator("article.message.user")).toHaveCount(1);
+	await page.locator("article.message.user .user-image-trigger").first().scrollIntoViewIfNeeded();
 	await expect(page.locator("article.message.user .user-image-thumb")).toHaveCount(3);
 
 	// Replace rewound turn with 2 new images
@@ -480,7 +494,9 @@ try {
 	const fresh2 = await openTempContext();
 	const userTurns = fresh2.page.locator("article.message.user");
 	await expect(userTurns).toHaveCount(2);
+	await userTurns.nth(0).locator(".user-image-trigger").first().scrollIntoViewIfNeeded();
 	await expect(userTurns.nth(0).locator(".user-image-thumb")).toHaveCount(3);
+	await userTurns.nth(1).locator(".user-image-trigger").first().scrollIntoViewIfNeeded();
 	await expect(userTurns.nth(1).locator(".user-image-thumb")).toHaveCount(2);
 
 	await userTurns.nth(1).locator(".user-image-trigger").first().click();
@@ -492,6 +508,49 @@ try {
 	await expect(freshLightbox2.locator(".image-lightbox-count")).toHaveText("2 / 2");
 	await expect.poll(() => freshLightbox2.locator(".image-lightbox-img").evaluate((el) => el.naturalWidth)).toBe(140);
 	await fresh2.page.keyboard.press("Escape");
+
+	// Cold restoration after a transient failure. The user can retry in the open gallery without a reconnect/reload.
+	const [firstImageFile, secondImageFile] = await fresh2.page.evaluate(async () => {
+		const workspace = (await window.freehand.view()).data;
+		return workspace.session.entries.filter((entry) => entry.kind === "user").map((entry) => entry.images[0].file);
+	});
+	assert.ok(secondImageFile);
+	let offline = true;
+	let firstReads = 0;
+	await fresh2.page.addInitScript(() => {
+		// Reserve a long reply between the two image turns before the page restores its scroll position.
+		const style = document.createElement("style");
+		style.textContent = "article.message.assistant { min-height: 350vh; }";
+		document.addEventListener("DOMContentLoaded", () => document.head.append(style), { once: true });
+	});
+	await fresh2.page.route("**/api/rpc/*", async (route) => {
+		const file = decodeURIComponent(route.request().url()).endsWith("/freehand:session-image")
+			? route.request().postDataJSON()?.value?.ref?.file : undefined;
+		if (file === firstImageFile) firstReads += 1;
+		if (offline && file === secondImageFile) {
+			await route.abort("internetdisconnected");
+		} else {
+			await route.continue();
+		}
+	});
+	await fresh2.page.reload({ waitUntil: "domcontentloaded" });
+	const retryThumb = userTurns.nth(1).locator(".user-image-trigger").first();
+	await retryThumb.scrollIntoViewIfNeeded();
+	await expect(retryThumb.locator(".user-image-error")).toBeVisible();
+	assert.equal(firstReads, 0, "the earlier offscreen turn should not fetch its full-size image");
+	await retryThumb.click();
+	await expect(freshLightbox2.locator(".image-lightbox-error")).toBeVisible();
+	offline = false;
+	await freshLightbox2.getByRole("button", { name: "Retry" }).click();
+	await expect.poll(() => freshLightbox2.locator(".image-lightbox-img").evaluate((el) => el.naturalWidth)).toBe(300);
+	await fresh2.page.keyboard.press("Escape");
+	await retryThumb.click();
+	await expect(retryThumb.locator(".user-image-thumb")).toHaveCount(1);
+	await fresh2.page.keyboard.press("Escape");
+
+	await userTurns.first().locator(".user-image-trigger").first().scrollIntoViewIfNeeded();
+	await expect(userTurns.first().locator(".user-image-thumb")).toHaveCount(3);
+	assert.ok(firstReads > 0);
 
 	// 6. Verify scoped image endpoint rejects traversal, cross-session, and missing hashes
 	const hostileChecks = await fresh2.page.evaluate(async (sessionId) => {
