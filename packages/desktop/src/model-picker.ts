@@ -615,6 +615,7 @@ export class ModelPicker {
 		const provider = this.currentProvider === "openai-responses" ? "OpenAI Responses"
 			: this.currentProvider === "openai-chat" ? "OpenAI Chat"
 			: this.currentProvider === "anthropic" ? "Anthropic"
+			: this.currentProvider === "copilot" ? "GitHub Copilot"
 			: this.currentProvider === "gemini" ? "Gemini"
 			: null;
 		const scope = document.createElement("span");

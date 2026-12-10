@@ -558,7 +558,7 @@ export class Agent {
 	private steerFn: ((text: string) => boolean) | null = null;
 	private wsDisabled = false;
 	private responseStarted = false;
-	private lastTransport: "http" | "websocket" = "http";
+	private lastTransport: "http" | "websocket" | "copilot-sdk" = "http";
 	private noStreamOptions = false;
 	private inbox: PendingMessage[] = [];
 	private activeReqNum: number | null = null;
@@ -1284,6 +1284,7 @@ export class Agent {
 		};
 
 		const ctx: ProviderSendContext = {
+			homeDir: this.authStore.root,
 			allowLocalImage: (path) => this.bashExecutor.allowLocalImage?.(path, this.cfg.workdir, this.sessionDir) ?? true,
 			cfg: request.cfg,
 			prompt: request.prompt,
@@ -2089,6 +2090,9 @@ export class Agent {
 		const detail = /[.!?]$|https?:\/\/\S+$/.test(rawDetail) ? rawDetail : `${rawDetail}.`;
 		const retried = exc.retriedSec > 0 ? `, still after retrying for ${Math.round(exc.retriedSec)}s` : "";
 		if (exc.status === 0) return `No answer from ${host}${retried}: ${detail}`;
+		if (exc.status === 401 && this.cfg.provider === "copilot") {
+			return "GitHub Copilot sign-in expired. Run `fht login copilot`.";
+		}
 		if (exc.status === 401) {
 			if (this.meta.auth === "google") {
 				return `${host} did not accept the Google Cloud sign-in (HTTP 401): ${detail} Run gcloud auth application-default login or check workload identity permissions.`;

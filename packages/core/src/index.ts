@@ -2,6 +2,27 @@ export * from "./agent.js";
 export * from "./auth.js";
 export * from "./calltrace.js";
 export * from "./compaction.js";
+export {
+	COPILOT_SDK_VERSION,
+	CopilotError,
+	copilotAvailable,
+	copilotInstallHint,
+	copilotLogin,
+	copilotLogout,
+	copilotModels,
+	copilotReady,
+	copilotStatus,
+	copilotStorageNotice,
+	copilotStoragePath,
+	hasCopilotEnvToken,
+	readCachedCopilotStatus,
+	type CopilotHistoryAttachment,
+	type CopilotHistoryEvent,
+	type CopilotHistoryToolRequest,
+	type CopilotLoginOptions,
+	type CopilotModelEntry,
+	type CopilotStatus,
+} from "./copilot-sdk.js";
 export * from "./executor.js";
 export * from "./media.js";
 export * from "./pricing.js";

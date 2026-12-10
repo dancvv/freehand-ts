@@ -34,7 +34,8 @@ export function parseConnectionId(raw: string): ConnectionId {
 	return trimmed as ConnectionId;
 }
 
-export type ProviderName = "openai-responses" | "anthropic" | "gemini" | "openai-chat";
+export type ProviderName = "openai-responses" | "anthropic" | "gemini" | "openai-chat" | "copilot";
+export const COPILOT_ENDPOINT = "https://api.githubcopilot.com";
 export type AuthMode = "auto" | "chatgpt" | "google" | "api_key" | "none";
 export type ReasoningEffort = "none" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ReasoningSummaryMode = "auto" | "concise" | "detailed" | null;
@@ -174,7 +175,8 @@ export function isProviderName(value: unknown): value is ProviderName {
 		value === "openai-responses" ||
 		value === "anthropic" ||
 		value === "gemini" ||
-		value === "openai-chat"
+		value === "openai-chat" ||
+		value === "copilot"
 	);
 }
 
@@ -439,6 +441,22 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 	}
 	if (cfg.auth === "google" && raw["gateway"]) {
 		throw new Error("Google ADC requires a direct Vertex AI endpoint.");
+	}
+	if (cfg.provider === "copilot") {
+		if (raw["api_base"] === undefined) cfg.api_base = COPILOT_ENDPOINT;
+		if (raw["model"] === undefined) cfg.model = "auto";
+		if (raw["api_key_env"] === undefined) cfg.api_key_env = "COPILOT_GITHUB_TOKEN";
+		if (
+			raw["gateway"] ||
+			cfg.api_base.replace(/\/+$/, "") !== COPILOT_ENDPOINT ||
+			cfg.auth !== "auto" ||
+			Object.keys(cfg.request_extra ?? {}).length > 0 ||
+			cfg.max_output_tokens != null
+		) {
+			throw new Error(
+				"GitHub Copilot uses its SDK account and endpoint. Remove custom authentication, gateway, request fields and output-token limits.",
+			);
+		}
 	}
 	return cfg;
 }

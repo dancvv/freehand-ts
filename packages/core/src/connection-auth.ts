@@ -2,7 +2,7 @@ import { AuthStore, NeedLoginError } from "./auth.js";
 import { CLOUD_PRESETS, cloudEndpoint, isCloudKeyForEndpoint } from "./cloud-presets.js";
 import { abortable, googleAdcCredentials, type GoogleAdcCredentials } from "./google-adc.js";
 import { getProvider } from "./providers/index.js";
-import type { AgentConfig } from "./types.js";
+import { COPILOT_ENDPOINT, type AgentConfig } from "./types.js";
 
 export type CredentialKind = "chatgpt" | "api_key" | "google" | "none";
 type Connection = Pick<AgentConfig, "provider" | "api_base" | "api_key_env" | "auth">;
@@ -22,6 +22,12 @@ export function planSignsConfig(cfg: Connection, store: AuthStore): boolean {
 }
 
 export function validateCredentialTarget(cfg: Connection): void {
+	if (cfg.provider === "copilot") {
+		if (cfg.auth !== "auto" || (cfg.api_base || COPILOT_ENDPOINT).replace(/\/+$/, "") !== COPILOT_ENDPOINT) {
+			throw new Error("GitHub Copilot uses its SDK account and endpoint.");
+		}
+		return;
+	}
 	const route = cloudEndpoint(cfg.api_base, cfg.provider);
 	if (cfg.auth === "google" && route?.spec.key !== null) {
 		throw new Error("Google ADC requires a Google Vertex AI project endpoint and its matching API protocol.");
@@ -63,6 +69,9 @@ export async function resolveConnectionCredentials(
 ): Promise<{ readonly token: string | null; readonly kind: CredentialKind; readonly quotaProjectId?: string }> {
 	options?.signal?.throwIfAborted();
 	validateCredentialTarget(cfg);
+	if (cfg.provider === "copilot") {
+		return { token: null, kind: "none" };
+	}
 	if (cfg.auth === "google") {
 		const refresh = options?.forceRefresh ?? false;
 		if (options?.googleToken) {
