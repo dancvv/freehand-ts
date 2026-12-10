@@ -1420,3 +1420,175 @@ progress::-webkit-progress-value { background: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
 	* { animation: none !important; transition: none !important; }
 }
+
+/* ---- Plan Limits & External Editor ---- */
+.plan-limits-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+.plan-limit-title {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.plan-limit-plan {
+	text-transform: capitalize;
+}
+.plan-limit-source {
+	font-size: 12px;
+	color: var(--muted);
+}
+.plan-limit-windows {
+	display: grid;
+	gap: 8px;
+	margin: 10px 0 6px;
+}
+.plan-limit-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 8px 10px;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	background: var(--surface);
+}
+.plan-limit-what {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+.plan-limit-meter {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	white-space: nowrap;
+}
+.plan-limit-left {
+	font-size: 12.5px;
+	font-weight: 600;
+}
+.plan-quota-ring {
+	--left: 0;
+	width: 16px;
+	height: 16px;
+	border-radius: 50%;
+	flex: none;
+	background: conic-gradient(var(--accent) calc(var(--left) * 1%), var(--line) 0);
+	-webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
+	mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
+}
+.plan-quota-ring.is-low {
+	background: conic-gradient(var(--danger) calc(var(--left) * 1%), var(--line) 0);
+}
+.plan-limit-steps {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	margin-top: 6px;
+}
+.plan-limit-cmd {
+	font-size: 12px;
+	padding: 3px 8px;
+	border-radius: 6px;
+	background: var(--code);
+	border: 1px solid var(--line);
+}
+.plan-limit-foot {
+	margin-top: 8px;
+}
+.rail-limits {
+	padding: 6px 8px 2px;
+	border-top: 1px solid var(--line);
+}
+.rail-limits-details {
+	border-radius: 8px;
+	background: var(--surface);
+	border: 1px solid var(--line);
+	padding: 6px 8px;
+}
+.rail-limits-summary {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	cursor: pointer;
+	list-style: none;
+	font-size: 12px;
+}
+.rail-limits-summary::-webkit-details-marker {
+	display: none;
+}
+.rail-limits-summary-main {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+.rail-limits-name {
+	font-weight: 600;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.rail-limits-badge {
+	font-size: 11px;
+	color: var(--muted);
+	white-space: nowrap;
+}
+.rail-limits-body {
+	margin-top: 8px;
+	padding-top: 6px;
+	border-top: 1px solid var(--line);
+	display: grid;
+	gap: 4px;
+	font-size: 11.5px;
+}
+.rail-limits-meta {
+	margin: 0 0 2px;
+	color: var(--muted);
+	word-break: break-word;
+}
+.rail-limits-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+.rail-limits-what {
+	flex: 1;
+	min-width: 0;
+}
+.rail-limits-left {
+	font-weight: 600;
+	white-space: nowrap;
+}
+.rail-limits-when {
+	padding-left: 22px;
+	font-size: 11px;
+	color: var(--muted);
+}
+.rail-limits-note {
+	margin: 0;
+	color: var(--muted);
+}
+.rail-limits-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 6px;
+	margin-top: 4px;
+}
+.wb-preview-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+.review-open-editor {
+	margin-left: auto;
+	font-size: 11.5px;
+	padding: 2px 8px;
+}

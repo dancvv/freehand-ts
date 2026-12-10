@@ -1,4 +1,5 @@
 import { el, errorMessage, requireSelector as req } from "./dom.js";
+import { t } from "./i18n.js";
 import type { DesktopBridge, ProjectPreview, ProjectWorkbenchTarget } from "./protocol.js";
 import type { ProjectWorkbenchState } from "./project-workbench.js";
 
@@ -23,6 +24,7 @@ export interface ProjectWorkbenchFilesOptions {
 	readonly initialState: ProjectWorkbenchState;
 	readonly insertPath: (path: string, target: ProjectWorkbenchTarget) => boolean;
 	readonly onNewSession: () => void;
+	readonly onOpenInEditor?: (target: ProjectWorkbenchTarget, path: string, line?: number) => void;
 }
 
 const FILES_BODY_HTML = `
@@ -51,7 +53,10 @@ const FILES_BODY_HTML = `
 					<strong class="wb-preview-name"></strong>
 					<code class="wb-preview-path"></code>
 				</div>
-				<button type="button" class="primary wb-add-path">Add path to draft</button>
+				<div class="wb-preview-actions">
+					<button type="button" class="outline wb-open-editor" hidden>Open in editor</button>
+					<button type="button" class="primary wb-add-path">Add path to draft</button>
+				</div>
 			</div>
 			<div class="wb-preview-hint" hidden>
 				<span class="wb-muted" data-role="hint-text"></span>
@@ -85,6 +90,7 @@ export class ProjectWorkbenchFiles {
 	private readonly api: DesktopBridge;
 	private readonly insertPath: (path: string, target: ProjectWorkbenchTarget) => boolean;
 	private readonly onNewSession: () => void;
+	private readonly onOpenInEditor?: ProjectWorkbenchFilesOptions["onOpenInEditor"];
 
 	private readonly searchInput: HTMLInputElement;
 	private readonly searchClear: HTMLButtonElement;
@@ -97,6 +103,7 @@ export class ProjectWorkbenchFiles {
 	private readonly previewContent: HTMLElement;
 	private readonly previewName: HTMLElement;
 	private readonly previewPath: HTMLElement;
+	private readonly openEditorButton: HTMLButtonElement;
 	private readonly addPathButton: HTMLButtonElement;
 	private readonly previewHintRow: HTMLElement;
 	private readonly previewHintText: HTMLElement;
@@ -120,6 +127,7 @@ export class ProjectWorkbenchFiles {
 		this.state = options.initialState;
 		this.insertPath = options.insertPath;
 		this.onNewSession = options.onNewSession;
+		this.onOpenInEditor = options.onOpenInEditor;
 
 		const frag = cloneBody();
 		this.searchInput = req<HTMLInputElement>(frag, ".wb-search-input");
@@ -133,6 +141,7 @@ export class ProjectWorkbenchFiles {
 		this.previewContent = req<HTMLElement>(frag, ".wb-preview-content");
 		this.previewName = req<HTMLElement>(frag, ".wb-preview-name");
 		this.previewPath = req<HTMLElement>(frag, ".wb-preview-path");
+		this.openEditorButton = req<HTMLButtonElement>(frag, ".wb-open-editor");
 		this.addPathButton = req<HTMLButtonElement>(frag, ".wb-add-path");
 		this.previewHintRow = req<HTMLElement>(frag, ".wb-preview-hint");
 		this.previewHintText = req<HTMLElement>(frag, '[data-role="hint-text"]');
@@ -147,6 +156,7 @@ export class ProjectWorkbenchFiles {
 			if (!this.searchQuery && this.currentDir) void this.loadDirectory(pathParent(this.currentDir), true);
 		});
 		this.fileList.addEventListener("keydown", (event) => this.onFileListKeydown(event));
+		this.openEditorButton.addEventListener("click", () => this.onOpenEditor());
 		this.addPathButton.addEventListener("click", () => this.onAddPath());
 		this.previewNewSession.addEventListener("click", () => this.onNewSession());
 
@@ -350,6 +360,13 @@ export class ProjectWorkbenchFiles {
 		this.insertPath(path, target);
 	}
 
+	private onOpenEditor(): void {
+		const target = this.state.context?.target;
+		const path = this.selectedPath();
+		if (!target || !path || !this.onOpenInEditor) return;
+		this.onOpenInEditor(target, path, 1);
+	}
+
 	private onFileListKeydown(event: KeyboardEvent): void {
 		const buttons = Array.from(this.fileList.querySelectorAll<HTMLButtonElement>("button.wb-file-row"));
 		if (!buttons.length) return;
@@ -519,6 +536,10 @@ export class ProjectWorkbenchFiles {
 
 	private paintPreviewControls(): void {
 		const hasSelected = this.previewState.kind !== "none";
+		const canOpenEditor = Boolean(hasSelected && this.state.context && this.onOpenInEditor);
+		this.openEditorButton.hidden = !canOpenEditor;
+		this.openEditorButton.disabled = !canOpenEditor;
+		this.openEditorButton.textContent = t("Open in editor", "在编辑器中打开");
 		this.addPathButton.disabled = !hasSelected || !this.state.canInsertDraft || this.state.busy;
 		this.previewHintRow.hidden = !hasSelected || this.state.canInsertDraft;
 		this.previewHintText.textContent = this.state.insertDisabledReason;

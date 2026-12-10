@@ -129,7 +129,7 @@ try {
 	page.on("pageerror", (error) => problems.push(error));
 	page.on("console", (msg) => {
 		if (msg.type() === "error") {
-			if (allowExpectedBlockedFetch && msg.text().includes("status of 400")) return;
+			if (allowExpectedBlockedFetch && (msg.text().includes("status of 400") || msg.text().includes("status of 401"))) return;
 			consoleErrors.push(msg.text());
 		}
 	});
@@ -156,11 +156,16 @@ try {
 	await expect(page.locator(".assistant .message-text")).toContainText("Worktree artifacts ready:", { timeout: 15_000 });
 	await expect(page.locator("#phase")).toHaveText("Ready", { timeout: 15_000 });
 
-	// 1. Inline image from sibling worktree loads cleanly
+	// 1. Inline image from sibling worktree loads cleanly via short-lived scoped ticket (never master token)
 	const inlineImg = page.locator('.assistant .message-text img.markdown-inline-image[alt="Worktree chart"]');
 	await expect(inlineImg).toBeVisible({ timeout: 10_000 });
-	const imgOk = await inlineImg.evaluate((el) => el.complete && el.naturalWidth > 0 && el.src.startsWith("data:image/png;base64,"));
-	assert.equal(imgOk, true, "Expected sibling worktree inline PNG to load");
+	const imgInfo = await inlineImg.evaluate((el) => ({
+		ok: el.complete && el.naturalWidth > 0,
+		src: el.getAttribute("src") || "",
+	}));
+	assert.equal(imgInfo.ok, true, "Expected sibling worktree inline PNG to load");
+	assert.match(imgInfo.src, /^\/api\/artifact-image\?.*ticket=/);
+	assert.ok(!imgInfo.src.includes(webServer.token), "Image URL must never contain master token");
 
 	// 2. Preview sibling worktree Markdown file with spaces and non-ASCII
 	await page.locator(".assistant .message-text button.markdown-file", { hasText: "Release notes" }).click();
@@ -190,13 +195,19 @@ try {
 		if (!view.ok) throw new Error(view.error);
 		const sid = view.data.session.meter.sessionId;
 		const wid = window.sessionStorage.getItem("freehand_web_window_id") || "";
-		const res = await fetch(
+		const tok = window.sessionStorage.getItem("freehand_web_auth_token") || "";
+		const unauthRes = await fetch(
 			`/api/artifact-download?sessionId=${encodeURIComponent(sid)}&path=${encodeURIComponent(blockedPath)}&windowId=${encodeURIComponent(wid)}`,
-			{ credentials: "same-origin" },
+			{ credentials: "omit" },
 		);
-		return { status: res.status, text: await res.text() };
+		const authedRes = await fetch(
+			`/api/artifact-download?sessionId=${encodeURIComponent(sid)}&path=${encodeURIComponent(blockedPath)}&windowId=${encodeURIComponent(wid)}`,
+			{ credentials: "omit", headers: { Authorization: `Bearer ${tok}` } },
+		);
+		return { unauthStatus: unauthRes.status, status: authedRes.status, text: await authedRes.text() };
 	}, otherSecretPath);
 	allowExpectedBlockedFetch = false;
+	assert.equal(blockedDownloadStatus.unauthStatus, 401);
 	assert.equal(blockedDownloadStatus.status, 400);
 	assert.match(blockedDownloadStatus.text, /outside the session/i);
 

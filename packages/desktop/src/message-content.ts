@@ -1,13 +1,13 @@
 import { Marked, type MarkedToken, type Token } from "marked";
 import { button } from "./dom.js";
-import { markdownArtifactPath } from "./project-file-path.js";
+import { markdownArtifactPath, parseArtifactLinkLocation } from "./project-file-path.js";
 import type { ArtifactImage, DesktopBridge, Entry, Reply } from "./protocol.js";
 
 export interface MessageActions {
 	readonly copy: DesktopBridge["copyCode"];
 	readonly preview: DesktopBridge["projectPreview"];
 	readonly loadImage?: (sessionId: string, path: string) => Promise<Reply<ArtifactImage>>;
-	readonly openDocument?: (sessionId: string, path: string, label: string) => void;
+	readonly openDocument?: (sessionId: string, path: string, label: string, line?: number | null) => void;
 	readonly isCurrentSession?: (sessionId: string) => boolean;
 	readonly session: string | undefined;
 }
@@ -184,16 +184,18 @@ function renderToken(token: Token, actions: MessageActions | undefined): Node | 
 			return scroll;
 		}
 		case "link": {
-			const path = markdownArtifactPath(token.href);
-			if (!path || !actions?.session) return token.text || token.href;
-			const label = token.text || path;
+			const loc = parseArtifactLinkLocation(token.href);
+			if (!loc || !actions?.session) return token.text || token.href;
+			const { path, line } = loc;
+			const label = token.text || (line ? `${path}:${line}` : path);
 			const control = button(label, "markdown-file");
 			control.dataset.artifactPath = path;
-			control.title = `Preview ${path}`;
+			if (line !== null) control.dataset.artifactLine = String(line);
+			control.title = line !== null ? `Preview ${path}:${line}` : `Preview ${path}`;
 			const session = actions.session;
 			control.addEventListener("click", () => {
 				if (actions.openDocument) {
-					actions.openDocument(session, path, label);
+					actions.openDocument(session, path, label, line);
 				} else {
 					openFallbackPreview(actions, session, path, label);
 				}
@@ -314,6 +316,19 @@ function inlineImage(actions: MessageActions, session: string, path: string, lab
 		img.alt = label;
 		img.src = result.dataUrl;
 		img.decoding = "async";
+		let retriedTicket = false;
+		img.addEventListener("error", () => {
+			if (retriedTicket || !figure.isConnected || !img.getAttribute("src")?.startsWith("/api/artifact-image?")) return;
+			retriedTicket = true;
+			void load().then((refreshed) => {
+				if (!figure.isConnected) return;
+				if (actions.isCurrentSession && !actions.isCurrentSession(session)) return;
+				loaded = refreshed;
+				img.src = refreshed.dataUrl;
+			}).catch(() => {
+				/* keep error state if refresh fails */
+			});
+		});
 		trigger.replaceChildren(img);
 	}).catch((error: unknown) => {
 		if (!figure.isConnected) return;

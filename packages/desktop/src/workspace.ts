@@ -6,8 +6,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { freehandHome, isJsonObject, normalizePersistedCost, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
-import { configuredSandboxMode, createSession, fitEffort, folderTrust, modelEfforts, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type WorkspaceFileResults } from "@freehandts/host";
+import { AuthStore, freehandHome, isJsonObject, normalizePersistedCost, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
+import { configuredSandboxMode, createSession, fitEffort, folderTrust, modelEfforts, readChatgptPlanLimits, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type ExternalEditorLauncher, type WorkspaceFileResults } from "@freehandts/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
@@ -52,6 +52,7 @@ import {
 	resolveSessionRoot,
 	runWorkspaceInstructions,
 	runWorkspaceList,
+	runWorkspaceOpenInEditor,
 	runWorkspacePreview,
 	runWorkspaceReadRule,
 	runWorkspaceSaveRule,
@@ -65,7 +66,7 @@ import type { SessionLibraryContext } from "./session-library-core.js";
 import type { UserShellSessionTarget } from "./user-shell-main.js";
 import { checkoutRef, ProjectFolderScope } from "./workspace-project-group.js";
 import { NavigationSessionCache, type ScannedSession } from "./navigation-session-cache.js";
-import type { ConnectionProbeResult, DefaultConnectionSummary, DesktopUpdate, Entry, FollowUp, HistoryPreview, Meter, ProjectGroup, ProjectPreview, ProjectRule, ProjectWorkbenchTarget, RecentSession, Settings, SuggestionResult, ToolOutputLog, ToolState, Update, Workspace, WorkspaceInstructions } from "./protocol.js";
+import type { ConnectionProbeResult, DefaultConnectionSummary, DesktopUpdate, Entry, FollowUp, HistoryPreview, Meter, OpenInEditorResult, PlanLimitsResponse, ProjectGroup, ProjectPreview, ProjectRule, ProjectWorkbenchTarget, RecentSession, Settings, SuggestionResult, ToolOutputLog, ToolState, Update, Workspace, WorkspaceInstructions } from "./protocol.js";
 
 const externalDraftNotice = "This session is already running in another FreeHandTS process. Your message is saved as a draft.";
 
@@ -368,10 +369,17 @@ export class DesktopWorkspace {
 		} catch {
 			defaultConnection = undefined;
 		}
+		let chatgptSignedIn = false;
+		try {
+			chatgptSignedIn = new AuthStore(this.home).hasLogin();
+		} catch {
+			chatgptSignedIn = false;
+		}
 		return {
 			windowId: this.currentWindowId(),
 			revision: this.revision,
 			...(defaultConnection !== undefined ? { defaultConnection } : {}),
+			chatgptSignedIn,
 			project: this.project,
 			projects: [...this.projects],
 			projectGroups: groups,
@@ -603,6 +611,57 @@ export class DesktopWorkspace {
 
 	public workspaceSaveRule(request: unknown): Promise<ProjectRule> {
 		return runWorkspaceSaveRule(() => this.workbenchState(), (action) => this.withRuleSave(action), request);
+	}
+
+	public async openInEditor(
+		request: unknown,
+		options: { readonly protectedRoots?: readonly string[]; readonly launcher?: ExternalEditorLauncher } = {},
+	): Promise<OpenInEditorResult> {
+		let defaultEditor: unknown;
+		try {
+			defaultEditor = readSettings(this.home)["editor"];
+		} catch {
+			defaultEditor = undefined;
+		}
+		return await runWorkspaceOpenInEditor(() => this.workbenchState(), request, {
+			defaultEditor,
+			...(options.protectedRoots ? { protectedRoots: options.protectedRoots } : {}),
+			...(options.launcher ? { launcher: options.launcher } : {}),
+		});
+	}
+
+	public async planLimits(request?: unknown): Promise<PlanLimitsResponse> {
+		const fresh = isJsonObject(request) && request["fresh"] === true;
+		let hasChatgpt = false;
+		try {
+			if (new AuthStore(this.home).hasLogin()) {
+				hasChatgpt = true;
+			}
+		} catch {
+			/* ignore auth store read failure */
+		}
+		if (!hasChatgpt) {
+			try {
+				if (readDefaultConnectionSummary(this.home).auth === "chatgpt") {
+					hasChatgpt = true;
+				}
+			} catch {
+				/* ignore */
+			}
+		}
+		if (!hasChatgpt && this.selected) {
+			try {
+				const cfg = readSessionConfig(sessionPath(this.root, this.selected));
+				if (cfg["auth"] === "chatgpt") hasChatgpt = true;
+			} catch {
+				/* ignore */
+			}
+		}
+		if (!hasChatgpt) {
+			return { items: [] };
+		}
+		const item = await readChatgptPlanLimits({ fresh });
+		return { items: [item] };
 	}
 
 	public async applyTrust(path: string, trusted: boolean, selectProject: boolean): Promise<Workspace> {
@@ -1439,6 +1498,7 @@ export class DesktopWorkspace {
 			home: this.home,
 			root: this.root,
 			project: this.project,
+			registeredProjects: [...this.projects],
 			selected: this.selected,
 			selection: this.selection,
 		};
