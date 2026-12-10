@@ -117,18 +117,16 @@ test("Desktop & Web Copilot auth enforces plaintext consent, surfaces device cod
 		await server.close();
 	});
 
-	// Bootstrap auth cookie/session from server launchUrl.
-	const bootstrapRes = await fetch(server.launchUrl, { redirect: "manual" });
-	const rawCookie = bootstrapRes.headers.get("set-cookie") ?? "";
-	const cookie = rawCookie.split(";")[0] ?? "";
-	assert.ok(cookie.length > 0, "Expected web session cookie");
+	const launch = new URL(server.launchUrl);
+	const token = new URLSearchParams(launch.hash.slice(1)).get("token");
+	assert.ok(token);
 
 	async function rpc(channel, value) {
 		const res = await fetch(`${server.baseUrl}/api/rpc/${encodeURIComponent(channel)}`, {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
-				Cookie: cookie,
+				Authorization: `Bearer ${token}`,
 				"X-Freehand-Window-Id": "win-test",
 			},
 			body: JSON.stringify(value === undefined ? {} : { value }),
