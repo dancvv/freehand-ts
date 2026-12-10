@@ -173,6 +173,7 @@ export class SettingsPanel {
 	private probeSeq = 0;
 	private copilotState: CopilotAuthState | null = null;
 	private copilotPollTimer: ReturnType<typeof setTimeout> | null = null;
+	private copilotStatusCheckedSeq = 0;
 
 	public constructor(private readonly api: DesktopBridge, private readonly onSaved: (view: Workspace) => void) {
 		this.workspaceData = new WorkspaceDataPanel(api, field("settings-workspace-data", HTMLElement), {
@@ -193,6 +194,8 @@ export class SettingsPanel {
 		});
 		this.dialog.addEventListener("close", () => {
 			this.loadSeq += 1;
+			this.copilotStatusCheckedSeq = 0;
+			this.copilotState = null;
 			this.stopCopilotPolling();
 			this.copilotConsent.checked = false;
 			this.resetProbeState();
@@ -1071,14 +1074,36 @@ export class SettingsPanel {
 		const summary = this.data?.copilot;
 		const available = live?.available ?? summary?.available ?? false;
 		const authenticated = live?.authenticated ?? summary?.authenticated ?? false;
+		const verified = live?.verified ?? summary?.verified ?? false;
+		const authState = live?.authState ?? summary?.authState ?? (available ? "unauthenticated" : "unavailable");
 		const login = live?.login ?? summary?.login ?? "";
 		const envToken = live?.envToken ?? summary?.envToken ?? false;
+		const savedState = live?.savedState ?? summary?.savedState ?? false;
+		const statusError = live?.statusError ?? summary?.statusError;
 		const storageNotice = live?.storageNotice ?? summary?.storageNotice ?? "";
 		const installHint = live?.installHint ?? summary?.installHint ?? "";
 		const flow = live?.flow ?? { state: "idle" as const };
 
+		if (
+			available &&
+			flow.state === "idle" &&
+			this.dialog.open &&
+			this.copilotStatusCheckedSeq !== this.loadSeq &&
+			typeof this.api.copilotAuth === "function"
+		) {
+			this.copilotStatusCheckedSeq = this.loadSeq;
+			const reqSeq = this.loadSeq;
+			void this.api.copilotAuth({ action: "status" }).then((res) => {
+				if (!this.dialog.open || reqSeq !== this.loadSeq || !res.ok) return;
+				this.copilotState = res.data;
+				this.renderCopilotControls();
+			}).catch(() => {});
+		}
+
 		if (!available) {
-			this.copilotStatusEl.textContent = installHint || "Install @microsoft/copilot-sdk@2.0.8 to enable GitHub Copilot.";
+			const envSuffix = envToken ? " (Environment token is set, but the SDK is not installed.)" : "";
+			this.copilotStatusEl.textContent =
+				`${installHint || "Install @microsoft/copilot-sdk@2.0.8 to enable GitHub Copilot."}${envSuffix}`;
 			this.copilotNoticeEl.textContent = "";
 			this.copilotConsentWrap.hidden = true;
 			this.copilotDeviceEl.hidden = true;
@@ -1091,9 +1116,15 @@ export class SettingsPanel {
 		this.copilotNoticeEl.textContent = storageNotice;
 		const inProgress = flow.state === "starting" || flow.state === "device-code";
 		this.copilotConsentWrap.hidden = inProgress;
+		this.copilotLoginBtn.textContent = authenticated ? "Switch GitHub account" : "Sign in with GitHub";
 		this.copilotLoginBtn.disabled = inProgress || !this.copilotConsent.checked;
 		this.copilotCancelBtn.hidden = !inProgress;
-		this.copilotLogoutBtn.hidden = inProgress || !authenticated;
+		this.copilotLogoutBtn.hidden = inProgress || (!authenticated && !savedState);
+
+		const credParts: string[] = [];
+		if (envToken) credParts.push("environment token present");
+		if (savedState) credParts.push("saved sign-in file present");
+		const credTag = credParts.length > 0 ? ` (${credParts.join(", ")})` : "";
 
 		if (flow.state === "starting") {
 			this.copilotStatusEl.textContent = "Starting GitHub Copilot sign-in…";
@@ -1119,15 +1150,25 @@ export class SettingsPanel {
 		} else if (flow.state === "error") {
 			this.copilotStatusEl.textContent = flow.message;
 			this.copilotDeviceEl.hidden = true;
+		} else if (authState === "offline") {
+			this.copilotStatusEl.textContent = `GitHub Copilot status unavailable/offline${credTag}: ${statusError ?? "check runtime or network."}`;
+			this.copilotDeviceEl.hidden = true;
+		} else if (authState === "invalid") {
+			this.copilotStatusEl.textContent = envToken
+				? `GitHub Copilot: credentials rejected or invalid${credTag}. Check your token or sign in again.`
+				: `GitHub Copilot: saved sign-in is expired or invalid${credTag}. Sign in again.`;
+			this.copilotDeviceEl.hidden = true;
+		} else if (authState === "unverified") {
+			this.copilotStatusEl.textContent = `GitHub Copilot: credentials detected${credTag}, not yet verified by runtime.`;
+			this.copilotDeviceEl.hidden = true;
 		} else if (authenticated) {
+			const prefix = verified ? "GitHub Copilot: signed in" : "GitHub Copilot: last verified";
 			this.copilotStatusEl.textContent = login
-				? `GitHub Copilot: signed in as ${login}${envToken ? " (environment token active)" : ""}.`
-				: envToken
-					? "GitHub Copilot: environment token active."
-					: "GitHub Copilot: signed in.";
+				? `${prefix} as ${login}${credTag}.`
+				: `${prefix}${credTag}.`;
 			this.copilotDeviceEl.hidden = true;
 		} else {
-			this.copilotStatusEl.textContent = "Not signed in with GitHub Copilot.";
+			this.copilotStatusEl.textContent = "Not signed in with GitHub Copilot (no credentials configured).";
 			this.copilotDeviceEl.hidden = true;
 		}
 	}

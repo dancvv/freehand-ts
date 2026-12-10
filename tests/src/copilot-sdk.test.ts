@@ -12,6 +12,8 @@ import {
 	COPILOT_SDK_VERSION,
 	copilotAvailable,
 	CopilotError,
+	copilotExistingStatus,
+	copilotHasSavedState,
 	copilotInstallHint,
 	copilotLogin,
 	copilotLogout,
@@ -797,6 +799,200 @@ export class CopilotClient {
 		setTimeout(() => ac.abort(), 30);
 		await assert.rejects(() => copilotLogin(home, () => {}, { allowPlaintext: true, signal: ac.signal }), CancelledError);
 		assert.deepEqual(state["canceledFlows"], ["flow-1"]);
+	} finally {
+		delete (globalThis as Record<string, unknown>)[stateKey];
+		clean();
+	}
+});
+
+test("structured SDK 2.0.8 RPC and session.error failures preserve 401/403 and sign-in/permission hints without leaking secrets", async () => {
+	const { home, clean } = makeTempHome("fh-copilot-rpc-err-");
+	const stateKey = "__fhCopilotRpcErrState";
+	try {
+		installFakeCopilotSdk(
+			home,
+			`
+const state = { listMode: "ok", sendMode: "ok", sessionErr: null };
+globalThis[${JSON.stringify(stateKey)}] = state;
+export const RuntimeConnection = { forSpawnedStdio: (o) => ({ kind: "spawned-stdio", ...o }) };
+export class CopilotClient {
+	async getAuthStatus() { return { isAuthenticated: true, login: "octocat" }; }
+	async listModels() {
+		if (state.listMode === "401") {
+			const err = new Error("raw ghu_secret_list_401");
+			err.data = { statusCode: 401, message: "Bearer ghu_secret_list_401" };
+			throw err;
+		}
+		if (state.listMode === "403") {
+			const err = new Error("org secret denied");
+			err.data = { statusCode: 403, message: "org secret denied" };
+			throw err;
+		}
+		if (state.listMode === "no_account") {
+			const err = new Error("raw no_account detail");
+			err.data = { errorType: "authentication", errorCode: "no_account", remediation: "sign_in", message: "raw no_account detail" };
+			throw err;
+		}
+		return [{ id: "auto", name: "Auto" }];
+	}
+	async createSession() {
+		const handlers = [];
+		return {
+			sessionId: "err-sess",
+			on(fn) { handlers.push(fn); return () => {}; },
+			async abort() {},
+			rpc: {
+				managedSettings: {
+					async refresh() {
+						return { failClosed: false, managedKeys: [], bypassPermissionsDisabled: false, deviceManaged: false, serverManaged: false, source: "none" };
+					},
+				},
+				history: { async importConversation() {} },
+				async sendMessages() {
+					if (state.sendMode === "401") {
+						const err = new Error("raw token ghu_send_401");
+						err.data = { statusCode: 401, message: "Bearer ghu_send_401" };
+						throw err;
+					}
+					if (state.sendMode === "403") {
+						const err = new Error("policy secret ghu_send_403");
+						err.data = { statusCode: 403, message: "policy secret ghu_send_403" };
+						throw err;
+					}
+					if (state.sendMode === "no_account") {
+						const err = new Error("internal no_account secret");
+						err.data = { errorType: "authentication", errorCode: "no_account", remediation: "sign_in", message: "internal no_account secret" };
+						throw err;
+					}
+					if (state.sendMode === "raw_error") {
+						throw new Error("unstructured secret ghu_raw_token");
+					}
+					if (state.sessionErr) {
+						for (const h of handlers) {
+							h({ type: "assistant.turn_start", data: { turnId: "1" } });
+							h({ type: "session.error", data: state.sessionErr });
+						}
+					}
+					return { messageIds: [] };
+				},
+			},
+		};
+	}
+	async deleteSession() {}
+	async stop() { return []; }
+	async forceStop() {}
+}
+`,
+		);
+
+		const state = (globalThis as Record<string, unknown>)[stateKey] as Record<string, unknown>;
+
+		// Read-only status/models on fresh home never creates copilot-sdk/.
+		assert.equal(copilotHasSavedState(home), false);
+		assert.equal(await copilotExistingStatus(home, {}), null);
+		assert.equal(copilotHasSavedState(home), false);
+
+		// listModels structured 401/403/no_account rejections preserve status & hint without leaking raw messages/tokens.
+		await assert.rejects(() => copilotModels(home), () => true).catch(() => {});
+		// Load SDK first so state exists:
+		assert.deepEqual(await copilotModels(home), [{ slug: "auto", name: "Auto" }]);
+		assert.equal(copilotHasSavedState(home), false, "read-only listModels must not create copilot-sdk/");
+		const liveState = (globalThis as Record<string, unknown>)[stateKey] as Record<string, unknown>;
+
+		liveState["listMode"] = "401";
+		await assert.rejects(() => copilotModels(home), (err: unknown) => {
+			assert.ok(err instanceof CopilotError);
+			assert.equal(err.status, 401);
+			assert.match(err.message, /fht login copilot/);
+			assert.equal(err.message.includes("ghu_secret_list_401"), false);
+			return true;
+		});
+
+		liveState["listMode"] = "403";
+		await assert.rejects(() => copilotModels(home), (err: unknown) => {
+			assert.ok(err instanceof CopilotError);
+			assert.equal(err.status, 403);
+			assert.match(err.message, /denied access|switch accounts/i);
+			assert.equal(err.message.includes("org secret denied"), false);
+			return true;
+		});
+
+		liveState["listMode"] = "no_account";
+		await assert.rejects(() => copilotModels(home), (err: unknown) => {
+			assert.ok(err instanceof CopilotError);
+			assert.equal(err.status, 401);
+			assert.match(err.message, /fht login copilot/);
+			assert.equal(err.message.includes("raw no_account detail"), false);
+			return true;
+		});
+		liveState["listMode"] = "ok";
+
+		// sendMessages structured 401/403/no_account rejections preserve status & hint without leaking secrets.
+		liveState["sendMode"] = "401";
+		await assert.rejects(() => copilotTurn(makeTurnContext(home, { cfg: { ...DEFAULT_CONFIG, model: "auto", reasoning_effort: "none" } }).ctx), (err: unknown) => {
+			assert.ok(err instanceof CopilotError);
+			assert.equal(err.status, 401);
+			assert.match(err.message, /fht login copilot/);
+			assert.equal(err.message.includes("ghu_send_401"), false);
+			return true;
+		});
+
+		liveState["sendMode"] = "403";
+		await assert.rejects(() => copilotTurn(makeTurnContext(home, { cfg: { ...DEFAULT_CONFIG, model: "auto", reasoning_effort: "none" } }).ctx), (err: unknown) => {
+			assert.ok(err instanceof CopilotError);
+			assert.equal(err.status, 403);
+			assert.match(err.message, /denied access|switch accounts/i);
+			assert.equal(err.message.includes("ghu_send_403"), false);
+			return true;
+		});
+
+		liveState["sendMode"] = "no_account";
+		await assert.rejects(() => copilotTurn(makeTurnContext(home, { cfg: { ...DEFAULT_CONFIG, model: "auto", reasoning_effort: "none" } }).ctx), (err: unknown) => {
+			assert.ok(err instanceof CopilotError);
+			assert.equal(err.status, 401);
+			assert.match(err.message, /fht login copilot/);
+			assert.equal(err.message.includes("internal no_account secret"), false);
+			return true;
+		});
+
+		liveState["sendMode"] = "raw_error";
+		await assert.rejects(() => copilotTurn(makeTurnContext(home, { cfg: { ...DEFAULT_CONFIG, model: "auto", reasoning_effort: "none" } }).ctx), (err: unknown) => {
+			assert.ok(err instanceof CopilotError);
+			assert.equal(err.status, 400);
+			assert.equal(err.message.includes("ghu_raw_token"), false);
+			return true;
+		});
+
+		// session.error with authentication/no_account + remediation=sign_in (no statusCode) maps to 401 + login hint.
+		liveState["sendMode"] = "ok";
+		liveState["sessionErr"] = {
+			errorType: "authentication",
+			errorCode: "no_account",
+			remediation: "sign_in",
+			message: "secret session no_account",
+		};
+		await assert.rejects(() => copilotTurn(makeTurnContext(home, { cfg: { ...DEFAULT_CONFIG, model: "auto", reasoning_effort: "none" } }).ctx), (err: unknown) => {
+			assert.ok(err instanceof CopilotError);
+			assert.equal(err.status, 401);
+			assert.match(err.message, /fht login copilot/);
+			assert.equal(err.message.includes("secret session no_account"), false);
+			return true;
+		});
+
+		// session.error with authorization + remediation=switch_account maps to 403 + permission hint.
+		liveState["sessionErr"] = {
+			errorType: "authorization",
+			remediation: "switch_account",
+			message: "secret authz detail",
+		};
+		await assert.rejects(() => copilotTurn(makeTurnContext(home, { cfg: { ...DEFAULT_CONFIG, model: "auto", reasoning_effort: "none" } }).ctx), (err: unknown) => {
+			assert.ok(err instanceof CopilotError);
+			assert.equal(err.status, 403);
+			assert.match(err.message, /denied access|switch accounts/i);
+			assert.equal(err.message.includes("secret authz detail"), false);
+			return true;
+		});
+		void state;
 	} finally {
 		delete (globalThis as Record<string, unknown>)[stateKey];
 		clean();

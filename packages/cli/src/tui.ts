@@ -11,6 +11,7 @@ import {
 	connectionApiKey,
 	COPILOT_CONNECTION,
 	copilotAvailable,
+	copilotExistingStatus,
 	copilotInstallHint,
 	copilotLogin,
 	copilotStorageNotice,
@@ -1363,32 +1364,64 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				refresh();
 				return;
 			}
-			const { value: consentLine, aborted: consentAborted } = await runSubpromptSession("Allow file storage [y/N]> ", async () => {
-				printRaw(`  ${copilotStorageNotice(session.homeDir)}`);
-				printRaw("  Keep the sign-in in that file? [y/N] (Esc cancels):");
-				return await readSubpromptLine();
-			});
-			if (consentAborted || !/^(y|yes)$/i.test((consentLine ?? "").trim())) {
-				printRaw("  Nothing was saved.");
-				refresh();
-				return;
-			}
-			const { value: account, aborted } = await runSubpromptSession("GitHub Copilot (Esc cancels)> ", async (signal) => {
-				try {
-					return await copilotLogin(
-						session.homeDir,
-						(url, code) => printRaw(`  Open ${url} and enter ${code}.`),
-						{ allowPlaintext: true, signal },
-					);
-				} catch (err) {
-					if (err instanceof CancelledError) return null;
-					const detail = err instanceof Error ? err.message : "GitHub Copilot sign-in failed.";
-					printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} ${detail}`);
-					return null;
+			let account = await copilotExistingStatus(session.homeDir).catch(() => null);
+			let runDeviceLogin = !account?.authenticated;
+			if (account?.authenticated) {
+				const reuseChoice = await terminal.pickOverlay({
+					title: "GitHub Copilot is already authenticated",
+					items: [
+						{
+							id: "use-existing",
+							label: "Use current GitHub Copilot account",
+							detail: account.login || "verified environment token",
+						},
+						{
+							id: "new-account",
+							label: "Sign in with a different GitHub account",
+							detail: "Starts a new GitHub device sign-in",
+						},
+					],
+					hint: "↑↓ choose option · Enter continue · Esc cancel",
+				});
+				if (reuseChoice.kind !== "selected") {
+					refresh();
+					return;
 				}
-			});
-			if (aborted || !account?.authenticated) {
-				if (aborted) terminal.flash("Login cancelled");
+				runDeviceLogin = reuseChoice.item.id === "new-account";
+			}
+			if (runDeviceLogin) {
+				const { value: consentLine, aborted: consentAborted } = await runSubpromptSession("Allow file storage [y/N]> ", async () => {
+					printRaw(`  ${copilotStorageNotice(session.homeDir)}`);
+					printRaw("  Keep the sign-in in that file? [y/N] (Esc cancels):");
+					return await readSubpromptLine();
+				});
+				if (consentAborted || !/^(y|yes)$/i.test((consentLine ?? "").trim())) {
+					printRaw("  Nothing was saved.");
+					refresh();
+					return;
+				}
+				const { value: signedIn, aborted } = await runSubpromptSession("GitHub Copilot (Esc cancels)> ", async (signal) => {
+					try {
+						return await copilotLogin(
+							session.homeDir,
+							(url, code) => printRaw(`  Open ${url} and enter ${code}.`),
+							{ allowPlaintext: true, signal },
+						);
+					} catch (err) {
+						if (err instanceof CancelledError) return null;
+						const detail = err instanceof Error ? err.message : "GitHub Copilot sign-in failed.";
+						printRaw(`  ${styleText("✕", { fg: palette.err, bold: true })} ${detail}`);
+						return null;
+					}
+				});
+				if (aborted || !signedIn?.authenticated) {
+					if (aborted) terminal.flash("Login cancelled");
+					refresh();
+					return;
+				}
+				account = signedIn;
+			}
+			if (!account?.authenticated) {
 				refresh();
 				return;
 			}

@@ -265,10 +265,19 @@ export interface ConnectionProbeResult {
 
 export type CopilotAuthRequest =
 	| { readonly action: "status" }
+	| { readonly action: "connect"; readonly makeDefault?: boolean }
 	| { readonly action: "begin-login"; readonly allowPlaintext: boolean; readonly makeDefault?: boolean }
 	| { readonly action: "poll-login" }
 	| { readonly action: "cancel-login" }
 	| { readonly action: "logout" };
+
+export type CopilotAuthStatusKind =
+	| "unavailable"
+	| "unauthenticated"
+	| "unverified"
+	| "authenticated"
+	| "invalid"
+	| "offline";
 
 export type CopilotAuthFlow =
 	| { readonly state: "idle" }
@@ -277,25 +286,22 @@ export type CopilotAuthFlow =
 	| { readonly state: "completed"; readonly login: string }
 	| { readonly state: "error"; readonly message: string };
 
-export interface CopilotAuthState {
-	readonly available: boolean;
-	readonly authenticated: boolean;
-	readonly login: string;
-	readonly envToken: boolean;
-	readonly storagePath: string;
-	readonly storageNotice: string;
-	readonly installHint: string;
-	readonly flow: CopilotAuthFlow;
-}
-
 export interface CopilotSettingsSummary {
 	readonly available: boolean;
 	readonly authenticated: boolean;
+	readonly verified: boolean;
+	readonly authState: CopilotAuthStatusKind;
 	readonly login: string;
 	readonly envToken: boolean;
+	readonly savedState: boolean;
+	readonly statusError?: string;
 	readonly storagePath: string;
 	readonly storageNotice: string;
 	readonly installHint: string;
+}
+
+export interface CopilotAuthState extends CopilotSettingsSummary {
+	readonly flow: CopilotAuthFlow;
 }
 
 export interface ConnectionProfile {

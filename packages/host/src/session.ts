@@ -925,15 +925,22 @@ export function planSaveLoginConnection(data: JsonObject, target: LoginConnectio
 	};
 }
 
+export function saveLoginConnection(id: string, name: string, config: JsonObject, makeDefault: boolean, homeDir?: string): Promise<string>;
+export function saveLoginConnection(
+	id: string, name: string, config: JsonObject, makeDefault: boolean, homeDir: string,
+	options: { readonly shouldCommit: () => boolean },
+): Promise<string | null>;
 export async function saveLoginConnection(
 	id: string,
 	name: string,
 	config: JsonObject,
 	makeDefault: boolean,
 	homeDir: string = freehandHome(),
-): Promise<string> {
+	options?: { readonly shouldCommit: () => boolean },
+): Promise<string | null> {
 	validateTargetProfileConfig(config);
 	return await withSettingsLock(() => {
+		if (options && !options.shouldCommit()) return null;
 		const settings = readSettings(homeDir);
 		const plan = planSaveLoginConnection(settings, { id, name, config, makeDefault });
 		writeSettings(plan.nextSettings, homeDir);
