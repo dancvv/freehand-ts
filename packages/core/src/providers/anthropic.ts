@@ -12,7 +12,7 @@ import {
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
 	isValidAnthropicImageSource,
-	iterSse,
+	iterModelSse,
 	parseDataUrl,
 	parseRetryAfter,
 	responseErrorBody,
@@ -622,7 +622,7 @@ export class AnthropicProvider implements ModelProvider {
 		const inputJsonBuf = new Map<number, string>();
 		let sawMessageStop = false;
 
-		for await (const { event, data } of iterSse(stream, ctx.signal, ctx.cfg.stream_idle_timeout_ms)) {
+		for await (const { event, data, touch } of iterModelSse(stream, ctx)) {
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(data);
@@ -640,6 +640,7 @@ export class AnthropicProvider implements ModelProvider {
 				);
 			}
 			if (kind === "message_start" && isJsonObject(parsed["message"])) {
+				touch();
 				const msg = parsed["message"];
 				if (typeof msg["model"] === "string") model = msg["model"];
 				inputTransformations = msg["input_transformations"];
@@ -649,6 +650,7 @@ export class AnthropicProvider implements ModelProvider {
 					}
 				}
 			} else if (kind === "content_block_start" && typeof parsed["index"] === "number" && isJsonObject(parsed["content_block"])) {
+				touch();
 				const idx = parsed["index"];
 				const cb = parsed["content_block"];
 				blocks.set(idx, { ...(cb as Record<string, JsonValue>) });
@@ -656,6 +658,7 @@ export class AnthropicProvider implements ModelProvider {
 					ctx.onStream({ kind: "response.reasoning_summary_part.added" });
 				}
 			} else if (kind === "content_block_delta" && typeof parsed["index"] === "number" && isJsonObject(parsed["delta"])) {
+				touch();
 				const idx = parsed["index"];
 				const delta = parsed["delta"];
 				const slot = blocks.get(idx);
@@ -672,6 +675,7 @@ export class AnthropicProvider implements ModelProvider {
 					inputJsonBuf.set(idx, `${inputJsonBuf.get(idx) ?? ""}${delta["partial_json"]}`);
 				}
 			} else if (kind === "content_block_stop" && typeof parsed["index"] === "number") {
+				touch();
 				const idx = parsed["index"];
 				const slot = blocks.get(idx);
 				const jsonAcc = inputJsonBuf.get(idx);
@@ -689,6 +693,7 @@ export class AnthropicProvider implements ModelProvider {
 					ctx.onStream({ kind: "response.output_item.done" });
 				}
 			} else if (kind === "message_delta") {
+				touch();
 				const delta = parsed["delta"];
 				if (isJsonObject(delta)) {
 					if (typeof delta["stop_reason"] === "string") stopReason = delta["stop_reason"];
@@ -701,6 +706,7 @@ export class AnthropicProvider implements ModelProvider {
 					}
 				}
 			} else if (kind === "message_stop") {
+				touch();
 				sawMessageStop = true;
 				ctx.onStream({ kind: "response.completed" });
 				break;

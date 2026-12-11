@@ -6,7 +6,7 @@ import {
 	finiteNumber,
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
-	iterSse,
+	iterModelSse,
 	parseDataUrl,
 	parseRetryAfter,
 	StreamFailure,
@@ -423,7 +423,7 @@ export class GeminiProvider implements ModelProvider {
 		let modelVersion = fallbackModel;
 		let startedThought = false;
 
-		for await (const { data } of iterSse(stream, ctx.signal, ctx.cfg.stream_idle_timeout_ms)) {
+		for await (const { data, touch } of iterModelSse(stream, ctx)) {
 			if (data.trim() === "[DONE]") break;
 			let parsed: unknown;
 			try {
@@ -445,6 +445,7 @@ export class GeminiProvider implements ModelProvider {
 			if (isJsonObject(parsed["usageMetadata"])) {
 				for (const [k, v] of Object.entries(parsed["usageMetadata"])) {
 					if (v !== null && v !== undefined) {
+						touch();
 						usageMeta ??= {};
 						usageMeta[k] = v;
 					}
@@ -459,6 +460,7 @@ export class GeminiProvider implements ModelProvider {
 			}
 			const content = isJsonObject(first["content"]) ? first["content"] : null;
 			const chunkParts = content && Array.isArray(content["parts"]) ? content["parts"] : [];
+			if (chunkParts.length > 0 || first["finishReason"]) touch();
 			for (const cp of chunkParts) {
 				if (!isJsonObject(cp)) continue;
 				const hasMeta =
