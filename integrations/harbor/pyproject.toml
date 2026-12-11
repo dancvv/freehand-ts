@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "freehandts-harbor"
-version = "0.1.7"
+version = "0.1.8"
 description = "Optional host-only Harbor benchmark adapter for the FreeHandTS TypeScript runtime."
 readme = "README.md"
 license = { text = "MIT" }
