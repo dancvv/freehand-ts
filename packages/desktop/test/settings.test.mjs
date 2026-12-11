@@ -77,3 +77,20 @@ test("reject endpoint credentials and attempts to rebind saved sessions", () => 
 		scope: "session", model: "example", provider: "gemini",
 	}), /keep their connection settings/);
 });
+
+test("saving a key for a custom endpoint preserves the provider key", async (t) => {
+	const directory = home(t);
+	const store = new AuthStore(directory);
+	await store.setApiKey("OPENAI_API_KEY", "provider-fixture");
+	for (const connectionId of [undefined, ""]) {
+		await saveDefaults(directory, parseSettingsChange({
+			scope: "defaults", connectionId, makeDefault: connectionId === "" ? true : undefined,
+			provider: "openai-responses", endpoint: "https://gateway.example/v1",
+			model: "custom-model", auth: "api_key", apiKey: "gateway-fixture",
+		}));
+		const selected = readSettings(directory).api_key_env;
+		assert.match(selected, /^FREEHANDTS_CONNECTION_/);
+		assert.equal(store.apiKeys()[selected], "gateway-fixture");
+		assert.equal(store.apiKeys().OPENAI_API_KEY, "provider-fixture");
+	}
+});

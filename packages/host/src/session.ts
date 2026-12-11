@@ -32,6 +32,7 @@ import {
 	CLOUD_PRESETS,
 	cloudEndpoint,
 	connectionApiKey,
+	resolveProviderKeyEnv,
 	COPILOT_ENDPOINT,
 	copilotAvailable,
 	copilotInstallHint,
@@ -755,11 +756,11 @@ export function planSwitchProviderProfile(data: JsonObject, target: SwitchProvid
 	}
 	const provider = getProvider(target.provider);
 	const apiBase = target.apiBase?.trim() || provider.defaultApiBase;
-	const apiKeyEnv = target.auth === "google" ? null : target.apiKeyEnv?.trim() || provider.defaultApiKeyEnv;
+	const apiKeyEnv = target.auth === "google" ? null : resolveProviderKeyEnv({ provider: target.provider, api_base: apiBase, api_key_env: target.apiKeyEnv });
 	const identity: JsonObject = {
 		provider: target.provider,
 		...(apiBase ? { api_base: apiBase } : {}),
-		...(target.auth === "google" ? { api_key_env: null } : apiKeyEnv ? { api_key_env: apiKeyEnv } : {}),
+		api_key_env: apiKeyEnv,
 		auth: target.auth ?? "api_key",
 	};
 	const requestedModel = target.model?.trim() || null;
@@ -962,24 +963,19 @@ export function gatewaySetting(settings: JsonObject): JsonObject | null {
 
 export function gatewayRoute(model: string, gw: JsonObject): MutableJsonObject {
 	const base = String(gw["api_base"] ?? "").replace(/\/+$/, "");
-	const route: MutableJsonObject = {
+	const provider = model.includes("claude-") ? "anthropic" : model.includes("gemini-") ? "openai-chat" : "openai-responses";
+	const anthropicBase = typeof gw["anthropic_api_base"] === "string" && gw["anthropic_api_base"]
+		? gw["anthropic_api_base"]
+		: base.replace(/\/v1$/, "");
+	const api_base = provider === "anthropic" ? anthropicBase : base;
+	const key = gw["api_key_env"];
+	return {
+		provider,
+		api_base,
 		auth: "api_key",
-		...(typeof gw["api_key_env"] === "string" ? { api_key_env: gw["api_key_env"] } : {}),
+		api_key_env: resolveProviderKeyEnv({ provider, api_base, api_key_env: typeof key === "string" || key === null ? key : undefined }),
 		...(isJsonObject(gw["accounts"]) ? { accounts: gw["accounts"] } : {}),
 	};
-	if (model.includes("claude-")) {
-		const anthropicBase =
-			typeof gw["anthropic_api_base"] === "string" && gw["anthropic_api_base"]
-				? gw["anthropic_api_base"]
-				: base.endsWith("/v1")
-					? base.slice(0, -3)
-					: base;
-		return { provider: "anthropic", api_base: anthropicBase, ...route };
-	}
-	if (model.includes("gemini-")) {
-		return { provider: "openai-chat", api_base: base, ...route };
-	}
-	return { provider: "openai-responses", api_base: base, ...route };
 }
 
 function isAuthMode(value: unknown): value is AuthMode {
@@ -996,12 +992,10 @@ export function connectionIdentityBase(config: JsonObject): readonly [ProviderNa
 	const base = normalizeEndpointUrl(
 		typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : prov.defaultApiBase,
 	);
-	const env =
-		config["auth"] === "google"
-			? ""
-			: typeof config["api_key_env"] === "string" && config["api_key_env"]
-				? config["api_key_env"]
-				: prov.defaultApiKeyEnv;
+	const key = config["api_key_env"];
+	const env = config["auth"] === "google" ? "" : resolveProviderKeyEnv({
+		provider: provName, api_base: base, api_key_env: typeof key === "string" || key === null ? key : undefined,
+	}) ?? "";
 	return [provName, base, env];
 }
 
@@ -1771,7 +1765,7 @@ export function credentialsProblem(cfg: JsonObject, homeDir: string = freehandHo
 	} catch (error) {
 		return error instanceof Error ? error.message : String(error);
 	}
-	const envName = typeof cfg["api_key_env"] === "string" && cfg["api_key_env"] ? cfg["api_key_env"] : prov.defaultApiKeyEnv;
+	const [, , envName] = connectionIdentityBase(cfg);
 	if (mode === "none" || provName === "openai-chat") {
 		return null;
 	}
@@ -1788,6 +1782,9 @@ export function credentialsProblem(cfg: JsonObject, homeDir: string = freehandHo
 	}
 	if ((mode === "auto" || mode === "api_key") && store.resolveApiKey(envName)) {
 		return null;
+	}
+	if (!envName && mode !== "chatgpt") {
+		return 'No API key is configured. Pass --api-key-env <VAR> or set "api_key_env" in config.json.';
 	}
 	if (provName === "anthropic") {
 		return (
@@ -2117,13 +2114,7 @@ export function newSessionConfig(
 	const settings = resolveActiveConnectionSettings(options.settings ?? loadSettings(homeDir));
 	const overrides = options.overrides ?? {};
 	const baseGw = gatewaySetting(settings);
-	const baseProv: ProviderName = isProviderName(settings["provider"]) ? settings["provider"] : "openai-responses";
-	const baseProvSpec = getProvider(baseProv);
-	const baseApiBase = normalizeEndpointUrl(
-		typeof settings["api_base"] === "string" && settings["api_base"] ? settings["api_base"] : baseProvSpec.defaultApiBase,
-	);
-	const baseKeyEnv =
-		typeof settings["api_key_env"] === "string" && settings["api_key_env"] ? settings["api_key_env"] : baseProvSpec.defaultApiKeyEnv;
+	const [baseProv, baseApiBase, baseKeyEnv] = connectionIdentityBase(settings);
 	const baseAuth = typeof settings["auth"] === "string" && settings["auth"] ? settings["auth"] : "auto";
 
 	let gw = overrides["provider"] ? null : baseGw;
@@ -2142,7 +2133,6 @@ export function newSessionConfig(
 		reasoning_effort: DEFAULT_CONFIG.reasoning_effort,
 		workdir: resolve(cwd),
 		auth: "auto",
-		api_key_env: prov.defaultApiKeyEnv,
 		retry_budget_s: null,
 		...(prov.defaultApiBase ? { api_base: prov.defaultApiBase } : {}),
 	};
@@ -2184,24 +2174,21 @@ export function newSessionConfig(
 		...(overrides["gateway"] !== undefined ? { gateway: overrides["gateway"] } : {}),
 	};
 	Object.assign(config, modelChanges(modelChangesBase, String(overrides["model"] ?? config["model"] ?? ""), homeDir));
-	const preOverrideApiBase = normalizeEndpointUrl(
-		typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : prov.defaultApiBase,
-	);
-	const preOverrideKeyEnv =
-		typeof config["api_key_env"] === "string" && config["api_key_env"] ? config["api_key_env"] : prov.defaultApiKeyEnv;
+	const [, preOverrideApiBase, preOverrideKeyEnv] = connectionIdentityBase(config);
 	const preOverrideAuth = typeof config["auth"] === "string" && config["auth"] ? config["auth"] : "auto";
+	if (typeof overrides["api_base"] === "string" && overrides["api_key_env"] === undefined &&
+		normalizeEndpointUrl(overrides["api_base"]) !== preOverrideApiBase) {
+		delete config["api_key_env"];
+	}
 	for (const [k, v] of Object.entries(overrides)) {
 		if (v !== undefined) config[k] = v;
 	}
+	if (config["api_key_env"] === undefined) {
+		config["api_key_env"] = connectionIdentityBase(config)[2] || null;
+	}
 	if (overrides["connection_id"] === undefined) {
 		const finalGw = gatewaySetting(config);
-		const finalProv: ProviderName = isProviderName(config["provider"]) ? config["provider"] : "openai-responses";
-		const finalProvSpec = getProvider(finalProv);
-		const finalApiBase = normalizeEndpointUrl(
-			typeof config["api_base"] === "string" && config["api_base"] ? config["api_base"] : finalProvSpec.defaultApiBase,
-		);
-		const finalKeyEnv =
-			typeof config["api_key_env"] === "string" && config["api_key_env"] ? config["api_key_env"] : finalProvSpec.defaultApiKeyEnv;
+		const [finalProv, finalApiBase, finalKeyEnv] = connectionIdentityBase(config);
 		const finalAuth = typeof config["auth"] === "string" && config["auth"] ? config["auth"] : "auto";
 		const connectionOverridden =
 			baseGw !== null

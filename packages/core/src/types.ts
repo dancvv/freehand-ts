@@ -1,3 +1,5 @@
+import { resolveProviderKeyEnv } from "./connection-auth.js";
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | JsonObject;
 export interface JsonObject {
@@ -317,9 +319,12 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 			throw new Error(`Unsupported provider: ${String(raw["provider"])}`);
 		}
 		cfg.provider = raw["provider"];
+		if (raw["api_base"] === undefined && (cfg.provider === "anthropic" || cfg.provider === "gemini")) cfg.api_base = "";
 	}
 	if (raw["api_key_env"] === null || typeof raw["api_key_env"] === "string") {
 		cfg.api_key_env = raw["api_key_env"];
+	} else {
+		cfg.api_key_env = resolveProviderKeyEnv({ provider: cfg.provider, api_base: cfg.api_base });
 	}
 	if (
 		raw["auth"] === "auto" ||
