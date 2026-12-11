@@ -2117,7 +2117,7 @@ export class Agent {
 			const isChatGpt = this.meta.auth === "chatgpt";
 			const envName = resolveProviderKeyEnv(this.cfg);
 			if (!envName && !isChatGpt) {
-				return `No API key was sent to ${host} (HTTP 401). Pass --api-key-env <VAR> or set "api_key_env" in config.json.`;
+				return `No API key was sent to ${host} (HTTP 401): ${detail} Pass --api-key-env <VAR> or set "api_key_env" in config.json.`;
 			}
 			const fix = isChatGpt
 				? `Run ${this.loginHint} to sign in again.`

@@ -49,8 +49,8 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 		}
 		const rawMessage = error instanceof Error && error.message.trim() ? error.message.trim() : "Session operation failed";
 		const auth = (currentRuntime()?.isAuthError(error) ?? false) ||
-			/^not signed in\b/i.test(rawMessage) ||
-			/^[^\n]+? (?:did not accept the (?:ChatGPT sign-in|API key) \(HTTP 401\)|answered HTTP (?:401|403))[: ,]/.test(rawMessage);
+			/^(?:not signed in\b|no api key was sent to [^\n]+? \(HTTP 401\)|github copilot sign-in expired\b)/i.test(rawMessage) ||
+			/^[^\n]+? (?:did not accept the (?:ChatGPT sign-in|Google Cloud sign-in|API key) \(HTTP 401\)|answered HTTP (?:401|403))[: ,]/.test(rawMessage);
 		write(
 			encodeJsonRpcError(
 				id,
