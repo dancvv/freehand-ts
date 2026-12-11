@@ -540,7 +540,6 @@ export async function applyConnectionToSessionAndDefaults(
 			saved["provider"] = provName;
 			saved["model"] = model;
 			if (saved["auth"] === undefined) saved["auth"] = "auto";
-			if (saved["api_key_env"] === undefined && saved["auth"] !== "google") saved["api_key_env"] = prov.defaultApiKeyEnv;
 			if (route) {
 				Object.assign(saved, route);
 				if (provName === "anthropic" && saved["cache_control_mode"] === undefined) {
@@ -550,6 +549,7 @@ export async function applyConnectionToSessionAndDefaults(
 			if (typeof saved["api_base"] !== "string" || !saved["api_base"]) {
 				saved["api_base"] = prov.defaultApiBase;
 			}
+			saved["api_key_env"] = parseAgentConfig(saved).api_key_env;
 			saved["gateway"] = gw;
 			saved["connection_id"] = plan.connectionId ?? "current";
 			saved["reasoning_effort"] =

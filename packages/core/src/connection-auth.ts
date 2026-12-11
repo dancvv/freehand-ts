@@ -2,11 +2,40 @@ import { createHash } from "node:crypto";
 import { AuthStore, NeedLoginError } from "./auth.js";
 import { CLOUD_PRESETS, cloudEndpoint, isCloudKeyForEndpoint } from "./cloud-presets.js";
 import { abortable, googleAdcCredentials, type GoogleAdcCredentials } from "./google-adc.js";
-import { getProvider } from "./providers/index.js";
 import { COPILOT_ENDPOINT, type AgentConfig } from "./types.js";
 
 export type CredentialKind = "chatgpt" | "api_key" | "google" | "none";
 type Connection = Pick<AgentConfig, "provider" | "api_base" | "api_key_env" | "auth">;
+
+const providerKeys = {
+	"openai-responses": { host: "api.openai.com", name: "OPENAI_API_KEY" },
+	"openai-chat": { host: "api.openai.com", name: "OPENAI_API_KEY" },
+	anthropic: { host: "api.anthropic.com", name: "ANTHROPIC_API_KEY" },
+	gemini: { host: "generativelanguage.googleapis.com", name: "GEMINI_API_KEY" },
+	copilot: { host: "api.githubcopilot.com", name: "COPILOT_GITHUB_TOKEN" },
+} as const;
+
+function matchesProviderHost(base: string, host: string): boolean {
+	const url = URL.parse(base);
+	return url?.protocol === "https:" && url.host === host;
+}
+
+export function resolveProviderKeyEnv(cfg: Pick<AgentConfig, "provider" | "api_base"> & {
+	api_key_env?: AgentConfig["api_key_env"];
+}): string | null {
+	if (cfg.api_key_env !== undefined) return cfg.api_key_env || null;
+	const { host, name } = providerKeys[cfg.provider];
+	if (!cfg.api_base) return name;
+	return matchesProviderHost(cfg.api_base, host) ? name : null;
+}
+
+export function needsScopedKey(name: string | null, cfg: Pick<AgentConfig, "provider" | "api_base">): boolean {
+	if (!name) return true;
+	const owner = Object.values(providerKeys).find((entry) => entry.name === name);
+	if (!owner) return false;
+	if (!cfg.api_base) return providerKeys[cfg.provider].name !== name;
+	return !matchesProviderHost(cfg.api_base, owner.host);
+}
 
 export function planSignsConfig(cfg: Connection, store: AuthStore): boolean {
 	if (
@@ -67,7 +96,8 @@ export function cloudProfileKeyName(baseKeyName: string, profileId: string): str
 
 export function connectionApiKey(cfg: Connection, store: AuthStore): string | null {
 	validateCredentialTarget(cfg);
-	const name = cfg.api_key_env ?? getProvider(cfg.provider).defaultApiKeyEnv;
+	const name = resolveProviderKeyEnv(cfg);
+	if (!name) return null;
 	const local = store.resolveApiKey(name);
 	if (local) return local;
 	const route = cloudEndpoint(cfg.api_base, cfg.provider);

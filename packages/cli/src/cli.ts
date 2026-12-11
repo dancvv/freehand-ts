@@ -15,6 +15,7 @@ import {
 	cloudConnection,
 	cloudEndpoint,
 	connectionApiKey,
+	needsScopedKey,
 	convertTranscript,
 	COPILOT_CONNECTION,
 	copilotAvailable,
@@ -829,6 +830,12 @@ async function runHeadlessCli(options: {
 	return rc;
 }
 
+function presetKeyName(preset: (typeof SERVICES)[string] | undefined, requested: string | null | undefined): string | undefined {
+	if (!preset) return requested ?? undefined;
+	const cfg = { provider: preset.provider, api_base: preset.api_base ?? getProvider(preset.provider).defaultApiBase };
+	return requested && !needsScopedKey(requested, cfg) ? requested : preset.api_key_env;
+}
+
 async function handleLoginCommand(
 	args: readonly string[],
 	io: Required<Pick<CliIo, "stdin" | "stdout" | "stderr" | "homeDir">>,
@@ -945,7 +952,7 @@ async function handleLoginCommand(
 			if (keyEnv && (config.auth === "google" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyEnv))) {
 				throw new Error("Choose a valid API key variable for a key-based connection.");
 			}
-			const nextConfig = keyEnv ? { ...config, api_key_env: keyEnv } : config;
+			const nextConfig = keyEnv && !needsScopedKey(keyEnv, config) ? { ...config, api_key_env: keyEnv } : config;
 			validateCredentialTarget(nextConfig);
 			configuredSandboxMode(io.homeDir);
 			if (nextConfig.auth === "google") {
@@ -969,8 +976,8 @@ async function handleLoginCommand(
 			io.stderr.write(`Unknown service ${JSON.stringify(service)}. Known: chatgpt, copilot, ${Object.keys(LOGIN_SERVICES).join(", ")}.\n`);
 			return 2;
 		}
-		const targetEnv = keyEnv ?? preset!.api_key_env;
-		const label = keyEnv ?? preset!.label;
+		const targetEnv = presetKeyName(preset, keyEnv)!;
+		const label = keyEnv ? targetEnv : preset!.label;
 		const key = await readSecret(io.stdin, `${label} API key (not shown): `, io.stderr);
 		if (!key) {
 			io.stderr.write("No key given; nothing was saved.\n");
@@ -1264,13 +1271,9 @@ async function handleModelsCommand(
 	const connection = sameProtocol ? routed : {};
 	const base =
 		typeof connection["api_base"] === "string" && connection["api_base"] ? connection["api_base"] : prov.defaultApiBase;
-	const envName =
-		typeof connection["api_key_env"] === "string" && connection["api_key_env"]
-			? connection["api_key_env"]
-			: prov.defaultApiKeyEnv;
 	const store = new AuthStore(io.homeDir);
 	try {
-		const cfg = parseAgentConfig({ ...connection, provider: provName, api_base: base, api_key_env: envName });
+		const cfg = parseAgentConfig({ ...connection, provider: provName, api_base: base });
 		validateCredentialTarget(cfg);
 		const route = cloudEndpoint(base, provName);
 		if (route && !hasCloudModelCatalog(route.service)) {

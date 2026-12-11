@@ -421,6 +421,7 @@ test("Responses tier reaches wire over HTTP, WebSocket, and WS-to-HTTP fallback 
 					JSON.stringify({
 						provider: "openai-responses",
 						api_base: isChatGpt ? "https://api.openai.com/v1" : srv.url,
+						...(isChatGpt ? {} : { api_key_env: "OPENAI_API_KEY" }),
 						model: "fake",
 						auth,
 						service_tier: tier,
@@ -499,6 +500,7 @@ test("Rejected service_tier fails once without retry, downgrade, or credential s
 			JSON.stringify({
 				provider: "openai-responses",
 				api_base: isChatGpt ? "https://api.openai.com/v1" : srv.url,
+				...(isChatGpt ? {} : { api_key_env: "OPENAI_API_KEY" }),
 				model: "fake",
 				auth,
 				service_tier: "priority",

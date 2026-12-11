@@ -16,7 +16,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AuthError, AuthStore, NeedLoginError, USAGE_URL, withFileLock } from "./auth.js";
 import { CallTrace, traceDir } from "./calltrace.js";
-import { resolveConnectionCredentials, type CredentialKind } from "./connection-auth.js";
+import { resolveConnectionCredentials, resolveProviderKeyEnv, type CredentialKind } from "./connection-auth.js";
 import {
 	buildCompactionPrompt,
 	COMPACTION_PREFIX,
@@ -2104,7 +2104,10 @@ export class Agent {
 				return `${host} did not accept the Google Cloud sign-in (HTTP 401): ${detail} Run gcloud auth application-default login or check workload identity permissions.`;
 			}
 			const isChatGpt = this.meta.auth === "chatgpt";
-			const envName = this.cfg.api_key_env ?? this.provider.defaultApiKeyEnv;
+			const envName = resolveProviderKeyEnv(this.cfg);
+			if (!envName && !isChatGpt) {
+				return `No API key was sent to ${host} (HTTP 401). Pass --api-key-env <VAR> or set "api_key_env" in config.json.`;
+			}
 			const fix = isChatGpt
 				? `Run ${this.loginHint} to sign in again.`
 				: `Check the key in $${envName}, or save a new one with ${this.loginHint}.`;

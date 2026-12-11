@@ -5,6 +5,8 @@ import {
 	cloudEndpoint,
 	cloudProfileKeyName,
 	connectionApiKey,
+	resolveProviderKeyEnv,
+	needsScopedKey,
 	DEFAULT_COMPACTION,
 	getProvider,
 	hasCloudModelCatalog,
@@ -175,6 +177,20 @@ function allocateCustomProfileKey(
 		candidate = `FREEHANDTS_CONNECTION_${nextTag}_API_KEY`;
 	}
 	return candidate;
+}
+
+function scopedKeyPatch(
+	config: JsonObject,
+	key: string | undefined,
+	scope: string,
+	profiles: Readonly<Record<string, StoredProfile>> = {},
+): MutableJsonObject {
+	if (!key) return {};
+	const [provider, base, name] = connectionIdentityBase(config);
+	if (!needsScopedKey(name, { provider, api_base: base })) return {};
+	const api_key_env = allocateCustomProfileKey(scope, profiles);
+	const gateway = gatewaySetting(config);
+	return { api_key_env, ...(gateway ? { gateway: { ...gateway, api_key_env } } : {}) };
 }
 
 function extractConnectionConfig(settings: JsonObject): MutableJsonObject {
@@ -380,7 +396,6 @@ function resolveProfilePreviewConfig(profileConfig: JsonObject): JsonObject {
 		provider: provName,
 		model: rawModel ?? DEFAULT_MODELS_BY_PROVIDER[provName] ?? "",
 		auth: "auto",
-		api_key_env: prov.defaultApiKeyEnv,
 		...(prov.defaultApiBase ? { api_base: prov.defaultApiBase } : {}),
 		...profileConfig,
 	};
@@ -496,7 +511,7 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 		...(theme !== undefined ? { theme } : {}),
 		providers: providers.map((name) => {
 			const provider = getProvider(name);
-			return { name, endpoint: provider.defaultApiBase, keyName: provider.defaultApiKeyEnv };
+			return { name, endpoint: provider.defaultApiBase, keyName: resolveProviderKeyEnv({ provider: name, api_base: provider.defaultApiBase }) ?? "" };
 		}),
 	};
 }
@@ -946,7 +961,16 @@ export async function applySessionSettings(
 			writeSettings(nextSettings, home);
 		}, home);
 	}
-	await saveKey(home, readSessionConfig(session.sessionDir), change.apiKey);
+	if (change.apiKey) {
+		const config = readSessionConfig(session.sessionDir);
+		const patch = scopedKeyPatch(config, change.apiKey, session.sessionDir);
+		const next = { ...config, ...patch };
+		await saveKey(home, next, change.apiKey);
+		if (typeof patch["api_key_env"] === "string") {
+			writeSessionConfig(session.sessionDir, next);
+			session.agent.cfg.api_key_env = patch["api_key_env"];
+		}
+	}
 }
 
 export async function saveDefaults(home: string, change: SettingsChange): Promise<void> {
@@ -1081,18 +1105,19 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 			const currentCloud = cloudEndpoint(currentParsed.api_base, currentParsed.provider);
 			const currentKeyName = typeof current["api_key_env"] === "string" ? current["api_key_env"] : undefined;
 			const nextAuth = auth ?? currentParsed.auth;
+			const defaultKey = nextCloud?.keyName ?? resolveProviderKeyEnv({ provider: nextProvider, api_base: nextBase });
 			let keyEnvPatch: MutableJsonObject = {};
 			if (nextAuth === "google") {
 				keyEnvPatch = { api_key_env: null };
 			} else if (keyName !== undefined) {
-				keyEnvPatch = { api_key_env: keyName === "" ? (nextCloud?.keyName ?? service.defaultApiKeyEnv) : keyName };
+				keyEnvPatch = { api_key_env: keyName === "" ? defaultKey : keyName };
 			} else if (
 				(nextCloud?.keyName && !isCloudKeyForEndpoint(currentKeyName, nextCloud.keyName) &&
 					(!currentKeyName || currentKeyName.startsWith("FHT_CLOUD_") || changingProvider))
 				|| (!nextCloud && currentCloud && currentKeyName?.startsWith("FHT_CLOUD_"))
-				|| changingProvider
+				|| changingProvider || (endpoint !== undefined && nextBase !== currentParsed.api_base)
 			) {
-				keyEnvPatch = { api_key_env: nextCloud?.keyName ?? service.defaultApiKeyEnv };
+				keyEnvPatch = { api_key_env: defaultKey };
 			}
 			const patch: MutableJsonObject = {
 				model: change.model,
@@ -1107,12 +1132,14 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 				...patch,
 				...(gateway ? gatewayRoute(change.model, gateway) : {}),
 			};
+			const scoped = scopedKeyPatch(next, change.apiKey, nextBase);
+			Object.assign(next, scoped);
 			let normalizedChange = change;
 			if (change.reasoningEffort !== undefined) {
 				const validated = validateEffortForConfig(change.reasoningEffort, next, change.model, home);
 				normalizedChange = { ...change, reasoningEffort: validated };
 			}
-			const nextSettings: MutableJsonObject = { ...settings, ...patch };
+			const nextSettings: MutableJsonObject = { ...settings, ...patch, ...scoped };
 			const allowTiers = gateway !== null || nextProvider === "openai-responses";
 			applyTierFields(nextSettings, normalizedChange, allowTiers);
 			applyExtraDefaults(nextSettings, normalizedChange);
@@ -1199,10 +1226,10 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 				(nextCloud?.keyName && !isCloudKeyForEndpoint(prevKeyName, nextCloud.keyName) &&
 					(!prevKeyName || prevKeyName.startsWith("FHT_CLOUD_") || prevKeyName.startsWith("FREEHANDTS_CONNECTION_") || changingProvider))
 				|| (!nextCloud && prevCloud && prevKeyName?.startsWith("FHT_CLOUD_"))
-				|| changingProvider
+				|| changingProvider || (endpoint !== undefined && effectiveBase !== prevBase)
 			) {
 				baseConfig["api_key_env"] = isolatedCloudKey
-					?? (prevKeyName?.startsWith("FREEHANDTS_CONNECTION_") ? prevKeyName : service.defaultApiKeyEnv);
+					?? (prevKeyName?.startsWith("FREEHANDTS_CONNECTION_") ? prevKeyName : resolveProviderKeyEnv({ provider: nextProvider, api_base: effectiveBase }));
 			}
 		}
 		if (auth !== undefined) {
@@ -1212,7 +1239,10 @@ export async function saveDefaults(home: string, change: SettingsChange): Promis
 		const allowTiers = profileGateway !== null || nextProvider === "openai-responses";
 		applyTierFields(baseConfig, change, allowTiers);
 
-		const resolvedNext = resolveProfilePreviewConfig(baseConfig);
+		const preview = resolveProfilePreviewConfig(baseConfig);
+		const scoped = scopedKeyPatch(preview, change.apiKey, cid, profiles);
+		Object.assign(baseConfig, scoped);
+		const resolvedNext = { ...preview, ...scoped };
 		if (change.reasoningEffort !== undefined) {
 			baseConfig["reasoning_effort"] = validateEffortForConfig(change.reasoningEffort, resolvedNext, change.model, home);
 		}
@@ -1258,11 +1288,14 @@ export async function saveKey(home: string, config: JsonObject, key: string | un
 	if (connection.provider === "copilot") {
 		throw new Error("GitHub Copilot uses its SDK sign-in or environment token, not a saved API key.");
 	}
-	const name = connection.api_key_env || getProvider(connection.provider).defaultApiKeyEnv;
-	if (!keyNamePattern.test(name)) throw new Error("This connection has an invalid key variable name.");
 	if (connection.auth === "none" || connection.auth === "google" || connection.auth === "chatgpt") {
 		throw new Error("Choose API key or Automatic authentication before saving a key.");
 	}
+	const name = resolveProviderKeyEnv(connection);
+	if (needsScopedKey(name, connection)) {
+		throw new Error("Choose a key variable scoped to this endpoint in connection settings before saving a key.");
+	}
+	if (!name || !keyNamePattern.test(name)) throw new Error("This connection has an invalid key variable name.");
 	await new AuthStore(home).setApiKey(name, key);
 }
 
@@ -1421,9 +1454,7 @@ export async function probeDesktopConnection(
 			baselineRawBase = typeof baseline["api_base"] === "string" && baseline["api_base"]
 				? baseline["api_base"]
 				: service.defaultApiBase;
-			baselineKeyName = typeof baseline["api_key_env"] === "string" && baseline["api_key_env"]
-				? baseline["api_key_env"]
-				: service.defaultApiKeyEnv;
+			baselineKeyName = connectionIdentityBase(baseline)[2];
 			baselineAuth = effectiveAuthMode(baseline);
 			targetProvider = baselineProvider;
 			targetApiBase = baselineRawBase;
@@ -1440,9 +1471,7 @@ export async function probeDesktopConnection(
 			baselineRawBase = typeof baseline["api_base"] === "string" && baseline["api_base"]
 				? baseline["api_base"]
 				: service.defaultApiBase;
-			baselineKeyName = typeof baseline["api_key_env"] === "string" && baseline["api_key_env"]
-				? baseline["api_key_env"]
-				: service.defaultApiKeyEnv;
+			baselineKeyName = connectionIdentityBase(baseline)[2];
 			baselineAuth = effectiveAuthMode(baseline);
 			targetProvider = baselineProvider;
 			targetApiBase = baselineRawBase;
@@ -1476,9 +1505,7 @@ export async function probeDesktopConnection(
 				baselineRawBase = typeof baseline["api_base"] === "string" && baseline["api_base"]
 					? baseline["api_base"]
 					: baselineService.defaultApiBase;
-				baselineKeyName = typeof baseline["api_key_env"] === "string" && baseline["api_key_env"]
-					? baseline["api_key_env"]
-					: baselineService.defaultApiKeyEnv;
+				baselineKeyName = connectionIdentityBase(baseline)[2];
 				baselineAuth = effectiveAuthMode(baseline);
 			}
 
@@ -1514,7 +1541,7 @@ export async function probeDesktopConnection(
 					? ""
 					: baselineKeyName;
 			} else {
-				targetKeyName = creatingProfile ? "" : targetService.defaultApiKeyEnv;
+				targetKeyName = creatingProfile ? "" : resolveProviderKeyEnv({ provider: targetProvider, api_base: targetApiBase }) ?? "";
 			}
 		}
 
@@ -1529,13 +1556,12 @@ export async function probeDesktopConnection(
 			};
 		}
 
-		const targetService = getProvider(targetProvider);
 		const route = cloudEndpoint(targetApiBase, targetProvider);
 		checkConnection({
 			provider: targetProvider,
 			api_base: targetApiBase,
 			auth: targetAuth,
-			api_key_env: targetAuth === "google" ? null : (targetKeyName || route?.keyName || targetService.defaultApiKeyEnv),
+			api_key_env: targetAuth === "google" ? null : (targetKeyName || route?.keyName || null),
 			model: request?.model || (typeof baseline?.["model"] === "string" && baseline["model"] ? baseline["model"] : "probe"),
 		});
 		if (!targetApiBase) {
@@ -1633,7 +1659,7 @@ export async function probeDesktopConnection(
 					return {
 						ok: false,
 						count: 0,
-						error: `No API key found for ${targetKeyName || targetService.defaultApiKeyEnv}. Enter a key before testing.`,
+						error: `No API key found${targetKeyName ? ` for ${targetKeyName}` : ""}. Enter a key before testing.`,
 					};
 				}
 			}
@@ -1695,7 +1721,7 @@ function readModelOptionsView(raw: JsonObject): Readonly<Record<string, ModelOpt
 function connectionView(raw: JsonObject, store: AuthStore, tierSource: JsonObject): Connection {
 	const config = parseAgentConfig(raw);
 	const provider = getProvider(config.provider);
-	const keyName = config.auth === "google" ? "" : config.api_key_env || provider.defaultApiKeyEnv;
+	const keyName = config.auth === "google" ? "" : resolveProviderKeyEnv(config) ?? "";
 	const rawEndpoint = typeof raw["api_base"] === "string" ? raw["api_base"] : provider.defaultApiBase;
 	const route = cloudEndpoint(config.api_base, config.provider);
 	let key: string | null = null;
