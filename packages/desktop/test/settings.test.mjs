@@ -13,7 +13,7 @@ function home(t) {
 	return path;
 }
 
-test("desktop shows the upstream mode for fresh or upstream homes and preserves legacy TS installations", (t) => {
+test("desktop defaults to host sandbox mode across fresh and existing homes unless explicitly configured", (t) => {
 	const fresh = home(t);
 	assert.equal(readDesktopSettings(fresh, null).sandbox, "host");
 	const upstream = home(t);
@@ -23,7 +23,7 @@ test("desktop shows the upstream mode for fresh or upstream homes and preserves 
 	writeSettings({ model: "existing" }, legacyTs);
 	mkdirSync(join(legacyTs, "sandbox-policies"), { recursive: true });
 	writeFileSync(join(legacyTs, "sandbox-policies", "legacy.json"), JSON.stringify({ mode: "native" }));
-	assert.equal(readDesktopSettings(legacyTs, null).sandbox, "native");
+	assert.equal(readDesktopSettings(legacyTs, null).sandbox, "host");
 	for (const sandbox of ["host", "native", "docker"]) {
 		writeSettings({ sandbox }, legacyTs);
 		assert.equal(readDesktopSettings(legacyTs, null).sandbox, sandbox);

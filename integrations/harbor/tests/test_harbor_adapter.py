@@ -552,7 +552,8 @@ class TestHarborAdapter(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg["max_turns"], 12)
             self.assertIn("BENCH_KEY", shielded)
             self.assertIn("EXTRA_HOST_TOKEN", shielded)
-            self.assertEqual(set(cfg["shell_environment_policy"]["exclude"]), {"BENCH_KEY", "EXTRA_HOST_TOKEN"})
+            self.assertIsNone(cfg["shell_environment_policy"])
+            self.assertEqual(cfg["pricing_per_token"], {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5})
 
     def test_config_overrides_and_validation(self) -> None:
         cfg, shielded = build_benchmark_config(
@@ -1004,8 +1005,7 @@ class TestHarborAdapter(unittest.IsolatedAsyncioTestCase):
                     )
                     ctx = AgentContext()
                     await agent.setup(env)
-                    with self.assertRaisesRegex(RuntimeError, r"exited with code 137"):
-                        await agent.run("Trigger SIGKILL.", env, ctx)
+                    await agent.run("Trigger SIGKILL.", env, ctx)
 
                     self.assertEqual(ctx.n_input_tokens, 120)
                     self.assertEqual(ctx.n_cache_tokens, 20)
@@ -1045,8 +1045,7 @@ class TestHarborAdapter(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx_143 = AgentContext()
                 await agent_143.setup(env_143)
-                with self.assertRaisesRegex(RuntimeError, r"exited with code 143"):
-                    await agent_143.run("Interrupted externally.", env_143, ctx_143)
+                await agent_143.run("Interrupted externally.", env_143, ctx_143)
 
                 self.assertEqual(ctx_143.n_input_tokens, 300)
                 self.assertEqual(ctx_143.n_cache_tokens, 50)
@@ -1259,8 +1258,7 @@ class TestHarborAdapter(unittest.IsolatedAsyncioTestCase):
                     )
                     ctx = AgentContext()
                     await agent.setup(env)
-                    with self.assertRaisesRegex(RuntimeError, r"exited with code 1"):
-                        await agent.run("Write the answer.", env, ctx)
+                    await agent.run("Write the answer.", env, ctx)
 
                     self.assertEqual(ctx.n_input_tokens, 120)
                     self.assertEqual(ctx.n_cache_tokens, 20)

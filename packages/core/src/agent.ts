@@ -768,7 +768,7 @@ export class Agent {
 			rawPrompt = readFileSync(promptPath, "utf8");
 		}
 		this.rawPrompt = rawPrompt;
-		this.prompt = this.renderSessionPrompt(rawPrompt, "$FREEHANDTS_SESSION/transcript.json");
+		this.prompt = this.renderSessionPrompt(rawPrompt, join(this.sessionDir, "transcript.json"));
 	}
 
 	private renderSessionPrompt(rawPrompt: string, transcriptPath: string): string {
@@ -905,19 +905,13 @@ export class Agent {
 		const oldItems = this.items.slice(0, beforeCount);
 		const t0 = this.contextEst ?? this.meta.last_context_tokens;
 		const est = estimateTokensAfterEdit(t0, oldItems, parsedItems);
-		const appendView =
-			when === "mid-turn" &&
-			tail.length > 0 &&
-			parsedItems.length > beforeCount &&
-			est.imagesAfter > est.imagesBefore &&
-			fingerprintJson(parsedItems.slice(0, beforeCount)) === fingerprintJson(oldItems);
 		this.trace.edit(this.meta.turn, when, oldItems, parsedItems);
-		this.adoptEdit(appendView ? [...this.items, ...parsedItems.slice(beforeCount)] : [...parsedItems, ...tail]);
+		this.adoptEdit([...parsedItems, ...tail]);
 		this.transcriptSha = currentSha;
 		this.diskTranscriptLen = parsedItems.length;
 		this.meta.transcript_edits += 1;
 		const keptNote =
-			tail.length > 0 && !appendView ? `; the ${tail.length} items of the current turn were appended after them` : "";
+			tail.length > 0 ? `; the ${tail.length} items of the current turn were appended after them` : "";
 		this.notes.push(
 			`[harness] loaded your edited transcript.json (${beforeCount} -> ${parsedItems.length} items${keptNote}).`,
 		);
@@ -957,16 +951,22 @@ export class Agent {
 		const configPath = join(this.sessionDir, "config.json");
 		const configChanged = existsSync(configPath) && readFileSync(configPath, "utf8") !== this.configSource;
 		if (configChanged) this.loadConfig();
-		const providerChanged = this.provider.name !== this.cfg.provider;
+		const diskMeta = readJsonOrNull(join(this.stateDir, "meta.json"));
+		const metaChanged = isJsonObject(diskMeta) && JSON.stringify(diskMeta) !== this.savedMeta;
+		const prevProvider = this.provider.name;
+		const providerChanged = prevProvider !== this.cfg.provider;
 		if (providerChanged) {
-			this.provider = this.providerFactory(this.cfg.provider);
+			const nextProvider = this.providerFactory(this.cfg.provider);
+			if (this.items.length > 0 && !metaChanged) {
+				this.items = convertTranscript(this.items, prevProvider, nextProvider.name);
+			}
+			this.provider = nextProvider;
 			this.requestEnds = [];
 			this.wsDisabled = false;
 			this.noStreamOptions = false;
 		}
 		if (configChanged || providerChanged || !this.prompt) this.loadPrompt();
-		const diskMeta = readJsonOrNull(join(this.stateDir, "meta.json"));
-		if (isJsonObject(diskMeta) && JSON.stringify(diskMeta) !== this.savedMeta) {
+		if (metaChanged) {
 			this.loadState();
 			this.contextEst = null;
 			this.requestEnds = [];
@@ -1930,7 +1930,12 @@ export class Agent {
 			summary = parts.join("\n\n");
 		} catch (err) {
 			if (err instanceof CancelledError) throw err;
-			const errorText = err instanceof Error ? err.message : String(err);
+			const errorText =
+				err instanceof ModelError
+					? this.failureText(err)
+					: err instanceof Error
+						? err.message
+						: String(err);
 			this.journal("compaction_failed", { error: errorText });
 			this.observe({ kind: "compaction_failed", error: errorText });
 			return false;
@@ -1972,6 +1977,7 @@ export class Agent {
 		this.requestEnds = [];
 		delete this.meta.compaction_usage;
 		this.contextEst = this.currentContextTokensEstimate();
+		this.editedPending = true;
 		this.saveTranscript();
 		this.saveMeta();
 		this.journal("compaction", {
@@ -2149,20 +2155,6 @@ export class Agent {
 				summary: `max_session_cost_usd=${this.cfg.max_session_cost_usd} reached`,
 			};
 		}
-		if (!this.meta.cost_known) {
-			if (this.cfg.max_cost_usd !== null) {
-				return {
-					status: "stopped_max_cost",
-					summary: `max_cost_usd=${this.cfg.max_cost_usd} cannot be enforced because model cost is unknown`,
-				};
-			}
-			if (this.cfg.max_session_cost_usd !== null) {
-				return {
-					status: "stopped_max_cost",
-					summary: `max_session_cost_usd=${this.cfg.max_session_cost_usd} cannot be enforced because model cost is unknown`,
-				};
-			}
-		}
 		return null;
 	}
 
@@ -2249,11 +2241,20 @@ export class Agent {
 					return { status: "error", summary: this.failureText(err) };
 				}
 				const isOverflow = isContextOverflowError(err.status, err.code, err.body);
-				if (
-					this.editedPending &&
-					!(isOverflow && (compactionEnabled || overflowCompacted || compactedThisTurn)) &&
-					rejectsTranscriptEdit(err)
-				) {
+				if (isOverflow) {
+					if (!overflowCompacted && (await this.compactContext(true))) {
+						overflowCompacted = true;
+						continue;
+					}
+					const costStop = this.costStop();
+					if (costStop) return costStop;
+					const win = this.cfg.context_window ? ` of ${this.cfg.context_window.toLocaleString("en-US")}` : "";
+					return {
+						status: "context_full",
+						summary: `the context no longer fits the model's window${win} tokens (last request: ${this.meta.last_context_tokens.toLocaleString("en-US")} tokens before this turn)`,
+					};
+				}
+				if (this.editedPending && rejectsTranscriptEdit(err)) {
 					const good = this.readLastGood();
 					if (good) {
 						this.items = good;
@@ -2268,19 +2269,6 @@ export class Agent {
 						this.saveMeta();
 						continue;
 					}
-				}
-				if (isOverflow) {
-					if (!overflowCompacted && (await this.compactContext(true))) {
-						overflowCompacted = true;
-						continue;
-					}
-					const costStop = this.costStop();
-					if (costStop) return costStop;
-					const win = this.cfg.context_window ? ` of ${this.cfg.context_window.toLocaleString("en-US")}` : "";
-					return {
-						status: "context_full",
-						summary: `the context no longer fits the model's window${win} tokens (last request: ${this.meta.last_context_tokens.toLocaleString("en-US")} tokens before this turn)`,
-					};
 				}
 				if (err.status === 400 && UNPAIRED_TOOL_RE.test(err.body) && this.repairToolPairs() > 0) {
 					continue;
@@ -2645,14 +2633,14 @@ export class Agent {
 			this.loadPrompt();
 			const failure = readFailedRequest(this.meta);
 			const transcript = join(this.sessionDir, "transcript.json");
-			const legacyPrompt =
-				failure !== undefined && !failure.prompt_path_env && this.rawPrompt.includes("{transcript_path}")
-					? this.renderSessionPrompt(this.rawPrompt, transcript)
+			const legacyEnvPrompt =
+				failure !== undefined && failure.prompt_path_env && this.rawPrompt.includes("{transcript_path}")
+					? this.renderSessionPrompt(this.rawPrompt, "$FREEHANDTS_SESSION/transcript.json")
 					: null;
 			const requestMatches =
 				failure !== undefined &&
 				(failure.request === this.requestIdentity() ||
-					(legacyPrompt !== null && failure.request === this.requestIdentity(legacyPrompt)));
+					(legacyEnvPrompt !== null && failure.request === this.requestIdentity(legacyEnvPrompt)));
 			if (!failure || failure.id !== id || !requestMatches ||
 				this.editedPending || !existsSync(transcript) ||
 				sha256Bytes(readFileSync(transcript)) !== failure.transcript_sha || this.provider.openCalls(this.items).length) {
@@ -2691,7 +2679,6 @@ export class Agent {
 					turn: this.meta.turn,
 					transcript_sha: this.transcriptSha,
 					request: this.requestIdentity(),
-					prompt_path_env: true,
 				};
 			}
 			this.saveMeta();

@@ -31,6 +31,7 @@ const ACP_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 export async function runAcpServer(options: RunAcpServerOptions): Promise<number> {
 	const closedIds = new Set<string>();
 	const inFlightLifecycle = new Set<string>();
+	const inFlightRequestIds = new Set<string>();
 	const pending = new Set<Promise<void>>();
 	let capabilities: AcpClientCapabilities | null = null;
 	let stopping = false;
@@ -46,11 +47,17 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 			write(encodeJsonRpcError(id, error.code, error.message, error.data));
 			return;
 		}
-		const message = error instanceof Error && error.message.trim() ? error.message.trim() : "Session operation failed";
+		const rawMessage = error instanceof Error && error.message.trim() ? error.message.trim() : "Session operation failed";
 		const auth = (currentRuntime()?.isAuthError(error) ?? false) ||
-			/^not signed in\b/i.test(message) ||
-			/^[^\n]+? (?:did not accept the (?:ChatGPT sign-in|API key) \(HTTP 401\)|answered HTTP (?:401|403))[: ,]/.test(message);
-		write(encodeJsonRpcError(id, auth ? ACP_AUTH_REQUIRED : JSONRPC_INTERNAL_ERROR, message));
+			/^not signed in\b/i.test(rawMessage) ||
+			/^[^\n]+? (?:did not accept the (?:ChatGPT sign-in|API key) \(HTTP 401\)|answered HTTP (?:401|403))[: ,]/.test(rawMessage);
+		write(
+			encodeJsonRpcError(
+				id,
+				auth ? ACP_AUTH_REQUIRED : JSONRPC_INTERNAL_ERROR,
+				auth ? rawMessage : "Freehand could not complete the request.",
+			),
+		);
 	};
 
 	const loadRuntime = async (): Promise<AcpRuntime> => {
@@ -80,6 +87,7 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 		const { id, method, params } = msg;
 		try {
 			if (method === "initialize") {
+				if (capabilities) throw new AcpError(JSONRPC_INVALID_REQUEST, "Already initialized");
 				capabilities = parseInitializeRequest(params).clientCapabilities;
 				reply(id, buildInitializeResponse({ version: CORE_VERSION }));
 				return;
@@ -170,9 +178,18 @@ export async function runAcpServer(options: RunAcpServerOptions): Promise<number
 				switch (msg.kind) {
 					case "error": write(encodeJsonRpcError(msg.id, msg.code, msg.message, msg.data)); break;
 					case "request": {
+						const idKey = `${typeof msg.id}:${String(msg.id)}`;
+						if (inFlightRequestIds.has(idKey)) {
+							write(encodeJsonRpcError(msg.id, JSONRPC_INVALID_REQUEST, "Duplicate in-flight request id"));
+							break;
+						}
+						inFlightRequestIds.add(idKey);
 						const task = request(msg);
 						pending.add(task);
-						void task.finally(() => pending.delete(task));
+						void task.finally(() => {
+							inFlightRequestIds.delete(idKey);
+							pending.delete(task);
+						});
 						break;
 					}
 					case "notification": {

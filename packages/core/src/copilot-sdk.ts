@@ -516,6 +516,16 @@ function resolveExportEntry(target: unknown): string | null {
 	return null;
 }
 
+function isCompatibleCopilotSdkVersion(version: unknown): boolean {
+	if (typeof version !== "string") return false;
+	const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version.trim());
+	if (!match) return false;
+	const major = Number(match[1]);
+	const minor = Number(match[2]);
+	const patch = Number(match[3]);
+	return major === 2 && (minor > 0 || patch >= 8);
+}
+
 function resolveTrustedPackageEntry(home: string): string | null {
 	const root = integrationPrefix(home);
 	const pkgDir = join(root, "node_modules", "@microsoft", "copilot-sdk");
@@ -533,7 +543,7 @@ function resolveTrustedPackageEntry(home: string): string | null {
 		const raw: unknown = JSON.parse(readFileSync(realPkgJson, "utf8"));
 		if (!isRecord(raw)) return null;
 		if (raw["name"] !== COPILOT_PACKAGE_NAME) return null;
-		if (raw["version"] !== COPILOT_SDK_VERSION) return null;
+		if (!isCompatibleCopilotSdkVersion(raw["version"])) return null;
 
 		let relEntry: string | null = null;
 		if (isRecord(raw["exports"]) && "." in raw["exports"]) {

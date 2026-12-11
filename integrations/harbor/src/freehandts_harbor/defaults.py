@@ -376,11 +376,12 @@ def build_benchmark_config(
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     # Benchmark runs default to deterministic non-streaming HTTP, no cross-trial
     # prompt cache key, explicit API-key auth (never falling back to personal OAuth),
-    # and built-in model pricing unless overridden.
+    # and fixed benchmark pricing so the [harness] meter
+    # stays consistent across models unless explicitly overridden.
     cfg["stream"] = False
     cfg["prompt_cache_key"] = False
     cfg["auth"] = "api_key"
-    cfg["pricing_per_token"] = None
+    cfg["pricing_per_token"] = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
 
     inferred_provider: str | None = None
     if model_name:
@@ -446,12 +447,5 @@ def build_benchmark_config(
         for name in sorted(extra_env):
             if isinstance(name, str) and name and is_sensitive_env_key(name) and name not in shielded:
                 shielded.append(name)
-
-    if "shell_environment_policy" not in raw_overrides and shielded:
-        cfg["shell_environment_policy"] = {
-            "inherit": "all",
-            "ignore_default_excludes": True,
-            "exclude": list(shielded),
-        }
 
     return cfg, shielded

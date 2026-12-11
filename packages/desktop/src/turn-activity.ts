@@ -55,7 +55,7 @@ export class TurnActivity {
 			active,
 			hasResumable: resumablePaused,
 			hasNeedsCheck,
-			enterAction: "queue",
+			enterAction: "steer",
 			mac: extra?.isMac ?? false,
 		});
 		if (active || resumablePaused || hasNeedsCheck) {

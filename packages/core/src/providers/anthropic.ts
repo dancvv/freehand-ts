@@ -511,9 +511,6 @@ export class AnthropicProvider implements ModelProvider {
 		if (vertex && ctx.credentialKind === "google" && ctx.googleQuotaProject) {
 			headers["x-goog-user-project"] = ctx.googleQuotaProject;
 		}
-		if (cfg.prompt_cache_key && ctx.sessionId) {
-			headers["x-session-id"] = sessionUuid(ctx.sessionId);
-		}
 		const post = async (blockCache: boolean): Promise<Response> => {
 			const allowSys = !blockCache && modelTakesSystem;
 			const messages: JsonObject[] = rawSendable.map((m, idx) =>

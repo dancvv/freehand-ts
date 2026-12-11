@@ -15,7 +15,7 @@ import {
 import { CLIENT_COMMAND_CATALOG } from "@freehandts/host/client-ux";
 import { FreehandSession } from "@freehandts/sdk";
 import {
-	AcpError, AcpTurnTranslator, ACP_RESOURCE_NOT_FOUND, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+	AcpError, AcpTurnTranslator, ACP_RESOURCE_NOT_FOUND, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
 	buildAvailableCommandsUpdate, buildConfigOptions, buildListSessionsResponse, buildLoadSessionResponse,
 	buildNewSessionResponse, buildPromptResponse, buildResumeSessionResponse, buildSetConfigOptionResponse,
 	buildUsageUpdate, convertAcpPromptBlocks, mapTurnStatusToStopReason,
@@ -209,24 +209,41 @@ export function createAcpRuntime(ctx: AcpRuntimeCallbacks): AcpRuntime {
 				emit(translator.closeOpenTools("failed", cancelled ? "Cancelled" : "Turn ended"));
 				entry.active = null;
 				if (cancelled) reply(id, buildPromptResponse("cancelled"));
-				else if (failure || !result || result.status === "error") fail(id, failure ?? new Error(result?.summary));
 				else {
-					const after = session.statusSnapshot();
-					if (after.contextWindow && after.lastContextTokens > 0) {
-						const cost = after.costKnown ? { amount: after.costUsd, currency: "USD" } : undefined;
-						const usage = buildUsageUpdate(after.lastContextTokens, after.contextWindow, cost);
-						const key = JSON.stringify(usage);
-						if (entry.lastUsageKey !== key) {
-							entry.lastUsageKey = key;
-							update(entry.id, usage);
-						}
+					if (
+						!failure &&
+						result?.summary &&
+						result.status !== "done" &&
+						result.status !== "error"
+					) {
+						update(entry.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: result.summary } });
 					}
-					const inputTokens = Math.max(0, after.inputTokens - before.inputTokens);
-					const outputTokens = Math.max(0, after.outputTokens - before.outputTokens);
-					reply(id, buildPromptResponse(mapTurnStatusToStopReason(result.status), {
-						inputTokens, outputTokens, totalTokens: inputTokens + outputTokens,
-						cachedReadTokens: Math.max(0, after.cachedTokens - before.cachedTokens),
-					}));
+					if (failure || !result || result.status === "error" || result.status === "stopped_max_cost" || result.status === "stopped_usage_limit") {
+						if (failure instanceof AcpError) {
+							fail(id, failure);
+						} else if (!failure && result && (result.status === "stopped_max_cost" || result.status === "stopped_usage_limit")) {
+							fail(id, new AcpError(JSONRPC_INTERNAL_ERROR, "The Freehand turn failed or reached a usage limit."));
+						} else {
+							fail(id, failure ?? new Error(result?.summary || "The Freehand turn failed or reached a usage limit."));
+						}
+					} else {
+						const after = session.statusSnapshot();
+						if (after.contextWindow && after.lastContextTokens > 0) {
+							const cost = after.costKnown ? { amount: after.costUsd, currency: "USD" } : undefined;
+							const usage = buildUsageUpdate(after.lastContextTokens, after.contextWindow, cost);
+							const key = JSON.stringify(usage);
+							if (entry.lastUsageKey !== key) {
+								entry.lastUsageKey = key;
+								update(entry.id, usage);
+							}
+						}
+						const inputTokens = Math.max(0, after.inputTokens - before.inputTokens);
+						const outputTokens = Math.max(0, after.outputTokens - before.outputTokens);
+						reply(id, buildPromptResponse(mapTurnStatusToStopReason(result.status), {
+							inputTokens, outputTokens, totalTokens: inputTokens + outputTokens,
+							cachedReadTokens: Math.max(0, after.cachedTokens - before.cachedTokens),
+						}));
+					}
 				}
 			}
 		})();

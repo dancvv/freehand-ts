@@ -443,12 +443,8 @@ try {
 	const context = JSON.stringify(expected.requests[2].input);
 	assert.ok(context.includes(`${omitted} chars truncated`));
 	assert.ok(context.includes("[killed after 1s timeout]"));
-	const expectedTranscriptPath = join(session, "transcript.json");
 	for (const [i, req] of expected.requests.entries()) {
-		const normalizedExpected = typeof req.instructions === "string"
-			? { ...req, instructions: req.instructions.replaceAll(expectedTranscriptPath, "$FREEHANDTS_SESSION/transcript.json") }
-			: req;
-		assert.deepEqual(actual.requests[i], normalizedExpected, `model request ${i + 1} differs`);
+		assert.deepEqual(actual.requests[i], req, `model request ${i + 1} differs`);
 	}
 	assert.equal(actual.requests.length, expected.requests.length);
 	assert.deepEqual(actual.userAgents, expected.userAgents, "userAgents");

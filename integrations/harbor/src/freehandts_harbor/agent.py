@@ -658,8 +658,10 @@ class FreehandTSAgent(BaseAgent):
 
         if exec_res is not None and exec_res.return_code != 0:
             summary = self._error_summary(exec_res, self._collect_redaction_secrets(forwarded_secrets))
-            raise RuntimeError(
-                f"freehandts runtime exited with code {exec_res.return_code}: {summary}"
+            log.warning(
+                "freehandts runtime exited with code %s (preserving artifacts for verifier): %s",
+                exec_res.return_code,
+                summary,
             )
 
     async def _finalize_run(

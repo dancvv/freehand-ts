@@ -84,6 +84,7 @@ test("linked worktree and nested project browsing use their own current director
 	await assert.rejects(listWorkspaceDirectory(cwd, ".git"));
 
 	await setFolderTrust(cwd, true, homeDir);
+	await setFolderTrust(worktree, true, homeDir);
 	const scope = { cwd: worktree, homeDir, projectEnabled: true };
 	const draft = await readWorkspaceRule(scope);
 	await saveWorkspaceRule(scope, draft, "Only in the worktree");

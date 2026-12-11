@@ -118,19 +118,17 @@ test("configuredSandboxMode defaults to host for upstream FreeHand homes (sessio
 	writeFileSync(join(upstreamHome, "models.json"), JSON.stringify({ fetched: 1, models: {} }));
 
 	assert.equal(configuredSandboxMode(upstreamHome, { initialize: false }), "host");
-	assert.equal(existsSync(join(upstreamHome, "sandbox-policies", "new-install-host")), false);
 	assert.equal(configuredSandboxMode(upstreamHome), "host");
-	assert.equal(existsSync(join(upstreamHome, "sandbox-policies", "new-install-host")), true);
 
-	// FreeHandTS-only markers without new-install-host retain the legacy native default.
+	// Existing FreeHandTS homes without an explicit sandbox setting also default to host.
 	const tsPoliciesHome = join(root, "ts-policies");
 	mkdirSync(join(tsPoliciesHome, "sandbox-policies"), { recursive: true });
 	writeFileSync(join(tsPoliciesHome, "sandbox-policies", "deadbeef.json"), JSON.stringify({ mode: "native" }));
-	assert.equal(configuredSandboxMode(tsPoliciesHome), "native");
+	assert.equal(configuredSandboxMode(tsPoliciesHome), "host");
 
 	const tsUiHome = join(root, "ts-ui");
 	mkdirSync(join(tsUiHome, "ui", "drafts", "deadbeef"), { recursive: true });
-	assert.equal(configuredSandboxMode(tsUiHome), "native");
+	assert.equal(configuredSandboxMode(tsUiHome), "host");
 
 	// Explicit sandbox setting always wins over both markers.
 	writeSettings({ sandbox: "host" }, tsPoliciesHome);

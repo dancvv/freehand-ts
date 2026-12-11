@@ -260,7 +260,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
 
 	const workspace = new DesktopWorkspace(stateFile, (event: DesktopUpdate) => {
 		for (const win of windowsByClientKey.values()) {
-			if (event.change.kind === "settled") {
+			if (event.change.kind === "settled" || event.change.kind === "title") {
 				let perWindowView = event.change.view;
 				try {
 					perWindowView = workspace.view(win.id);

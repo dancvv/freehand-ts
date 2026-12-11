@@ -361,6 +361,39 @@ export function decodeUtf8ResourceBlob(blob: string, mimeType: string): string |
 	}
 }
 
+const ACP_MAX_IMAGES = 8;
+
+function detectImageMimeFromBytes(bytes: Buffer): string | null {
+	if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+		bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+		return "image/png";
+	}
+	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+		return "image/jpeg";
+	}
+	if (bytes.length >= 6 && bytes.subarray(0, 6).toString("ascii").startsWith("GIF8")) {
+		return "image/gif";
+	}
+	if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") {
+		return "image/webp";
+	}
+	return null;
+}
+
+function validatedImagePart(data: string, mimeType: string): ResponseImagePart {
+	const cleaned = data.replace(/\s+/g, "");
+	if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+		throw new AcpError(JSONRPC_INVALID_PARAMS, "Invalid base64 image data.");
+	}
+	const bytes = Buffer.from(cleaned, "base64");
+	const normalizedMime = mimeType.toLowerCase() === "image/jpg" ? "image/jpeg" : mimeType.toLowerCase();
+	const detected = detectImageMimeFromBytes(bytes);
+	if (!detected || detected !== normalizedMime) {
+		throw new AcpError(JSONRPC_INVALID_PARAMS, `Image bytes do not match declared mimeType ${mimeType}.`);
+	}
+	return imagePart(cleaned, normalizedMime);
+}
+
 export function convertAcpPromptBlocks(blocks: readonly JsonObject[], cwd?: string): { text: string; images: ResponseImagePart[]; unsupportedBlocks: string[] } {
 	let text = "";
 	let previousReference = false;
@@ -372,11 +405,11 @@ export function convertAcpPromptBlocks(blocks: readonly JsonObject[], cwd?: stri
 		text += part;
 		previousReference = reference;
 	};
-	const appendFencedFile = (path: string, content: string) => {
-		let length = 3;
-		for (const match of content.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
-		const fence = "`".repeat(length);
-		append(`<file path="${path}">\n${fence}\n${content}\n${fence}\n</file>`, true);
+	const pushImage = (part: ResponseImagePart) => {
+		if (images.length >= ACP_MAX_IMAGES) {
+			throw new AcpError(JSONRPC_INVALID_PARAMS, `At most ${ACP_MAX_IMAGES} images are allowed per prompt.`);
+		}
+		images.push(part);
 	};
 	for (const block of blocks) {
 		switch (block.type) {
@@ -385,30 +418,37 @@ export function convertAcpPromptBlocks(blocks: readonly JsonObject[], cwd?: stri
 				else unsupportedBlocks.push("text");
 				break;
 			case "resource_link": {
-				const path = resourcePath(block.uri, block.name, cwd);
-				if (path) append("@" + path, true);
-				else unsupportedBlocks.push("resource_link");
+				const uri = typeof block.uri === "string" ? block.uri.trim() : "";
+				const name = typeof block.name === "string" ? block.name.trim() : "";
+				if (name && uri) append(`${name}: ${uri}`, true);
+				else if (uri || name) append(uri || name, true);
+				else {
+					const path = resourcePath(block.uri, block.name, cwd);
+					if (path) append(path, true);
+					else unsupportedBlocks.push("resource_link");
+				}
 				break;
 			}
 			case "resource": {
 				const resource = object(block.resource);
-				const path = escapeAttribute(resourcePath(resource.uri, resource.name, cwd));
+				const label = (typeof resource.uri === "string" && resource.uri.trim()) || resourcePath(resource.uri, resource.name, cwd);
 				if (typeof resource.text === "string") {
-					appendFencedFile(path, resource.text);
+					append(label ? `${label}:\n${resource.text}` : resource.text, true);
 				} else if (typeof resource.blob === "string") {
 					const mimeType = typeof resource.mimeType === "string" ? resource.mimeType : "application/octet-stream";
-					if (mimeType.startsWith("image/")) images.push(imagePart(resource.blob, mimeType));
+					if (mimeType.startsWith("image/")) pushImage(validatedImagePart(resource.blob, mimeType));
 					else {
 						const decoded = decodeUtf8ResourceBlob(resource.blob, mimeType);
-						if (decoded !== null) appendFencedFile(path, decoded);
-						else append(`<file path="${path}" mimeType="${escapeAttribute(mimeType)}" encoding="base64"/> (binary resource omitted)`, true);
+						if (decoded !== null) append(label ? `${label}:\n${decoded}` : decoded, true);
+						else throw new AcpError(JSONRPC_INVALID_PARAMS, `Unsupported binary embedded resource (${mimeType}).`);
 					}
 				} else unsupportedBlocks.push("resource");
 				break;
 			}
 			case "image":
-				if (typeof block.data === "string" && typeof block.mimeType === "string") images.push(imagePart(block.data, block.mimeType));
-				else unsupportedBlocks.push("image");
+				if (typeof block.data === "string" && typeof block.mimeType === "string") {
+					pushImage(validatedImagePart(block.data, block.mimeType));
+				} else unsupportedBlocks.push("image");
 				break;
 			default:
 				unsupportedBlocks.push(typeof block.type === "string" ? block.type : "unknown");
@@ -548,6 +588,9 @@ export class AcpTurnTranslator {
 						summary: [textContent(`Compacted context from ${ev.tokensBefore} to approximately ${ev.estimatedTokensAfter} tokens.`)] }
 					: { sessionUpdate: "compaction_update", compactionId, status: "failed", error: ev.error }];
 			}
+			case "retry":
+			case "transport_fallback":
+				return [{ sessionUpdate: "agent_message_chunk", content: textContent("\n\n[Retrying the model request; partial output may repeat.]\n\n") }];
 			default:
 				return [];
 		}

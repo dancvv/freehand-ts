@@ -65,7 +65,7 @@ async function persisted(id) {
 try {
 	await Promise.all([mkdir(home), mkdir(project), mkdir(shots, { recursive: true })]);
 	server.listen(0, "127.0.0.1"); await once(server, "listening");
-	await writeFile(join(home, "config.json"), JSON.stringify({ model, api_base: "http://127.0.0.1:" + server.address().port, auth: "none", sandbox: "host", progress_updates: false }));
+	await writeFile(join(home, "config.json"), JSON.stringify({ model, api_base: "http://127.0.0.1:" + server.address().port, auth: "none", sandbox: "host", progress_updates: false, session_titles: "off" }));
 	let { app, page } = await launch("first");
 	await app.evaluate(({ dialog }, dir) => {
 		dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
@@ -207,7 +207,7 @@ try {
 	async function queueImage(n) {
 		await page.locator("#image-picker").setInputFiles({ name: "follow-" + n + ".png", mimeType: "image/png", buffer: bodies[n] });
 		await expect(page.locator("#composer-chips")).toContainText("follow-" + n + ".png");
-		await page.locator("#steer-now").click();
+		await page.locator("#send").click();
 		await expect(page.locator(".turn-queue")).toContainText("follow-" + n + ".png");
 		const pending = await page.evaluate(async () => (await window.freehand.view()).data.followUps);
 		queuedIds.push(pending.at(-1).id);

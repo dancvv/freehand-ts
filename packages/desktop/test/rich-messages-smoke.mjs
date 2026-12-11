@@ -763,14 +763,14 @@ try {
 	await fresh2.page.locator("#prompt").fill("Compare these");
 	await fresh2.page.locator("#prompt").press("Enter");
 
-	// Wait until the gated bash tool call is running and Steer now is visible
+	// Wait until the gated bash tool call is running and running controls are visible
 	await expect(fresh2.page.locator("#steer-now")).toBeVisible({ timeout: 15000 });
 	await fresh2.page.locator("#image-picker").setInputFiles([
 		{ name: "steer-b.png", mimeType: "image/png", buffer: steerImgB },
 	]);
 	await expect(fresh2.page.locator("#composer-chips .composer-image-thumb")).toHaveCount(1);
 	await fresh2.page.locator("#prompt").fill("Compare these");
-	await fresh2.page.locator("#steer-now").click();
+	await fresh2.page.locator("#send").click();
 
 	// Release the bash tool call so steered message B is delivered cleanly at the Bash boundary
 	await expect(fresh2.page.locator("#composer-chips .composer-image-chip")).toHaveCount(0, { timeout: 10000 });

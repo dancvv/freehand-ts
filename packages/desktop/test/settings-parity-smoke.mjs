@@ -72,6 +72,7 @@ try {
 			model: "gpt-6.1-sol",
 			stream: false,
 			mid_turn_steering: false,
+			session_titles: "off",
 			sandbox: "host",
 			project_scripts: { [project]: [{ name: "auto", command: `touch ${marker}`, setup: true }] },
 		}),

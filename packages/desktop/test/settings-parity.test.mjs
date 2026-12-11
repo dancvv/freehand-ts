@@ -305,6 +305,7 @@ test("next-question suggestions are off by default, run independently without to
 		model: "gpt-6.1-sol",
 		stream: false,
 		mid_turn_steering: false,
+		session_titles: "off",
 		sandbox: "host",
 	}, home);
 
@@ -415,4 +416,48 @@ test("SuggestionManager persists cancellation on restart without re-requesting",
 	const manager = new SuggestionManager(home, () => {});
 	const res = manager.request("s1", sessDir, "t-restart", { provider: "openai-responses", model: "gpt-6.1-sol" }, []);
 	assert.deepEqual(res, { turn: "t-restart", status: "cancelled", text: "" });
+});
+
+test("DesktopWorkspace auto-titles sessions after first completed turn and emits title update without settled", async (t) => {
+	const { root, home, cwd } = sandbox(t);
+	const prevHome = process.env.FREEHANDTS_HOME;
+	process.env.FREEHANDTS_HOME = home;
+	t.after(() => {
+		if (prevHome === undefined) delete process.env.FREEHANDTS_HOME;
+		else process.env.FREEHANDTS_HOME = prevHome;
+	});
+
+	const server = await startMockResponsesServer(t, (body, res) => {
+		res.writeHead(200, { "Content-Type": "application/json" });
+		if (typeof body.instructions === "string" && body.instructions.startsWith("You name conversations.")) {
+			res.end(JSON.stringify(responsesOk("Desktop Auto Title", { input_tokens: 12, output_tokens: 3 })));
+			return;
+		}
+		res.end(JSON.stringify(responsesOk("Main desktop reply.", { input_tokens: 40, output_tokens: 10 })));
+	});
+
+	writeSettings({
+		provider: "openai-responses",
+		api_base: server.url,
+		auth: "none",
+		model: "gpt-6.1-sol",
+		stream: false,
+		mid_turn_steering: false,
+		sandbox: "host",
+	}, home);
+
+	const updates = [];
+	const ws = new DesktopWorkspace(join(root, "state.json"), (ev) => updates.push(ev));
+	t.after(() => ws.stopAll());
+	ws.setProject(cwd);
+	const opened = ws.newSession();
+	const sid = opened.session.meter.sessionId;
+
+	ws.submit({ sessionId: sid, content: { text: "Help configure desktop titles", images: [], comments: [] } });
+	for (let i = 0; i < 150 && !updates.some((u) => u.change.kind === "title"); i += 1) await wait(20);
+	const titleEvent = updates.find((u) => u.change.kind === "title");
+	assert.ok(titleEvent && titleEvent.change.kind === "title");
+	assert.equal(titleEvent.change.title, "Desktop Auto Title");
+	assert.equal(updates.filter((u) => u.change.kind === "settled").length, 1);
+	assert.equal(ws.view().session?.title, "Desktop Auto Title");
 });

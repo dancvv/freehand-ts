@@ -56,6 +56,19 @@ async function startFixtureServer(t, cwd, actions) {
 		const chunks = [];
 		for await (const chunk of req) chunks.push(chunk);
 		const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+		if (typeof body.instructions === "string" && body.instructions.startsWith("You name conversations.")) {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					id: "resp_title",
+					model: "fake",
+					status: "completed",
+					output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Fixture Session" }] }],
+					usage: { input_tokens: 10, output_tokens: 2 },
+				}),
+			);
+			return;
+		}
 		const step = requests.length;
 		requests.push(body);
 		const action = actions[step] ?? "tail";
@@ -568,7 +581,22 @@ test("HistoryActionsService keeps inspect, preview, rewind, and branch aligned a
 	];
 	let stepIdx = 0;
 	const server = createServer(async (req, res) => {
-		for await (const _chunk of req) { /* drain */ }
+		const chunks = [];
+		for await (const chunk of req) chunks.push(chunk);
+		const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+		if (typeof body.instructions === "string" && body.instructions.startsWith("You name conversations.")) {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					id: "resp_title",
+					model: "fake",
+					status: "completed",
+					output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Mixed Session" }] }],
+					usage: { input_tokens: 10, output_tokens: 2 },
+				}),
+			);
+			return;
+		}
 		const step = steps[stepIdx++] ?? { kind: "text", text: "Done." };
 		const output = step.kind === "tool"
 			? {

@@ -37,7 +37,7 @@ export function parseConnectionId(raw: string): ConnectionId {
 export type ProviderName = "openai-responses" | "anthropic" | "gemini" | "openai-chat" | "copilot";
 export const COPILOT_ENDPOINT = "https://api.githubcopilot.com";
 export type AuthMode = "auto" | "chatgpt" | "google" | "api_key" | "none";
-export type ReasoningEffort = "none" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningEffort = "none" | "off" | "low" | "medium" | "high" | "xhigh" | "max" | (string & {});
 export type ReasoningSummaryMode = "auto" | "concise" | "detailed" | null;
 export type MidTurnSteeringMode = "auto" | boolean;
 export type SendReasoningMode = "auto" | boolean;
@@ -340,16 +340,8 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 		typeof gateway["api_base"] === "string" && gateway["api_base"]) {
 		cfg.cache_control_mode = "blocks";
 	}
-	if (
-		raw["reasoning_effort"] === "none" ||
-		raw["reasoning_effort"] === "off" ||
-		raw["reasoning_effort"] === "low" ||
-		raw["reasoning_effort"] === "medium" ||
-		raw["reasoning_effort"] === "high" ||
-		raw["reasoning_effort"] === "xhigh" ||
-		raw["reasoning_effort"] === "max"
-	) {
-		cfg.reasoning_effort = raw["reasoning_effort"];
+	if (typeof raw["reasoning_effort"] === "string" && raw["reasoning_effort"].trim().length > 0) {
+		cfg.reasoning_effort = raw["reasoning_effort"].trim();
 	}
 	if (
 		raw["reasoning_summary"] === null ||

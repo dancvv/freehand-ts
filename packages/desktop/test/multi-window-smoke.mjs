@@ -110,6 +110,7 @@ try {
 		auth: "none",
 		sandbox: "host",
 		progress_updates: false,
+		session_titles: "off",
 	}));
 
 	let pageA;
@@ -203,11 +204,11 @@ try {
 	await expect(pageA.locator("#timeline")).toContainText("Live run streaming.");
 
 	await pageA.locator("#prompt").fill("MARK_CHAIN");
-	await pageA.locator("#send").click();
+	await pageA.locator("#steer-now").click();
 	await expect(pageA.locator(".turn-queue")).toContainText("MARK_CHAIN");
 
 	await pageA.locator("#prompt").fill("MARK_TAIL");
-	await pageA.locator("#send").click();
+	await pageA.locator("#steer-now").click();
 	await expect(pageA.locator(".turn-queue")).toContainText("MARK_TAIL");
 
 	// Complete MARK_LIVERUN so MARK_CHAIN starts and streams its first delta while MARK_TAIL remains queued.
@@ -218,7 +219,7 @@ try {
 
 	// Also queue one in-turn steering message that has NOT been journaled yet.
 	await pageA.locator("#prompt").fill("In-flight steering before crash");
-	await pageA.locator("#steer-now").click();
+	await pageA.locator("#send").click();
 	await expect(pageA.locator(".turn-queue-badge", { hasText: "This turn" })).toBeVisible();
 
 	// Trigger explicit app.quit() while running and choose Cancel (index 2): verify buttons and app stays alive!

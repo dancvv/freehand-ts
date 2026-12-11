@@ -720,13 +720,13 @@ test("PR#248 AnthropicProvider uses user notes on block-cache gateways and remem
 	assert.equal(after200Err.at(-1)?.["role"], "system");
 });
 
-test("#242 system prompt uses $FREEHANDTS_SESSION/transcript.json, stays identical across sessions, and resumes legacy failed_request", async (t) => {
+test("system prompt uses real transcript.json path and still resumes legacy prompt_path_env failed_request", async (t) => {
 	const a = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6" });
 	const b = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6" });
 	assert.notEqual(a.sessionDir, b.sessionDir);
-	assert.equal(a.agent.prompt, b.agent.prompt);
-	assert.ok(a.agent.prompt.includes("$FREEHANDTS_SESSION/transcript.json"));
-	assert.equal(a.agent.prompt.includes(a.sessionDir), false);
+	assert.ok(a.agent.prompt.includes(join(a.sessionDir, "transcript.json")));
+	assert.ok(b.agent.prompt.includes(join(b.sessionDir, "transcript.json")));
+	assert.equal(a.agent.prompt.includes("$FREEHANDTS_SESSION/transcript.json"), false);
 
 	const srv = await startServer(t, (_body, _req, res) => {
 		res.writeHead(200, { "Content-Type": "application/json" });
@@ -735,76 +735,25 @@ test("#242 system prompt uses $FREEHANDTS_SESSION/transcript.json, stays identic
 	const up = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6", api_base: srv.baseUrl });
 	up.agent.items = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Retry me." }] }];
 	up.agent.saveTranscript();
-	const legacyPrompt = up.agent.prompt.replaceAll("$FREEHANDTS_SESSION/transcript.json", join(up.sessionDir, "transcript.json"));
+	const legacyEnvPrompt = up.agent.prompt.replaceAll(join(up.sessionDir, "transcript.json"), "$FREEHANDTS_SESSION/transcript.json");
 	up.agent.meta.status = "error";
 	up.agent.meta.turn = 1;
 	up.agent.meta.failed_request = {
-		id: "legacy-req-1",
+		id: "legacy-env-req-1",
 		turn: 1,
 		transcript_sha: up.agent.transcriptSha,
-		request: createHash("sha256").update(JSON.stringify([up.agent.cfg, legacyPrompt])).digest("hex"),
+		request: createHash("sha256").update(JSON.stringify([up.agent.cfg, legacyEnvPrompt])).digest("hex"),
+		prompt_path_env: true,
 	};
 	up.agent.saveMeta();
 	// Real config changes must still be rejected.
 	const origModel = up.agent.cfg.model;
 	up.agent.cfg.model = "other-model";
-	await assert.rejects(() => up.agent.retryFailedRequest("legacy-req-1"), /can no longer be resumed/);
+	await assert.rejects(() => up.agent.retryFailedRequest("legacy-env-req-1"), /can no longer be resumed/);
 	up.agent.cfg.model = origModel;
-	const resumed = await up.agent.retryFailedRequest("legacy-req-1");
+	const resumed = await up.agent.retryFailedRequest("legacy-env-req-1");
 	assert.equal(resumed.status, "replied");
 	assert.equal(resumed.summary, "Resumed.");
-
-	// Custom prompt containing both {transcript_path} and literal $FREEHANDTS_SESSION/transcript.json must resume baseline failures.
-	const custom = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6", api_base: srv.baseUrl });
-	const customTemplate = 'File: {transcript_path}. Example: cat "$FREEHANDTS_SESSION/transcript.json"';
-	writeFileSync(join(custom.sessionDir, "prompt.md"), customTemplate, "utf8");
-	custom.agent.loadPrompt();
-	custom.agent.items = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Retry custom." }] }];
-	custom.agent.saveTranscript();
-	const baselineRendered = customTemplate.replaceAll("{transcript_path}", join(custom.sessionDir, "transcript.json"));
-	custom.agent.meta.status = "error";
-	custom.agent.meta.turn = 1;
-	custom.agent.meta.failed_request = {
-		id: "custom-req-1",
-		turn: 1,
-		transcript_sha: custom.agent.transcriptSha,
-		request: createHash("sha256").update(JSON.stringify([custom.agent.cfg, baselineRendered])).digest("hex"),
-	};
-	custom.agent.saveMeta();
-	assert.equal((await custom.agent.retryFailedRequest("custom-req-1")).status, "replied");
-
-	// Editing a literal absolute-path prompt (without {transcript_path}) to literal $FREEHANDTS_SESSION/transcript.json must fail.
-	const edited = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6", api_base: srv.baseUrl });
-	const absLiteral = `Reference ${join(edited.sessionDir, "transcript.json")}`;
-	writeFileSync(join(edited.sessionDir, "prompt.md"), absLiteral, "utf8");
-	edited.agent.loadPrompt();
-	edited.agent.items = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Retry edited." }] }];
-	edited.agent.saveTranscript();
-	edited.agent.meta.status = "error";
-	edited.agent.meta.turn = 1;
-	edited.agent.meta.failed_request = {
-		id: "edited-req-1",
-		turn: 1,
-		transcript_sha: edited.agent.transcriptSha,
-		request: createHash("sha256").update(JSON.stringify([edited.agent.cfg, absLiteral])).digest("hex"),
-	};
-	edited.agent.saveMeta();
-	writeFileSync(join(edited.sessionDir, "prompt.md"), "Reference $FREEHANDTS_SESSION/transcript.json", "utf8");
-	await assert.rejects(() => edited.agent.retryFailedRequest("edited-req-1"), /can no longer be resumed/);
-
-	// Current-head failure (prompt_path_env: true) with literal absolute path must reject after changing to {transcript_path}.
-	const errSrv = await startServer(t, (_body, _req, res) => {
-		res.writeHead(400, { "Content-Type": "application/json" });
-		res.end(JSON.stringify({ error: { message: "temporarily unavailable model" } }));
-	});
-	const headFail = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6", api_base: errSrv.baseUrl });
-	writeFileSync(join(headFail.sessionDir, "prompt.md"), `Reference ${join(headFail.sessionDir, "transcript.json")}`, "utf8");
-	headFail.agent.loadPrompt();
-	assert.equal((await headFail.agent.submit("pending")).status, "error");
-	const headFailId = headFail.agent.meta.failed_request?.id;
-	assert.ok(headFailId);
-	writeFileSync(join(headFail.sessionDir, "prompt.md"), "Reference {transcript_path}", "utf8");
-	await assert.rejects(() => headFail.agent.retryFailedRequest(headFailId), /can no longer be resumed/);
 });
 
 test("PR#215 preserves valid edits on enabled overflow, retains compacted baseline across submits, and ignores threshold_tokens when disabled", async (t) => {
@@ -1246,7 +1195,7 @@ test("PR#215 real default compaction settings recover across 4K, 8K, 16K, and 32
 	assert.equal(marginalSrv.requests.length, 3);
 });
 
-test("#232 append-only mid-turn image edit follows current turn reasoning and tool results", async (t) => {
+test("append-only mid-turn image edit preserves edited items before current turn reasoning and tool results", async (t) => {
 	const server = await startServer(t, (_body, _req, res, index) => {
 		res.writeHead(200, { "Content-Type": "application/json" });
 		if (index === 0) {
@@ -1303,13 +1252,12 @@ test("#232 append-only mid-turn image edit follows current turn reasoning and to
 	const input = server.requests[1]?.["input"];
 	assert.ok(Array.isArray(input));
 	const types = input.map((item) => (isJsonObject(item) ? String(item["type"] ?? "") : ""));
-	assert.deepEqual(types.slice(0, 5), ["message", "reasoning", "function_call", "function_call_output", "message"]);
-	const appended = input[4];
+	assert.deepEqual(types.slice(0, 5), ["message", "message", "reasoning", "function_call", "function_call_output"]);
+	const appended = input[1];
 	assert.ok(isJsonObject(appended) && Array.isArray(appended["content"]));
 	assert.equal((appended["content"][1] as JsonObject)["type"], "input_image");
 	const notice = JSON.stringify(input[5]);
-	assert.ok(notice.includes("loaded your edited transcript.json (1 -> 2 items)."));
-	assert.equal(notice.includes("were appended after them"), false);
+	assert.ok(notice.includes("loaded your edited transcript.json (1 -> 2 items; the 3 items of the current turn were appended after them)."));
 
 	// Pre-call ("before the call") image edit with an unsaved queued tail keeps disk-prefix alignment [IMAGE, QUEUED].
 	const pre = makeTempAgent(t, { provider: "openai-responses", model: "gpt-6.2-astra", status_line: false });

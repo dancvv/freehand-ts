@@ -581,7 +581,13 @@ export class OpenAIChatProvider implements ModelProvider {
 		if (cloud?.service === "vertex" && ctx.credentialKind === "google" && ctx.googleQuotaProject) {
 			headers["x-goog-user-project"] = ctx.googleQuotaProject;
 		}
-		if (ctx.cfg.prompt_cache_key && ctx.sessionId) {
+		let openRouter = false;
+		try {
+			openRouter = new URL(ctx.cfg.api_base).hostname.toLowerCase().includes("openrouter.ai");
+		} catch {
+			openRouter = ctx.cfg.api_base.toLowerCase().includes("openrouter.ai");
+		}
+		if (ctx.cfg.prompt_cache_key && ctx.sessionId && openRouter) {
 			headers["x-session-id"] = sessionUuid(ctx.sessionId);
 		}
 

@@ -542,6 +542,7 @@ export type Update =
 	| { readonly kind: "meter"; readonly meter: Meter }
 	| { readonly kind: "follow-ups"; readonly items: readonly FollowUp[] }
 	| { readonly kind: "suggestion"; readonly suggestion: SuggestionResult }
+	| { readonly kind: "title"; readonly title: string; readonly view: Workspace | null }
 	| { readonly kind: "settled"; readonly view: Workspace | null; readonly error: string | null; readonly stopped: boolean };
 
 export interface DesktopUpdate {

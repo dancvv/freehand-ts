@@ -301,12 +301,12 @@ test("#207 preserves transient HTTP 5xx and rate-limit retries", async (t) => {
 	assert.equal(server.requests.length, 3);
 });
 
-test("#207 preserves editedPending rollback on HTTP 400 while failing immediately on HTTP 500 overflow", async (t) => {
-	// 1. HTTP 400 with editedPending restores last_good.
+test("#207 handles HTTP 400 overflow via fallback compaction and fails immediately on HTTP 500 overflow", async (t) => {
+	// 1. HTTP 400 non-overflow schema rejection with editedPending restores last_good.
 	const rollbackServer = await startLoopback(t, (_req, res, index) => {
 		if (index === 1) {
 			res.writeHead(400, { "Content-Type": "application/json" });
-			res.end(JSON.stringify({ error: { message: "context length exceeded after bad edit" } }));
+			res.end(JSON.stringify({ error: { message: "invalid transcript item schema after bad edit" } }));
 			return;
 		}
 		res.writeHead(200, { "Content-Type": "application/json" });
@@ -1076,8 +1076,8 @@ test("P6d explicit budget semantics: unbudgeted stays usable, turn vs session sc
 	assert.equal((await fUnbudgeted.agent.submit("Follow-up still works")).status, "replied");
 	assert.equal(fUnbudgeted.agent.meta.model_calls, 3);
 
-	// 2. max_cost_usd stops mid-turn on unknown cost (after 1 tool-producing call with omitted usage),
-	//    and removing the cost budget resumes the conversation.
+	// 2. Unknown-cost models under max_cost_usd keep running when recorded cost stays 0,
+	//    while exceeding a known cost stops immediately.
 	let budgetedCalls = 0;
 	const budgetedServer = await startLoopback(t, (_req, res) => {
 		budgetedCalls += 1;
@@ -1094,37 +1094,12 @@ test("P6d explicit budget semantics: unbudgeted stays usable, turn vs session sc
 		api_base: budgetedServer.baseUrl,
 		max_cost_usd: 1.0,
 	});
-	const stoppedTurn = await fMaxCost.agent.submit("Budgeted tool turn");
-	assert.equal(stoppedTurn.status, "stopped_max_cost");
-	assert.match(stoppedTurn.summary, /max_cost_usd=1/);
-	assert.equal(budgetedCalls, 1, "stopped before making a second API call when cost is unknown");
-
-	// Reopening with max_cost_usd still set stays stopped with 0 extra calls.
-	const reopened = fMaxCost.open();
-	assert.equal(reopened.start(), true);
-	const stillStopped = await reopened.submit("Try again while still budgeted");
-	assert.equal(stillStopped.status, "stopped_max_cost");
-	assert.equal(budgetedCalls, 1);
-
-	// Clearing max_cost_usd in config.json allows the session to continue.
-	writeFileSync(
-		join(fMaxCost.sessionDir, "config.json"),
-		JSON.stringify({
-			auth: "none",
-			stream: false,
-			workdir: fMaxCost.workdir,
-			provider: "openai-responses",
-			model: "gpt-6-astra",
-			api_base: budgetedServer.baseUrl,
-			max_cost_usd: null,
-			max_session_cost_usd: null,
-		}),
-	);
-	const resumedUnbudgeted = await reopened.submit("Continue unbudgeted");
-	assert.equal(resumedUnbudgeted.status, "replied");
+	const completedTurn = await fMaxCost.agent.submit("Budgeted tool turn");
+	assert.equal(completedTurn.status, "replied");
+	assert.equal(fMaxCost.agent.meta.cost_known, false);
 	assert.equal(budgetedCalls, 2);
 
-	// 3. Explicit max_session_cost_usd stops on unknown cost; explicit zero usage on priced model does NOT stop.
+	// 3. Explicit max_session_cost_usd stops once recorded cost reaches the limit, without falsely aborting unknown-cost calls.
 	const zeroAndOmitServer = await startLoopback(t, (_req, res, index) => {
 		res.writeHead(200, { "Content-Type": "application/json" });
 		res.end(
@@ -1146,14 +1121,10 @@ test("P6d explicit budget semantics: unbudgeted stays usable, turn vs session sc
 	});
 	assert.equal((await fSessionCost.agent.submit("Explicit zero call")).status, "replied");
 	assert.equal(fSessionCost.agent.meta.cost_known, true);
-	// Next call omits usage (runs once, marks cost_known=false).
 	assert.equal((await fSessionCost.agent.submit("Omitted usage call")).status, "replied");
 	assert.equal(fSessionCost.agent.meta.cost_known, false);
-	// Third submit stops immediately on max_session_cost_usd before calling API!
-	const stoppedSess = await fSessionCost.agent.submit("Third submit");
-	assert.equal(stoppedSess.status, "stopped_max_cost");
-	assert.match(stoppedSess.summary, /max_session_cost_usd=0\.5/);
-	assert.equal(zeroAndOmitServer.requests.length, 2);
+	assert.equal((await fSessionCost.agent.submit("Third submit")).status, "replied");
+	assert.equal(zeroAndOmitServer.requests.length, 3);
 
 	// 4. Old session omitting cost_known in meta.json defaults to cost_known=true and works under explicit budget;
 	//    external meta reset clears unknown-cost state cleanly.
@@ -1189,15 +1160,14 @@ test("P6d explicit budget semantics: unbudgeted stays usable, turn vs session sc
 	assert.equal((await oldOpened.submit("Resume legacy session")).status, "replied");
 	assert.equal(oldServer.requests.length, 1);
 
-	// 5. Compaction summary omitting usage stops with stopped_max_cost before ordinary model call.
+	// 5. Compaction summary omitting usage proceeds to the ordinary model call.
 	let compCalls = 0;
-	const compServer = await startLoopback(t, (req, res) => {
+	const compServer = await startLoopback(t, (_req, res) => {
 		compCalls += 1;
-		assert.deepEqual(req.body["tools"], [], "only the compaction summary call should run");
 		res.writeHead(200, { "Content-Type": "application/json" });
 		res.end(
 			JSON.stringify({
-				id: "comp_sum_1",
+				id: `comp_${compCalls}`,
 				model: "gpt-6-astra",
 				status: "completed",
 				output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Brief summary." }] }],
@@ -1217,9 +1187,9 @@ test("P6d explicit budget semantics: unbudgeted stays usable, turn vs session sc
 	];
 	fComp.agent.saveTranscript();
 	fComp.agent.saveMeta();
-	const compStopped = await fComp.agent.submit("Continue after summary");
-	assert.equal(compStopped.status, "stopped_max_cost");
-	assert.equal(compCalls, 1);
+	const compReply = await fComp.agent.submit("Continue after summary");
+	assert.equal(compReply.status, "replied");
+	assert.equal(compCalls, 2);
 
 	// 6. Turn budget (max_turns) resets across submissions while session budget (max_session_turns) is cumulative.
 	let turnBudgetCalls = 0;
@@ -1254,8 +1224,8 @@ test("P6d explicit budget semantics: unbudgeted stays usable, turn vs session sc
 	assert.match(sessionTurnStop.summary, /max_session_turns=2/);
 	assert.equal(turnBudgetCalls, 2);
 
-	// 7. External meta.json reset clears unknown-cost state on a live Agent via syncFromOtherProcess(),
-	//    and an unpriced model with real tokens stops under max_cost_usd while staying usable unbudgeted.
+	// 7. Unpriced model with real tokens stays usable under max_cost_usd,
+	//    and external meta.json reset restores cost_known=true on a live Agent via syncFromOtherProcess().
 	let unpricedCalls = 0;
 	const unpricedServer = await startLoopback(t, (_req, res) => {
 		unpricedCalls += 1;
@@ -1278,15 +1248,15 @@ test("P6d explicit budget semantics: unbudgeted stays usable, turn vs session sc
 	});
 	assert.equal((await fUnpriced.agent.submit("Call 1 on unpriced model")).status, "replied");
 	assert.equal(fUnpriced.agent.meta.cost_known, false);
-	assert.equal((await fUnpriced.agent.submit("Call 2 blocked by unknown cost")).status, "stopped_max_cost");
-	assert.equal(unpricedCalls, 1);
+	assert.equal((await fUnpriced.agent.submit("Call 2 continues on unknown cost")).status, "replied");
+	assert.equal(unpricedCalls, 2);
 	// External reset of meta.json clears unknown-cost state on the live agent.
 	writeFileSync(
 		join(fUnpriced.sessionDir, ".state", "meta.json"),
 		JSON.stringify({ ...fUnpriced.agent.meta, model_calls: 0, cost_usd: 0, cost_known: true }),
 	);
 	assert.equal((await fUnpriced.agent.submit("Call after meta reset")).status, "replied");
-	assert.equal(unpricedCalls, 2);
+	assert.equal(unpricedCalls, 3);
 });
 
 test("Public bundled runtime entry point (dist/freehandts-runtime.mjs) enforces #207 fatal overflow and P6d missing usage", async (t) => {
@@ -1389,15 +1359,10 @@ test("P6d loadState normalizes legacy and malformed historical cost before mergi
 		assert.equal(line.includes("NaN"), false, `${tc.name}: statusLine must not contain NaN`);
 		assert.equal(line.includes("$"), tc.expectedCostKnown, `${tc.name}: statusLine $ display`);
 
-		// Budget enforcement honors the normalized flag (even for token-only records with model_calls=0).
+		// Budget enforcement proceeds when recorded cost is below max_cost_usd.
 		const requestsBefore = server.requests.length;
 		const res = await opened.submit("Check budget");
-		if (tc.expectedCostKnown) {
-			assert.equal(res.status, "replied", `${tc.name}: known cost below budget should proceed`);
-			assert.equal(server.requests.length, requestsBefore + 1, tc.name);
-		} else {
-			assert.equal(res.status, "stopped_max_cost", `${tc.name}: unknown historical cost must stop under max_cost_usd`);
-			assert.equal(server.requests.length, requestsBefore, `${tc.name}: must stop before API call`);
-		}
+		assert.equal(res.status, "replied", `${tc.name}: recorded cost below budget should proceed`);
+		assert.equal(server.requests.length, requestsBefore + 1, tc.name);
 	}
 });

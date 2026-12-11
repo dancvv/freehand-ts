@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AuthStore, freehandHome, isJsonObject, normalizePersistedCost, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
-import { configuredSandboxMode, createSession, fitEffort, folderTrust, invalidatePlanLimitsCache, modelEfforts, readChatgptPlanLimits, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type ExternalEditorLauncher, type WorkspaceFileResults } from "@freehandts/host";
+import { autoTitleSession, autoTitlesEnabled, configuredSandboxMode, createSession, fitEffort, folderTrust, invalidatePlanLimitsCache, modelEfforts, readChatgptPlanLimits, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type ExternalEditorLauncher, type WorkspaceFileResults } from "@freehandts/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
@@ -73,7 +73,7 @@ import type { ConnectionProbeResult, CopilotAuthState, DefaultConnectionSummary,
 
 const externalDraftNotice = "This session is already running in another FreeHandTS process. Your message is saved as a draft.";
 
-type LiveUpdate = Exclude<Update, { kind: "settled" }>;
+type LiveUpdate = Exclude<Update, { kind: "settled" } | { kind: "title" }>;
 
 type TurnRequest = { readonly kind: "submit"; readonly text: string; readonly content: ComposerContent } |
 	{ readonly kind: "retry"; readonly failureId: string };
@@ -125,6 +125,8 @@ export class DesktopWorkspace {
 	private readonly sessionErrors = new Map<SessionId, string>();
 	private readonly snapshotFailures = new Map<SessionId, string>();
 	private readonly activated = new Set<SessionId>();
+	private readonly autoTitledSessions = new Set<SessionId>();
+	private titleAbort = new AbortController();
 	private readonly suggestions: SuggestionManager;
 	private readonly copilotAuthController: CopilotAuthController;
 	private reconciling: Promise<void> = Promise.resolve();
@@ -1540,6 +1542,8 @@ export class DesktopWorkspace {
 	public stopAll(): void {
 		this.copilotAuthController.dispose();
 		this.suggestions.cancelAll();
+		this.titleAbort.abort();
+		this.titleAbort = new AbortController();
 		if (this.activeTurns.size === 0) return;
 		this.stoppingAll = true;
 		for (const turn of [...this.activeTurns.values()]) {
@@ -1905,6 +1909,30 @@ export class DesktopWorkspace {
 		}
 		if (!error && !turn.stopping && turn.result === "finished") {
 			writeSuggestionTurn(turn.session.sessionDir, randomUUID().replaceAll("-", "").slice(0, 12), "replied");
+			if (!this.autoTitledSessions.has(turn.id) && autoTitlesEnabled(this.home)) {
+				this.autoTitledSessions.add(turn.id);
+				const sessionDir = turn.session.sessionDir;
+				const sessionId = turn.id;
+				void autoTitleSession(sessionDir, {
+					homeDir: this.home,
+					signal: this.titleAbort.signal,
+				})
+					.then((title) => {
+						if (!title) return;
+						let refreshed: Workspace | null = null;
+						try {
+							refreshed = this.view();
+						} catch {
+							return;
+						}
+						this.send({
+							revision: ++this.revision,
+							sessionId,
+							change: { kind: "title", title, view: refreshed },
+						});
+					})
+					.catch(() => {});
+			}
 		} else {
 			writeSuggestionTurn(turn.session.sessionDir, null);
 		}

@@ -580,3 +580,64 @@ export async function loginWithChatGpt(
 	store.save(data);
 	return { account: acct, firstSignIn };
 }
+
+export async function logoutChatGpt(store: AuthStore): Promise<{ readonly signedIn: boolean; readonly revoked: boolean }> {
+	const data = store.load();
+	const activeId = data.active;
+	const acct = activeId ? data.accounts[activeId] : undefined;
+	if (!acct || !acct.refresh_token) {
+		return { signedIn: false, revoked: true };
+	}
+	let revoked = false;
+	for (let attempt = 0; attempt < 3; attempt += 1) {
+		try {
+			const configResp = await proxyFetch(`${authBase()}/.well-known/openid-configuration`, {
+				headers: withDefaultUserAgent({ Accept: "application/json" }),
+				signal: AbortSignal.timeout(10_000),
+			});
+			if (!configResp.ok) {
+				if (configResp.status < 500) break;
+				throw new Error(`HTTP ${configResp.status}`);
+			}
+			const configJson: unknown = JSON.parse(await configResp.text());
+			const endpoint = isJsonObject(configJson) && typeof configJson["revocation_endpoint"] === "string"
+				? configJson["revocation_endpoint"]
+				: null;
+			if (!endpoint) break;
+			const form = new URLSearchParams({
+				token: acct.refresh_token,
+				token_type_hint: "refresh_token",
+				client_id: acct.client_id,
+			});
+			const revokeResp = await proxyFetch(endpoint, {
+				method: "POST",
+				headers: withDefaultUserAgent({
+					"Content-Type": "application/x-www-form-urlencoded",
+					Accept: "application/json",
+				}),
+				body: form.toString(),
+				signal: AbortSignal.timeout(10_000),
+			});
+			if (revokeResp.ok) {
+				revoked = true;
+				break;
+			}
+			if (revokeResp.status < 500) break;
+		} catch {
+			// Retry transient transport/timeout errors up to 3 attempts.
+		}
+		if (attempt < 2) {
+			await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+		}
+	}
+	// Clear tokens locally even if remote revocation failed.
+	await withFileLock(join(store.root, "auth.lock"), async () => {
+		const latest = store.load();
+		const target = activeId ? latest.accounts[activeId] : undefined;
+		if (target) {
+			clearTokens(target);
+			store.save(latest);
+		}
+	});
+	return { signedIn: true, revoked };
+}

@@ -2228,6 +2228,7 @@ export class TerminalPrompt {
 			key.sequence === "\x1b[13;2u" ||
 			key.sequence === "\x1b[27;2;13~" ||
 			key.sequence === "\x1b[13;3u" ||
+			key.sequence === "\x1b[27;3;13~" ||
 			key.name === "enter" ||
 			(key.name === "return" && (key.meta || key.shift))
 		) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
@@ -90,9 +90,11 @@ test("headless CLI sends the base prompt and preserves a large result at the JSO
 	assert.equal(result.code, 0, result.stderr);
 	const rows = events(result.stdout);
 	assert.equal(rows.at(-1)?.["summary"], answer);
+	const sessionIds = readdirSync(join(root.homeDir, "sessions"));
+	assert.equal(sessionIds.length, 1);
 	assert.equal(body["instructions"], renderPrompt({
 		rawPrompt: VERBATIM_PROMPT,
-		transcriptPath: "$FREEHANDTS_SESSION/transcript.json",
+		transcriptPath: join(root.homeDir, "sessions", sessionIds[0]!, "transcript.json"),
 		imagePartLabel: "an input_image part",
 	}));
 	assert.match(JSON.stringify(body["input"]), /<environment>/);

@@ -152,6 +152,7 @@ try {
 		auth: "none",
 		sandbox: "host",
 		progress_updates: false,
+		session_titles: "off",
 	}));
 
 	let page;
@@ -436,18 +437,19 @@ try {
 	await page.locator("#prompt").fill("Hold keymap turn");
 	await page.locator("#prompt").press("Enter");
 	await expect(page.locator("#phase")).toHaveText("Writing reply");
-	await expect(page.locator("#send")).toHaveText("Queue next");
+	await expect(page.locator("#send")).toHaveText("Steer");
 	await expect(page.locator("#steer-now")).toBeVisible();
-	await expect(page.locator("#compose-shortcuts")).toContainText("Enter queue next");
+	await expect(page.locator("#steer-now")).toHaveText("Queue next");
+	await expect(page.locator("#compose-shortcuts")).toContainText("Enter steer");
 	await assertComposerActionsSameRow(page, "wide-running-followups");
 
-	await page.locator("#prompt").fill("Queued next via default Enter");
+	await page.locator("#prompt").fill("Steered via default Enter");
 	await page.locator("#prompt").press("Enter");
-	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
-	await expect(page.locator(".turn-queue-header")).toContainText("Enter queues next turn");
-	await page.locator("#prompt").fill("Explicit steer now");
-	await page.locator("#steer-now").click();
 	await expect(page.locator(".turn-queue-badge", { hasText: "This turn" })).toBeVisible();
+	await expect(page.locator(".turn-queue-header")).toContainText("Enter adds to this turn");
+	await page.locator("#prompt").fill("Explicit queue next");
+	await page.locator("#steer-now").click();
+	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
 
 	// Check 135% zoomed narrow layout while running!
 	await page.emulateMedia({ colorScheme: null });
@@ -493,14 +495,14 @@ try {
 	await page.locator("#prompt").fill("Hold alternate turn");
 	await page.locator("#prompt").press("Enter");
 	await expect(page.locator("#phase")).toHaveText("Writing reply");
-	await expect(page.locator("#compose-shortcuts")).toContainText("Enter queue next");
-	await page.locator("#prompt").fill("Alternate queued via Enter");
+	await expect(page.locator("#compose-shortcuts")).toContainText("Enter steer");
+	await page.locator("#prompt").fill("Alternate steered via Enter");
 	await page.locator("#prompt").press("Enter");
-	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
-	await expect(page.locator(".turn-queue-header")).toContainText("Enter queues next turn");
-	await page.locator("#prompt").fill("Alternate steered via Ctrl+Enter");
-	await page.locator("#prompt").press("Control+Enter");
 	await expect(page.locator(".turn-queue-badge", { hasText: "This turn" })).toBeVisible();
+	await expect(page.locator(".turn-queue-header")).toContainText("Enter adds to this turn");
+	await page.locator("#prompt").fill("Alternate queued via Ctrl+Enter");
+	await page.locator("#prompt").press("Control+Enter");
+	await expect(page.locator(".turn-queue-badge", { hasText: "Next turn" })).toBeVisible();
 	await page.keyboard.press("Escape");
 	await expect(page.locator("#phase")).toHaveText("Ready");
 

@@ -7,7 +7,7 @@ import {
 	getProvider,
 	isJsonObject,
 	parseAgentConfig,
-	planSignsConfig,
+	resolveConnectionCredentials,
 	type JsonObject,
 	type ProviderSendContext,
 } from "@freehandts/core";
@@ -203,30 +203,23 @@ class SessionSuggestionWorker {
 			};
 			const provider = getProvider(cfg.provider);
 			const authStore = new AuthStore(this.homeDir);
-			let token: string | null = null;
-			let credentialKind: "chatgpt" | "api_key" | "none" = "none";
-			if (planSignsConfig(cfg, authStore)) {
-				token = await authStore.accessToken(false);
-				credentialKind = "chatgpt";
-			} else if (cfg.auth === "auto" || cfg.auth === "api_key") {
-				const envName = cfg.api_key_env ?? provider.defaultApiKeyEnv;
-				const key = authStore.resolveApiKey(envName);
-				if (key) {
-					token = key;
-					credentialKind = "api_key";
-				}
-			}
+			const creds = await resolveConnectionCredentials(cfg, authStore, {
+				forceRefresh: false,
+				signal: controller.signal,
+			});
 			if (controller.signal.aborted) {
 				status = "cancelled";
 			} else {
 				const ctx: ProviderSendContext = {
+					homeDir: this.homeDir,
 					cfg,
 					prompt: SUGGESTION_PROMPT,
 					items: [provider.user([{ type: "input_text", text: contextText }])],
 					tools: [],
 					sessionId: randomUUID().replaceAll("-", ""),
-					token,
-					credentialKind,
+					token: creds.token,
+					credentialKind: creds.kind,
+					...(creds.quotaProjectId ? { googleQuotaProject: creds.quotaProjectId } : {}),
 					signal: controller.signal,
 					steerable: false,
 					wsDisabled: true,

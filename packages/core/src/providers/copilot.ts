@@ -1,6 +1,6 @@
-import { copilotTurn } from "../copilot-sdk.js";
+import { CopilotError, copilotTurn } from "../copilot-sdk.js";
 import { COPILOT_ENDPOINT, type NormalizedModelResponse, type ProviderName } from "../types.js";
-import type { ProviderSendContext } from "./base.js";
+import { HTTPStatusError, type ProviderSendContext } from "./base.js";
 import { OpenAIChatProvider } from "./openai-chat.js";
 
 export const COPILOT_CONNECTION = {
@@ -28,6 +28,15 @@ export class CopilotProvider extends OpenAIChatProvider {
 			"items",
 		);
 		ctx.setTransport?.("copilot-sdk");
-		return copilotTurn(ctx);
+		try {
+			return await copilotTurn(ctx);
+		} catch (err) {
+			if (err instanceof CopilotError) {
+				// Surface CopilotError as HTTPStatusError so
+				// transient 408 / 429 / 5xx failures enter the standard retry loop.
+				throw new HTTPStatusError(err.status, err.message);
+			}
+			throw err;
+		}
 	}
 }

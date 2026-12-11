@@ -51,6 +51,18 @@ async function fixture(t: TestContext) {
 		const input = array(raw.input);
 		const userIndex = input.findLastIndex((item) => item.role === "user");
 		const text = JSON.stringify(input[userIndex]?.content);
+		if (text.includes("REFUSAL_FIXTURE")) {
+			res.writeHead(200, { "Content-Type": "text/event-stream" });
+			const send = (ev: JsonObject) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+			const output: JsonObject[] = [
+				{ type: "message", role: "assistant", content: [{ type: "refusal", refusal: "Cannot assist with that request." }] },
+			];
+			for (const item of output) send({ type: "response.output_item.done", item });
+			send({ type: "response.completed", response: { id: "resp_refusal", model: raw.model, status: "completed", output,
+				usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } });
+			res.end();
+			return;
+		}
 		if (text.includes("MODEL_ERROR_FIXTURE") || text.includes("AUTH_ERROR_FIXTURE")) {
 			const auth = text.includes("AUTH_ERROR_FIXTURE");
 			res.writeHead(auth ? 401 : 400, { "Content-Type": "application/json" });
@@ -254,7 +266,7 @@ test("ACP surfaces model errors and maps rejected credentials to authentication 
 	const id = await c.newSession();
 	const model = await c.prompt(id, "MODEL_ERROR_FIXTURE").result;
 	errorCode(model, -32603);
-	assert.match(String(object(model.error).message), /Fixture model rejected the request/);
+	assert.equal(String(object(model.error).message), "Freehand could not complete the request.");
 	const auth = await c.prompt(id, "AUTH_ERROR_FIXTURE").result;
 	errorCode(auth, -32000);
 	assert.match(String(object(auth.error).message), /Fixture credentials rejected/);
@@ -329,5 +341,17 @@ test("ACP cold initialize latency and help", { timeout: 30000 }, async (t) => {
 	const [rNew, rList] = await Promise.all([pNew.result, pList.result]);
 	assert.ok(sessionId(rNew));
 	assert.ok(Array.isArray(object(rList.result).sessions));
+
+	// Refusal stop emits result.summary as agent_message_chunk alongside stopReason: refusal
+	const sid = sessionId(rNew);
+	const refusalCall = c.send("session/prompt", { sessionId: sid, prompt: [{ type: "text", text: "REFUSAL_FIXTURE" }] });
+	const refusalResp = await refusalCall.result;
+	assert.equal(object(refusalResp.result).stopReason, "refusal");
+	const chunks = c.frames
+		.map(update)
+		.filter((u): u is JsonObject => Boolean(u && u.sessionUpdate === "agent_message_chunk"))
+		.map((u) => object(u.content).text)
+		.filter((v): v is string => typeof v === "string");
+	assert.ok(chunks.some((text) => /safety classifier declined/i.test(text)), JSON.stringify(chunks));
 	await c.stop();
 });

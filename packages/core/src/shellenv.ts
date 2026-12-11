@@ -25,11 +25,44 @@ const CORE_ENV = new Set([
 const DEFAULT_ENV_EXCLUDES = ["*KEY*", "*SECRET*", "*TOKEN*"] as const;
 
 function wildcardToRegExp(pattern: string): RegExp {
-	const escaped = pattern
-		.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-		.replaceAll("*", ".*")
-		.replaceAll("?", ".");
-	return new RegExp(`^${escaped}$`, "i");
+	let out = "^";
+	for (let i = 0; i < pattern.length; i += 1) {
+		const ch = pattern[i]!;
+		if (ch === "*") {
+			out += ".*";
+		} else if (ch === "?") {
+			out += ".";
+		} else if (ch === "[") {
+			// Glob character class: [seq] / [!seq]
+			let j = i + 1;
+			if (j < pattern.length && pattern[j] === "!") j += 1;
+			if (j < pattern.length && pattern[j] === "]") j += 1;
+			while (j < pattern.length && pattern[j] !== "]") j += 1;
+			if (j >= pattern.length) {
+				out += "\\[";
+			} else {
+				let stuff = pattern.slice(i + 1, j);
+				let negated = false;
+				if (stuff.startsWith("!")) {
+					negated = true;
+					stuff = stuff.slice(1);
+				}
+				stuff = stuff.replaceAll("\\", "\\\\");
+				if (stuff.startsWith("^") || stuff.startsWith("]")) {
+					stuff = "\\" + stuff;
+				}
+				out += negated ? `[^${stuff}]` : `[${stuff}]`;
+				i = j;
+			}
+		} else {
+			out += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+		}
+	}
+	try {
+		return new RegExp(`${out}$`, "i");
+	} catch {
+		return new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&")}$`, "i");
+	}
 }
 
 export function filterEnv(
