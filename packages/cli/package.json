@@ -1,6 +1,6 @@
 {
 	"name": "@freehandts/cli",
-	"version": "0.1.8",
+	"version": "0.1.9",
 	"license": "MIT",
 	"type": "module",
 	"bin": {
@@ -16,9 +16,9 @@
 		}
 	},
 	"dependencies": {
-		"@freehandts/core": "0.1.8",
-		"@freehandts/host": "0.1.8",
-		"@freehandts/sdk": "0.1.8"
+		"@freehandts/core": "0.1.9",
+		"@freehandts/host": "0.1.9",
+		"@freehandts/sdk": "0.1.9"
 	},
 	"files": ["dist"]
 }
