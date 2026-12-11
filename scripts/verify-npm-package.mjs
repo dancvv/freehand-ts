@@ -468,7 +468,7 @@ async function verifyDocumentedTypeScriptConsumer(stageRoot, packDir, mainPack, 
 		},
 		{
 			name: "switch-model-invalid-effort",
-			code: 'import { FreehandSession } from "freehandts";\nconst s = FreehandSession.open();\nvoid s.switchModel("gpt-6.1-sol", { reasoningEffort: "turbo" });\n',
+			code: 'import { FreehandSession } from "freehandts";\nconst s = FreehandSession.open();\nvoid s.switchModel("gpt-6.1-sol", { reasoningEffort: 123 });\n',
 			pattern: /TS2322/,
 		},
 		{
