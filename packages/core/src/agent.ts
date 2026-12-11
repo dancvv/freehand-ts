@@ -501,6 +501,7 @@ export interface AgentOptions {
 }
 
 interface InteractiveTurnHooks {
+	readonly onCancel?: () => void | Promise<void>;
 	readonly onAccepted?: () => void;
 	readonly onSettled?: (result: TurnResult | null) => Promise<void>;
 }
@@ -538,6 +539,7 @@ export class Agent {
 	public contextEst: number | null = null;
 	public notes: string[] = [];
 	public meta: AgentMeta;
+	private readonly initialMeta: AgentMeta;
 
 	public observer: ((event: ObserverEvent) => void) | null = null;
 	public preBashHook: ((command: string) => Promise<string | null> | string | null) | null = null;
@@ -602,7 +604,7 @@ export class Agent {
 		} catch {
 			this.user = "the current user";
 		}
-		this.meta = {
+		this.initialMeta = {
 			turn: 0,
 			t0: Date.now() / 1000,
 			status: "running",
@@ -634,6 +636,7 @@ export class Agent {
 			session_id: randomUUID().replaceAll("-", ""),
 			auth: null,
 		};
+		this.meta = { ...this.initialMeta };
 	}
 
 	public get tools(): readonly ToolSpec[] {
@@ -844,7 +847,7 @@ export class Agent {
 		this.savedMeta = JSON.stringify(metaRaw);
 		const { costUsd, costKnown } = normalizePersistedCost(metaRaw);
 		this.meta = {
-			...this.meta,
+			...this.initialMeta,
 			...(metaRaw as unknown as Partial<AgentMeta>),
 			cost_usd: costUsd,
 			cost_known: costKnown,
@@ -1156,11 +1159,19 @@ export class Agent {
 		return true;
 	}
 
-	public async editSession<T>(edit: () => T | Promise<T>): Promise<T> {
+	public async editSession<T>(edit: (addContext: (text: string) => void) => T | Promise<T>): Promise<T> {
 		return await this.withSessionLock(async () => {
 			this.syncFromOtherProcess();
 			this.recoverInterruptedBatch();
-			return await edit();
+			let active = true;
+			try {
+				return await edit((text) => {
+					if (!active) throw new Error("Session edit has ended.");
+					this.appendUserContext(text);
+				});
+			} finally {
+				active = false;
+			}
 		});
 	}
 
@@ -2493,24 +2504,10 @@ export class Agent {
 		}
 	}
 
-	private async withSessionLock<T>(fn: () => Promise<T>, headless = false): Promise<T> {
+	private async withSessionLock<T>(fn: () => Promise<T>): Promise<T> {
 		const lockPath = join(this.stateDir, "session.lock");
 		try {
-			return await withFileLock(
-				lockPath,
-				async () => {
-					try {
-						return await fn();
-					} catch (err) {
-						if (err instanceof CancelledError) {
-							this.interrupted();
-							if (headless) this.finish("interrupted", "interrupted by the user");
-						}
-						throw err;
-					}
-				},
-				{ nonBlocking: true },
-			);
+			return await withFileLock(lockPath, fn, { nonBlocking: true });
 		} catch (err) {
 			if (err instanceof Error && err.message.startsWith("LOCK_HELD:")) {
 				throw new SessionBusyError(
@@ -2556,10 +2553,15 @@ export class Agent {
 				this.finish(result.status, result.summary);
 				return result.status === "error" || result.status === "stopped_usage_limit" ? 1 : 0;
 			} catch (err) {
-				if (!(err instanceof CancelledError)) this.saveCrash(err);
+				if (err instanceof CancelledError) {
+					this.interrupted();
+					this.finish("interrupted", "interrupted by the user");
+				} else {
+					this.saveCrash(err);
+				}
 				throw err;
 			}
-		}, true);
+		});
 	}
 
 	private crashSummary(err: unknown): string {
@@ -2593,7 +2595,17 @@ export class Agent {
 		}
 	}
 
-	public addUserContext(text: string): void {
+	public async addUserContext(text: string): Promise<boolean> {
+		try {
+			await this.editSession((addContext) => addContext(text));
+			return true;
+		} catch (err) {
+			if (err instanceof SessionBusyError) return false;
+			throw err;
+		}
+	}
+
+	private appendUserContext(text: string): void {
 		this.loadTranscriptIfEdited("between turns");
 		this.appendUserItem(text);
 		this.journal("user", { text, context_only: true });
@@ -2610,11 +2622,10 @@ export class Agent {
 			readonly prepare?: (text: string) => string;
 		},
 	): Promise<TurnResult> {
-		return await this.withSessionLock(async () => {
+		return await this.runInteractive(options, () => {
 			if (clearCancel) {
 				this.resetCancel();
 			}
-			this.syncFromOtherProcess();
 			this.checkCancel();
 			this.recoverInterruptedBatch();
 			this.loadTranscriptIfEdited("between turns");
@@ -2623,14 +2634,13 @@ export class Agent {
 			this.flushNotes();
 			this.appendUserItem(text, images);
 			this.journal("user", { text, images: images.length });
-			return await this.runInteractive(options);
-		}, options?.headless);
+			return undefined;
+		});
 	}
 
 	public async retryFailedRequest(id: string, hooks?: InteractiveTurnHooks): Promise<TurnResult> {
-		return await this.withSessionLock(async () => {
+		return await this.runInteractive(hooks, () => {
 			this.resetCancel();
-			this.syncFromOtherProcess();
 			this.checkCancel();
 			this.recoverInterruptedBatch();
 			this.loadPrompt();
@@ -2649,7 +2659,7 @@ export class Agent {
 				sha256Bytes(readFileSync(transcript)) !== failure.transcript_sha || this.provider.openCalls(this.items).length) {
 				throw new Error("This failed request can no longer be resumed. Review the session or send a new message.");
 			}
-			return await this.runInteractive(hooks, recordedCallIds(this.provider.name, this.items));
+			return recordedCallIds(this.provider.name, this.items);
 		});
 	}
 
@@ -2657,42 +2667,55 @@ export class Agent {
 		return sha256Bytes(JSON.stringify([this.cfg, prompt]));
 	}
 
-	private async runInteractive(hooks?: InteractiveTurnHooks, knownCalls?: Set<string>): Promise<TurnResult> {
-		this.meta.status = "running";
-		delete this.meta.failed_request;
-		this.failedRequestHistory = null;
-		this.saveTranscript();
-		this.saveMeta();
-		let result: TurnResult | null = null;
-		try {
-			hooks?.onAccepted?.();
-			result = await this.runTurn(true, knownCalls);
-			const isNormalEnd = result.status === "replied" || result.status === "done";
-			this.meta.status = isNormalEnd ? "idle" : result.status;
-			this.meta.finish_summary = isNormalEnd ? null : result.summary;
-			if (result.status === "error") {
-				this.journal("turn_end", { status: result.status, summary: result.summary });
+	private async runInteractive(
+		hooks: (InteractiveTurnHooks & { readonly headless?: boolean }) | undefined,
+		prepare: () => Set<string> | undefined,
+	): Promise<TurnResult> {
+		return await this.withSessionLock(async () => {
+			this.syncFromOtherProcess();
+			let accepted = false;
+			let result: TurnResult | null = null;
+			try {
+				const knownCalls = prepare();
+				this.meta.status = "running";
+				delete this.meta.failed_request;
+				this.failedRequestHistory = null;
+				this.saveTranscript();
+				this.saveMeta();
+				accepted = true;
+				hooks?.onAccepted?.();
+				result = await this.runTurn(true, knownCalls);
+				const isNormalEnd = result.status === "replied" || result.status === "done";
+				this.meta.status = isNormalEnd ? "idle" : result.status;
+				this.meta.finish_summary = isNormalEnd ? null : result.summary;
+				if (result.status === "error") {
+					this.journal("turn_end", { status: result.status, summary: result.summary });
+				}
+				this.loadTranscriptIfEdited("between turns");
+				this.saveTranscript();
+				if (result.status === "error" && this.failedRequestHistory !== null && !this.editedPending && this.inbox.length === 0 &&
+					this.failedRequestHistory === fingerprintJson(this.items) && this.provider.openCalls(this.items).length === 0) {
+					this.meta.failed_request = {
+						id: randomUUID(),
+						turn: this.meta.turn,
+						transcript_sha: this.transcriptSha,
+						request: this.requestIdentity(),
+					};
+				}
+				this.saveMeta();
+				return result;
+			} catch (err) {
+				if (err instanceof CancelledError) {
+					if (hooks?.onCancel) await hooks.onCancel();
+					else this.interrupted();
+					if (hooks?.headless) this.finish("interrupted", "interrupted by the user");
+				} else if (accepted) {
+					this.saveCrash(err, true);
+				}
+				throw err;
+			} finally {
+				if (accepted) await hooks?.onSettled?.(result);
 			}
-			this.loadTranscriptIfEdited("between turns");
-			this.saveTranscript();
-			if (result.status === "error" && this.failedRequestHistory !== null && !this.editedPending && this.inbox.length === 0 &&
-				this.failedRequestHistory === fingerprintJson(this.items) && this.provider.openCalls(this.items).length === 0) {
-				this.meta.failed_request = {
-					id: randomUUID(),
-					turn: this.meta.turn,
-					transcript_sha: this.transcriptSha,
-					request: this.requestIdentity(),
-				};
-			}
-			this.saveMeta();
-			return result;
-		} catch (err) {
-			if (!(err instanceof CancelledError)) {
-				this.saveCrash(err, true);
-			}
-			throw err;
-		} finally {
-			await hooks?.onSettled?.(result);
-		}
+		});
 	}
 }

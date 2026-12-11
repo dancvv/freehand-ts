@@ -528,7 +528,6 @@ export class FreehandSession {
 	private async *streamTurn(turn: SessionTurn): AsyncIterable<SessionEvent> {
 		this.requireIdle();
 		this.busy = true;
-		this.turnRunning = true;
 		try {
 			yield* this.runTurn(turn);
 		} finally {
@@ -575,6 +574,7 @@ export class FreehandSession {
 				await this.pendingBoundaryWrite;
 				const hooks = {
 					onAccepted: () => {
+						this.turnRunning = true;
 						observation = TurnObservation.start(this.sessionDir, this.homeDir);
 						if (turn.kind === "submit") {
 							if (sentContextThisTurn) {
@@ -615,6 +615,7 @@ export class FreehandSession {
 						if (turn.kind === "submit") turn.onAccepted?.();
 					},
 					onSettled: async (result: TurnResult | null) => {
+						this.turnRunning = false;
 						try {
 							const commit = await checkpoint?.commitPromise;
 							await this.pendingBoundaryWrite;
@@ -691,7 +692,7 @@ export class FreehandSession {
 		this.requireIdle();
 		this.busy = true;
 		try {
-			return await this.agent.editSession(() => change({
+			return await this.agent.editSession((addContext) => change({
 				setProjectInstructions: (enabled) => {
 					this.updateConfig({ project_instructions: enabled });
 				},
@@ -714,7 +715,7 @@ export class FreehandSession {
 					this.agent.cfg.reasoning_effort = normalized;
 				},
 				addSharedShellOutput: (command, output, exitCode = 0, options) => {
-					this.agent.addUserContext(formatSharedShellOutput(command, output, exitCode, options));
+					addContext(formatSharedShellOutput(command, output, exitCode, options));
 				},
 			}));
 		} finally {
@@ -763,7 +764,14 @@ export class FreehandSession {
 			this.agent.queueMessage(formatSharedShellOutput(command, output, exitCode, options));
 			return;
 		}
-		await this.editSession((edit) => edit.addSharedShellOutput(command, output, exitCode, options));
+		try {
+			await this.editSession((edit) => edit.addSharedShellOutput(command, output, exitCode, options));
+		} catch (error) {
+			if (error instanceof SessionBusyError) {
+				throw new SessionBusyError(`Command output was not shared while the session is busy. ${error.message}`);
+			}
+			throw error;
+		}
 	}
 
 	private async runUndo(options: UndoOptions): Promise<UndoResult | null> {

@@ -2904,7 +2904,11 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 						: ""),
 			);
 		} catch (error) {
-			print(error instanceof Error ? error.message : String(error));
+			if (!midTurn && share && error instanceof SessionBusyError) {
+				print(`Command output was not shared. ${error.message}`);
+			} else {
+				print(error instanceof Error ? error.message : String(error));
+			}
 		} finally {
 			userShell = null;
 			if (turnState === "idle") {

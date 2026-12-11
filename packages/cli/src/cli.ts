@@ -70,6 +70,7 @@ import {
 	cloudCatalogMessage,
 	DEFAULT_SESSION_MODEL,
 	discoverSkills,
+	expandSlashCommand,
 	exportSessionHtml,
 	exportSessionMarkdown,
 	findSession,
@@ -128,6 +129,7 @@ import {
 	type SandboxMode,
 	type SessionMcpServerSpec,
 } from "@freehandts/host";
+import { CLIENT_COMMAND_CATALOG } from "@freehandts/host/client-ux";
 import { FreehandSession, observeSession, runJsonlRpcServer } from "@freehandts/sdk";
 import { createPlainHeadlessRenderer, formatHeadlessJsonEvent, type PlainHeadlessRenderer } from "./headless-output.js";
 
@@ -630,10 +632,8 @@ async function runHeadlessCli(options: {
 		return 2;
 	}
 
-	const expandTask = async (cwd: string, trusted: () => boolean): Promise<string> => {
+	const expandTask = (cwd: string, trusted: () => boolean): string => {
 		if (!trimmedTask.startsWith("/")) return trimmedTask;
-		const { expandSlashCommand } = await import("@freehandts/host");
-		const { CLIENT_COMMAND_CATALOG } = await import("@freehandts/host/client-ux");
 		// Reserve shared, TUI-only, and Desktop-only UI commands and aliases.
 		const taken = [
 			...Object.values(CLIENT_COMMAND_CATALOG).flatMap((spec) => [spec.cmd, ...spec.aliases]),
@@ -697,7 +697,7 @@ async function runHeadlessCli(options: {
 				return 2;
 			}
 		}
-		const expandedTask = await expandTask(io.cwd, () => trusted);
+		const expandedTask = expandTask(io.cwd, () => trusted);
 		const ctx = buildContextBlock(io.cwd, {
 			project: trusted,
 			homeDir: io.homeDir,
@@ -720,7 +720,7 @@ async function runHeadlessCli(options: {
 		...(io.providerFactory ? { providerFactory: io.providerFactory } : {}),
 	});
 	agent.loadConfig();
-	const hooks = attachHooks(agent, activeDir, agent.cfg.workdir, io.homeDir, !isResumed);
+	let hooks = isResumed ? undefined : attachHooks(agent, activeDir, agent.cfg.workdir, io.homeDir);
 
 	if (isResumed) {
 		warnBoundOverrides(options.overrides, io.stderr);
@@ -757,20 +757,19 @@ async function runHeadlessCli(options: {
 			status = agent.meta.status;
 			summary = agent.meta.finish_summary ?? "";
 		} else {
-			const expandedTask = await expandTask(agent.cfg.workdir, () => {
-				let cfg: unknown;
-				try {
-					cfg = JSON.parse(readFileSync(join(activeDir, "config.json"), "utf8"));
-				} catch {
-					return false;
-				}
-				return isJsonObject(cfg) && cfg["project_instructions"] !== false
-					&& folderTrust(agent.cfg.workdir, io.homeDir) === true;
-			});
-			const res = await agent.submit(expandedTask, [], false, {
+			const res = await agent.submit(trimmedTask, [], false, {
 				headless: true,
-				onAccepted: hooks.notifySessionStart,
-				prepare: (text) => {
+				onAccepted: () => hooks?.notifySessionStart(),
+				prepare: () => {
+					const workdir = agent.cfg.workdir;
+					hooks = attachHooks(agent, activeDir, workdir, io.homeDir, false);
+					const expandedTask = expandTask(workdir, () => {
+						try {
+							return readSessionConfig(activeDir)["project_instructions"] !== false && folderTrust(workdir, io.homeDir) === true;
+						} catch {
+							return false;
+						}
+					});
 					const cfg = resumeConfig(agent.cfg, overrides, io.homeDir);
 					if (!io.providerFactory) {
 						const { provider, auth, api_base, api_key_env } = cfg;
@@ -778,7 +777,7 @@ async function runHeadlessCli(options: {
 						if (problem) throw new MissingSessionCredentials(problem);
 					}
 					agent.cfg = cfg;
-					return text;
+					return expandedTask;
 				},
 			});
 			status = res.status;
@@ -799,7 +798,7 @@ async function runHeadlessCli(options: {
 		process.off("SIGTERM", interrupt);
 	}
 
-	await hooks.firePostTurn(status, summary);
+	await hooks?.firePostTurn(status, summary);
 
 	if (options.asJson) {
 		const m = agent.meta;
