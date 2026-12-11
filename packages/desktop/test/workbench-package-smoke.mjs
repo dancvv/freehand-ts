@@ -47,7 +47,7 @@ try {
 		server.listen(0, "127.0.0.1", done);
 	});
 	await writeFile(join(home, "config.json"), JSON.stringify({
-		model: "gpt-6.1-sol", api_base: `http://127.0.0.1:${server.address().port}`, auth: "none", sandbox: "host",
+		model: "gpt-6.1-sol", api_base: `http://127.0.0.1:${server.address().port}`, auth: "none", sandbox: "host", session_titles: "off",
 	}));
 	const appDir = fileURLToPath(new URL("..", import.meta.url));
 	app = await electron.launch({

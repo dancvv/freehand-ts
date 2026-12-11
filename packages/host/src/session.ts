@@ -11,6 +11,7 @@ import {
 	lstatSync,
 	existsSync,
 	mkdirSync,
+	mkdtempSync,
 	openSync,
 	readdirSync,
 	realpathSync,
@@ -21,7 +22,7 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir, machine, release, type as osType } from "node:os";
+import { homedir, machine, release, tmpdir, type as osType } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	Agent,
@@ -133,6 +134,7 @@ const USER_SETTINGS_KEYS = new Set([
 	"model_options",
 	"service_tier",
 	"cache_control_mode",
+	"session_titles",
 ]);
 
 const PROVIDER_SETTINGS_KEYS = new Set([
@@ -1829,10 +1831,7 @@ export function projectKey(cwd: string): string {
 export function folderTrust(cwd: string, homeDir: string = freehandHome()): boolean | null {
 	const projects = loadSettings(homeDir)["projects"];
 	if (!isJsonObject(projects)) return null;
-	const key = projectKey(cwd);
-	const own = projects[key];
-	const parent = own === undefined ? linkedWorktree(cwd)?.project : undefined;
-	const level = parent ? projects[parent] : own;
+	const level = projects[projectKey(cwd)];
 	if (level === "trusted") return true;
 	if (level === "untrusted") return false;
 	return null;
@@ -2280,28 +2279,11 @@ function formatSessionTimestamp(now: Date): string {
 
 export type SessionSurface = "headless" | "tui" | "graphical";
 
-function hasPriorTsSandboxState(homeDir: string): boolean {
-	// Upstream FreeHand (session.py:117,125,309,627; auth.py:107,138) writes config.json, auth.json,
-	// host_id, models.json, sessions, and trash. Only FreeHandTS writes sandbox-policies or ui state.
-	const policiesDir = join(homeDir, "sandbox-policies");
-	if (existsSync(policiesDir) && statSync(policiesDir).isDirectory()) {
-		if (readdirSync(policiesDir).some((name) => name !== "new-install-host")) return true;
-	}
-	return (["drafts", "observations"] as const).some((area) => {
-		const dir = join(homeDir, "ui", area);
-		return existsSync(dir) && statSync(dir).isDirectory()
-			&& readdirSync(dir, { withFileTypes: true }).some((entry) => entry.isDirectory());
-	});
-}
-
 export function configuredSandboxMode(homeDir: string, options?: { readonly initialize?: boolean }): SandboxMode {
 	const mode = readSettings(homeDir)["sandbox"];
 	if (mode === "host" || mode === "docker" || mode === "native") return mode;
 	if (mode !== undefined) throw new SettingsError("Unknown configured sandbox.");
-	const marker = join(homeDir, "sandbox-policies", "new-install-host");
-	if (existsSync(marker)) return "host";
-	if (hasPriorTsSandboxState(homeDir)) return "native";
-	if (options?.initialize !== false) mkdirSync(marker, { recursive: true });
+	void options;
 	return "host";
 }
 
@@ -2334,8 +2316,12 @@ function parseSandboxPolicy(value: unknown, homeDir: string): SandboxConfig {
 export function sessionSandboxConfig(sessionDir: string, homeDir: string): SandboxConfig {
 	const file = sandboxPolicyFile(sessionDir, homeDir);
 	if (existsSync(file)) return parseSandboxPolicy(JSON.parse(readFileSync(file, "utf8")), homeDir);
-	// Older sessions have no host-owned record. Writable session metadata cannot grant host access.
-	return { mode: existsSync(join(sessionDir, ".state", "docker-used")) || configuredSandboxMode(homeDir) === "docker" ? "docker" : "native", homeDir };
+	// Sessions without a saved sandbox policy inherit configured mode (host by default),
+	// preserving docker if this session previously ran in docker.
+	const mode: SandboxMode = existsSync(join(sessionDir, ".state", "docker-used"))
+		? "docker"
+		: configuredSandboxMode(homeDir, { initialize: false });
+	return { mode, homeDir };
 }
 
 export function sessionSandboxMode(sessionDir: string, homeDir: string): SandboxMode {
@@ -2587,6 +2573,153 @@ export function setSessionTitle(sessionDir: string, title: string): void {
 	const data: unknown = JSON.parse(readFileSync(file, "utf8"));
 	if (!isJsonObject(data)) return;
 	atomicWriteJson(file, { ...data, title });
+}
+
+export const TITLE_PROMPT =
+	"You name conversations. Given the start of one, reply with a title for it and nothing else: at most " +
+	"six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not " +
+	"call a tool.";
+
+export function autoTitlesEnabled(homeDir: string = freehandHome()): boolean {
+	const value = loadSettings(homeDir)["session_titles"];
+	return value !== "off" && value !== false;
+}
+
+export function cleanTitle(reply: string): string {
+	let line =
+		(reply || "")
+			.trim()
+			.split(/\r?\n/)
+			.find((x) => x.trim().length > 0) ?? "";
+	for (let i = 0; i < 2; i += 1) {
+		line = line
+			.trim()
+			.replace(/^#+/, "")
+			.trim()
+			.replace(/^[*_`"'\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f]+|[*_`"'\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f]+$/g, "")
+			.trim();
+		line = line.replace(/^(?:title|标题)\s*[:：]\s*/i, "");
+	}
+	return line.replace(/[.。!！]+$/, "").trim().slice(0, 80);
+}
+
+function readFirstExchangeForTitle(sessionDir: string): { readonly asked: string; readonly said: string } {
+	const journalPath = join(sessionDir, "log", "journal.jsonl");
+	if (!existsSync(journalPath)) return { asked: "", said: "" };
+	let asked = "";
+	let said = "";
+	try {
+		for (const rawLine of readFileSync(journalPath, "utf8").split(/\r?\n/)) {
+			if (!rawLine.trim()) continue;
+			let entry: unknown;
+			try {
+				entry = JSON.parse(rawLine);
+			} catch {
+				continue;
+			}
+			if (!isJsonObject(entry)) continue;
+			const kind = entry["kind"];
+			if (!asked && kind === "user" && !entry["queued"] && typeof entry["text"] === "string") {
+				asked = withoutContextPrefix(entry["text"]).trim();
+			} else if (!said && kind === "assistant" && typeof entry["text"] === "string") {
+				said = entry["text"].trim();
+			}
+			if (asked && said) break;
+		}
+	} catch {
+		// Ignore unreadable journal.
+	}
+	return { asked, said };
+}
+
+export async function autoTitleSession(
+	sessionDir: string,
+	options?: {
+		readonly homeDir?: string;
+		readonly providerFactory?: (name: ProviderName) => ReturnType<typeof getProvider>;
+		readonly signal?: AbortSignal;
+	},
+): Promise<string | null> {
+	const homeDir = options?.homeDir ?? freehandHome();
+	if (!autoTitlesEnabled(homeDir)) return null;
+	if (options?.signal?.aborted) return null;
+	const sessionFile = join(sessionDir, "session.json");
+	const configFile = join(sessionDir, "config.json");
+	try {
+		const meta: unknown = JSON.parse(readFileSync(sessionFile, "utf8"));
+		if (isJsonObject(meta) && typeof meta["title"] === "string" && meta["title"].trim()) {
+			return null;
+		}
+	} catch {
+		return null;
+	}
+	const { asked, said } = readFirstExchangeForTitle(sessionDir);
+	if (!asked) return null;
+	let rawCfg: unknown;
+	try {
+		rawCfg = JSON.parse(readFileSync(configFile, "utf8"));
+	} catch {
+		return null;
+	}
+	if (!isJsonObject(rawCfg)) return null;
+
+	const tempRoot = mkdtempSync(join(tmpdir(), "freehandts-title-"));
+	try {
+		const h = join(tempRoot, "title");
+		mkdirSync(h, { recursive: true });
+		const titleCfg: MutableJsonObject = {
+			...rawCfg,
+			workdir: tempRoot,
+			reasoning_effort: "low",
+			max_turns: 1,
+			status_line: false,
+			progress_updates: false,
+			stream: false,
+			request_max_retries: 0,
+			stream_max_retries: 0,
+			unbounded_connection_retries: false,
+			retry_budget_s: 5,
+			stream_idle_timeout_ms: 8_000,
+		};
+		atomicWriteJson(join(h, "config.json"), titleCfg);
+		writeFileSync(join(h, "prompt.md"), TITLE_PROMPT, "utf8");
+		const agent = new Agent({
+			sessionDir: h,
+			homeDir,
+			logToStderr: false,
+			...(options?.providerFactory ? { providerFactory: options.providerFactory } : {}),
+		});
+		const onAbort = () => agent.cancel();
+		options?.signal?.addEventListener("abort", onAbort, { once: true });
+		const timer = setTimeout(() => agent.cancel(), 8_000);
+		timer.unref();
+		try {
+			agent.start();
+			const text =
+				`The person wrote:\n${asked.slice(0, 2000)}` +
+				(said ? `\n\nThe reply began:\n${said.slice(0, 1000)}` : "");
+			const provider = options?.providerFactory ? options.providerFactory(agent.cfg.provider) : getProvider(agent.cfg.provider);
+			agent.items = [provider.user([{ type: "input_text", text }])];
+			const resp = await agent.callModel();
+			const digest = provider.digest(resp, false);
+			const title = cleanTitle(digest.reply);
+			if (!title || digest.calls.length > 0) return null;
+			// Named by the person meanwhile: theirs stays.
+			const latestMeta: unknown = JSON.parse(readFileSync(sessionFile, "utf8"));
+			if (isJsonObject(latestMeta) && typeof latestMeta["title"] === "string" && latestMeta["title"].trim()) {
+				return null;
+			}
+			setSessionTitle(sessionDir, title);
+			return title;
+		} finally {
+			clearTimeout(timer);
+			options?.signal?.removeEventListener("abort", onAbort);
+		}
+	} catch {
+		return null;
+	} finally {
+		rmSync(tempRoot, { recursive: true, force: true });
+	}
 }
 
 export function forkSession(

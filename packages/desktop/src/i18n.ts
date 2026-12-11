@@ -104,7 +104,7 @@ const STATIC_COPY: readonly ElementCopy[] = [
 	{ selector: "#composer-popup", en: "File and command suggestions", zh: "文件与命令建议", attrs: ["aria-label"] },
 	{ selector: "#attach-image", en: "Attach images or files", zh: "添加图片或文件", attrs: ["title"] },
 	{ selector: "#model-picker-popover", en: "Model and reasoning effort", zh: "模型与思考强度", attrs: ["aria-label"] },
-	{ selector: "#steer-now", en: "Steer now", zh: "立即调整" },
+	{ selector: "#steer-now", en: "Queue next", zh: "排入下一轮" },
 	{ selector: "#compose-meter", en: "Session usage and Bash mode", zh: "会话用量与 Bash 模式", attrs: ["aria-label"] },
 
 	// Inspector & context drawer
@@ -271,6 +271,7 @@ const DYNAMIC_PHRASES: Readonly<Record<string, string>> = {
 	Send: "发送",
 	"Save as draft": "保存草稿",
 	"Queue next": "排入下一轮",
+	Steer: "调整当前轮",
 	"Steer now": "立即调整",
 	Stop: "停止",
 	start: "开始",
@@ -278,12 +279,14 @@ const DYNAMIC_PHRASES: Readonly<Record<string, string>> = {
 	"save draft": "保存草稿",
 	"new line": "换行",
 	"queue next": "排入下一轮",
+	steer: "调整当前轮",
 	"steer now": "立即调整",
 	stop: "停止",
 	"Ask anything to start…": "输入内容立即开始对话…",
 	"Message FreeHandTS…": "给 FreeHandTS 发消息…",
 	"Message FreeHandTS, or quote a reply…": "给 FreeHandTS 发消息，或引用回复…",
 	"Session is running externally. Write a local draft…": "会话正在外部运行，可先编写本地草稿…",
+	"Steer the active turn, or queue a follow-up…": "调整当前任务，或将消息排入下一轮…",
 	"Queue a follow-up without interrupting the current task…": "追加消息，不中断当前任务…",
 	"Configure a model connection before sending your message. Your draft has been kept.": "发送前请先配置模型连接，你的草稿已保留。",
 

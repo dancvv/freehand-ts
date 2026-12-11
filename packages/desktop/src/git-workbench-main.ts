@@ -1,7 +1,7 @@
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { freehandHome, isJsonObject } from "@freehandts/core";
-import { sessionsRootDir } from "@freehandts/host";
+import { sessionsRootDir, setFolderTrust } from "@freehandts/host";
 import { liveOwner } from "./history.js";
 import { desktopSessionId, projectPath, sessionPath } from "./paths.js";
 import { canonicalExistingDirectory, resolveSessionRoot } from "./project-workbench-main.js";
@@ -350,6 +350,10 @@ export function registerGitWorkbench(options: {
 				return { ...result, workspace: nextView };
 			}
 			if (action.action === "worktree-add" && result.worktreePath && action.openInWorkspace !== false) {
+				const parentTrust = workspace.trustFor(cwd);
+				if (parentTrust !== null) {
+					await setFolderTrust(result.worktreePath, parentTrust, homeDir);
+				}
 				let nextView = workspace.setProject(result.worktreePath);
 				if (action.startSession && workspace.trustFor(result.worktreePath) !== null) {
 					nextView = workspace.newSession();

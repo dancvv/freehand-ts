@@ -35,7 +35,7 @@ export function resolvePromptEnter(options: {
 	if (!options.running) {
 		return "send";
 	}
-	return options.ctrlKey || options.metaKey ? "steer" : "queue";
+	return options.ctrlKey || options.metaKey ? "queue" : "steer";
 }
 
 export type GlobalShortcutAction =
@@ -118,8 +118,8 @@ export function composerHints(options: {
 		return {
 			sendLabel: "Start conversation",
 			sendTitle: "Start conversation (Enter)",
-			steerLabel: "Steer now",
-			steerTitle: `Steer at safe boundary (${mod}Enter)`,
+			steerLabel: "Queue next",
+			steerTitle: `Queue next turn (${mod}Enter)`,
 			stopLabel: "Stop",
 			stopTitle: "Stop turn (Esc)",
 			shortcutParts: [
@@ -136,8 +136,8 @@ export function composerHints(options: {
 		return {
 			sendLabel,
 			sendTitle: `${sendLabel} (Enter)`,
-			steerLabel: "Steer now",
-			steerTitle: `Steer at safe boundary (${mod}Enter)`,
+			steerLabel: "Queue next",
+			steerTitle: `Queue next turn (${mod}Enter)`,
 			stopLabel: "Stop",
 			stopTitle: "Stop turn (Esc)",
 			shortcutParts: [
@@ -152,19 +152,19 @@ export function composerHints(options: {
 		};
 	}
 	return {
-		sendLabel: "Queue next",
-		sendTitle: "Queue next turn (Enter)",
-		steerLabel: "Steer now",
-		steerTitle: `Steer at safe boundary (${mod}Enter)`,
+		sendLabel: "Steer",
+		sendTitle: "Steer (Enter)",
+		steerLabel: "Queue next",
+		steerTitle: `Queue next turn (${mod}Enter)`,
 		stopLabel: "Stop",
 		stopTitle: "Stop turn (Esc)",
 		shortcutParts: [
-			["Enter", "queue next"],
-			[`${mod}Enter`, "steer now"],
+			["Enter", "steer"],
+			[`${mod}Enter`, "queue next"],
 			["Shift Enter", "new line"],
 			["Esc", "stop"],
 		],
-		placeholder: "Queue a follow-up without interrupting the current task…",
+		placeholder: "Steer the active turn, or queue a follow-up…",
 		jumpShortcut,
 		terminalShortcut,
 	};

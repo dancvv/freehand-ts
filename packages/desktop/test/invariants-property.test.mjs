@@ -366,7 +366,7 @@ test("property: resolvePromptEnter satisfies exhaustive decision table independe
 								assert.equal(fh, "send");
 								assert.equal(orca, "send");
 							} else {
-								const expected = ctrlKey || metaKey ? "steer" : "queue";
+								const expected = ctrlKey || metaKey ? "queue" : "steer";
 								assert.equal(fh, expected);
 								assert.equal(orca, expected);
 							}

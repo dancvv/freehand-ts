@@ -113,6 +113,17 @@ async function mockProvider(t: TestContext) {
 		req.on("end", () => {
 			const body: unknown = JSON.parse(raw);
 			assert.ok(isJsonObject(body));
+			if (typeof body["instructions"] === "string" && body["instructions"].startsWith("You name conversations.")) {
+				response.writeHead(200, { "content-type": "application/json" });
+				response.end(JSON.stringify({
+					id: "title_1",
+					status: "completed",
+					model: "gpt-6.1-sol",
+					output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Test Conversation" }] }],
+					usage: { input_tokens: 10, output_tokens: 3 },
+				}));
+				return;
+			}
 			response.writeHead(200, { "content-type": "text/event-stream" });
 			requests.push({ body, response });
 		});
@@ -545,7 +556,7 @@ test("CLI setup preserves fresh, upgraded and explicitly configured Bash modes",
 	assert.equal(help.status, 0, help.stderr);
 	assert.match(help.stdout, /Fresh installs use host/);
 	assert.equal(existsSync(fresh), false);
-	for (const [name, expected] of [["fresh", "host"], ["upstream", "host"], ["upgrade", "native"], ["explicit", "docker"]] as const) {
+	for (const [name, expected] of [["fresh", "host"], ["upstream", "host"], ["upgrade", "host"], ["explicit", "docker"]] as const) {
 		const home = join(root, name);
 		if (name === "upstream") writeSettings({ theme: "light" }, home);
 		if (name === "upgrade") {

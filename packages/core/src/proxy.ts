@@ -849,6 +849,115 @@ async function sendProxiedHop(
 	});
 }
 
+export interface ProxyTunnelSocket {
+	readonly socket: Duplex;
+	readonly takeEarlyError: () => Error | null;
+}
+
+export function openProxyTunnelSocket(
+	targetUrl: URL,
+	proxyUrl: URL,
+	useTls: boolean,
+	signal: AbortSignal | undefined,
+): Promise<ProxyTunnelSocket> {
+	const secrets = buildProxySecrets(proxyUrl);
+	if (useTls) {
+		return openConnectTunnel(targetUrl, proxyUrl, secrets, signal).then((tunnel) => ({
+			socket: tunnel.socket,
+			takeEarlyError: () => {
+				const err = tunnel.takeEarlyError();
+				return err ? wrapNetworkError(err, secrets) : null;
+			},
+		}));
+	}
+	return new Promise<ProxyTunnelSocket>((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(getAbortReason(signal));
+			return;
+		}
+		const targetPort = targetUrl.port || "80";
+		const authority = `${targetUrl.hostname}:${targetPort}`;
+		const connectHeaders: OutgoingHttpHeaders = { Host: authority };
+		if (secrets.authHeader) {
+			connectHeaders["Proxy-Authorization"] = secrets.authHeader;
+		}
+		let settled = false;
+		let connectSocket: Duplex | null = null;
+		const cleanupListeners = () => signal?.removeEventListener("abort", onAbort);
+		const fail = (err: unknown) => {
+			if (settled) return;
+			settled = true;
+			cleanupListeners();
+			if (connectSocket && !connectSocket.destroyed) connectSocket.destroy();
+			if (!connectReq.destroyed) connectReq.destroy();
+			reject(err);
+		};
+		const onAbort = () => fail(getAbortReason(signal!));
+		signal?.addEventListener("abort", onAbort, { once: true });
+		const connectReq = requestToProxy(proxyUrl, "CONNECT", authority, connectHeaders);
+		connectReq.on("socket", (sock) => {
+			connectSocket = sock;
+		});
+		connectReq.on("error", (err) => fail(signal?.aborted ? getAbortReason(signal) : wrapNetworkError(err, secrets)));
+		connectReq.on("close", () => {
+			if (!settled) {
+				fail(
+					signal?.aborted
+						? getAbortReason(signal)
+						: wrapNetworkError(Object.assign(new Error("proxy tunnel closed before CONNECT completed"), { code: "ECONNRESET" }), secrets),
+				);
+			}
+		});
+		connectReq.once("connect", (connectRes, socket, head) => {
+			connectSocket = socket;
+			const onConnectError = (err: Error) => {
+				fail(signal?.aborted ? getAbortReason(signal) : wrapNetworkError(err, secrets));
+			};
+			socket.on("error", onConnectError);
+			if (signal?.aborted) {
+				fail(getAbortReason(signal));
+				return;
+			}
+			const status = connectRes.statusCode ?? 0;
+			if (status < 200 || status >= 300) {
+				const reason = connectRes.statusMessage
+					? ` ${scrubProxySecrets(connectRes.statusMessage, secrets).trim()}`
+					: "";
+				const respHeaders = buildHeadersFromRaw(connectRes.rawHeaders, false);
+				fail(
+					new HTTPStatusError(
+						status || 502,
+						`Proxy CONNECT to ${authority} failed (HTTP ${status}${reason})`,
+						parseRetryAfter(respHeaders),
+					),
+				);
+				return;
+			}
+			if (socket.destroyed) {
+				fail(wrapNetworkError(Object.assign(new Error("proxy tunnel socket closed"), { code: "ECONNRESET" }), secrets));
+				return;
+			}
+			if (head.length > 0) socket.unshift(head);
+			settled = true;
+			cleanupListeners();
+			let earlyError: Error | null = null;
+			const onEarlyError = (err: Error) => {
+				earlyError = wrapNetworkError(err, secrets);
+			};
+			socket.on("error", onEarlyError);
+			socket.removeListener("error", onConnectError);
+			resolve({
+				socket,
+				takeEarlyError: () => {
+					socket.removeListener("error", onEarlyError);
+					return earlyError;
+				},
+			});
+		});
+		connectReq.end();
+	});
+}
+
 export async function proxyFetch(
 	input: string | URL,
 	init?: RequestInit,

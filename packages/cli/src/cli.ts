@@ -33,6 +33,7 @@ import {
 	isJsonObject,
 	isProviderName,
 	loginWithChatGpt,
+	logoutChatGpt,
 	parseAgentConfig,
 	planSignsConfig,
 	resolveConnectionCredentials,
@@ -523,6 +524,9 @@ function parseRootArgs(argv: readonly string[]): ParsedRootFlags {
 			continue;
 		}
 		throw new Error(`Unexpected argument: ${arg}`);
+	}
+	if (out.task !== null && out.firstMessage !== null) {
+		throw new Error("Pass either a positional prompt or -p/--prompt, not both.");
 	}
 	return out;
 }
@@ -1115,15 +1119,16 @@ async function handleLogoutCommand(
 		io.stdout.write(removed ? `Removed saved ${targetEnv}.\n` : `No saved key for ${targetEnv}.\n`);
 		return 0;
 	}
-	const data = store.load();
-	if (!data.active || !data.accounts[data.active]?.refresh_token) {
+	const result = await logoutChatGpt(store);
+	if (!result.signedIn) {
 		io.stdout.write("Not signed in.\n");
 		return 0;
 	}
-	delete data.accounts[data.active];
-	data.active = Object.keys(data.accounts)[0] ?? null;
-	store.save(data);
-	io.stdout.write("Signed out locally.\n");
+	io.stdout.write(
+		result.revoked
+			? "Signed out and revoked the ChatGPT session.\n"
+			: "Signed out locally (could not confirm remote token revocation).\n",
+	);
 	return 0;
 }
 
@@ -2731,14 +2736,16 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 		return await runUpdateCommand(parsed.subArgs, io);
 	}
 
-	try {
-		readSettings(io.homeDir);
-	} catch (err) {
-		if (err instanceof SettingsError) {
-			io.stderr.write(`${err.message}\n`);
-			return 2;
+	if (parsed.subcommand !== "web") {
+		try {
+			readSettings(io.homeDir);
+		} catch (err) {
+			if (err instanceof SettingsError) {
+				io.stderr.write(`${err.message}\n`);
+				return 2;
+			}
+			throw err;
 		}
-		throw err;
 	}
 
 	if (parsed.subcommand) {

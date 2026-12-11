@@ -339,7 +339,7 @@ test("Anthropic uses block caching only after a gateway rejects the top-level fi
 	let count = 0;
 	t.mock.method(globalThis, "fetch", async (url: string, request: RequestInit) => {
 		count += 1;
-		assert.equal(new Headers(request.headers).get("x-session-id"), "12345678-90ab-cdef-1234-567890abcdef");
+		assert.equal(new Headers(request.headers).get("x-session-id"), null);
 		const body: unknown = JSON.parse(String(request.body));
 		assert.ok(isJsonObject(body));
 		if (count === 1) {

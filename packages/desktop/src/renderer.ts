@@ -2554,6 +2554,21 @@ function quoteFromArticle(article: HTMLElement): void {
 
 function applyBackgroundUpdate(sessionId: string, received: number, update: DesktopUpdate["change"]): void {
 	revision = Math.max(revision, received);
+	if (update.kind === "title") {
+		if (update.view && update.view.project === view.project) {
+			const incoming = update.view;
+			view = {
+				...view,
+				revision: Math.max(view.revision, incoming.revision),
+				projects: incoming.projects,
+				projectGroups: incoming.projectGroups,
+				recent: incoming.recent,
+				tabs: incoming.tabs,
+			};
+		}
+		renderNavChrome();
+		return;
+	}
 	if (update.kind === "settled") {
 		liveRunningIds.delete(sessionId);
 		runningPhases.delete(sessionId);
@@ -2676,6 +2691,24 @@ function onUpdate(payload: DesktopUpdate) {
 	if (update.kind === "follow-ups") {
 		view = { ...view, followUps: update.items };
 		showFollowUps(update.items);
+		return;
+	}
+	if (update.kind === "title") {
+		if (update.view) {
+			const incoming = update.view;
+			view = {
+				...view,
+				revision: Math.max(view.revision, incoming.revision),
+				projects: incoming.projects,
+				projectGroups: incoming.projectGroups,
+				recent: incoming.recent,
+				tabs: incoming.tabs,
+				...(view.session && incoming.session && view.session.meter.sessionId === incoming.session.meter.sessionId
+					? { session: { ...view.session, title: incoming.session.title } }
+					: {}),
+			};
+		}
+		renderNavChrome();
 		return;
 	}
 	if (update.kind === "suggestion") {
@@ -2868,7 +2901,7 @@ function syncControls() {
 
 	steerNow.hidden = !isRunning;
 	steerNow.textContent = localizePhrase(hints.steerLabel);
-	steerNow.title = t(`Steer at safe boundary (${mod}Enter)`, `在安全边界调整当前回复 (${mod}Enter)`);
+	steerNow.title = t(`Queue next turn (${mod}Enter)`, `排入下一轮 (${mod}Enter)`);
 	steerNow.disabled = layout.send.disabled;
 	layout.attachImage.hidden = !hasSession;
 	layout.attachImage.disabled = !hasSession || layout.prompt.readOnly;
@@ -3647,7 +3680,7 @@ addProjectCloneForm.addEventListener("submit", async (event) => {
 });
 
 element("dismiss", HTMLButtonElement).addEventListener("click", () => notice());
-layout.form.addEventListener("submit", (event) => { event.preventDefault(); void submit(); });
+layout.form.addEventListener("submit", (event) => { event.preventDefault(); void submit(!running); });
 element("recover-draft", HTMLButtonElement).addEventListener("click", async () => {
 	const id = activeSessionId();
 	if (!id || !view.session?.draftError) return;
@@ -3983,7 +4016,7 @@ document.addEventListener("drop", (event) => {
 		layout.prompt.focus();
 	}
 });
-steerNow.onclick = () => void submit(false);
+steerNow.onclick = () => void submit(true);
 
 document.addEventListener("compositionstart", () => { composing = true; });
 document.addEventListener("compositionend", () => { composing = false; });

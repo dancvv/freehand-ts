@@ -113,7 +113,7 @@ test("Anthropic marks the first two requests to a silent-drop gateway without a 
 		assert.equal(pair.length, 2);
 		for (const request of pair) {
 			assert.equal(request.url, "/v1/messages");
-			assert.equal(request.session, uuid);
+			assert.equal(request.session, undefined);
 		}
 		assert.ok(pair[0] && pair[1]);
 		assertBreakpoints(pair[0].body);
@@ -138,12 +138,12 @@ test("session affinity headers follow prompt_cache_key across providers and cach
 		for (const api_base of ["https://api.anthropic.com", "https://gateway.example.test/v1"]) {
 			for (const cache_control_mode of ["auto", "blocks"]) {
 				await new AnthropicProvider().send(context({ api_base, cache_control_mode, prompt_cache_key: enabled }));
-				assert.equal(headers.get("x-session-id"), enabled ? uuid : null);
+				assert.equal(headers.get("x-session-id"), null);
 			}
 		}
 		for (const api_base of ["https://gateway.example.test/v1", "https://openrouter.ai/api/v1"]) {
 			await new OpenAIChatProvider().send(context({ api_base, prompt_cache_key: enabled }));
-			assert.equal(headers.get("x-session-id"), enabled ? uuid : null);
+			assert.equal(headers.get("x-session-id"), enabled && api_base.includes("openrouter.ai") ? uuid : null);
 		}
 		for (const [id, expected] of [[sessionId, uuid], [uuid, uuid], ["custom-session", "custom-session"]] as const) {
 			await new OpenAIResponsesProvider().send({

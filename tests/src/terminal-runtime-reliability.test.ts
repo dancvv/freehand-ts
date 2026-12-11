@@ -176,6 +176,19 @@ async function mockProvider(t: TestContext) {
 		req.on("end", () => {
 			const body: unknown = JSON.parse(raw);
 			assert.ok(isJsonObject(body));
+			if (typeof body["instructions"] === "string" && body["instructions"].startsWith("You name conversations.")) {
+				response.writeHead(200, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({
+						id: "resp_title",
+						model: "gpt-6.1-sol",
+						status: "completed",
+						output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "PTY Session" }] }],
+						usage: { input_tokens: 10, output_tokens: 2 },
+					}),
+				);
+				return;
+			}
 			response.writeHead(200, { "content-type": "text/event-stream" });
 			requests.push({ body, response });
 		});

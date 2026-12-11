@@ -46,7 +46,7 @@ test("fresh installations use host across surfaces and old profiles retain their
 	const legacyTs = join(root, "legacy-ts");
 	mkdirSync(join(legacyTs, "sandbox-policies"), { recursive: true });
 	writeFileSync(join(legacyTs, "sandbox-policies", "legacy.json"), JSON.stringify({ mode: "native" }));
-	assert.equal(configuredSandboxMode(legacyTs), "native");
+	assert.equal(configuredSandboxMode(legacyTs), "host");
 });
 
 test("session sandbox selection and its restrictions survive handoff, branch and writable metadata edits", (t) => {
@@ -71,7 +71,7 @@ test("session sandbox selection and its restrictions survive handoff, branch and
 	const legacyDir = join(homeDir, "sessions", "legacy");
 	mkdirSync(legacyDir);
 	writeFileSync(join(legacyDir, "session.json"), JSON.stringify({ sandbox: "host" }));
-	assert.equal(sessionSandboxConfig(legacyDir, homeDir).mode, "native");
+	assert.equal(sessionSandboxConfig(legacyDir, homeDir).mode, "host");
 	writeFileSync(join(s.sessionDir, "config.json"), JSON.stringify({ ...readSessionConfig(s.sessionDir), workdir: homeDir }));
 	const edited = FreehandSession.open({ sessionDir: s.sessionDir, homeDir });
 	assert.equal(edited.snapshots.workdir, cwd);
@@ -93,6 +93,8 @@ test("registered worktrees inherit project trust, support a native commit, and k
 	rmSync(reflogs, { recursive: true, force: true });
 	assert.equal(folderTrust(tree, homeDir), null);
 	await setFolderTrust(cwd, true, homeDir);
+	assert.equal(folderTrust(tree, homeDir), null);
+	await setFolderTrust(tree, true, homeDir);
 	assert.equal(folderTrust(tree, homeDir), true);
 	const { dir } = createSession({ cwd: tree, surface: "graphical", sandbox: "native", homeDir });
 	assert.equal(readSessionConfig(dir)["project_instructions"], true);

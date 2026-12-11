@@ -1175,7 +1175,7 @@ test("OpenAIResponsesProvider preserves direct WebSocket on unproxied/NO_PROXY t
 		},
 	);
 
-	// Case B: Proxy applies to target -> explicit transport_fallback without leaking creds or opening direct WS.
+	// Case B: Proxy applies to target -> tunnels WebSocket through HTTP CONNECT proxy without leaking creds or falling back.
 	await withEnv(
 		{
 			HTTP_PROXY: `http://wsuser:${proxySecret}@127.0.0.1:${proxy.port}`,
@@ -1193,14 +1193,12 @@ test("OpenAIResponsesProvider preserves direct WebSocket on unproxied/NO_PROXY t
 			};
 			const res = await agent.submit("hello proxied");
 			assert.equal(res.status, "replied");
-			assert.equal(res.summary, "proxied-http-reply");
-			assert.equal(wsUpgrades, 1); // No new direct WS attempt.
-			assert.equal(httpHits, 1);
+			assert.equal(res.summary, "direct-ws-reply");
+			assert.equal(wsUpgrades, 2); // Upgraded via proxy CONNECT tunnel!
+			assert.equal(httpHits, 0);
 			assert.equal(proxy.records.length, 1);
-			assert.equal(fallbacks.length, 1);
-			assert.match(fallbacks[0]!.detail, /proxy/i);
-			assert.equal(fallbacks[0]!.detail.includes(proxySecret), false);
-			assert.equal(fallbacks[0]!.detail.includes("wsuser"), false);
+			assert.equal(proxy.records[0]?.method, "CONNECT");
+			assert.equal(fallbacks.length, 0);
 			const logPath = join(sessionDir, ".state", "harness.log");
 			try {
 				const log = readFileSync(logPath, "utf8");
@@ -1233,7 +1231,7 @@ test("OpenAIResponsesProvider preserves direct WebSocket on unproxied/NO_PROXY t
 					!err.message.includes(proxySecret) &&
 					!err.message.includes("wsuser"),
 			);
-			assert.equal(wsUpgrades, 1);
+			assert.equal(wsUpgrades, 2);
 		},
 	);
 });

@@ -130,33 +130,47 @@ test("response builders expose exact v1 wire shapes and preserve custom selectio
 		{ sessionUpdate: "usage_update", used: 0, size: 13, cost: { amount: 0.1, currency: "USD" } });
 });
 
-test("prompt conversion preserves text, separates references, fences embedded text, and extracts images", () => {
+test("prompt conversion formats resource_link/resource blocks and validates images", () => {
+	const pngB64 = Buffer.from(
+		"89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+		"hex",
+	).toString("base64");
+	const jpgB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]).toString("base64");
 	const link = { type: "resource_link", uri: "file:///work/src/a%20b.ts" };
 	for (const text of ["check", "check "]) {
-		assert.equal(convertAcpPromptBlocks([{ type: "text", text }, link], "/work").text, "check @src/a b.ts");
+		assert.equal(convertAcpPromptBlocks([{ type: "text", text }, link], "/work").text, "check file:///work/src/a%20b.ts");
 	}
-	assert.equal(convertAcpPromptBlocks([link, { type: "text", text: " please" }], "/work").text, "@src/a b.ts please");
-	assert.equal(convertAcpPromptBlocks([link, { type: "text", text: "please" }], "/work").text, "@src/a b.ts please");
+	assert.equal(convertAcpPromptBlocks([link, { type: "text", text: " please" }], "/work").text, "file:///work/src/a%20b.ts please");
+	assert.equal(convertAcpPromptBlocks([link, { type: "text", text: "please" }], "/work").text, "file:///work/src/a%20b.ts please");
 	assert.equal(convertAcpPromptBlocks([{ type: "text", text: "a\n" }, { type: "text", text: " b" }]).text, "a\n b");
-	assert.equal(convertAcpPromptBlocks([{ type: "resource_link", uri: "file:///workspace/outside.ts" }], "/work").text, "@/workspace/outside.ts");
-	assert.equal(convertAcpPromptBlocks([{ type: "resource_link", name: "file" }, { type: "resource_link", uri: "https://example.invalid/file" }]).text, "@file @https://example.invalid/file");
+	assert.equal(
+		convertAcpPromptBlocks([{ type: "resource_link", name: "file" }, { type: "resource_link", uri: "https://example.invalid/file" }]).text,
+		"file https://example.invalid/file",
+	);
+	assert.equal(
+		convertAcpPromptBlocks([{ type: "resource_link", name: "spec", uri: "file:///work/spec.md" }]).text,
+		"spec: file:///work/spec.md",
+	);
 	const result = convertAcpPromptBlocks([
-		{ type: "resource", resource: { uri: 'file:///work/a%22b.md', text: 'line\n```\ncode\n```' } },
-		{ type: "resource", resource: { uri: "file:///work/p.png", mimeType: "image/png", blob: "AAAA" } },
-		{ type: "image", mimeType: "image/jpeg", data: "BBBB" },
-		{ type: "image", mimeType: "image/png", data: "data:image/png;base64,CCCC" },
-		{ type: "resource", resource: { uri: "file:///work/a.bin", mimeType: "application/octet-stream", blob: "NOT_INCLUDED" } },
-		{ type: "audio", data: "DDDD", mimeType: "audio/wav" }, { type: "future" },
+		{ type: "resource", resource: { uri: "file:///work/a%22b.md", text: "line\n```\ncode\n```" } },
+		{ type: "resource", resource: { uri: "file:///work/p.png", mimeType: "image/png", blob: pngB64 } },
+		{ type: "image", mimeType: "image/jpeg", data: jpgB64 },
+		{ type: "audio", data: "DDDD", mimeType: "audio/wav" },
+		{ type: "future" },
 	], "/work");
-	assert.ok(result.text.includes('<file path="a&quot;b.md">\n````\nline\n```\ncode\n```\n````\n</file>'));
-	assert.ok(result.text.includes('path="a.bin"'));
-	assert.ok(!result.text.includes("NOT_INCLUDED"));
-	assert.deepEqual(result.images, ["data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB", "data:image/png;base64,CCCC"]
-		.map(image_url => ({ type: "input_image", image_url, detail: "auto" })));
+	assert.ok(result.text.includes("file:///work/a%22b.md:\nline\n```\ncode\n```"));
+	assert.deepEqual(
+		result.images,
+		[`data:image/png;base64,${pngB64}`, `data:image/jpeg;base64,${jpgB64}`].map((image_url) => ({
+			type: "input_image",
+			image_url,
+			detail: "auto",
+		})),
+	);
 	assert.deepEqual(result.unsupportedBlocks, ["audio", "future"]);
 });
 
-test("resource.blob decodes bounded valid UTF-8 and retains binary/invalid omission", () => {
+test("resource.blob decodes bounded valid UTF-8 and rejects binary/invalid blobs with -32602", () => {
 	const utf8Source = "const greeting = '你好 🌍';\n```\nfenced\n```\n";
 	const validBlob = Buffer.from(utf8Source, "utf8").toString("base64");
 	const invalidUtf8Blob = Buffer.from([0xff, 0xfe, 0x80]).toString("base64");
@@ -173,14 +187,15 @@ test("resource.blob decodes bounded valid UTF-8 and retains binary/invalid omiss
 
 	const converted = convertAcpPromptBlocks([
 		{ type: "resource", resource: { uri: "file:///work/hello.ts", mimeType: "text/plain", blob: validBlob } },
-		{ type: "resource", resource: { uri: "file:///work/bad-utf8.bin", mimeType: "application/octet-stream", blob: invalidUtf8Blob } },
-		{ type: "resource", resource: { uri: "file:///work/nul.bin", mimeType: "text/plain", blob: nulBinaryBlob } },
-		{ type: "resource", resource: { uri: "file:///work/huge.txt", mimeType: "text/plain", blob: oversizedBlob } },
 	], "/work");
-	assert.ok(converted.text.includes(`<file path="hello.ts">\n\`\`\`\`\n${utf8Source}\n\`\`\`\`\n</file>`));
-	assert.ok(converted.text.includes('<file path="bad-utf8.bin" mimeType="application/octet-stream" encoding="base64"/> (binary resource omitted)'));
-	assert.ok(converted.text.includes('<file path="nul.bin" mimeType="text/plain" encoding="base64"/> (binary resource omitted)'));
-	assert.ok(converted.text.includes('<file path="huge.txt" mimeType="text/plain" encoding="base64"/> (binary resource omitted)'));
+	assert.ok(converted.text.includes(`file:///work/hello.ts:\n${utf8Source}`));
+	for (const bad of [
+		{ uri: "file:///work/bad-utf8.bin", mimeType: "application/octet-stream", blob: invalidUtf8Blob },
+		{ uri: "file:///work/nul.bin", mimeType: "text/plain", blob: nulBinaryBlob },
+		{ uri: "file:///work/huge.txt", mimeType: "text/plain", blob: oversizedBlob },
+	]) {
+		invalidParams(() => convertAcpPromptBlocks([{ type: "resource", resource: bad }], "/work"));
+	}
 });
 
 test("translator streams standard running bash output for non-extension clients without terminal metadata", () => {

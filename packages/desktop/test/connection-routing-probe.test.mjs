@@ -141,6 +141,7 @@ test("Item 1: two loopback profiles sharing a model ID route independently and p
 		cache_control_mode: "blocks",
 		sandbox: "host",
 		mid_turn_steering: false,
+		session_titles: "off",
 		active_connection: "prof-a",
 		connections: {
 			"prof-a": {

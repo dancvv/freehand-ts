@@ -1,5 +1,6 @@
 import { cloudEndpoint } from "../cloud-presets.js";
 import { proxyFetch, resolveProxyForUrl } from "../proxy.js";
+import { ProxiedWebSocket, type WebSocketLike } from "../ws-proxy.js";
 import {
 	CancelledError,
 	deploymentName,
@@ -365,32 +366,28 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				parsedWsUrl = null;
 			}
 			const wsProxy = parsedWsUrl ? resolveProxyForUrl(parsedWsUrl) : null;
-			if (wsProxy !== null) {
-				ctx.fallbackHttp("An HTTP(S) proxy is configured for this endpoint.");
-			} else {
-				ctx.setTransport?.("websocket");
-				const { stream: _stream, background: _background, ...payload } = body;
-				const wsBody: JsonObject = { type: "response.create", ...payload };
-				ctx.recordSending(wsBody, "input");
-				try {
-					return await this.sendWebSocket(ctx, url, requestHeaders, wsBody);
-				} catch (err) {
-					if (ctx.signal.aborted || err instanceof CancelledError) {
+			ctx.setTransport?.("websocket");
+			const { stream: _stream, background: _background, ...payload } = body;
+			const wsBody: JsonObject = { type: "response.create", ...payload };
+			ctx.recordSending(wsBody, "input");
+			try {
+				return await this.sendWebSocket(ctx, url, requestHeaders, wsBody, wsProxy);
+			} catch (err) {
+				if (ctx.signal.aborted || err instanceof CancelledError) {
+					throw err;
+				}
+				// Fall back immediately only on handshake refusal or connect failure.
+				if (err instanceof HTTPStatusError) {
+					if (err.status === 401 || err.status === 429 || err.status >= 500) {
 						throw err;
 					}
-					// Upstream runtime/providers.py:342-349: fall back immediately only on handshake refusal or connect failure.
-					if (err instanceof HTTPStatusError) {
-						if (err.status === 401 || err.status === 429 || err.status >= 500) {
-							throw err;
-						}
-						ctx.recordAttemptFailure(err);
-						ctx.fallbackHttp(`WebSocket mode refused (HTTP ${err.status}).`);
-					} else if (err instanceof WebSocketConnectError) {
-						ctx.recordAttemptFailure(err);
-						ctx.fallbackHttp(`WebSocket connection failed (${err.message}).`);
-					} else {
-						throw err;
-					}
+					ctx.recordAttemptFailure(err);
+					ctx.fallbackHttp(`WebSocket mode refused (HTTP ${err.status}).`);
+				} else if (err instanceof WebSocketConnectError) {
+					ctx.recordAttemptFailure(err);
+					ctx.fallbackHttp(`WebSocket connection failed (${err.message}).`);
+				} else {
+					throw err;
 				}
 			}
 		}
@@ -515,6 +512,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 		httpUrl: string,
 		headers: Record<string, string>,
 		body: JsonObject,
+		proxyUrl: URL | null = null,
 	): Promise<NormalizedModelResponse> {
 		const wsUrl = httpUrl.startsWith("http") ? `ws${httpUrl.slice(4)}` : httpUrl;
 		return await new Promise<NormalizedModelResponse>((resolve, reject) => {
@@ -533,8 +531,10 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			let streaming = true;
 			let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
-			// Node 22+ global WebSocket accepts headers in the second options argument.
-			const ws = new WebSocket(wsUrl, { headers } as unknown as string[]);
+			// Use HTTP(S) CONNECT tunneling when a proxy is configured, otherwise Node 22+ global WebSocket.
+			const ws: WebSocketLike = proxyUrl
+				? new ProxiedWebSocket(wsUrl, headers, proxyUrl, ctx.signal)
+				: (new WebSocket(wsUrl, { headers } as unknown as string[]) as unknown as WebSocketLike);
 
 			const cleanup = () => {
 				open = false;
@@ -628,11 +628,22 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				}
 			});
 
-			ws.addEventListener("error", () => {
+			ws.addEventListener("error", (ev) => {
+				const rawErr = ev && typeof ev === "object" && "error" in ev ? ev.error : undefined;
+				if (!connected && rawErr instanceof HTTPStatusError) {
+					fail(rawErr);
+					return;
+				}
+				const detail =
+					rawErr instanceof Error
+						? rawErr.message
+						: ev && typeof ev === "object" && "message" in ev && typeof ev.message === "string" && ev.message
+							? ev.message
+							: "WebSocket transport error";
 				fail(
 					connected
-						? new StreamInterrupted("the WebSocket closed before the response finished (WebSocket transport error)")
-						: new WebSocketConnectError("WebSocket transport error"),
+						? new StreamInterrupted(`the WebSocket closed before the response finished (${detail})`)
+						: new WebSocketConnectError(detail),
 				);
 			});
 

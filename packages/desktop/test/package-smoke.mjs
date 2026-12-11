@@ -169,7 +169,7 @@ try {
 	});
 	await writeFile(join(home, "config.json"), JSON.stringify({
 		model: "gpt-6.1-sol", api_base: `http://127.0.0.1:${server.address().port}`, auth: "none",
-		sandbox: process.platform === "linux" ? "host" : "native", progress_updates: false,
+		sandbox: process.platform === "linux" ? "host" : "native", progress_updates: false, session_titles: "off",
 	}));
 	app = await electron.launch({
 		executablePath: resolve(executable), cwd, args: [`--user-data-dir=${profile}`], chromiumSandbox: true,

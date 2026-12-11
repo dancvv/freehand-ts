@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { NeedLoginError } from "./auth.js";
+import { AuthError, NeedLoginError } from "./auth.js";
 import { isJsonObject } from "./types.js";
 
 const WORKER_KIND = "freehandts-google-adc";
@@ -30,6 +30,24 @@ function sanitizeQuotaProjectId(value: unknown): string | undefined {
 	return trimmed;
 }
 
+function isTransientGoogleAuthError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const rec = error as { code?: unknown; status?: unknown; response?: { status?: unknown }; message?: unknown; cause?: unknown };
+	const code = typeof rec.code === "string" ? rec.code.toUpperCase() : "";
+	if (["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EPIPE", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"].includes(code)) {
+		return true;
+	}
+	const status = typeof rec.status === "number" ? rec.status : typeof rec.response?.status === "number" ? rec.response.status : null;
+	if (status !== null && (status === 408 || status === 429 || status >= 500)) {
+		return true;
+	}
+	const msg = typeof rec.message === "string" ? rec.message : "";
+	if (/timeout|timed out|socket hang up|network|fetch failed|ECONNRESET|EAI_AGAIN|ETIMEDOUT|502|503|504/i.test(msg)) {
+		return true;
+	}
+	return rec.cause ? isTransientGoogleAuthError(rec.cause) : false;
+}
+
 async function runGoogleWorker(projectId: string): Promise<void> {
 	const port = parentPort!;
 	const controller = new AbortController();
@@ -55,7 +73,13 @@ async function runGoogleWorker(projectId: string): Promise<void> {
 		});
 	} catch (error) {
 		// Vendor errors can contain request bodies and credentials.
-		port.postMessage({ error: error instanceof NeedLoginError ? LIBRARY_HELP : ADC_HELP });
+		if (error instanceof NeedLoginError) {
+			port.postMessage({ error: LIBRARY_HELP, retryable: false });
+		} else if (isTransientGoogleAuthError(error)) {
+			port.postMessage({ error: "Google Cloud credential refresh failed due to a transient network error.", retryable: true });
+		} else {
+			port.postMessage({ error: ADC_HELP, retryable: false });
+		}
 	} finally {
 		port.close();
 	}
@@ -93,6 +117,14 @@ function exchange(projectId: string, signal: AbortSignal): Promise<AccessToken> 
 					expiresAt: message["expiresAt"],
 					...(quotaProjectId ? { quotaProjectId } : {}),
 				});
+			} else if (isJsonObject(message) && message["retryable"] === true) {
+				reject(
+					new AuthError(
+						typeof message["error"] === "string"
+							? message["error"]
+							: "Google Cloud credential refresh failed due to a transient network error.",
+					),
+				);
 			} else {
 				reject(
 					new NeedLoginError(

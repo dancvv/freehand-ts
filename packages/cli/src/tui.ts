@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -14,6 +16,7 @@ import {
 	copilotExistingStatus,
 	copilotInstallHint,
 	copilotLogin,
+	copilotLogout,
 	copilotStorageNotice,
 	CORE_VERSION,
 	DEFAULT_CONFIG,
@@ -21,6 +24,8 @@ import {
 	isCloudService,
 	isJsonObject,
 	isProviderName,
+	loginWithChatGpt,
+	logoutChatGpt,
 	parseAgentConfig,
 	resolveConnectionCredentials,
 	SessionBusyError,
@@ -33,6 +38,8 @@ import {
 import {
 	applyProfileToTopLevel,
 	allSessions,
+	autoTitleSession,
+	autoTitlesEnabled,
 	configuredMcpServers,
 	CONTEXT_WINDOWS,
 	credentialsProblem,
@@ -60,15 +67,18 @@ import {
 	readModelsCache,
 	readSessionConfig,
 	readSettings,
+	refreshModelsCache,
 	savedModelsForConfig,
 	saveSetting,
 	SERVICES,
 	sessionMatchesActiveConnection,
 	sessionsForCwd,
 	setFolderTrust,
+	setSessionTitle,
 	SnapshotConflict,
 	SnapshotError,
 	SnapshotStalePreviewError,
+	trashSession,
 	type LoginConnectionTarget,
 	type SwitchProviderTarget,
 	withSettingsLock,
@@ -256,17 +266,20 @@ const SLASH_SPECS: readonly SlashSpec[] = [
 	{ cmd: "/undo", description: "restore files from previous turn checkpoint", group: "Conversation", autoSubmit: true },
 	{ cmd: "/copy", description: "copy reply, code, or mouse-select text (/copy select, Alt+S)", group: "Conversation", autoSubmit: true },
 	{ cmd: "/fork", description: "branch conversation into a new session", group: "Conversation", autoSubmit: true },
+	{ cmd: "/rename", description: "set a title for this conversation", group: "Session", autoSubmit: false },
 	{ cmd: "/context", description: "open native transcript.json in $EDITOR", group: "Conversation", autoSubmit: true },
 	{ cmd: "/export", description: "export conversation as Markdown or .html", group: "Conversation", autoSubmit: false },
 	{ cmd: "/history", description: "show current conversation transcript", group: "Conversation", autoSubmit: true },
 	{ cmd: "/sessions", description: "list saved conversations (--all for every folder)", group: "Session", autoSubmit: true },
 	{ cmd: "/status", description: "model, credentials, context, and cost", group: "Session", autoSubmit: true },
+	{ cmd: "/usage", description: "show token and cost usage for this session", group: "Session", autoSubmit: true },
 	{ cmd: "/queue", description: CLIENT_COMMAND_CATALOG.queue.description, group: "Session", autoSubmit: true },
 	{ cmd: "/steer", description: CLIENT_COMMAND_CATALOG.steer.description, group: "Session", autoSubmit: false },
 	{ cmd: "/promote", description: CLIENT_COMMAND_CATALOG.promote.description, group: "Session", autoSubmit: true },
 	{ cmd: "/retract", description: "take back or drop a pending message (Alt+Up)", group: "Session", autoSubmit: true },
 	{ cmd: "/cancel", description: "stop the running turn (Esc)", group: "Session", autoSubmit: true },
-	{ cmd: "/login", description: "save an API key for a provider", group: "Setup", autoSubmit: true },
+	{ cmd: "/login", description: "connect ChatGPT, Copilot, or save an API key", group: "Setup", autoSubmit: true },
+	{ cmd: "/logout", description: "sign out or remove saved credentials", group: "Setup", autoSubmit: true },
 	{ cmd: "/theme", description: "switch dark, light, or auto terminal theme", group: "Setup", autoSubmit: true },
 	{ cmd: "/skills", description: "list skills visible in this folder", group: "Setup", autoSubmit: true },
 	{ cmd: "/mcp", description: "list configured MCP servers", group: "Setup", autoSubmit: true },
@@ -1182,8 +1195,14 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					finalStatus = ev.result.status;
 					finalSummary = ev.result.summary;
 					succeeded = ev.result.status === "replied" || ev.result.status === "done";
-					if (succeeded) commitDraft(ev.result.summary);
-					else clearDraft();
+					if (succeeded) {
+						commitDraft(ev.result.summary);
+						const sid = session.sessionDir;
+						if (terminal && !autoTitledSessions.has(sid) && autoTitlesEnabled(session.homeDir)) {
+							autoTitledSessions.add(sid);
+							void autoTitleSession(sid, { homeDir: session.homeDir, signal: titleAbort.signal }).catch(() => {});
+						}
+					} else clearDraft();
 					break;
 				default:
 					break;
@@ -1323,8 +1342,27 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 		}
 	};
 
+	const autoTitledSessions = new Set<string>();
+	const titleAbort = new AbortController();
 	const openInteractiveModelPicker = async (): Promise<void> => {
 		if (!terminal) return;
+		// Refresh available remote models with a short timeout before opening the picker.
+		try {
+			const cfg = session.agent.cfg;
+			const creds = await resolveConnectionCredentials(cfg, new AuthStore(session.homeDir), { forceRefresh: false });
+			const apiBase = cfg.api_base || getProvider(cfg.provider).defaultApiBase;
+			if (apiBase && (creds.token || cfg.auth === "none")) {
+				await refreshModelsCache({
+					token: creds.token,
+					apiBase,
+					provider: cfg.provider,
+					homeDir: session.homeDir,
+					timeoutMs: 2_500,
+				});
+			}
+		} catch {
+			// Fall back silently to locally cached and built-in model lists.
+		}
 		const items = availableModelItems(session);
 		const picked = await terminal.pickOverlay({
 			title: "Switch model or saved connection (type to filter or enter a custom model slug)",
@@ -1344,13 +1382,16 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			print("Run `freehandts login <service>` to save an API key.");
 			return;
 		}
-		const serviceItems: OverlayPickerItem[] = Object.entries(LOGIN_SERVICES).map(([id, spec]) => ({
-			id,
-			label: spec.label,
-			detail: isCloudService(id)
-				? (CLOUD_PRESETS[id].key ?? "Google Application Default Credentials")
-				: `${SERVICES[id]!.api_key_env} · ${SERVICES[id]!.model ?? defaultModelForProvider(SERVICES[id]!.provider) ?? "custom"}`,
-		}));
+		const serviceItems: OverlayPickerItem[] = [
+			{ id: "chatgpt", label: "Continue with ChatGPT", detail: "Browser OAuth sign-in" },
+			...Object.entries(LOGIN_SERVICES).map(([id, spec]) => ({
+				id,
+				label: spec.label,
+				detail: isCloudService(id)
+					? (CLOUD_PRESETS[id].key ?? "Google Application Default Credentials")
+					: `${SERVICES[id]!.api_key_env} · ${SERVICES[id]!.model ?? defaultModelForProvider(SERVICES[id]!.provider) ?? "custom"}`,
+			})),
+		];
 		serviceItems.push({ id: "copilot", label: "GitHub Copilot", detail: "GitHub device sign-in" });
 		const chosen = await terminal.pickOverlay({
 			title: "Connect a model provider (shared with Desktop via ~/.freehandts)",
@@ -1358,6 +1399,29 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			hint: "↑↓ choose provider · Enter continue · Esc cancel",
 		});
 		if (chosen.kind !== "selected") return;
+		if (chosen.item.id === "chatgpt") {
+			const openBrowserUrl = (url: string) => {
+				try {
+					const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+					const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+					const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+					child.unref();
+				} catch {
+					// Browser open is best-effort; URL is printed below.
+				}
+			};
+			try {
+				const { account } = await loginWithChatGpt(new AuthStore(session.homeDir), {
+					notify: (msg) => printRaw(`  ${msg}`),
+					openBrowser: openBrowserUrl,
+				});
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Signed in with ChatGPT${account.email ? ` as ${account.email}` : ""}.`);
+			} catch (err) {
+				printRaw(`  ${styleText("!", { fg: palette.err, bold: true })} ${err instanceof Error ? err.message : String(err)}`);
+			}
+			refresh();
+			return;
+		}
 		if (chosen.item.id === "copilot") {
 			if (!copilotAvailable(session.homeDir)) {
 				printRaw(`  ${styleText("!", { fg: palette.err, bold: true })} ${copilotInstallHint(session.homeDir)}`);
@@ -1905,8 +1969,8 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 					const picked = await terminal.pickOverlay({
 						title: showAll ? "Resume session (all folders)" : "Resume session (this folder)",
 						items,
-						hint: "↑↓ move · Enter resume · Ctrl+A toggle all folders · Esc cancel",
-						onExtraKey: (key) => {
+						hint: "↑↓ move · Enter resume · Ctrl+A all folders · Ctrl+R rename · Ctrl+D trash · Esc cancel",
+						onExtraKey: (key, highlighted) => {
 							if (key.ctrl && key.name === "a") {
 								showAll = !showAll;
 								return {
@@ -1914,9 +1978,30 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 									title: showAll ? "Resume session (all folders)" : "Resume session (this folder)",
 								};
 							}
+							if (key.ctrl && key.name === "d" && highlighted) {
+								void trashSession(highlighted.id, session.homeDir).catch(() => {});
+								return {
+									refreshItems: loadItems().filter((it) => it.id !== highlighted.id),
+									title: showAll ? "Resume session (all folders)" : "Resume session (this folder)",
+								};
+							}
+							if (key.ctrl && key.name === "r" && highlighted) {
+								return { closeWith: `rename:${highlighted.id}` };
+							}
 							return null;
 						},
 					});
+					if (picked.kind === "custom" && picked.value.startsWith("rename:")) {
+						const targetDir = picked.value.slice(7);
+						const { value, aborted } = await runSubpromptSession("New title> ", () => readSubpromptLine());
+						const nextTitle = (value ?? "").trim();
+						if (!aborted && nextTitle) {
+							setSessionTitle(targetDir, nextTitle);
+							printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Renamed ${basename(targetDir)} to ${nextTitle}.`);
+						}
+						refresh();
+						return "continue";
+					}
 					if (picked.kind !== "selected") return "continue";
 					session = options.onResumeSession(picked.item.id);
 					activeTool = null;
@@ -2296,23 +2381,106 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				return "continue";
 			}
 			case "/fork": {
+				if (session.agent.items.length === 0) {
+					write("Nothing to fork yet.");
+					return "continue";
+				}
+				const prevId = session.statusSnapshot().sessionId;
 				const forkedDir = session.fork();
-				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Forked into ${basename(forkedDir)} (${forkedDir}).`);
+				if (options.onResumeSession) {
+					session = options.onResumeSession(forkedDir);
+					activeTool = null;
+					attachments.clear();
+					showSession(true);
+					printRaw(
+						`  ${styleText("✓", { fg: palette.ok, bold: true })} Forked into ${basename(forkedDir)}; the conversation goes on here. ${prevId} is kept as it was.`,
+					);
+				} else {
+					printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Forked into ${basename(forkedDir)} (${forkedDir}).`);
+				}
+				refresh();
+				return "continue";
+			}
+			case "/rename": {
+				let nextTitle = arg.trim();
+				if (!nextTitle && terminal) {
+					const { value, aborted } = await runSubpromptSession("Session title> ", () => readSubpromptLine());
+					if (aborted) return "continue";
+					nextTitle = (value ?? "").trim();
+				}
+				if (!nextTitle) {
+					write("Usage: /rename <title>");
+					return "continue";
+				}
+				setSessionTitle(session.sessionDir, nextTitle);
+				printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Renamed session to ${nextTitle}.`);
+				refresh();
+				return "continue";
+			}
+			case "/usage": {
+				const st = session.statusSnapshot();
+				const cost = st.costKnown ? `$${st.costUsd.toFixed(4)}` : "unknown";
+				const ctxPct = st.contextWindow && st.lastContextTokens
+					? ` (${Math.round((st.lastContextTokens / st.contextWindow) * 100)}% of ${st.contextWindow.toLocaleString("en-US")})`
+					: "";
+				write(
+					`Session ${st.sessionId}: ${st.turn} turn(s), ` +
+					`input ${st.inputTokens.toLocaleString("en-US")} (cached ${st.cachedTokens.toLocaleString("en-US")}), ` +
+					`output ${st.outputTokens.toLocaleString("en-US")}, cost ${cost}${ctxPct}.`,
+				);
+				return "continue";
+			}
+			case "/logout": {
+				const target = arg.trim().toLowerCase() || "chatgpt";
+				const store = new AuthStore(session.homeDir);
+				if (target === "copilot") {
+					try {
+						const removed = await copilotLogout(session.homeDir);
+						write(removed ? "Signed out of GitHub Copilot." : "Not signed in to GitHub Copilot.");
+					} catch (err) {
+						write(`Copilot logout failed: ${err instanceof Error ? err.message : String(err)}`);
+					}
+					return "continue";
+				}
+				if (target === "chatgpt") {
+					const res = await logoutChatGpt(store);
+					if (!res.signedIn) write("Not signed in with ChatGPT.");
+					else write(res.revoked ? "Signed out and revoked the ChatGPT session." : "Signed out locally (could not confirm remote token revocation).");
+					return "continue";
+				}
+				const preset = SERVICES[target];
+				const envName = preset?.api_key_env ?? (target.toUpperCase().includes("KEY") || target.toUpperCase().includes("TOKEN") ? target : null);
+				if (!envName) {
+					write(`Unknown service ${JSON.stringify(target)}. Use /logout [chatgpt|copilot|<service>].`);
+					return "continue";
+				}
+				const removed = await store.setApiKey(envName, null);
+				write(removed ? `Removed saved ${envName}.` : `No saved key for ${envName}.`);
 				return "continue";
 			}
 			case "/context": {
-				const editor = process.env["VISUAL"] || process.env["EDITOR"];
+				const editor = process.env["VISUAL"] || process.env["EDITOR"] || (process.platform === "win32" ? "" : "vi");
 				const transcriptPath = join(session.sessionDir, "transcript.json");
 				if (!editor) {
 					write(`Transcript path: ${transcriptPath} (set $EDITOR to open directly)`);
 					return "continue";
 				}
+				const beforeHash = existsSync(transcriptPath)
+					? createHash("sha256").update(readFileSync(transcriptPath)).digest("hex")
+					: "";
 				await session.editSession(async () => {
 					const openEditor = () => openTranscriptEditor(editor, transcriptPath);
 					if (terminal) await terminal.withTerminal(openEditor);
 					else await openEditor();
 				});
-				write("Transcript edits are read with the next message.");
+				const afterHash = existsSync(transcriptPath)
+					? createHash("sha256").update(readFileSync(transcriptPath)).digest("hex")
+					: "";
+				write(
+					beforeHash !== afterHash
+						? "Transcript edits are read with the next message."
+						: "No changes made to transcript.json.",
+				);
 				return "continue";
 			}
 			case "/skills": {
@@ -3044,6 +3212,7 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 			await runMessage(nextDraft);
 		}
 	} finally {
+		titleAbort.abort();
 		abortUserShell();
 		await awaitActiveShell();
 		stopPulse();

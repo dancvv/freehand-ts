@@ -28,7 +28,7 @@ function memoryStorage() {
 	};
 }
 
-test("both desktop shortcut schemes queue follow-ups by default", () => {
+test("both desktop shortcut schemes steer on Enter and queue on Cmd/Ctrl+Enter", () => {
 	const storage = memoryStorage();
 	assert.equal(loadKeymapScheme(storage), "freehand");
 	saveKeymapScheme("orca", storage);
@@ -41,16 +41,16 @@ test("both desktop shortcut schemes queue follow-ups by default", () => {
 	assert.equal(resolvePromptEnter({ ...base, shiftKey: true, running: false, scheme: "freehand" }), "none");
 	assert.equal(resolvePromptEnter({ ...base, composing: true, running: false, scheme: "freehand" }), "none");
 
-	// Running: both schemes queue on Enter and steer on Cmd/Ctrl+Enter.
-	assert.equal(resolvePromptEnter({ ...base, running: true, scheme: "freehand" }), "queue");
-	assert.equal(resolvePromptEnter({ ...base, ctrlKey: true, running: true, scheme: "freehand" }), "steer");
-	assert.equal(resolvePromptEnter({ ...base, metaKey: true, running: true, scheme: "freehand" }), "steer");
+	// Running: both schemes steer on Enter and queue on Cmd/Ctrl+Enter.
+	assert.equal(resolvePromptEnter({ ...base, running: true, scheme: "freehand" }), "steer");
+	assert.equal(resolvePromptEnter({ ...base, ctrlKey: true, running: true, scheme: "freehand" }), "queue");
+	assert.equal(resolvePromptEnter({ ...base, metaKey: true, running: true, scheme: "freehand" }), "queue");
 	assert.equal(resolvePromptEnter({ ...base, composing: true, running: true, scheme: "freehand" }), "none");
 
 	// An existing Orca shortcut preference does not change sending behavior.
-	assert.equal(resolvePromptEnter({ ...base, running: true, scheme: "orca" }), "queue");
-	assert.equal(resolvePromptEnter({ ...base, ctrlKey: true, running: true, scheme: "orca" }), "steer");
-	assert.equal(resolvePromptEnter({ ...base, metaKey: true, running: true, scheme: "orca" }), "steer");
+	assert.equal(resolvePromptEnter({ ...base, running: true, scheme: "orca" }), "steer");
+	assert.equal(resolvePromptEnter({ ...base, ctrlKey: true, running: true, scheme: "orca" }), "queue");
+	assert.equal(resolvePromptEnter({ ...base, metaKey: true, running: true, scheme: "orca" }), "queue");
 
 	// Global shortcuts reflect scheme differences cleanly.
 	assert.equal(resolveGlobalShortcut({ key: "k", code: "KeyK", ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, scheme: "freehand" }), "jump");
@@ -62,11 +62,11 @@ test("both desktop shortcut schemes queue follow-ups by default", () => {
 	assert.equal(resolveGlobalShortcut({ key: "Q", code: "KeyQ", ctrlKey: true, metaKey: false, shiftKey: true, altKey: false, scheme: "freehand" }), "quote-selection");
 
 	// Composer hints clearly distinguish steer and next-turn targets.
-	const officialHints = composerHints({ running: true, externalLocked: false, scheme: "freehand", mac: true });
-	assert.equal(officialHints.sendLabel, "Queue next");
-	assert.equal(officialHints.steerLabel, "Steer now");
-	assert.match(officialHints.sendTitle, /\(Enter\)/);
-	assert.match(officialHints.steerTitle, /\(⌘Enter\)/);
+	const freehandHints = composerHints({ running: true, externalLocked: false, scheme: "freehand", mac: true });
+	assert.equal(freehandHints.sendLabel, "Steer");
+	assert.equal(freehandHints.steerLabel, "Queue next");
+	assert.match(freehandHints.sendTitle, /\(Enter\)/);
+	assert.match(freehandHints.steerTitle, /\(⌘Enter\)/);
 
 	const orcaHints = composerHints({ running: true, externalLocked: false, scheme: "orca", mac: false });
 	assert.match(orcaHints.sendTitle, /\(Enter\)/);

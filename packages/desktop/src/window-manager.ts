@@ -261,7 +261,7 @@ export class DesktopWindowManager {
 		}
 
 		for (const win of openWindows) {
-			if (event.change.kind === "settled") {
+			if (event.change.kind === "settled" || event.change.kind === "title") {
 				let perWindowView = event.change.view;
 				try {
 					perWindowView = this.options.workspace.view(win.id);
