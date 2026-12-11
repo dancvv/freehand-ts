@@ -165,7 +165,7 @@ export function findExternalEditorExecutable(
 		const seen = new Set<string>();
 		const checkNativeExe = (candidate: string): string | null => {
 			if (!isNativeWindowsExecutable(candidate)) return null;
-			const key = candidate.toLowerCase();
+			const key = process.platform === "win32" ? candidate.toLowerCase() : candidate;
 			if (seen.has(key)) return null;
 			seen.add(key);
 			return isRegularFileAccessible(candidate, "win32") ? candidate : null;
