@@ -101,7 +101,7 @@ export class DesktopUserShell {
 		const share = value["share"] !== false;
 
 		if (share && target.externalLocked()) {
-			throw new Error("This session is running in another FreeHandTS process. Use !!cmd to run locally.");
+			throw new Error("Command output was not shared. This session is running in another FreeHandTS process. Use !!cmd to run locally.");
 		}
 
 		const workdir = projectPath(target.workdir);

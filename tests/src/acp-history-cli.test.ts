@@ -986,7 +986,7 @@ test("ACP session/load and shared HTML export recover queued/steered attachments
 	await session.submit("Turn 0 stored desktop image", [{ type: "input_image", image_url: `data:image/png;base64,${PNG_ONE.toString("base64")}`, detail: "auto" }]);
 
 	// Shared shell output (context_only: true) inserted before queued/headless image turns
-	session.agent.addUserContext("$ ls\nREADME.md\n");
+	assert.equal(await session.agent.addUserContext("$ ls\nREADME.md\n"), true);
 
 	// Queued follow-up with inline image (PNG_TWO, NOT written to images/ or messages.json)
 	const queuedText = "Queued follow-up with attachment";
