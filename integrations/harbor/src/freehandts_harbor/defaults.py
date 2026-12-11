@@ -128,7 +128,7 @@ def get_version() -> str:
             except (OSError, ValueError):
                 pass
 
-    return "0.1.9"
+    return "0.1.10"
 
 
 def resolve_runtime_bundle(explicit: str | Path | None = None) -> Path:
