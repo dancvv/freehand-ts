@@ -511,7 +511,13 @@ export function readDesktopSettings(home: string, session: JsonObject | null): S
 		...(theme !== undefined ? { theme } : {}),
 		providers: providers.map((name) => {
 			const provider = getProvider(name);
-			return { name, endpoint: provider.defaultApiBase, keyName: resolveProviderKeyEnv({ provider: name, api_base: provider.defaultApiBase }) ?? "" };
+			return {
+				name,
+				endpoint: provider.defaultApiBase,
+				keyName: provider.defaultApiBase
+					? (resolveProviderKeyEnv({ provider: name, api_base: provider.defaultApiBase }) ?? "")
+					: "",
+			};
 		}),
 	};
 }

@@ -471,6 +471,7 @@ export type TurnStatus =
 export interface TurnResult {
 	readonly status: TurnStatus;
 	readonly summary: string;
+	readonly authRequired?: boolean;
 }
 
 export interface ResponseImagePart {

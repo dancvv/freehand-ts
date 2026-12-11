@@ -94,3 +94,26 @@ test("saving a key for a custom endpoint preserves the provider key", async (t) 
 		assert.equal(store.apiKeys().OPENAI_API_KEY, "provider-fixture");
 	}
 });
+
+test("openai-chat provider default omits OPENAI_API_KEY so switching to custom endpoint does not leak it", async (t) => {
+	const directory = home(t);
+	const settings = readDesktopSettings(directory, null);
+	const chatProvider = settings.providers.find((p) => p.name === "openai-chat");
+	assert.ok(chatProvider);
+	assert.equal(chatProvider.endpoint, "");
+	assert.equal(chatProvider.keyName, "");
+	await saveDefaults(directory, parseSettingsChange({
+		scope: "defaults",
+		provider: "anthropic",
+		model: "claude-sonnet-4-6",
+		auth: "auto",
+	}));
+	await saveDefaults(directory, parseSettingsChange({
+		scope: "defaults",
+		provider: "openai-chat",
+		endpoint: "http://127.0.0.1:8080/v1",
+		model: "local-model",
+		auth: "auto",
+	}));
+	assert.equal(readSettings(directory).api_key_env, null);
+});
