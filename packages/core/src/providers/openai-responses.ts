@@ -7,7 +7,8 @@ import {
 	finiteNumber,
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
-	iterSse,
+	createStreamStallWatchdog,
+	iterModelSse,
 	parseRetryAfter,
 	responseErrorBody,
 	sessionUuid,
@@ -96,6 +97,13 @@ function parseResponsesUsage(rawUsage: JsonValue | undefined): NormalizedModelRe
 		},
 		...(cost !== null ? { cost_usd: cost } : {}),
 	};
+}
+
+function isReplyEvent(kind: string): boolean {
+	return kind.startsWith("response.") && (
+		kind === "response.created" || kind === "response.completed" || kind === "response.incomplete" ||
+		kind.endsWith(".added") || kind.endsWith(".delta") || kind.endsWith(".done")
+	);
 }
 
 function normalizeFinalResponse(
@@ -438,7 +446,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 		ctx: ProviderSendContext,
 	): Promise<NormalizedModelResponse> {
 		const collected = new Map<number, JsonObject>();
-		for await (const { event, data } of iterSse(stream, ctx.signal, ctx.cfg.stream_idle_timeout_ms)) {
+		for await (const { event, data, touch } of iterModelSse(stream, ctx)) {
 			if (data.trim() === "[DONE]") {
 				break;
 			}
@@ -450,6 +458,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			}
 			if (!isJsonObject(parsed)) continue;
 			const kind = typeof parsed["type"] === "string" ? parsed["type"] : (event ?? "");
+			if (isReplyEvent(kind)) touch();
 			this.forwardStreamEvent(ctx, kind, parsed);
 			if (kind === "response.output_item.done" && isJsonObject(parsed["item"])) {
 				const idx = typeof parsed["output_index"] === "number" ? parsed["output_index"] : collected.size;
@@ -515,6 +524,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 		proxyUrl: URL | null = null,
 	): Promise<NormalizedModelResponse> {
 		const wsUrl = httpUrl.startsWith("http") ? `ws${httpUrl.slice(4)}` : httpUrl;
+		const watchdog = createStreamStallWatchdog(ctx.cfg.stream_idle_timeout_ms, ctx.signal);
 		return await new Promise<NormalizedModelResponse>((resolve, reject) => {
 			let settled = false;
 			let open = true;
@@ -529,18 +539,18 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			const completedWithUsage = new Map<string, boolean>();
 			let lastFinal: NormalizedModelResponse | null = null;
 			let streaming = true;
-			let idleTimer: ReturnType<typeof setTimeout> | undefined;
+			let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
 
 			// Use HTTP(S) CONNECT tunneling when a proxy is configured, otherwise Node 22+ global WebSocket.
 			const ws: WebSocketLike = proxyUrl
-				? new ProxiedWebSocket(wsUrl, headers, proxyUrl, ctx.signal)
+				? new ProxiedWebSocket(wsUrl, headers, proxyUrl, watchdog.signal)
 				: (new WebSocket(wsUrl, { headers } as unknown as string[]) as unknown as WebSocketLike);
 
 			const cleanup = () => {
 				open = false;
-				clearTimeout(idleTimer);
+				clearTimeout(handshakeTimer);
 				ctx.registerSteer(null);
-				ctx.signal.removeEventListener("abort", onAbort);
+				watchdog.signal.removeEventListener("abort", onAbort);
 				try {
 					ws.close();
 				} catch {
@@ -561,32 +571,14 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				}
 			};
 
-			const resetIdleTimer = () => {
-				clearTimeout(idleTimer);
-				const configuredMs = Math.max(10, ctx.cfg.stream_idle_timeout_ms);
-				const timeoutMs = connected ? configuredMs : Math.min(configuredMs, 15_000);
-				idleTimer = setTimeout(
-					() =>
-						fail(
-							connected
-								? new StreamInterrupted(
-										`the WebSocket closed before the response finished (WebSocket idle for ${timeoutMs}ms)`,
-									)
-								: new WebSocketConnectError(`WebSocket idle for ${timeoutMs}ms`),
-						),
-					timeoutMs,
-				);
-			};
-
-			const onAbort = () => {
-				fail(new CancelledError());
-			};
-			if (ctx.signal.aborted) {
-				fail(new CancelledError());
+			const onAbort = () => fail(watchdog.signal.reason);
+			if (watchdog.signal.aborted) {
+				onAbort();
 				return;
 			}
-			ctx.signal.addEventListener("abort", onAbort, { once: true });
-			resetIdleTimer();
+			watchdog.signal.addEventListener("abort", onAbort, { once: true });
+			const timeoutMs = Math.min(Math.max(10, ctx.cfg.stream_idle_timeout_ms), 15_000);
+			handshakeTimer = setTimeout(() => fail(new WebSocketConnectError(`WebSocket idle for ${timeoutMs}ms`)), timeoutMs);
 
 			const sendSteerNow = (text: string): boolean => {
 				try {
@@ -614,9 +606,10 @@ export class OpenAIResponsesProvider implements ModelProvider {
 			});
 
 			ws.addEventListener("open", () => {
+				if (settled) return;
 				connected = true;
 				ctx.markResponseStarted?.();
-				resetIdleTimer();
+				clearTimeout(handshakeTimer);
 				try {
 					ws.send(JSON.stringify(body));
 				} catch (err) {
@@ -659,7 +652,6 @@ export class OpenAIResponsesProvider implements ModelProvider {
 
 			ws.addEventListener("message", (ev) => {
 				if (settled) return;
-				resetIdleTimer();
 				let parsed: unknown;
 				try {
 					parsed = JSON.parse(String(ev.data));
@@ -668,6 +660,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 				}
 				if (!isJsonObject(parsed)) return;
 				const kind = typeof parsed["type"] === "string" ? parsed["type"] : "";
+				if (isReplyEvent(kind)) watchdog.touch();
 				let ended = false;
 
 				if (kind === "response.steer.accepted") {
@@ -760,6 +753,6 @@ export class OpenAIResponsesProvider implements ModelProvider {
 					}
 				}
 			});
-		});
+		}).finally(watchdog.dispose);
 	}
 }

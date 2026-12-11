@@ -299,6 +299,48 @@ export function parseDataUrl(url: string): { readonly mediaType: string; readonl
 	};
 }
 
+interface StreamActivityWatchdog {
+	readonly signal: AbortSignal;
+	touch(): void;
+	isStalled(): boolean;
+	dispose(): void;
+}
+
+export function createStreamStallWatchdog(idleTimeoutMs: number, parentSignal: AbortSignal): StreamActivityWatchdog {
+	const stallTimeoutMs = Math.max(10, idleTimeoutMs) * 4;
+	const controller = new AbortController();
+	const onAbort = () => controller.abort(new CancelledError());
+	if (parentSignal.aborted) onAbort();
+	else parentSignal.addEventListener("abort", onAbort, { once: true });
+
+	const timer = setTimeout(() => {
+		controller.abort(new StreamInterrupted(`No model reply data for ${stallTimeoutMs}ms`));
+	}, stallTimeoutMs).unref();
+	return {
+		signal: controller.signal,
+		touch: () => { timer.refresh(); },
+		isStalled: () => controller.signal.reason instanceof StreamInterrupted,
+		dispose: () => {
+			clearTimeout(timer);
+			parentSignal.removeEventListener("abort", onAbort);
+		},
+	};
+}
+
+export async function* iterModelSse(stream: ReadableStream<Uint8Array>, ctx: ProviderSendContext) {
+	const watchdog = createStreamStallWatchdog(ctx.cfg.stream_idle_timeout_ms, ctx.signal);
+	try {
+		for await (const frame of iterSse(stream, watchdog.signal, ctx.cfg.stream_idle_timeout_ms)) {
+			yield { ...frame, touch: watchdog.touch };
+		}
+	} catch (err) {
+		if (watchdog.isStalled()) throw watchdog.signal.reason;
+		throw err;
+	} finally {
+		watchdog.dispose();
+	}
+}
+
 export async function* iterSse(
 	stream: ReadableStream<Uint8Array>,
 	signal: AbortSignal,

@@ -9,7 +9,7 @@ import {
 	HTTPStatusError,
 	IMAGE_REMOVED_NOTE,
 	isValidAnthropicImageSource,
-	iterSse,
+	iterModelSse,
 	parseRetryAfter,
 	responseErrorBody,
 	sessionUuid,
@@ -39,7 +39,12 @@ const UNAVAILABLE_CHAT_IMAGE = "[harness] image not sent: missing or invalid ima
 
 export function normalizeChatImages(items: readonly JsonObject[]): JsonObject[] {
 	const normalizeBlock = (block: JsonValue): JsonValue => {
-		if (!isJsonObject(block) || typeof block["type"] !== "string" || !CHAT_IMAGE_TYPES.has(block["type"])) {
+		if (!isJsonObject(block) || typeof block["type"] !== "string") return block;
+		const cache = block["cache_control"] !== undefined ? { cache_control: block["cache_control"] } : {};
+		if ((block["type"] === "input_text" || block["type"] === "output_text") && typeof block["text"] === "string") {
+			return { type: "text", text: block["text"], ...cache };
+		}
+		if (!CHAT_IMAGE_TYPES.has(block["type"])) {
 			return block;
 		}
 		const kind = block["type"];
@@ -47,7 +52,6 @@ export function normalizeChatImages(items: readonly JsonObject[]): JsonObject[] 
 		if (kind === "image_url" && isJsonObject(raw) && typeof raw["url"] === "string" && raw["url"].length > 0) {
 			return block;
 		}
-		const cache = block["cache_control"] !== undefined ? { cache_control: block["cache_control"] } : {};
 		let detail: JsonValue | undefined = block["detail"];
 		if (kind === "image") {
 			const source = block["source"];
@@ -687,7 +691,7 @@ export class OpenAIChatProvider implements ModelProvider {
 			{ id: string | null; type: "function"; function: { name: string; arguments: string }; extra: Record<string, JsonValue> }
 		>();
 
-		for await (const { data } of iterSse(stream, ctx.signal, ctx.cfg.stream_idle_timeout_ms)) {
+		for await (const { data, touch } of iterModelSse(stream, ctx)) {
 			if (data.trim() === "[DONE]") {
 				done = true;
 				break;
@@ -710,6 +714,7 @@ export class OpenAIChatProvider implements ModelProvider {
 			if (isJsonObject(chunk["usage"])) {
 				for (const [k, v] of Object.entries(chunk["usage"])) {
 					if (v !== null && v !== undefined) {
+						touch();
 						usage ??= {};
 						usage[k] = v;
 					}
@@ -725,6 +730,11 @@ export class OpenAIChatProvider implements ModelProvider {
 				}
 				const { text: cText, thinking: cThinking } = splitChatContent(delta["content"]);
 				const rPiece = pickReasoningText(delta, cThinking);
+				if (cText || rPiece || delta["refusal"] || c["finish_reason"] ||
+					(Array.isArray(delta["reasoning_details"]) && delta["reasoning_details"].length > 0) ||
+					(Array.isArray(delta["tool_calls"]) && delta["tool_calls"].length > 0)) {
+					touch();
+				}
 				if (rPiece.length > 0) {
 					if (!startedReasoning) {
 						startedReasoning = true;
