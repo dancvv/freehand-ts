@@ -271,6 +271,23 @@ test("ACP surfaces model errors and maps rejected credentials to authentication 
 	errorCode(auth, -32000);
 	assert.match(String(object(auth.error).message), /Fixture credentials rejected/);
 	await c.stop();
+
+	// Pre-request NeedLoginError (e.g. keyless cloud preset) also maps to -32000 with actionable message.
+	writeFileSync(join(f.env.FREEHANDTS_HOME, "config.json"), JSON.stringify({
+		provider: "openai-responses",
+		auth: "api_key",
+		api_base: "https://demo.openai.azure.com/openai/v1",
+		api_key_env: "AZURE_OPENAI_API_KEY",
+		model: "gpt-6-astra",
+		sandbox: "host",
+	}));
+	const c2 = f.start();
+	await c2.initialize();
+	const id2 = await c2.newSession();
+	const preAuth = await c2.prompt(id2, "Hello").result;
+	errorCode(preAuth, -32000);
+	assert.match(String(object(preAuth.error).message), /No key for Azure OpenAI/i);
+	await c2.stop();
 });
 
 test("ACP cancels in-flight text and bash, closes tools, and exits on EOF", { timeout: 30000 }, async (t) => {

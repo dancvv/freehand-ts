@@ -223,6 +223,8 @@ export function createAcpRuntime(ctx: AcpRuntimeCallbacks): AcpRuntime {
 							fail(id, failure);
 						} else if (!failure && result && (result.status === "stopped_max_cost" || result.status === "stopped_usage_limit")) {
 							fail(id, new AcpError(JSONRPC_INTERNAL_ERROR, "The Freehand turn failed or reached a usage limit."));
+						} else if (!failure && result?.authRequired) {
+							fail(id, new AuthError(result.summary || "Authentication required."));
 						} else {
 							fail(id, failure ?? new Error(result?.summary || "The Freehand turn failed or reached a usage limit."));
 						}

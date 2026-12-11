@@ -2244,7 +2244,7 @@ export class Agent {
 			} catch (err) {
 				if (err instanceof CancelledError) throw err;
 				if (err instanceof NeedLoginError) {
-					return { status: "error", summary: err.message };
+					return { status: "error", summary: err.message, authRequired: true };
 				}
 				if (!(err instanceof ModelError)) {
 					throw err;

@@ -164,6 +164,7 @@ export class SettingsPanel {
 	private selectedProfileId = "current";
 	private creatingProfile = false;
 	private autoClearedKeyName = false;
+	private keyNameEdited = false;
 	private editingSkillName: string | null = null;
 	private modelTierRows: ModelTierRow[] = [];
 	private readonly modelListDrafts = new Map<string, ModelListDraft>();
@@ -495,6 +496,7 @@ export class SettingsPanel {
 		});
 		this.keyName.addEventListener("input", () => {
 			this.autoClearedKeyName = false;
+			this.keyNameEdited = true;
 			this.resetProbeState();
 			this.describeKey();
 		});
@@ -508,6 +510,8 @@ export class SettingsPanel {
 			if (!provider) return;
 			this.endpoint.value = provider.endpoint;
 			this.keyName.value = this.creatingProfile && provider.name !== "copilot" ? "" : provider.keyName;
+			this.keyNameEdited = false;
+			this.autoClearedKeyName = false;
 			this.model.value = provider.name === "copilot" ? "auto" : "";
 			this.auth.value = "auto";
 			this.key.value = "";
@@ -745,6 +749,7 @@ export class SettingsPanel {
 		if (!this.data || this.existing) return;
 		this.creatingProfile = true;
 		this.autoClearedKeyName = false;
+		this.keyNameEdited = false;
 		this.cloudWrap.hidden = false;
 		this.cloudPreset.value = "";
 		this.cloudFields.hidden = true;
@@ -783,6 +788,7 @@ export class SettingsPanel {
 		if (!connection || !this.data) return;
 		const profile = this.selectedProfile();
 		this.autoClearedKeyName = false;
+		this.keyNameEdited = false;
 		const fixed = this.existing || connection.gateway;
 		const existingCloud = !fixed ? cloudEndpoint(connection.endpoint, connection.provider) : null;
 		if (existingCloud) {
@@ -1384,7 +1390,7 @@ export class SettingsPanel {
 				...(this.creatingProfile || this.endpoint.value.trim() !== original?.endpoint ? { endpoint: this.endpoint.value.trim() } : {}),
 				...(auth !== "google" && (this.creatingProfile
 					? this.keyName.value.trim() !== ""
-					: this.keyName.value.trim() !== (original?.keyName ?? ""))
+					: (this.keyNameEdited || this.autoClearedKeyName) && this.keyName.value.trim() !== (original?.keyName ?? ""))
 					? { keyName: this.keyName.value.trim() } : {}),
 				...(this.creatingProfile || auth !== original?.auth ? { auth } : {}),
 			}),
