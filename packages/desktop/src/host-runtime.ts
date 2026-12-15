@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { isJsonObject } from "@freehandts/core";
-import { isAllowedReleaseUrl, NPM_PACKAGE_URL } from "@freehandts/host";
+import { imageMime, isJsonObject } from "@freehandts/core";
+import { isAllowedReleaseUrl, MAX_IMAGE_INPUT_BYTES, NPM_PACKAGE_URL } from "@freehandts/host";
 import { atomicWrite } from "./composer-store.js";
 import { invalidateComposerFileIndex, registerComposerFiles, type NativeThumbnailProvider } from "./composer-files-main.js";
 import { registerGitWorkbench } from "./git-workbench-main.js";
@@ -61,6 +61,7 @@ export interface HostPlatform<W extends HostWindowContext = HostWindowContext> {
 	readonly saveFile: (win: W | null, options: SaveFileRequest) => Promise<string | null>;
 	readonly chooseTrust: (win: W, path: string, selectProject: boolean, payload?: unknown) => Promise<Workspace | null>;
 	readonly copyText: (text: string, win: W) => void;
+	readonly copyImage?: (bytes: Uint8Array, win: W) => void | Promise<void>;
 	readonly revealPath: (path: string) => void;
 	readonly openPath: (path: string) => Promise<string>;
 	readonly openExternal: (url: string) => Promise<void>;
@@ -282,6 +283,15 @@ export function registerHostChannels<W extends HostWindowContext>(options: {
 	transport.handle(channels.copyCode, (text, win) => {
 		if (typeof text !== "string" || text.length > 1_000_000) throw new Error("This code block is too large to copy.");
 		platform.copyText(text, win);
+	});
+	transport.handle(channels.copyImage, async (bytes, win) => {
+		if (!platform.copyImage) {
+			throw new Error("Native image clipboard copy is unavailable.");
+		}
+		if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_INPUT_BYTES || !imageMime(bytes)) {
+			throw new Error("Invalid image payload.");
+		}
+		await platform.copyImage(bytes, win);
 	});
 	handle(channels.projectPreview, async (request) => {
 		const bound: { sessionId?: unknown; root?: string; selection?: number } = {};

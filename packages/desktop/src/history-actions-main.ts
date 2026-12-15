@@ -9,8 +9,8 @@ import {
 	type RewindMode,
 	type StoredPicture,
 } from "@freehandts/sdk";
-import { readDraft, saveDraft, storeImage } from "./composer-store.js";
-import { maxImages, type ComposerContent, type ComposerDraft, type ImageReference } from "./composer-types.js";
+import { readDraft, saveDraft, storeImageAsync } from "./composer-store.js";
+import { maxImageInputBytes, maxImages, type ComposerContent, type ComposerDraft, type ImageReference } from "./composer-types.js";
 import { readHistoryReplay } from "./history.js";
 import {
 	historyActionChannels as channels,
@@ -152,9 +152,14 @@ export async function restoreRewoundDraft(params: {
 	readonly draftSlot?: string;
 }): Promise<ComposerDraft> {
 	const { sessionDir, homeDir, text, pictures, draftVersion, draftSlot } = params;
-	const restoredRefs =
-		params.imageRefs ??
-		pictures.map((pic) => storeImage(sessionDir, pic.name, pic.bytes, homeDir));
+	const restoredRefs: ImageReference[] = params.imageRefs
+		? [...params.imageRefs]
+		: [];
+	if (!params.imageRefs) {
+		for (const pic of pictures) {
+			restoredRefs.push(await storeImageAsync(sessionDir, pic.name, pic.bytes, homeDir, { maxBytes: maxImageInputBytes }));
+		}
+	}
 
 	const current = readDraft(sessionDir, homeDir, draftSlot);
 	const merged = mergeDraftContent(current, text, restoredRefs);
@@ -389,9 +394,10 @@ export class HistoryActionsService {
 			const rewound = await session.rewindForTryAgain(n, selection);
 			this.host.clearSessionError(id);
 
-			const imageRefs = rewound.pictures.map((pic) =>
-				storeImage(target.sessionDir, pic.name, pic.bytes, this.host.homeDir),
-			);
+			const imageRefs: ImageReference[] = [];
+			for (const pic of rewound.pictures) {
+				imageRefs.push(await storeImageAsync(target.sessionDir, pic.name, pic.bytes, this.host.homeDir, { maxBytes: maxImageInputBytes }));
+			}
 			const resendContent: ComposerContent = {
 				text: rewound.text,
 				images: imageRefs,

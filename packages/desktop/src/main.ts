@@ -1,4 +1,4 @@
-import { app, type BrowserWindow, clipboard, dialog, nativeImage, session, shell, type WebContents } from "electron";
+import { app, type BrowserWindow, clipboard, ClipboardItem, dialog, nativeImage, session, shell, type WebContents } from "electron";
 import { mkdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,6 +57,7 @@ if (!app.requestSingleInstanceLock()) {
 				windows?.broadcastUpdate(event);
 			},
 			app.isPackaged ? { executable: process.execPath, resources: process.resourcesPath } : undefined,
+			nativeImage,
 		);
 		let disposeWorkbench: (() => void) | undefined;
 		let attachWebPreview: ((webContents: WebContents) => void) | undefined;
@@ -150,6 +151,14 @@ if (!app.requestSingleInstanceLock()) {
 				},
 				chooseTrust: (win, path, selectProject) => chooseTrust(workspace, win.browser, path, selectProject),
 				copyText: (text) => clipboard.writeText(text),
+				copyImage: async (bytes) => {
+					const img = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+					if (img.isEmpty()) throw new Error("Could not decode image for clipboard.");
+					const png = img.toPNG();
+					await clipboard.write([
+						new ClipboardItem({ "image/png": new Blob([new Uint8Array(png)], { type: "image/png" }) }),
+					]);
+				},
 				revealPath: (path) => shell.showItemInFolder(path),
 				openPath: (path) => shell.openPath(path),
 				openExternal: (url) => shell.openExternal(url),

@@ -55,6 +55,7 @@ export const channels = {
 	stop: "freehand:stop",
 	copyResume: "freehand:copy-resume",
 	copyCode: "freehand:copy-code",
+	copyImage: "freehand:copy-image",
 	projectPreview: "freehand:project-preview",
 	artifactImage: "freehand:artifact-image",
 	artifactPreview: "freehand:artifact-preview",
@@ -240,6 +241,8 @@ export interface DefaultConnectionSummary {
 	readonly auth: AuthMode;
 	readonly ready: boolean;
 	readonly profileCount: number;
+	readonly imageMaxBytes?: number;
+	readonly gateway?: boolean;
 }
 
 export interface ProbeConnectionRequest {
@@ -529,8 +532,11 @@ export interface TurnTarget {
 
 export interface Meter extends Omit<SessionStatusSnapshot, "sessionDir"> {
 	readonly connectionId: string | null;
+	readonly connectionName?: string | null;
 	readonly connectionScope: string;
 	readonly efforts: readonly CanonicalEffort[];
+	readonly imageMaxBytes?: number;
+	readonly gateway?: boolean;
 }
 
 export type Update =
@@ -624,6 +630,7 @@ export interface DesktopBridge extends WorkbenchBridge, GitWorkbenchBridge, Hist
 	stop(sessionId?: string): Promise<Reply<void>>;
 	copyResume(): Promise<Reply<void>>;
 	copyCode(text: string): Promise<Reply<void>>;
+	copyImage?(bytes: Uint8Array): Promise<Reply<void>>;
 	projectPreview(sessionId: string, path: string): Promise<Reply<ProjectPreview>>;
 	artifactImage(sessionId: string, path: string): Promise<Reply<ArtifactImage>>;
 	renewArtifactImage?(sessionId: string, url: string): Promise<string>;

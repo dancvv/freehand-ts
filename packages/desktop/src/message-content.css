@@ -178,6 +178,14 @@
 	gap: 6px;
 	flex-shrink: 0;
 }
+.image-lightbox-controls button[data-state="done"] {
+	border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+	color: var(--accent);
+}
+.image-lightbox-controls button[data-state="error"] {
+	border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+	color: var(--danger);
+}
 .image-lightbox-zoom { font: 12px var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); min-width: 42px; text-align: center; }
 .image-lightbox-body {
 	position: relative;

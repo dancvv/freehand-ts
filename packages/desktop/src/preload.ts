@@ -52,6 +52,7 @@ const bridge: DesktopBridge = {
 	stop: (sessionId) => ipcRenderer.invoke(channels.stop, sessionId),
 	copyResume: () => ipcRenderer.invoke(channels.copyResume),
 	copyCode: (text) => ipcRenderer.invoke(channels.copyCode, text),
+	copyImage: (bytes) => ipcRenderer.invoke(channels.copyImage, bytes),
 	projectPreview: (sessionId, path) => ipcRenderer.invoke(channels.projectPreview, { sessionId, path }),
 	artifactImage: (sessionId, path) => ipcRenderer.invoke(channels.artifactImage, { sessionId, path }),
 	artifactPreview: (sessionId, path) => ipcRenderer.invoke(channels.artifactPreview, { sessionId, path }),

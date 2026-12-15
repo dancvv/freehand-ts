@@ -133,6 +133,7 @@ const USER_SETTINGS_KEYS = new Set([
 	"max_cost_usd",
 	"max_session_cost_usd",
 	"model_options",
+	"image_max_bytes",
 	"service_tier",
 	"cache_control_mode",
 	"session_titles",
@@ -147,6 +148,7 @@ const PROVIDER_SETTINGS_KEYS = new Set([
 	"context_window",
 	"max_output_tokens",
 	"model_options",
+	"image_max_bytes",
 	"service_tier",
 	"cache_control_mode",
 	"send_reasoning",
@@ -2074,6 +2076,9 @@ export function modelChanges(config: JsonObject, model: string, homeDir: string)
 	const defaults = isJsonObject(config["model_defaults"]) ? config["model_defaults"] : {};
 	const options = config["model_options"];
 	let changed: MutableJsonObject;
+	const hasImageBudgetOption =
+		isJsonObject(options) &&
+		Object.values(options).some((entry) => isJsonObject(entry) && entry["image_max_bytes"] !== undefined);
 	if (!isJsonObject(options) || Object.keys(options).length === 0) {
 		changed = { context_window: defaults["context_window"] || contextWindowForModel(model, homeDir) };
 	} else {
@@ -2083,6 +2088,9 @@ export function modelChanges(config: JsonObject, model: string, homeDir: string)
 			request_extra: defaults["request_extra"] ?? null,
 			service_tier: defaults["service_tier"] ?? null,
 			reasoning_effort: defaults["reasoning_effort"] ?? DEFAULT_CONFIG.reasoning_effort,
+			...(hasImageBudgetOption || defaults["image_max_bytes"] !== undefined
+				? { image_max_bytes: defaults["image_max_bytes"] ?? DEFAULT_CONFIG.image_max_bytes }
+				: {}),
 		};
 		const overrides = options[model];
 		if (isJsonObject(overrides)) {
@@ -2166,12 +2174,16 @@ export function newSessionConfig(
 	for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"]) {
 		defaults[key] = overrides[key] !== undefined ? overrides[key] : (config[key] ?? null);
 	}
+	if (overrides["image_max_bytes"] !== undefined || config["image_max_bytes"] !== undefined) {
+		defaults["image_max_bytes"] = overrides["image_max_bytes"] !== undefined ? overrides["image_max_bytes"] : config["image_max_bytes"];
+	}
 	config["model_defaults"] = defaults;
 	const modelChangesBase: JsonObject = {
 		...config,
 		...(overrides["provider"] !== undefined ? { provider: overrides["provider"] } : {}),
 		...(overrides["api_base"] !== undefined ? { api_base: overrides["api_base"] } : {}),
 		...(overrides["gateway"] !== undefined ? { gateway: overrides["gateway"] } : {}),
+		...(overrides["model_options"] !== undefined ? { model_options: overrides["model_options"] } : {}),
 	};
 	Object.assign(config, modelChanges(modelChangesBase, String(overrides["model"] ?? config["model"] ?? ""), homeDir));
 	const [, preOverrideApiBase, preOverrideKeyEnv] = connectionIdentityBase(config);
@@ -2182,6 +2194,18 @@ export function newSessionConfig(
 	}
 	for (const [k, v] of Object.entries(overrides)) {
 		if (v !== undefined) config[k] = v;
+	}
+	if (isJsonObject(config["model_options"])) {
+		const activeModel = typeof config["model"] === "string" ? config["model"].trim() : "";
+		const modelEntry = activeModel ? config["model_options"][activeModel] : undefined;
+		if (
+			isJsonObject(modelEntry) &&
+			typeof modelEntry["image_max_bytes"] === "number" &&
+			Number.isFinite(modelEntry["image_max_bytes"]) &&
+			modelEntry["image_max_bytes"] >= 1
+		) {
+			config["image_max_bytes"] = Math.floor(modelEntry["image_max_bytes"]);
+		}
 	}
 	if (config["api_key_env"] === undefined) {
 		config["api_key_env"] = connectionIdentityBase(config)[2] || null;

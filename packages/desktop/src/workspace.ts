@@ -1,5 +1,5 @@
 import { emptyContent, maxImages, messageFor, type ComposerContent, type ComposerDraft } from "./composer-types.js";
-import { attachedImages, content as parseContent, listWindowDraftSlots, readDraft, readDraftImage, recoverDraft, saveDraft, storeImage, takeWindowDraft } from "./composer-store.js";
+import { content as parseContent, listWindowDraftSlots, needsImageConversion, prepareAttachedImages, prepareAttachedImagesAsync, readDraft, readDraftImage, recoverDraft, saveDraft, storeImageAsync, takeWindowDraft, type PreparedAttachedImage } from "./composer-store.js";
 import { countUniqueFileAttachments, MAX_FILE_ATTACHMENTS, mergeFileAttachments, splitMessageFiles } from "./composer-files-format.js";
 import { expandSlashCommand, type ComposerSessionContext } from "./composer-files-main.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AuthStore, freehandHome, isJsonObject, normalizePersistedCost, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
-import { autoTitleSession, autoTitlesEnabled, configuredSandboxMode, createSession, fitEffort, folderTrust, invalidatePlanLimitsCache, modelEfforts, readChatgptPlanLimits, readSessionConfig, readSettings, readTranscriptItems, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type ExternalEditorLauncher, type WorkspaceFileResults } from "@freehandts/host";
+import { autoTitleSession, autoTitlesEnabled, configuredSandboxMode, createSession, fitEffort, folderTrust, gatewaySetting, invalidatePlanLimitsCache, modelEfforts, readChatgptPlanLimits, readSessionConfig, readSettings, readTranscriptItems, resolveImageMaxBytes, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type ExternalEditorLauncher, type NativeImageOptimizer, type WorkspaceFileResults } from "@freehandts/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
@@ -63,7 +63,7 @@ import {
 	type WorkbenchStateSnapshot,
 } from "./project-workbench-main.js";
 import { CopilotAuthController } from "./copilot-auth.js";
-import { applySessionSettings, parseSettingsChange, probeDesktopConnection, readDefaultConnectionSummary, readDesktopSettings, requireBash, requireCredentials, resolveSessionConnectionScope, saveDefaults } from "./settings.js";
+import { applySessionSettings, parseSettingsChange, probeDesktopConnection, readDefaultConnectionSummary, readDesktopSettings, requireBash, requireCredentials, resolveSessionConnectionName, resolveSessionConnectionScope, saveDefaults } from "./settings.js";
 import { readSuggestionTurn, SuggestionManager, writeSuggestionTurn } from "./suggestions.js";
 import type { SessionLibraryContext } from "./session-library-core.js";
 import type { UserShellSessionTarget } from "./user-shell-main.js";
@@ -100,6 +100,7 @@ interface LiveTurn {
 	activeTool: { readonly command: string; readonly description?: string; readonly outputFile?: string } | null;
 	stopping: boolean;
 	accepting: boolean;
+	streamStarted?: boolean;
 	result: "pending" | "failure" | "finished";
 	readonly admission?: TurnAdmission;
 	preAdmissionError?: unknown;
@@ -142,6 +143,7 @@ export class DesktopWorkspace {
 		private readonly stateFile: string,
 		private readonly send: (event: DesktopUpdate) => void = () => {},
 		private readonly installation?: InstalledCli,
+		private readonly nativeImage: NativeImageOptimizer | null = null,
 	) {
 		// Decide the first-install default before a trust or credential action writes the first config.
 		if (!existsSync(join(this.home, "config.json"))) configuredSandboxMode(this.home);
@@ -1072,8 +1074,10 @@ export class DesktopWorkspace {
 			...(typeof info.meta["status"] === "string" ? { persistedStatus: info.meta["status"] } : {}),
 		});
 		const connectionIdentity = resolveSessionConnectionScope(raw, this.home);
+		const connectionName = resolveSessionConnectionName(raw, this.home);
 		const { costUsd, costKnown } = normalizePersistedCost(info.meta);
 		const offeredEfforts = modelEfforts(raw, config.model, this.home);
+		const imageMaxBytes = resolveImageMaxBytes(raw, config.model);
 		return {
 			title: info.title || "New session",
 			entries: replay.entries,
@@ -1100,7 +1104,10 @@ export class DesktopWorkspace {
 				costUsd,
 				costKnown,
 				connectionId: connectionIdentity.connectionId,
+				connectionName,
 				connectionScope: connectionIdentity.connectionScope,
+				imageMaxBytes,
+				gateway: Boolean(gatewaySetting(raw)),
 			},
 		};
 	}
@@ -1126,9 +1133,21 @@ export class DesktopWorkspace {
 		return saved;
 	}
 
-	public addImage(value: unknown) {
+	private sessionImageMaxBytes(sessionDir: string): number {
+		try {
+			return resolveImageMaxBytes(readSessionConfig(sessionDir));
+		} catch {
+			return resolveImageMaxBytes(null);
+		}
+	}
+
+	public async addImage(value: unknown) {
 		if (!value || typeof value !== "object" || !("sessionId" in value) || !("bytes" in value) || !("name" in value)) throw new Error("Invalid attachment.");
-		return storeImage(sessionPath(this.root, desktopSessionId(value.sessionId)), value.name, value.bytes, this.home);
+		const sessionDir = sessionPath(this.root, desktopSessionId(value.sessionId));
+		return await storeImageAsync(sessionDir, value.name, value.bytes, this.home, {
+			maxBytes: this.sessionImageMaxBytes(sessionDir),
+			nativeImage: this.nativeImage,
+		});
 	}
 
 	public readSessionImage(value: unknown): SessionImageData {
@@ -1163,6 +1182,7 @@ export class DesktopWorkspace {
 			cwd: root?.cwd ?? "",
 			projectTrusted: raw["project_instructions"] !== false,
 			homeDir: this.home,
+			imageMaxBytes: resolveImageMaxBytes(raw),
 		};
 	}
 
@@ -1217,7 +1237,7 @@ export class DesktopWorkspace {
 		this.start(id, this.open(id), { kind: "retry", failureId: value["failureId"] });
 	}
 
-	public steer(value: unknown): void {
+	public steer(value: unknown): void | Promise<void> {
 		if (!isJsonObject(value)) throw new Error("Choose the running session before adding a message.");
 		const id = desktopSessionId(value["sessionId"]);
 		const rawContent = value["content"] ? parseContent(value["content"]) : { ...emptyContent, text: messageText(value["text"]) };
@@ -1228,19 +1248,38 @@ export class DesktopWorkspace {
 			throw new Error("This turn has ended or is stopping. Your message is still in the composer.");
 		}
 		const next = value["nextTurn"] === true;
-		const images = attachedImages(turn.session.sessionDir, content.images, this.home);
-		const pending: FollowUp = { id: randomUUID(), text, content, state: next ? "next" : "queued", origin: next ? "next-turn" : "steering" };
-		const offset = journalByteSize(turn.session.sessionDir);
-		turn.queued.push(pending);
-		turn.queuedOffsets.set(pending.id, offset);
-		try { this.saveState(); }
-		catch (error) {
-			turn.queued.pop();
-			turn.queuedOffsets.delete(pending.id);
-			throw error;
+		const budget = turn.session.agent.cfg.image_max_bytes;
+		const applyPrepared = (prepared: readonly PreparedAttachedImage[]) => {
+			if (this.activeTurns.get(id) !== turn || turn.stopping || !turn.accepting) {
+				throw new Error("This turn has ended or is stopping. Your message is still in the composer.");
+			}
+			const preparedContent: ComposerContent =
+				prepared.length > 0 ? { ...content, images: prepared.map((item) => item.ref) } : content;
+			const pending: FollowUp = { id: randomUUID(), text, content: preparedContent, state: next ? "next" : "queued", origin: next ? "next-turn" : "steering" };
+			const offset = journalByteSize(turn.session.sessionDir);
+			turn.queued.push(pending);
+			turn.queuedOffsets.set(pending.id, offset);
+			try { this.saveState(); }
+			catch (error) {
+				turn.queued.pop();
+				turn.queuedOffsets.delete(pending.id);
+				throw error;
+			}
+			if (!next) turn.session.queueFollowUp(text, prepared.map((item) => item.part), pending.id);
+			this.publish(turn, { kind: "follow-ups", items: this.followUps(id) });
+		};
+		if (needsImageConversion(turn.session.sessionDir, content.images, this.home, budget)) {
+			return prepareAttachedImagesAsync(turn.session.sessionDir, content.images, this.home, {
+				maxBytes: budget,
+				nativeImage: this.nativeImage,
+			}).then(applyPrepared);
 		}
-		if (!next) turn.session.queueFollowUp(text, images, pending.id);
-		this.publish(turn, { kind: "follow-ups", items: this.followUps(id) });
+		applyPrepared(
+			prepareAttachedImages(turn.session.sessionDir, content.images, this.home, {
+				maxBytes: budget,
+				nativeImage: this.nativeImage,
+			}),
+		);
 	}
 
 	public dismissFollowUp(value: unknown): void {
@@ -1269,7 +1308,7 @@ export class DesktopWorkspace {
 		this.send({ revision: ++this.revision, sessionId: id, change: { kind: "follow-ups", items: this.followUps(id) } });
 	}
 
-	public promoteFollowUp(value: unknown): void {
+	public promoteFollowUp(value: unknown): void | Promise<void> {
 		if (!isJsonObject(value) || typeof value["id"] !== "string") throw new Error("Choose a queued message to send now.");
 		const id = desktopSessionId(value["sessionId"]);
 		const key = value["id"];
@@ -1277,25 +1316,58 @@ export class DesktopWorkspace {
 		if (!turn || turn.stopping || !turn.accepting) {
 			throw new Error("This turn is no longer running.");
 		}
-		const idx = turn.queued.findIndex((item) => item.id === key);
-		if (idx < 0) throw new Error("That queued message is no longer pending.");
-		const item = turn.queued[idx]!;
-		if (item.state !== "next") return;
-		const images = item.content ? attachedImages(turn.session.sessionDir, item.content.images, this.home) : [];
-		const promoted: FollowUp = { ...item, state: "queued", origin: "steering" };
-		turn.queued[idx] = promoted;
-		turn.queuedOffsets.set(promoted.id, journalByteSize(turn.session.sessionDir));
-		try {
-			this.saveState();
-		} catch (error) {
-			turn.queued[idx] = item;
-			throw error;
+		const initialIdx = turn.queued.findIndex((item) => item.id === key);
+		if (initialIdx < 0) throw new Error("That queued message is no longer pending.");
+		const initialItem = turn.queued[initialIdx]!;
+		if (initialItem.state !== "next") return;
+		const itemImages = initialItem.content?.images ?? [];
+		const budget = turn.session.agent.cfg.image_max_bytes;
+		const applyPromote = (prepared: readonly PreparedAttachedImage[]) => {
+			if (this.activeTurns.get(id) !== turn || turn.stopping || !turn.accepting) {
+				throw new Error("This turn is no longer running.");
+			}
+			const idx = turn.queued.findIndex((entry) => entry.id === key);
+			if (idx < 0 || turn.queued[idx] !== initialItem) {
+				throw new Error("That queued message changed before it could be sent.");
+			}
+			const item = turn.queued[idx]!;
+			if (item.state !== "next") return;
+			const nextContent =
+				item.content && prepared.length > 0
+					? { ...item.content, images: prepared.map((entry) => entry.ref) }
+					: item.content;
+			const promoted: FollowUp = {
+				...item,
+				...(nextContent ? { content: nextContent } : {}),
+				state: "queued",
+				origin: "steering",
+			};
+			turn.queued[idx] = promoted;
+			turn.queuedOffsets.set(promoted.id, journalByteSize(turn.session.sessionDir));
+			try {
+				this.saveState();
+			} catch (error) {
+				turn.queued[idx] = item;
+				throw error;
+			}
+			turn.session.queueFollowUp(promoted.text, prepared.map((entry) => entry.part), promoted.id);
+			this.publish(turn, { kind: "follow-ups", items: this.followUps(id) });
+		};
+		if (needsImageConversion(turn.session.sessionDir, itemImages, this.home, budget)) {
+			return prepareAttachedImagesAsync(turn.session.sessionDir, itemImages, this.home, {
+				maxBytes: budget,
+				nativeImage: this.nativeImage,
+			}).then(applyPromote);
 		}
-		turn.session.queueFollowUp(promoted.text, images, promoted.id);
-		this.publish(turn, { kind: "follow-ups", items: this.followUps(id) });
+		applyPromote(
+			prepareAttachedImages(turn.session.sessionDir, itemImages, this.home, {
+				maxBytes: budget,
+				nativeImage: this.nativeImage,
+			}),
+		);
 	}
 
-	public updateFollowUp(value: unknown): void {
+	public updateFollowUp(value: unknown): void | Promise<void> {
 		if (!isJsonObject(value) || typeof value["id"] !== "string") throw new Error("Choose a queued message to update.");
 		const id = desktopSessionId(value["sessionId"]);
 		const key = value["id"];
@@ -1305,28 +1377,57 @@ export class DesktopWorkspace {
 
 		const turn = this.activeTurns.get(id);
 		if (turn) {
-			const idx = turn.queued.findIndex((item) => item.id === key);
-			if (idx >= 0) {
-				const prev = turn.queued[idx]!;
-				const isSteering = prev.state !== "next";
-				if (isSteering && !turn.session.agent.unqueueMessage(prev.text, prev.id)) {
-					throw new Error("This message was already delivered to the model.");
-				}
-				const images = attachedImages(turn.session.sessionDir, content.images, this.home);
-				const updated: FollowUp = { ...prev, text, content };
-				turn.queued[idx] = updated;
-				try {
-					this.saveState();
-				} catch (error) {
-					turn.queued[idx] = prev;
-					if (isSteering) {
-						const prevImages = prev.content ? attachedImages(turn.session.sessionDir, prev.content.images, this.home) : [];
-						turn.session.queueFollowUp(prev.text, prevImages, prev.id);
+			const initialIdx = turn.queued.findIndex((item) => item.id === key);
+			if (initialIdx >= 0) {
+				const initialPrev = turn.queued[initialIdx]!;
+				const budget = turn.session.agent.cfg.image_max_bytes;
+				const applyUpdate = (prepared: readonly PreparedAttachedImage[]) => {
+					if (this.activeTurns.get(id) !== turn || turn.stopping || !turn.accepting) {
+						throw new Error("This message was already delivered to the model.");
 					}
-					throw error;
+					const idx = turn.queued.findIndex((item) => item.id === key);
+					if (idx < 0 || turn.queued[idx] !== initialPrev) {
+						throw new Error("That queued message changed before this edit could be applied.");
+					}
+					const prev = turn.queued[idx]!;
+					const isSteering = prev.state !== "next";
+					if (isSteering && !turn.session.agent.unqueueMessage(prev.text, prev.id)) {
+						throw new Error("This message was already delivered to the model.");
+					}
+					const nextContent: ComposerContent =
+						prepared.length > 0 ? { ...content, images: prepared.map((entry) => entry.ref) } : content;
+					const updated: FollowUp = { ...prev, text, content: nextContent };
+					turn.queued[idx] = updated;
+					try {
+						this.saveState();
+					} catch (error) {
+						turn.queued[idx] = prev;
+						if (isSteering) {
+							const prevImages = prev.content
+								? prepareAttachedImages(turn.session.sessionDir, prev.content.images, this.home, {
+										maxBytes: budget,
+										nativeImage: this.nativeImage,
+									}).map((entry) => entry.part)
+								: [];
+							turn.session.queueFollowUp(prev.text, prevImages, prev.id);
+						}
+						throw error;
+					}
+					if (isSteering) turn.session.queueFollowUp(updated.text, prepared.map((entry) => entry.part), updated.id);
+					this.publish(turn, { kind: "follow-ups", items: this.followUps(id) });
+				};
+				if (needsImageConversion(turn.session.sessionDir, content.images, this.home, budget)) {
+					return prepareAttachedImagesAsync(turn.session.sessionDir, content.images, this.home, {
+						maxBytes: budget,
+						nativeImage: this.nativeImage,
+					}).then(applyUpdate);
 				}
-				if (isSteering) turn.session.queueFollowUp(updated.text, images, updated.id);
-				this.publish(turn, { kind: "follow-ups", items: this.followUps(id) });
+				applyUpdate(
+					prepareAttachedImages(turn.session.sessionDir, content.images, this.home, {
+						maxBytes: budget,
+						nativeImage: this.nativeImage,
+					}),
+				);
 				return;
 			}
 		}
@@ -1759,8 +1860,25 @@ export class DesktopWorkspace {
 		const { session } = turn;
 		let failure: string | null = null;
 		try {
+			const preparedImages =
+				request.kind === "retry"
+					? []
+					: await prepareAttachedImagesAsync(session.sessionDir, request.content.images, this.home, {
+							maxBytes: session.agent.cfg.image_max_bytes,
+							nativeImage: this.nativeImage,
+						});
+			if (turn.stopping) {
+				turn.accepting = false;
+				return null;
+			}
+			const effectiveContent =
+				request.kind === "submit" && preparedImages.length > 0
+					? { ...request.content, images: preparedImages.map((item) => item.ref) }
+					: request.kind === "submit"
+						? request.content
+						: null;
 			const publishAcceptedStart = () => {
-				if (request.kind === "submit") this.publish(turn, { kind: "entry", entry: userEntryForContent(request.content) });
+				if (effectiveContent) this.publish(turn, { kind: "entry", entry: userEntryForContent(effectiveContent) });
 				this.publish(turn, { kind: "phase", text: request.kind === "retry" ? "Retrying reply" : "Starting turn" });
 				this.publish(turn, { kind: "follow-ups", items: this.followUps(turn.id) });
 			};
@@ -1771,8 +1889,8 @@ export class DesktopWorkspace {
 				? () => {
 					if (turn.admission && !turn.admission.admitted) {
 						turn.admission.admitted = true;
-						if (request.kind === "submit" && !turn.startingFollowUp) {
-							turn.startingFollowUp = { id: randomUUID(), text: request.text, content: request.content, state: "queued", origin: "submit" };
+						if (request.kind === "submit" && effectiveContent && !turn.startingFollowUp) {
+							turn.startingFollowUp = { id: randomUUID(), text: request.text, content: effectiveContent, state: "queued", origin: "submit" };
 							try { this.saveState(); } catch {}
 						}
 						publishAcceptedStart();
@@ -1780,11 +1898,12 @@ export class DesktopWorkspace {
 					}
 				}
 				: undefined;
+			turn.streamStarted = true;
 			const events = request.kind === "retry"
 				? session.retryReplyStream(request.failureId)
 				: session.submitStream(
 					request.text,
-					attachedImages(session.sessionDir, request.content.images, this.home),
+					preparedImages.map((item) => item.part),
 					onAccepted ? { onAccepted } : undefined,
 				);
 			for await (const event of events) {
@@ -1886,6 +2005,8 @@ export class DesktopWorkspace {
 			if (turn.result === "pending" && request.kind === "submit") {
 				drafts.unshift({ id: randomUUID(), text: request.text, content: request.content, state: "draft" });
 			}
+		} else if (turn.stopping && !turn.streamStarted && turn.result === "pending" && request.kind === "submit") {
+			drafts.unshift({ id: randomUUID(), text: request.text, content: request.content, state: "draft", reason: "stopped" });
 		}
 		if (drafts.length) this.drafts.set(turn.id, [...(this.drafts.get(turn.id) ?? []), ...drafts]);
 		if (next && !this.stoppingAll) {
@@ -2081,14 +2202,19 @@ function meterFor(session: FreehandSession, home: string): Meter {
 		raw = { provider: meter.provider, model: meter.model };
 	}
 	const connectionIdentity = resolveSessionConnectionScope(raw, home);
+	const connectionName = resolveSessionConnectionName(raw, home);
 	const offeredEfforts = modelEfforts(raw, meter.model, home);
+	const imageMaxBytes = resolveImageMaxBytes(raw, meter.model);
 	return {
 		...meter,
 		reasoningEffort: fitEffort(meter.reasoningEffort, offeredEfforts),
 		efforts: offeredEfforts,
 		costKnown: meter.costKnown === true && typeof meter.costUsd === "number" && Number.isFinite(meter.costUsd) && meter.costUsd >= 0,
 		connectionId: connectionIdentity.connectionId,
+		connectionName,
 		connectionScope: connectionIdentity.connectionScope,
+		imageMaxBytes,
+		gateway: Boolean(gatewaySetting(raw)),
 	};
 }
 

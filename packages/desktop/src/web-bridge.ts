@@ -1,6 +1,13 @@
 import type { IpcRenderer, IpcRendererEvent } from "electron";
 import { createComposerFilesBridge } from "./composer-files-preload.js";
-import { classifyAttachment, IMAGE_FILE_MAX_BYTES, TEXT_FILE_MAX_BYTES } from "./composer-files-format.js";
+import {
+	classifyAttachment,
+	fileSizeLabel,
+	IMAGE_FILE_MAX_BYTES,
+	IMAGE_INPUT_MAX_BYTES,
+	TEXT_FILE_MAX_BYTES,
+} from "./composer-files-format.js";
+import { optimizeImageInBrowser, sha256HexBrowser } from "./image-optimize-browser.js";
 import type { PickedComposerFile } from "./composer-files-protocol.js";
 import { createGitWorkbenchBridge } from "./git-workbench-preload.js";
 import { createHistoryActionsBridge } from "./history-actions-preload.js";
@@ -306,6 +313,7 @@ class HttpIpcRenderer {
 async function pickBrowserFiles(
 	sessionId: string,
 	addImage: DesktopBridge["addImage"],
+	imageMaxBytes?: number,
 ): Promise<Reply<readonly PickedComposerFile[] | null>> {
 	const files = await new Promise<FileList | null>((resolveFiles) => {
 		const input = document.createElement("input");
@@ -325,27 +333,44 @@ async function pickBrowserFiles(
 		input.click();
 	});
 	if (!files || files.length === 0) return { ok: true, data: null };
+	const budget =
+		typeof imageMaxBytes === "number" && Number.isFinite(imageMaxBytes) && imageMaxBytes >= 1
+			? Math.floor(imageMaxBytes)
+			: IMAGE_FILE_MAX_BYTES;
 	const items: PickedComposerFile[] = [];
 	for (const file of Array.from(files)) {
 		const kind = classifyAttachment({ name: file.name, type: file.type });
 		if (kind === "image") {
-			if (file.size > IMAGE_FILE_MAX_BYTES) {
-				items.push({ kind: "error", name: file.name, error: "Image is too large." });
+			if (file.size > IMAGE_INPUT_MAX_BYTES) {
+				items.push({ kind: "error", name: file.name, error: `Too large · limit ${fileSizeLabel(IMAGE_INPUT_MAX_BYTES)}` });
 				continue;
 			}
-			const bytes = new Uint8Array(await file.arrayBuffer());
+			let rawBytes: Uint8Array;
+			let bytes: Uint8Array;
+			try {
+				rawBytes = new Uint8Array(await file.arrayBuffer());
+				bytes = await optimizeImageInBrowser(file, rawBytes, budget);
+			} catch (error) {
+				items.push({ kind: "error", name: file.name, error: error instanceof Error ? error.message : "Could not read this image." });
+				continue;
+			}
+			const uploadedHash = await sha256HexBrowser(bytes);
 			const stored = await addImage({ sessionId, name: file.name, bytes });
 			if (!stored.ok) {
 				items.push({ kind: "error", name: file.name, error: stored.error });
 				continue;
 			}
-			const preview = await new Promise<string>((resolveUrl) => {
-				const reader = new FileReader();
-				reader.onload = () => resolveUrl(typeof reader.result === "string" ? reader.result : "");
-				reader.onerror = () => resolveUrl("");
-				reader.readAsDataURL(file);
-			});
-			items.push({ kind: "image", name: file.name, size: file.size, path: file.name, image: stored.data, preview });
+			let preview = "";
+			if (uploadedHash === stored.data.hash) {
+				const previewBlob = bytes === rawBytes ? file : new Blob([new Uint8Array(bytes)], { type: "image/jpeg" });
+				preview = await new Promise<string>((resolveUrl) => {
+					const reader = new FileReader();
+					reader.onload = () => resolveUrl(typeof reader.result === "string" ? reader.result : "");
+					reader.onerror = () => resolveUrl("");
+					reader.readAsDataURL(previewBlob);
+				});
+			}
+			items.push({ kind: "image", name: file.name, size: bytes.byteLength, path: file.name, image: stored.data, preview });
 			continue;
 		}
 		if (kind === "text") {
@@ -627,7 +652,7 @@ function installWebBridge(): void {
 			const activeWindowId = await httpIpc.getWindowId();
 			return downloadBrowserDraftsExport(activeWindowId, httpIpc.getAuthHeader());
 		},
-		composerPickFiles: (sessionId) => pickBrowserFiles(sessionId, addImage),
+		composerPickFiles: (sessionId, options) => pickBrowserFiles(sessionId, addImage, options?.imageMaxBytes),
 		gitOpenExternalUrl: async (url) => {
 			const res = await baseGit.gitOpenExternalUrl(url);
 			return navigateInTab(url, res);

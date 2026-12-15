@@ -8,12 +8,15 @@ import {
 	commandDirs,
 	discoverSlashCommands as hostDiscoverSlashCommands,
 	expandSlashCommand as hostExpandSlashCommand,
+	optimizeImageBytesAsync,
+	type NativeImageOptimizer,
 } from "@freehandts/host";
-import { storeImage } from "./composer-store.js";
+import { storeImageAsync } from "./composer-store.js";
 import {
 	classifyAttachment,
 	fileSizeLabel,
 	IMAGE_FILE_MAX_BYTES,
+	IMAGE_INPUT_MAX_BYTES,
 	TEXT_FILE_MAX_BYTES,
 	THUMBNAIL_EXTENSION_RE,
 } from "./composer-files-format.js";
@@ -288,6 +291,8 @@ export interface NativeThumbnailProvider {
 		isEmpty(): boolean;
 		toDataURL(): string;
 	}>;
+	createFromBuffer?: NativeImageOptimizer["createFromBuffer"];
+	createFromBitmap?: NativeImageOptimizer["createFromBitmap"];
 }
 
 export async function createNativeThumbnail(
@@ -338,6 +343,7 @@ export async function inspectPickedFile(options: {
 	readonly filePath: string;
 	readonly sessionDir: string;
 	readonly homeDir: string;
+	readonly imageMaxBytes?: number;
 	readonly nativeImage?: NativeThumbnailProvider | null;
 }): Promise<PickedComposerFile> {
 	const name = basename(options.filePath) || "file";
@@ -361,16 +367,36 @@ export async function inspectPickedFile(options: {
 	}
 	const kind = classifyAttachment({ name });
 	if (kind === "image") {
-		if (info.size > IMAGE_FILE_MAX_BYTES) {
-			return { kind: "error", name, error: `Too large · limit ${fileSizeLabel(IMAGE_FILE_MAX_BYTES)}` };
+		const budget =
+			typeof options.imageMaxBytes === "number" && Number.isFinite(options.imageMaxBytes) && options.imageMaxBytes >= 1
+				? Math.floor(options.imageMaxBytes)
+				: IMAGE_FILE_MAX_BYTES;
+		if (info.size > IMAGE_INPUT_MAX_BYTES) {
+			return { kind: "error", name, error: `Too large · limit ${fileSizeLabel(IMAGE_INPUT_MAX_BYTES)}` };
 		}
 		try {
-			const bytes = new Uint8Array(await readBoundedFile(options.filePath, IMAGE_FILE_MAX_BYTES));
+			const bytes = new Uint8Array(await readBoundedFile(options.filePath, IMAGE_INPUT_MAX_BYTES));
 			const mime = imageMime(bytes);
 			if (!mime) return { kind: "error", name, error: "Could not read this image" };
-			const image = storeImage(options.sessionDir, name, bytes, options.homeDir);
-			const preview = `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
-			return { kind: "image", name, size: info.size, path: options.filePath, image, preview };
+			const nativeOptimizer: NativeImageOptimizer | null =
+				options.nativeImage && typeof options.nativeImage.createFromBuffer === "function"
+					? {
+							createFromBuffer: options.nativeImage.createFromBuffer.bind(options.nativeImage),
+							...(typeof options.nativeImage.createFromBitmap === "function"
+								? { createFromBitmap: options.nativeImage.createFromBitmap.bind(options.nativeImage) }
+								: {}),
+						}
+					: null;
+			const optimized = await optimizeImageBytesAsync(bytes, budget, {
+				maxInputBytes: IMAGE_INPUT_MAX_BYTES,
+				nativeImage: nativeOptimizer,
+			});
+			const image = await storeImageAsync(options.sessionDir, name, optimized.bytes, options.homeDir, {
+				maxBytes: budget,
+				nativeImage: nativeOptimizer,
+			});
+			const preview = `data:${optimized.mime};base64,${Buffer.from(optimized.bytes).toString("base64")}`;
+			return { kind: "image", name, size: optimized.bytes.byteLength, path: options.filePath, image, preview };
 		} catch (error) {
 			return { kind: "error", name, error: error instanceof Error ? error.message : "Could not read this image" };
 		}
@@ -403,6 +429,7 @@ export interface ComposerSessionContext {
 	readonly cwd: string;
 	readonly projectTrusted: boolean;
 	readonly homeDir: string;
+	readonly imageMaxBytes?: number;
 }
 
 export interface RegisterComposerFilesOptions {
@@ -443,6 +470,7 @@ export function registerComposerFiles(options: RegisterComposerFilesOptions): vo
 					filePath,
 					sessionDir: session.sessionDir,
 					homeDir: session.homeDir,
+					imageMaxBytes: session.imageMaxBytes,
 					nativeImage: options.nativeImage,
 				}),
 			);
@@ -463,6 +491,7 @@ export function registerComposerFiles(options: RegisterComposerFilesOptions): vo
 			filePath: value["filePath"],
 			sessionDir: session.sessionDir,
 			homeDir: session.homeDir,
+			imageMaxBytes: session.imageMaxBytes,
 			nativeImage: options.nativeImage,
 		});
 	});

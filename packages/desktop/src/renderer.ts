@@ -2091,7 +2091,10 @@ function render(next: Workspace) {
 	contextDrawer.setSession(nextId, session?.meter ?? null);
 	if (!changedSession) conversationFind.setSession(nextId);
 	if (session) renderMeter(session.meter, session.elapsedSeconds);
-	else modelPicker.updateDefaultConnection(next.defaultConnection ?? null);
+	else {
+		modelPicker.updateDefaultConnection(next.defaultConnection ?? null);
+		editor.setImageMaxBytes(next.defaultConnection?.imageMaxBytes);
+	}
 
 	const hasWorkbench = Boolean(wb);
 	views.hidden = !session && !hasWorkbench;
@@ -2182,6 +2185,7 @@ function renderMeter(meter: Meter, elapsed: number) {
 		? currency.format(meter.costUsd)
 		: localizePhrase("Unknown");
 	modelPicker.updateMeter(meter);
+	editor.setImageMaxBytes(meter.imageMaxBytes);
 	layout.quickContext.textContent = hasWindow
 		? t(`Context ${layout.context.textContent}`, `上下文 ${layout.context.textContent}`)
 		: t(`Context ${n(meter.lastContextTokens)} tokens`, `上下文 ${n(meter.lastContextTokens)} tokens`);
@@ -3977,7 +3981,7 @@ layout.attachImage.onclick = async () => {
 	if (!id || layout.prompt.readOnly) return;
 	if (typeof api.composerPickFiles === "function") {
 		try {
-			const picked = await request(() => api.composerPickFiles(id));
+			const picked = await request(() => api.composerPickFiles(id, { imageMaxBytes: editor.currentImageMaxBytes }));
 			if (picked && picked.length > 0) editor.attachPicked(picked, id);
 		} catch (error) {
 			showError(error);

@@ -327,6 +327,33 @@ try {
 	await expect(lightbox.getByRole("button", { name: "Next image" })).toBeEnabled();
 	await expect.poll(() => lightbox.locator(".image-lightbox-img").evaluate((el) => el.naturalWidth)).toBe(320);
 
+	// Copy and Save actions are enabled once loaded and export the current image
+	const copyBtn = lightbox.getByRole("button", { name: "Copy image" });
+	const saveBtn = lightbox.getByRole("button", { name: "Save image" });
+	await expect(copyBtn).toBeEnabled();
+	await expect(saveBtn).toBeEnabled();
+	await page.evaluate(() => {
+		window.__copiedImageTypes = [];
+		const clip = navigator.clipboard ?? {};
+		Object.defineProperty(navigator, "clipboard", {
+			configurable: true,
+			value: {
+				...clip,
+				write: async (items) => {
+					for (const item of items) {
+						window.__copiedImageTypes.push(...item.types);
+					}
+				},
+			},
+		});
+	});
+	await copyBtn.click();
+	await expect(copyBtn).toHaveText("Copied");
+	assert.deepEqual(await page.evaluate(() => window.__copiedImageTypes), ["image/png"]);
+	const [download] = await Promise.all([page.waitForEvent("download"), saveBtn.click()]);
+	assert.match(download.suggestedFilename(), /\.png$/i);
+	await expect(saveBtn).toHaveText("Saved");
+
 	// Keyboard stepping + focus transfer when reaching last image
 	await page.keyboard.press("ArrowRight");
 	await expect(lightbox.locator(".image-lightbox-count")).toHaveText("2 / 3");

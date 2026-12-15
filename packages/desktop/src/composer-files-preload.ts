@@ -15,7 +15,7 @@ export function createComposerFilesBridge(
 	return {
 		composerFiles: (sessionId, query) => ipc.invoke(channels.files, { sessionId, query }),
 		composerCommands: (sessionId) => ipc.invoke(channels.commands, { sessionId }),
-		composerPickFiles: (sessionId) => ipc.invoke(channels.pickFiles, { sessionId }),
+		composerPickFiles: (sessionId, _options) => ipc.invoke(channels.pickFiles, { sessionId }),
 		composerFilePath: pathFor,
 		composerFileThumbnail: async (file) => {
 			const filePath = pathFor(file);

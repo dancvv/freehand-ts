@@ -43,6 +43,7 @@ import {
 	nativeSandbox,
 	newSessionConfig,
 	normalizeEffortInput,
+	resolveImageMaxBytes,
 	normalizeEndpointUrl,
 	parseExternalEditorId,
 	probeRemoteModels,
@@ -100,6 +101,7 @@ const CONNECTION_CONFIG_KEYS = [
 	"context_window",
 	"max_output_tokens",
 	"model_options",
+	"image_max_bytes",
 	"service_tier",
 	"cache_control_mode",
 	"send_reasoning",
@@ -279,6 +281,24 @@ export function resolveSessionConnectionScope(
 		connectionId: null,
 		connectionScope: adhocConnectionScope(sessionCfg),
 	};
+}
+
+export function resolveSessionConnectionName(
+	sessionCfg: JsonObject,
+	home: string,
+	rawSettings?: JsonObject,
+): string | null {
+	try {
+		const settings = rawSettings ?? readSettings(home);
+		const { profiles } = materializeProfiles(settings);
+		const matched = matchSessionProfile(sessionCfg, profiles);
+		if (matched) {
+			return matched.name;
+		}
+	} catch {
+		/* fall back when settings are unreadable or corrupt */
+	}
+	return null;
 }
 
 export function sessionMatchesActiveProfile(sessionCfg: JsonObject, settings: JsonObject): boolean {
@@ -1369,6 +1389,8 @@ export function readDefaultConnectionSummary(home: string): DefaultConnectionSum
 		auth: parsed.auth,
 		ready: isConnectionReady(defaultsConfig, home),
 		profileCount: Object.keys(profiles).length,
+		imageMaxBytes: resolveImageMaxBytes(defaultsConfig, model),
+		gateway: Boolean(gatewaySetting(defaultsConfig)),
 	};
 }
 

@@ -16,7 +16,7 @@ import {
 } from "@freehandts/core";
 import { readSessionConfig } from "@freehandts/host";
 import { MAX_FILE_ATTACHMENTS, TEXT_FILE_MAX_BYTES } from "./composer-files-format.js";
-import { maxImageBytes, maxImages } from "./composer-types.js";
+import { maxImageInputBytes, maxImages } from "./composer-types.js";
 import type { ModelContextItem, ModelContextKind, ModelContextSnapshot } from "./protocol.js";
 
 const DEFAULT_STREAM_THRESHOLD_BYTES = 4 * 1024 * 1024;
@@ -25,7 +25,7 @@ const MAX_COMPOSER_COMMENTS = 64;
 const MAX_COMPOSER_COMMENT_CHARS = 32_000;
 const MAX_JSON_ESCAPE_EXPANSION = 6;
 const ITEM_FRAMING_OVERHEAD_BYTES = 8 * 1024 * 1024;
-const MAX_BASE64_IMAGES_BYTES = maxImages * Math.ceil(maxImageBytes / 3) * 4;
+const MAX_BASE64_IMAGES_BYTES = maxImages * Math.ceil(maxImageInputBytes / 3) * 4;
 const MAX_COMPOSER_ENCODED_TEXT_BYTES =
 	(MAX_COMPOSER_TEXT_CHARS + MAX_FILE_ATTACHMENTS * TEXT_FILE_MAX_BYTES + MAX_COMPOSER_COMMENTS * MAX_COMPOSER_COMMENT_CHARS) *
 	MAX_JSON_ESCAPE_EXPANSION;

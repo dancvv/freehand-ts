@@ -1,8 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import { imagePart, type ResponseImagePart } from "@freehandts/core";
+import {
+	MAX_IMAGE_INPUT_BYTES,
+	optimizeImageBytes,
+	optimizeImageFile,
+	type OptimizeImageOptions,
+} from "@freehandts/host";
 
 export interface PromptMessage {
 	readonly text: string;
@@ -102,36 +108,29 @@ function imageFile(cwd: string, name: string): string | null {
 	return null;
 }
 
-function readImage(path: string, maxBytes: number): ResponseImagePart {
-	const fd = openSync(path, "r");
-	try {
-		const { size } = fstatSync(fd);
-		if (size > maxBytes) throw new Error(`Image exceeds the ${maxBytes} byte limit: ${path}`);
-		const data = Buffer.alloc(size);
-		let read = 0;
-		while (read < size) {
-			const count = readSync(fd, data, read, size - read, null);
-			if (count === 0) break;
-			read += count;
-		}
-		const part = imagePart(data.subarray(0, read));
-		if (!part) throw new Error(`Unsupported image: ${path}`);
-		return part;
-	} finally {
-		closeSync(fd);
-	}
+function readImage(
+	path: string,
+	maxBytes: number,
+	options?: OptimizeImageOptions,
+): { readonly bytes: Uint8Array; readonly part: ResponseImagePart } {
+	const result = optimizeImageFile(path, maxBytes, options);
+	const part = imagePart(result.bytes);
+	if (!part) throw new Error(`Unsupported image: ${path}`);
+	return { bytes: result.bytes, part };
 }
 
 export class TerminalImages {
-	private readonly clipboard = new Map<number, ResponseImagePart>();
+	private readonly clipboard = new Map<number, { readonly bytes: Uint8Array; readonly part: ResponseImagePart }>();
 	private serial = 0;
+
+	public constructor(private readonly optimizeOptions?: OptimizeImageOptions) {}
 
 	public clear(): void {
 		this.clipboard.clear();
 	}
 
-	private remember(image: ResponseImagePart): string {
-		this.clipboard.set(++this.serial, image);
+	private remember(entry: { readonly bytes: Uint8Array; readonly part: ResponseImagePart }): string {
+		this.clipboard.set(++this.serial, entry);
 		return `[Image #${this.serial}] `;
 	}
 
@@ -140,11 +139,11 @@ export class TerminalImages {
 		const name = text.trim().replace(/^'(.*)'$|^"(.*)"$/, (_match, single, double) => single ?? double);
 		if (!/\.(?:png|jpe?g|gif|webp)$/i.test(name)) return text;
 		const path = imageFile(cwd, name);
-		return path ? this.remember(readImage(path, limit)) : text;
+		return path ? this.remember(readImage(path, limit, this.optimizeOptions)) : text;
 	}
 
 	public fromClipboard(limit: number): string {
-		const options = { timeout: 3000, maxBuffer: 2 * limit + 512 };
+		const options = { timeout: 5000, maxBuffer: 2 * MAX_IMAGE_INPUT_BYTES + 1024 };
 		let data: Buffer;
 		if (process.platform === "darwin") {
 			const result = spawnSync("osascript", ["-e", "the clipboard as «class PNGf»"], options);
@@ -160,10 +159,11 @@ export class TerminalImages {
 				: spawnSync("xclip", ["-selection", "clipboard", "-t", "image/png", "-o"], options);
 			data = result.status === 0 ? result.stdout : Buffer.alloc(0);
 		}
-		if (data.length > limit) throw new Error(`Clipboard image exceeds the ${limit} byte limit.`);
-		const image = imagePart(data);
+		if (data.length === 0) throw new Error("No PNG image on the clipboard. You can also paste an image file path.");
+		const optimized = optimizeImageBytes(data, limit, this.optimizeOptions);
+		const image = imagePart(optimized.bytes);
 		if (!image) throw new Error("No PNG image on the clipboard. You can also paste an image file path.");
-		return this.remember(image);
+		return this.remember({ bytes: optimized.bytes, part: image });
 	}
 
 	public message(
@@ -174,21 +174,50 @@ export class TerminalImages {
 		plainRefs?: readonly PlainRefSpan[],
 	): PromptMessage {
 		const scanText = maskPlainRefs(text, plainRefs);
-		const images: ResponseImagePart[] = [];
-		const ids = new Set(Array.from(scanText.matchAll(/\[Image #(\d+)\]/g), (token) => Number(token[1])));
-		for (const id of ids) {
-			const part = this.clipboard.get(id);
-			if (part) images.push(part);
+		const refs: Array<
+			| { readonly offset: number; readonly kind: "token"; readonly id: number }
+			| { readonly offset: number; readonly kind: "path"; readonly raw: string }
+		> = [];
+		for (const match of scanText.matchAll(/\[Image #(\d+)\]/g)) {
+			refs.push({ offset: match.index ?? 0, kind: "token", id: Number(match[1]) });
 		}
-		const paths = new Set<string>();
 		for (const match of scanText.matchAll(imageNames)) {
-			try {
-				const path = imageFile(cwd, match[1] ?? match[2] ?? match[3]!);
-				if (path && !paths.has(path)) {
-					paths.add(path);
-					images.push(readImage(path, limit));
+			refs.push({ offset: match.index ?? 0, kind: "path", raw: match[1] ?? match[2] ?? match[3]! });
+		}
+		refs.sort((a, b) => a.offset - b.offset);
+
+		const images: ResponseImagePart[] = [];
+		const seenIds = new Set<number>();
+		const seenPaths = new Set<string>();
+		for (const ref of refs) {
+			if (ref.kind === "token") {
+				if (seenIds.has(ref.id)) continue;
+				const entry = this.clipboard.get(ref.id);
+				if (!entry) continue;
+				seenIds.add(ref.id);
+				try {
+					if (entry.bytes.byteLength > limit) {
+						const optimized = optimizeImageBytes(entry.bytes, limit, this.optimizeOptions);
+						const part = imagePart(optimized.bytes);
+						if (!part) throw new Error(`Unsupported image for [Image #${ref.id}].`);
+						images.push(part);
+					} else {
+						images.push(entry.part);
+					}
+				} catch (error) {
+					warn(error instanceof Error ? error.message : String(error));
 				}
-			} catch (error) { warn(error instanceof Error ? error.message : String(error)); }
+				continue;
+			}
+			try {
+				const path = imageFile(cwd, ref.raw);
+				if (path && !seenPaths.has(path)) {
+					seenPaths.add(path);
+					images.push(readImage(path, limit, this.optimizeOptions).part);
+				}
+			} catch (error) {
+				warn(error instanceof Error ? error.message : String(error));
+			}
 		}
 		return { text, images };
 	}

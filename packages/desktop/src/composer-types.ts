@@ -1,6 +1,7 @@
 import {
 	formatFilesForModel,
 	IMAGE_FILE_MAX_BYTES,
+	IMAGE_INPUT_MAX_BYTES,
 	type ComposerFileAttachment,
 } from "./composer-files-format.js";
 import type { ReviewComment } from "./workbench-protocol.js";
@@ -25,6 +26,7 @@ export interface ComposerDraft extends ComposerContent {
 
 export const maxImages = 8;
 export const maxImageBytes = IMAGE_FILE_MAX_BYTES;
+export const maxImageInputBytes = IMAGE_INPUT_MAX_BYTES;
 export const emptyContent: ComposerContent = { text: "", images: [], comments: [] };
 export type DraftSaved = { readonly kind: "saved"; readonly version: number } |
 	{ readonly kind: "conflict"; readonly current: ComposerDraft };

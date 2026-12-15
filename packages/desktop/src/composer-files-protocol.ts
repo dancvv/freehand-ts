@@ -48,7 +48,10 @@ export type PickedComposerFile =
 export interface ComposerFilesBridge {
 	composerFiles(sessionId: string, query: string): Promise<Reply<readonly string[]>>;
 	composerCommands(sessionId: string): Promise<Reply<readonly ComposerSlashCommand[]>>;
-	composerPickFiles(sessionId: string): Promise<Reply<readonly PickedComposerFile[] | null>>;
+	composerPickFiles(
+		sessionId: string,
+		options?: { readonly imageMaxBytes?: number },
+	): Promise<Reply<readonly PickedComposerFile[] | null>>;
 	composerFilePath(file: File): string;
 	composerFileThumbnail(file: File): Promise<Reply<string>>;
 	composerInspectDroppedPath(sessionId: string, filePath: string): Promise<Reply<PickedComposerFile>>;

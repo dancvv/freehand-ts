@@ -560,6 +560,9 @@ export async function applyConnectionToSessionAndDefaults(
 			for (const key of ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"]) {
 				defaults[key] = saved[key] ?? null;
 			}
+			if (saved["image_max_bytes"] !== undefined) {
+				defaults["image_max_bytes"] = saved["image_max_bytes"];
+			}
 			saved["model_defaults"] = defaults;
 			Object.assign(saved, modelChanges(saved, model, session.homeDir));
 			const next = parseAgentConfig(saved);

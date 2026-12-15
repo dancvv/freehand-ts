@@ -371,7 +371,9 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 	if (typeof raw["workdir"] === "string" && raw["workdir"]) cfg.workdir = raw["workdir"];
 	if (typeof raw["bash_timeout_s"] === "number") cfg.bash_timeout_s = raw["bash_timeout_s"];
 	if (typeof raw["tool_output_max_chars"] === "number") cfg.tool_output_max_chars = raw["tool_output_max_chars"];
-	if (typeof raw["image_max_bytes"] === "number") cfg.image_max_bytes = raw["image_max_bytes"];
+	if (typeof raw["image_max_bytes"] === "number" && Number.isFinite(raw["image_max_bytes"]) && raw["image_max_bytes"] >= 1) {
+		cfg.image_max_bytes = Math.floor(raw["image_max_bytes"]);
+	}
 	if (typeof raw["status_line"] === "boolean") cfg.status_line = raw["status_line"];
 	if (raw["max_turns"] === null || typeof raw["max_turns"] === "number") cfg.max_turns = raw["max_turns"];
 	if (raw["max_session_turns"] === null || typeof raw["max_session_turns"] === "number") {

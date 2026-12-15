@@ -186,6 +186,28 @@ interface ModelTarget {
 	readonly model: string;
 	readonly connectionId?: string;
 	readonly connectionName?: string;
+	readonly provider?: ProviderName | null;
+	readonly gateway?: boolean;
+}
+
+export function resolveModelRowProvider(target: Pick<ModelTarget, "model" | "provider" | "gateway">): ProviderName | null {
+	if (target.gateway) {
+		return target.model.includes("claude-")
+			? "anthropic"
+			: target.model.includes("gemini-")
+				? "openai-chat"
+				: "openai-responses";
+	}
+	return target.provider ?? null;
+}
+
+function providerDisplayName(provider: ProviderName | null | undefined): string | null {
+	return provider === "openai-responses" ? "OpenAI Responses"
+		: provider === "openai-chat" ? "OpenAI Chat"
+		: provider === "anthropic" ? "Anthropic"
+		: provider === "copilot" ? "GitHub Copilot"
+		: provider === "gemini" ? "Gemini"
+		: null;
 }
 
 interface PickerRow extends ModelTarget {
@@ -205,6 +227,7 @@ export class ModelPicker {
 	private currentConnectionId: string | null = null;
 	private currentConnectionName: string | null = null;
 	private currentProvider: ProviderName | null = null;
+	private currentGateway = false;
 	private currentConnectionScope: string | null = null;
 	private defaultReady = true;
 	private profileCount = 0;
@@ -390,11 +413,12 @@ export class ModelPicker {
 		this.profileTargets = [];
 		this.currentModel = meter?.model ?? "";
 		this.currentProvider = meter?.provider ?? null;
+		this.currentGateway = meter?.gateway === true;
 		this.currentEffort = meter?.reasoningEffort ?? "high";
 		this.currentEfforts = meter?.efforts ? [...meter.efforts] : [...this.defaultEfforts];
 		if (meter) {
 			this.currentConnectionId = meter.connectionId;
-			this.currentConnectionName = null;
+			this.currentConnectionName = meter.connectionName ?? null;
 			this.currentConnectionScope = meter.connectionScope;
 		} else {
 			this.currentConnectionId = null;
@@ -429,6 +453,7 @@ export class ModelPicker {
 		this.currentConnectionScope = summary?.connectionId ?? null;
 		this.currentModel = summary?.model ?? "";
 		this.currentProvider = summary?.provider ?? null;
+		this.currentGateway = summary?.gateway === true;
 		this.currentEffort = summary?.reasoningEffort ?? "high";
 		this.currentEfforts = summary?.efforts ? [...summary.efforts] : [...this.defaultEfforts];
 		this.defaultReady = summary?.ready ?? false;
@@ -548,11 +573,18 @@ export class ModelPicker {
 			this.currentConnectionScope = settings.activeConnection;
 			const activeProfile = settings.connections.find((item) => item.id === settings.activeConnection);
 			this.currentConnectionName = activeProfile?.name ?? settings.defaults.connectionName ?? null;
+			this.currentGateway = settings.defaults.gateway === true;
 			this.profileCount = settings.connections.length;
 			this.profileTargets = settings.connections.flatMap((conn) => {
 				if (conn.id === settings.activeConnection) return [];
 				const models = conn.models?.length ? conn.models : [conn.connection.model.trim()];
-				return [...new Set(models)].map((model) => ({ model, connectionId: conn.id, connectionName: conn.name }));
+				return [...new Set(models)].map((model) => ({
+					model,
+					connectionId: conn.id,
+					connectionName: conn.name,
+					provider: conn.connection.provider,
+					gateway: conn.connection.gateway === true,
+				}));
 			});
 			this.savedModels = settings.defaultModels ? [...settings.defaultModels] : null;
 			this.modelEffortsMap = settings.defaultModelEfforts ? { ...settings.defaultModelEfforts } : {};
@@ -569,6 +601,7 @@ export class ModelPicker {
 			this.profileTargets = [];
 			this.currentConnectionId = settings.session?.connectionId ?? null;
 			this.currentConnectionName = settings.session?.connectionName ?? null;
+			this.currentGateway = settings.session?.gateway === true;
 			this.currentConnectionScope =
 				settings.session?.connectionScope ?? settings.session?.connectionId ?? this.currentConnectionScope;
 			this.savedModels = settings.sessionModels ? [...settings.sessionModels] : null;
@@ -595,6 +628,8 @@ export class ModelPicker {
 		const isDefaults = this.isDefaultsScope();
 		btn.dataset.scope = isDefaults ? "defaults" : "session";
 		btn.dataset.model = this.currentModel;
+		if (this.currentConnectionName) btn.dataset.connectionName = this.currentConnectionName;
+		else delete btn.dataset.connectionName;
 		if (isDefaults) {
 			btn.dataset.ready = String(this.defaultReady);
 			btn.classList.toggle("needs-setup", !this.defaultReady);
@@ -612,12 +647,7 @@ export class ModelPicker {
 		}
 
 		const scopeLabel = localizePhrase(isDefaults ? "New sessions" : "This session");
-		const provider = this.currentProvider === "openai-responses" ? "OpenAI Responses"
-			: this.currentProvider === "openai-chat" ? "OpenAI Chat"
-			: this.currentProvider === "anthropic" ? "Anthropic"
-			: this.currentProvider === "copilot" ? "GitHub Copilot"
-			: this.currentProvider === "gemini" ? "Gemini"
-			: null;
+		const provider = providerDisplayName(this.currentProvider);
 		const scope = document.createElement("span");
 		scope.className = "compose-model-scope";
 		scope.textContent = provider ? `${scopeLabel} · ${provider}` : scopeLabel;
@@ -629,7 +659,7 @@ export class ModelPicker {
 
 		const icon = brandSvg(detectBrand(this.currentModel));
 		const setupText = localizePhrase("Set up model");
-		const hasConnAndModel = isDefaults && Boolean(this.currentConnectionName && this.currentModel);
+		const hasConnAndModel = Boolean(this.currentConnectionName && this.currentModel);
 		const labelText = hasConnAndModel
 			? `${this.currentConnectionName} · ${this.currentModel}`
 			: this.currentModel || setupText;
@@ -728,10 +758,12 @@ export class ModelPicker {
 		const { favorites, recent } = listsFor(currentScope);
 		const activeModels = this.savedModels ?? (this.discoveredModels?.length ? this.discoveredModels :
 			cleanStringList([this.currentModel, ...this.knownModels, ...favorites, ...recent]));
-		const connection = this.isDefaultsScope() && this.currentConnectionId ? {
-			connectionId: this.currentConnectionId,
+		const connection: Partial<ModelTarget> = {
+			...(this.isDefaultsScope() && this.currentConnectionId ? { connectionId: this.currentConnectionId } : {}),
 			...(this.currentConnectionName ? { connectionName: this.currentConnectionName } : {}),
-		} : {};
+			...(this.currentProvider ? { provider: this.currentProvider } : {}),
+			...(this.currentGateway ? { gateway: true } : {}),
+		};
 		const targets: ModelTarget[] = activeModels.map((model) => ({ ...connection, model }));
 		if (this.isDefaultsScope()) targets.push(...this.profileTargets);
 
@@ -757,7 +789,8 @@ export class ModelPicker {
 					if (lists.favorites.includes(item.model)) { favoriteRows.push(item); continue; }
 					if (lists.recent.includes(item.model)) { recentRows.push(item); continue; }
 				}
-				if (!modelMatchesSearch(item.model, query, item.connectionName, item.connectionId)) continue;
+				const providerLabel = providerDisplayName(resolveModelRowProvider(item)) ?? undefined;
+				if (!modelMatchesSearch(item.model, query, item.connectionName, item.connectionId, providerLabel)) continue;
 				otherRows.push({ ...item, group: groups.size > 1 ? manufacturerLabel(maker) : "" });
 			}
 		}
@@ -832,10 +865,11 @@ export class ModelPicker {
 				choose.append(label);
 				const makerText = row.model ? manufacturerLabel(manufacturerOf(row.model)) : "";
 				choose.title = [displayModel, makerText, row.connectionName].filter(Boolean).join(" · ");
-				if (row.connectionName && this.profileCount > 1) {
+				if (row.connectionName) {
 					const badge = document.createElement("span");
 					badge.className = "model-picker-badge";
 					badge.textContent = row.connectionName;
+					badge.title = row.connectionName;
 					choose.append(badge);
 				}
 				if (isCurrent) {
@@ -991,13 +1025,24 @@ export class ModelPicker {
 			if (connectionId !== this.currentConnectionId) this.resetConnectionCache();
 			this.currentConnectionId = connectionId;
 			this.currentConnectionScope = connectionId;
+			if (isDefaults && reply.data.defaultConnection) {
+				this.currentConnectionName = reply.data.defaultConnection.connectionName;
+				this.currentProvider = reply.data.defaultConnection.provider;
+				this.currentGateway = reply.data.defaultConnection.gateway === true;
+			}
 		} else if (isDefaults && reply.data.defaultConnection?.connectionId) {
 			if (reply.data.defaultConnection.connectionId !== this.currentConnectionId) this.resetConnectionCache();
 			this.currentConnectionId = reply.data.defaultConnection.connectionId;
+			this.currentConnectionName = reply.data.defaultConnection.connectionName;
+			this.currentProvider = reply.data.defaultConnection.provider;
+			this.currentGateway = reply.data.defaultConnection.gateway === true;
 			this.currentConnectionScope = reply.data.defaultConnection.connectionId;
 		} else if (!isDefaults && reply.data.session) {
 			if (reply.data.session.meter.connectionScope !== this.currentConnectionScope) this.resetConnectionCache();
 			this.currentConnectionId = reply.data.session.meter.connectionId;
+			this.currentConnectionName = reply.data.session.meter.connectionName ?? null;
+			this.currentProvider = reply.data.session.meter.provider;
+			this.currentGateway = reply.data.session.meter.gateway === true;
 			this.currentConnectionScope = reply.data.session.meter.connectionScope;
 		}
 		this.currentModel = afterModel;

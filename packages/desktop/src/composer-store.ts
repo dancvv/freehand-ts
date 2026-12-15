@@ -1,10 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { sessionUiDirectory } from "@freehandts/host";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	optimizeImageBytes,
+	optimizeImageBytesAsync,
+	sessionUiDirectory,
+	type NativeImageOptimizer,
+	type OptimizeImageOptions,
+} from "@freehandts/host";
 import { dirname, join } from "node:path";
 import { imageMime, imagePart, isJsonObject, withFileLock, type ResponseImagePart } from "@freehandts/core";
 import { MAX_FILE_ATTACHMENTS, parseFileAttachment } from "./composer-files-format.js";
-import { emptyContent, maxImages, maxImageBytes, type ComposerContent, type ComposerDraft, type DraftSaved, type ImageReference, type ReviewComment } from "./composer-types.js";
+import { emptyContent, maxImages, maxImageBytes, maxImageInputBytes, type ComposerContent, type ComposerDraft, type DraftSaved, type ImageReference, type ReviewComment } from "./composer-types.js";
 
 const draftLimit = 9 * 1024 * 1024;
 const draftSlotPattern = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -326,12 +332,59 @@ function imagePath(directory: string, hash: string): string {
 	return join(directory, `ui-image-${hash}`);
 }
 
-export function storeImage(directory: string, name: unknown, bytes: unknown, homeDir?: string): ImageReference {
-	if (!(bytes instanceof Uint8Array) || bytes.byteLength > maxImageBytes || !imageMime(bytes)) {
-		throw new Error("Choose a PNG, JPEG, GIF or WebP image of up to 4 MB.");
+export interface StoreImageOptions {
+	readonly maxBytes?: number;
+	readonly nativeImage?: NativeImageOptimizer | null;
+	readonly resizer?: OptimizeImageOptions["resizer"];
+}
+
+export function storeImage(
+	directory: string,
+	name: unknown,
+	bytes: unknown,
+	homeDir?: string,
+	options?: StoreImageOptions,
+): ImageReference {
+	if (!(bytes instanceof Uint8Array)) {
+		throw new Error("Choose a PNG, JPEG, GIF or WebP image of up to 20 MB.");
 	}
-	const result = { hash: createHash("sha256").update(bytes).digest("hex"), name: stringField(name, 255) };
-	atomicWrite(imagePath(sessionUiDirectory(directory, "drafts", homeDir, true), result.hash), Buffer.from(bytes));
+	const budget =
+		typeof options?.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes >= 1
+			? Math.floor(options.maxBytes)
+			: maxImageBytes;
+	const optimized = optimizeImageBytes(bytes, budget, {
+		maxInputBytes: maxImageInputBytes,
+		nativeImage: options?.nativeImage,
+		resizer: options?.resizer,
+	});
+	const storedBytes = optimized.bytes;
+	const result = { hash: createHash("sha256").update(storedBytes).digest("hex"), name: stringField(name, 255) };
+	atomicWrite(imagePath(sessionUiDirectory(directory, "drafts", homeDir, true), result.hash), Buffer.from(storedBytes));
+	return result;
+}
+
+export async function storeImageAsync(
+	directory: string,
+	name: unknown,
+	bytes: unknown,
+	homeDir?: string,
+	options?: StoreImageOptions,
+): Promise<ImageReference> {
+	if (!(bytes instanceof Uint8Array)) {
+		throw new Error("Choose a PNG, JPEG, GIF or WebP image of up to 20 MB.");
+	}
+	const budget =
+		typeof options?.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes >= 1
+			? Math.floor(options.maxBytes)
+			: maxImageBytes;
+	const optimized = await optimizeImageBytesAsync(bytes, budget, {
+		maxInputBytes: maxImageInputBytes,
+		nativeImage: options?.nativeImage,
+		resizer: options?.resizer,
+	});
+	const storedBytes = optimized.bytes;
+	const result = { hash: createHash("sha256").update(storedBytes).digest("hex"), name: stringField(name, 255) };
+	atomicWrite(imagePath(sessionUiDirectory(directory, "drafts", homeDir, true), result.hash), Buffer.from(storedBytes));
 	return result;
 }
 
@@ -344,7 +397,7 @@ export function readDraftImage(
 		throw new Error("Invalid draft image reference.");
 	}
 	const dir = sessionUiDirectory(directory, "drafts", homeDir);
-	const data = readBounded(imagePath(dir, hash), maxImageBytes);
+	const data = readBounded(imagePath(dir, hash), maxImageInputBytes);
 	const mime = imageMime(data);
 	if (!mime || createHash("sha256").update(data).digest("hex") !== hash) {
 		throw new Error("This draft image is unavailable.");
@@ -352,11 +405,125 @@ export function readDraftImage(
 	return { mime, dataUrl: `data:${mime};base64,${data.toString("base64")}` };
 }
 
-export function attachedImages(directory: string, images: readonly ImageReference[], homeDir?: string): ResponseImagePart[] {
-	return images.map(({ hash }) => {
-		const data = readBounded(imagePath(sessionUiDirectory(directory, "drafts", homeDir), hash), maxImageBytes);
-		const part = imagePart(data);
-		if (!part || createHash("sha256").update(data).digest("hex") !== hash) throw new Error("A saved image changed. Remove it and attach it again.");
-		return part;
+export interface PreparedAttachedImage {
+	readonly part: ResponseImagePart;
+	readonly ref: ImageReference;
+}
+
+export function needsImageConversion(
+	directory: string,
+	images: readonly ImageReference[],
+	homeDir?: string,
+	maxBytes?: number,
+): boolean {
+	if (images.length === 0) return false;
+	const budget =
+		typeof maxBytes === "number" && Number.isFinite(maxBytes) && maxBytes >= 1
+			? Math.floor(maxBytes)
+			: maxImageBytes;
+	const dir = sessionUiDirectory(directory, "drafts", homeDir);
+	for (const { hash } of images) {
+		try {
+			const size = statSync(imagePath(dir, hash)).size;
+			if (size > budget) return true;
+		} catch {
+			// Let the normal read path report missing/corrupted files cleanly.
+		}
+	}
+	return false;
+}
+
+function persistConvertedDraft(
+	directory: string,
+	original: ImageReference,
+	finalBytes: Uint8Array,
+	homeDir?: string,
+): ImageReference {
+	const nextHash = createHash("sha256").update(finalBytes).digest("hex");
+	if (nextHash === original.hash) return original;
+	const draftsDir = sessionUiDirectory(directory, "drafts", homeDir, true);
+	atomicWrite(imagePath(draftsDir, nextHash), Buffer.from(finalBytes));
+	return { hash: nextHash, name: original.name };
+}
+
+export function prepareAttachedImages(
+	directory: string,
+	images: readonly ImageReference[],
+	homeDir?: string,
+	options?: StoreImageOptions,
+): PreparedAttachedImage[] {
+	const budget =
+		typeof options?.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes >= 1
+			? Math.floor(options.maxBytes)
+			: maxImageBytes;
+	return images.map((ref) => {
+		const data = readBounded(imagePath(sessionUiDirectory(directory, "drafts", homeDir), ref.hash), maxImageInputBytes);
+		if (createHash("sha256").update(data).digest("hex") !== ref.hash) {
+			throw new Error("A saved image changed. Remove it and attach it again.");
+		}
+		const converted = data.byteLength > budget;
+		const finalBytes = converted
+			? optimizeImageBytes(data, budget, {
+					maxInputBytes: maxImageInputBytes,
+					nativeImage: options?.nativeImage,
+					resizer: options?.resizer,
+				}).bytes
+			: data;
+		const part = imagePart(finalBytes);
+		if (!part) throw new Error("A saved image changed. Remove it and attach it again.");
+		const nextRef = converted ? persistConvertedDraft(directory, ref, finalBytes, homeDir) : ref;
+		return { part, ref: nextRef };
 	});
+}
+
+export async function prepareAttachedImagesAsync(
+	directory: string,
+	images: readonly ImageReference[],
+	homeDir?: string,
+	options?: StoreImageOptions,
+): Promise<PreparedAttachedImage[]> {
+	const budget =
+		typeof options?.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes >= 1
+			? Math.floor(options.maxBytes)
+			: maxImageBytes;
+	const prepared: PreparedAttachedImage[] = [];
+	for (const ref of images) {
+		const data = readBounded(imagePath(sessionUiDirectory(directory, "drafts", homeDir), ref.hash), maxImageInputBytes);
+		if (createHash("sha256").update(data).digest("hex") !== ref.hash) {
+			throw new Error("A saved image changed. Remove it and attach it again.");
+		}
+		const converted = data.byteLength > budget;
+		const finalBytes = converted
+			? (
+					await optimizeImageBytesAsync(data, budget, {
+						maxInputBytes: maxImageInputBytes,
+						nativeImage: options?.nativeImage,
+						resizer: options?.resizer,
+					})
+				).bytes
+			: data;
+		const part = imagePart(finalBytes);
+		if (!part) throw new Error("A saved image changed. Remove it and attach it again.");
+		const nextRef = converted ? persistConvertedDraft(directory, ref, finalBytes, homeDir) : ref;
+		prepared.push({ part, ref: nextRef });
+	}
+	return prepared;
+}
+
+export function attachedImages(
+	directory: string,
+	images: readonly ImageReference[],
+	homeDir?: string,
+	options?: StoreImageOptions,
+): ResponseImagePart[] {
+	return prepareAttachedImages(directory, images, homeDir, options).map((item) => item.part);
+}
+
+export async function attachedImagesAsync(
+	directory: string,
+	images: readonly ImageReference[],
+	homeDir?: string,
+	options?: StoreImageOptions,
+): Promise<ResponseImagePart[]> {
+	return (await prepareAttachedImagesAsync(directory, images, homeDir, options)).map((item) => item.part);
 }

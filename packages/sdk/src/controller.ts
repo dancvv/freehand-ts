@@ -52,6 +52,7 @@ export {
 import {
 	Agent,
 	CancelledError,
+	DEFAULT_CONFIG,
 	SessionBusyError,
 	freehandHome,
 	getProvider,
@@ -933,6 +934,7 @@ export class FreehandSession {
 			...modelPatch,
 			...(changingProvider && nextProvider !== "openai-responses" ? { service_tier: null } : {}),
 			...(explicitProviderSwitch ? {
+				image_max_bytes: DEFAULT_CONFIG.image_max_bytes,
 				model_options: null,
 				model_defaults: {
 					reasoning_effort: validatedEffort ?? this.agent.cfg.reasoning_effort,
@@ -962,6 +964,7 @@ export class FreehandSession {
 		const persisted: Record<string, JsonValue | undefined> = { ...saved, ...changes };
 		if (explicitProviderSwitch) {
 			delete persisted["model_options"];
+			delete persisted["image_max_bytes"];
 			if (nextProvider !== "openai-responses") delete persisted["service_tier"];
 		}
 		writeSessionConfig(this.sessionDir, persisted);

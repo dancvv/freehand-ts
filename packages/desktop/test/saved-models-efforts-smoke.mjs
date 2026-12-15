@@ -426,6 +426,7 @@ try {
 			await page.locator("#compose-model").click();
 			await expect(pop).toBeVisible();
 			await expect(pop.getByRole("combobox", { name: "Manufacturer" })).toBeHidden();
+			await expect(pop.locator(".model-picker-row .model-picker-badge").first()).toHaveText("Effort Test");
 			const pills = await pop.locator(".model-effort-pill").allTextContents();
 			const fixedText = await pop.locator(".model-picker-efforts").textContent();
 			await page.keyboard.press("Escape");
@@ -439,7 +440,8 @@ try {
 		await expect(page.locator("#notice")).toContainText("Reasoning effort Medium → High (gpt-sol takes Low, High, Max)");
 		await expect(page.locator("#compose-model .compose-model-effort")).toHaveText("High");
 		await page.setViewportSize({ width: 780, height: 760 });
-		await expect(page.locator("#compose-model .compose-model-name")).toHaveText("gpt-sol");
+		await expect(page.locator("#compose-model .compose-model-conn")).toHaveText("Effort Test");
+		await expect(page.locator("#compose-model .compose-model-id")).toHaveText("gpt-sol");
 		await expect(page.locator("#compose-model .compose-model-effort")).toBeVisible();
 		await expect(page.locator("#compose-model .compose-model-scope")).toBeVisible();
 		assert.deepEqual((await offeredLabels()).pills, ["Low", "High", "Max"]);

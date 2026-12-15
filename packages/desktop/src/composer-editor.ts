@@ -10,9 +10,10 @@ import {
 	type ComposerFileAttachment,
 } from "./composer-files-format.js";
 import type { PickedComposerFile } from "./composer-files-protocol.js";
-import { emptyContent, maxImages, maxImageBytes, type ComposerContent, type ComposerDraft, type ImageReference, type ReviewComment } from "./composer-types.js";
+import { emptyContent, maxImages, maxImageBytes, maxImageInputBytes, type ComposerContent, type ComposerDraft, type ImageReference, type ReviewComment } from "./composer-types.js";
 import { button, el } from "./dom.js";
 import { t } from "./i18n.js";
+import { optimizeImageInBrowser, sha256HexBrowser } from "./image-optimize-browser.js";
 import type { DesktopBridge, Reply } from "./protocol.js";
 
 async function result<T>(request: Promise<Reply<T>>): Promise<T> {
@@ -33,8 +34,8 @@ interface AttachmentRead {
 
 interface DeferredSessionAttachments {
 	readonly files: ComposerFileAttachment[];
-	readonly images: ImageReference[];
-	readonly pendingImages: Array<{ readonly name: string; readonly bytes: Uint8Array }>;
+	readonly images: Array<{ readonly order: number; readonly image: ImageReference }>;
+	readonly pendingImages: Array<{ readonly order: number; readonly name: string; readonly bytes: Uint8Array }>;
 }
 
 type PathAttachment = Extract<ComposerFileAttachment, { readonly kind: "path" }>;
@@ -109,10 +110,14 @@ export class ComposerEditor {
 	private conflict: ComposerDraft | null = null;
 	private reads: AttachmentRead[] = [];
 	private nextReadId = 1;
+	private imageOrderSeq = 0;
+	private imageMaxBytes = maxImageBytes;
 	private mutationSeq = 0;
 	private cancelledReadSeq = 0;
 	private pastedTextSeq = 0;
 	private shiftPastePending = false;
+	private readonly imageOrders = new WeakMap<ImageReference, number>();
+	private readonly persistedImageOrders = new Map<string, Array<{ readonly hash: string; readonly order: number }>>();
 	private readonly deferredBySession = new Map<string, DeferredSessionAttachments>();
 	private readonly imagePreviews = new Map<string, string>();
 	private readonly hydratingPreviews = new Set<string>();
@@ -205,8 +210,24 @@ export class ComposerEditor {
 		this.conflict = null;
 
 		const id = this.sessionId;
+		if (id) {
+			const savedOrders = this.persistedImageOrders.get(id);
+			if (savedOrders && savedOrders.length > 0 && this.images.length > 0) {
+				const queues = new Map<string, number[]>();
+				for (const entry of savedOrders) {
+					const list = queues.get(entry.hash);
+					if (list) list.push(entry.order);
+					else queues.set(entry.hash, [entry.order]);
+				}
+				for (const img of this.images) {
+					const q = queues.get(img.hash);
+					const recorded = q?.shift();
+					if (recorded !== undefined) this.imageOrders.set(img, recorded);
+				}
+			}
+		}
 		let mergedDeferred = false;
-		let pendingUploads: Array<{ readonly name: string; readonly bytes: Uint8Array }> = [];
+		let pendingUploads: Array<{ readonly order: number; readonly name: string; readonly bytes: Uint8Array }> = [];
 		if (id) {
 			const deferred = this.deferredBySession.get(id);
 			if (deferred) {
@@ -216,15 +237,19 @@ export class ComposerEditor {
 					mergedDeferred = true;
 				}
 				if (deferred.images.length > 0) {
+					const sorted = [...deferred.images].sort((a, b) => a.order - b.order);
 					const room = Math.max(0, maxImages - this.images.length);
 					if (room > 0) {
-						this.images = [...this.images, ...deferred.images.slice(0, room)];
+						for (const item of sorted.slice(0, room)) {
+							this.insertImageOrdered(item.image, item.order);
+						}
 						mergedDeferred = true;
 					}
 				}
-				pendingUploads = [...deferred.pendingImages];
+				pendingUploads = [...deferred.pendingImages].sort((a, b) => a.order - b.order);
 			}
 		}
+		this.recordSessionImageOrders(id);
 
 		this.paint();
 		this.hydrateImagePreviews();
@@ -233,7 +258,7 @@ export class ComposerEditor {
 		}
 		if (id && pendingUploads.length > 0) {
 			for (const pending of pendingUploads) {
-				this.startImageUpload(id, pending.name, pending.bytes);
+				this.startImageUpload(id, pending.name, pending.bytes, pending.order);
 			}
 		}
 	}
@@ -268,6 +293,39 @@ export class ComposerEditor {
 		this.persistSuspended = suspended;
 	}
 
+	public get currentImageMaxBytes(): number {
+		return this.imageMaxBytes;
+	}
+
+	public setImageMaxBytes(limit: number | null | undefined): void {
+		this.imageMaxBytes =
+			typeof limit === "number" && Number.isFinite(limit) && limit >= 1
+				? Math.floor(limit)
+				: maxImageBytes;
+	}
+
+	private recordSessionImageOrders(sessionId: string | null = this.sessionId): void {
+		if (!sessionId) return;
+		if (this.images.length === 0) {
+			this.persistedImageOrders.delete(sessionId);
+			return;
+		}
+		this.persistedImageOrders.set(
+			sessionId,
+			this.images.map((img) => ({ hash: img.hash, order: this.imageOrders.get(img) ?? 0 })),
+		);
+	}
+
+	private insertImageOrdered(image: ImageReference, order: number): void {
+		this.imageOrders.set(image, order);
+		let insertAt = this.images.length;
+		while (insertAt > 0 && (this.imageOrders.get(this.images[insertAt - 1]!) ?? 0) > order) {
+			insertAt -= 1;
+		}
+		this.images = [...this.images.slice(0, insertAt), image, ...this.images.slice(insertAt)];
+		this.recordSessionImageOrders();
+	}
+
 	public cachedImagePreview(hash: string): string | undefined {
 		return this.imagePreviews.get(hash);
 	}
@@ -277,6 +335,7 @@ export class ComposerEditor {
 		this.foldedPrefix = "";
 		this.prompt.value = body.text;
 		this.images = [...body.images];
+		this.recordSessionImageOrders();
 		this.files = [...(body.files ?? [])];
 		this.comments = [...body.comments];
 		this.paint();
@@ -297,6 +356,7 @@ export class ComposerEditor {
 		if (activeId) {
 			this.cancelSessionReads(activeId);
 			this.deferredBySession.delete(activeId);
+			this.persistedImageOrders.delete(activeId);
 		}
 		this.foldedPrefix = "";
 		this.prompt.value = "";
@@ -466,6 +526,7 @@ export class ComposerEditor {
 				continue;
 			}
 			if (item.kind === "image") {
+				const order = ++this.imageOrderSeq;
 				if (isActive) {
 					if (this.images.length >= maxImages) {
 						this.pushRead(targetSessionId, item.name, "image", "Eight images at most");
@@ -474,10 +535,10 @@ export class ComposerEditor {
 					if (item.preview && /^data:image\/(png|jpeg|gif|webp);base64,/.test(item.preview)) {
 						this.imagePreviews.set(item.image.hash, item.preview);
 					}
-					this.images = [...this.images, item.image];
+					this.insertImageOrdered(item.image, order);
 					changedActive = true;
 				} else {
-					this.deferredFor(targetSessionId).images.push(item.image);
+					this.deferredFor(targetSessionId).images.push({ order, image: item.image });
 				}
 				continue;
 			}
@@ -509,6 +570,7 @@ export class ComposerEditor {
 
 		if (isActive) {
 			this.paint();
+			this.hydrateImagePreviews();
 			if (changedActive) this.changed();
 			else this.onChange();
 		}
@@ -601,8 +663,9 @@ export class ComposerEditor {
 			}
 
 			const read = this.pushRead(sessionId, file.name || "image", "image");
-			if (file.size > maxImageBytes) {
-				read.error = `Too large · limit ${fileSizeLabel(maxImageBytes)}`;
+			const budget = this.imageMaxBytes;
+			if (file.size > maxImageInputBytes) {
+				read.error = `Too large · limit ${fileSizeLabel(maxImageInputBytes)}`;
 				continue;
 			}
 			const pendingImages = this.reads.filter(
@@ -612,24 +675,33 @@ export class ComposerEditor {
 				read.error = "Eight images at most";
 				continue;
 			}
+			const order = ++this.imageOrderSeq;
 			read.promise = (async () => {
-				const bytes = new Uint8Array(await file.arrayBuffer());
+				const rawBytes = new Uint8Array(await file.arrayBuffer());
+				if (read.cancelled) return;
+				const bytes = await optimizeImageInBrowser(file, rawBytes, budget);
 				if (read.cancelled) return;
 				if (this.sessionId !== sessionId) {
 					this.removeRead(read);
-					this.deferredFor(sessionId).pendingImages.push({ name: read.name, bytes });
+					this.deferredFor(sessionId).pendingImages.push({ order, name: read.name, bytes });
 					return;
 				}
+				const hashPromise = sha256HexBrowser(bytes);
 				const image = await result(this.api.addImage({ sessionId, name: read.name, bytes }));
 				if (read.cancelled) return;
+				const uploadedHash = await hashPromise;
+				if (read.cancelled) return;
 				this.removeRead(read);
-				this.rememberImagePreview(image.hash, file, bytes);
+				if (uploadedHash === image.hash) {
+					this.rememberImagePreview(image.hash, bytes === rawBytes ? file : null, bytes);
+				}
 				if (this.sessionId === sessionId) {
-					this.images = [...this.images, image];
+					this.insertImageOrdered(image, order);
 					this.paint();
+					if (uploadedHash !== image.hash) this.hydrateImagePreviews();
 					this.changed();
 				} else {
-					this.deferredFor(sessionId).images.push(image);
+					this.deferredFor(sessionId).images.push({ order, image });
 				}
 			})().catch((error: unknown) => this.failRead(read, sessionId, error, "Could not read this image"));
 		}
@@ -645,21 +717,27 @@ export class ComposerEditor {
 		}
 	}
 
-	private startImageUpload(sessionId: string, name: string, bytes: Uint8Array): void {
+	private startImageUpload(sessionId: string, name: string, bytes: Uint8Array, order = ++this.imageOrderSeq): void {
 		const read = this.pushRead(sessionId, name, "image");
 		read.promise = (async () => {
+			const hashPromise = sha256HexBrowser(bytes);
 			const image = await result(this.api.addImage({ sessionId, name, bytes }));
 			if (read.cancelled) return;
+			const uploadedHash = await hashPromise;
+			if (read.cancelled) return;
 			this.removeRead(read);
-			this.rememberImagePreview(image.hash, null, bytes);
+			if (uploadedHash === image.hash) {
+				this.rememberImagePreview(image.hash, null, bytes);
+			}
 			if (this.sessionId === sessionId) {
 				if (this.images.length < maxImages) {
-					this.images = [...this.images, image];
+					this.insertImageOrdered(image, order);
 					this.paint();
+					if (uploadedHash !== image.hash) this.hydrateImagePreviews();
 					this.changed();
 				}
 			} else {
-				this.deferredFor(sessionId).images.push(image);
+				this.deferredFor(sessionId).images.push({ order, image });
 			}
 		})().catch((error: unknown) => this.failRead(read, sessionId, error, "Could not read this image"));
 		this.paint();
@@ -877,6 +955,7 @@ export class ComposerEditor {
 			if (!canComposeDom) {
 				nodes.push(makeButton(`Remove image: ${name}`, () => {
 					this.images = this.images.filter((_, i) => i !== index);
+					this.recordSessionImageOrders();
 					this.paint();
 					this.changed();
 				}));
@@ -930,6 +1009,7 @@ export class ComposerEditor {
 			const remove = makeButton("×", () => {
 				this.mutationSeq += 1;
 				this.images = this.images.filter((_, i) => i !== index);
+				this.recordSessionImageOrders();
 				this.paint();
 				this.changed();
 				this.prompt.focus?.();

@@ -4,6 +4,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export const TEXT_FILE_MAX_BYTES = 200_000;
 export const IMAGE_FILE_MAX_BYTES = 4_000_000;
+export const IMAGE_INPUT_MAX_BYTES = 20_000_000;
 export const MAX_FILE_ATTACHMENTS = 32;
 export const MAX_FILE_PREVIEW_DATA_URL_CHARS = 512_000;
 
