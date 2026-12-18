@@ -1676,6 +1676,23 @@ export async function runInteractiveTui(options: InteractiveTuiOptions): Promise
 				return;
 			}
 			const keptAny = preview.files.some((file) => file.kept);
+			if (preview.conflicts.length > 0) {
+				const conflictErr = new SnapshotConflict(preview.conflicts);
+				if (!(await confirmOverwriteConflict(conflictErr.message))) {
+					if (terminal) printRaw(`  ${styleText("Kept.", { fg: palette.dim })}`);
+					return;
+				}
+				const undone = await session.undo({
+					requireEnd: false,
+					force: true,
+					...(preview.token ? { expectedPreviewToken: preview.token } : {}),
+				});
+				if (undone) {
+					const putBackHint = undone.overwritten.length > 0 ? " (/undo right after puts your overwritten changes back.)" : "";
+					printRaw(`  ${styleText("✓", { fg: palette.ok, bold: true })} Restored ${undone.changes.length} file(s) to before "${undone.checkpoint.label}".${putBackHint}`);
+				}
+				return;
+			}
 			try {
 				const undone = await session.undo({ requireEnd: false });
 				if (!undone) {

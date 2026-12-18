@@ -6,16 +6,20 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AuthStore, freehandHome, isJsonObject, normalizePersistedCost, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
+import { AuthStore, effectiveContextWindow, freehandHome, isJsonObject, normalizePersistedCost, parseAgentConfig, readFailedRequest, type JsonObject, type SessionId } from "@freehandts/core";
 import { autoTitleSession, autoTitlesEnabled, configuredSandboxMode, createSession, fitEffort, folderTrust, gatewaySetting, invalidatePlanLimitsCache, modelEfforts, readChatgptPlanLimits, readSessionConfig, readSettings, readTranscriptItems, resolveImageMaxBytes, sessionInfo, sessionSandboxMode, sessionsRootDir, setFolderTrust, type ExternalEditorLauncher, type NativeImageOptimizer, type WorkspaceFileResults } from "@freehandts/host";
 import { FreehandSession, type SessionEdit, type SessionEvent } from "@freehandts/sdk";
 import { installedMcpCommand, installedResumeCommand, type InstalledCli } from "./handoff.js";
 import {
 	TOOL_OUTPUT_PREVIEW_LIMIT,
+	clearPendingFileAttachments,
+	findUserJournalOccurrenceAtOrAfter,
 	liveOwner,
 	normalizeToolDescription,
 	readHistory,
 	readHistoryReplay,
+	readSentFileAttachmentsForFollowUp,
+	recordSentFileAttachments,
 	readStoredSessionImage,
 	readToolOutputLog,
 	readToolOutputPreview,
@@ -1100,7 +1104,7 @@ export class DesktopWorkspace {
 				cachedTokens: number("cached_tokens"),
 				outputTokens: number("output_tokens"),
 				lastContextTokens: number("last_context_tokens"),
-				contextWindow: config.context_window,
+				contextWindow: effectiveContextWindow(config, info.meta),
 				costUsd,
 				costKnown,
 				connectionId: connectionIdentity.connectionId,
@@ -1256,6 +1260,13 @@ export class DesktopWorkspace {
 			const preparedContent: ComposerContent =
 				prepared.length > 0 ? { ...content, images: prepared.map((item) => item.ref) } : content;
 			const pending: FollowUp = { id: randomUUID(), text, content: preparedContent, state: next ? "next" : "queued", origin: next ? "next-turn" : "steering" };
+			const pendingEntry = userEntryForContent(preparedContent);
+			if (pendingEntry.filePaths?.length) {
+				recordSentFileAttachments(turn.session.sessionDir, pendingEntry.text, pendingEntry.filePaths, this.home, {
+					followUpId: pending.id,
+					pending: true,
+				});
+			}
 			const offset = journalByteSize(turn.session.sessionDir);
 			turn.queued.push(pending);
 			turn.queuedOffsets.set(pending.id, offset);
@@ -1294,6 +1305,7 @@ export class DesktopWorkspace {
 			}
 			turn.queued.splice(turn.queued.indexOf(activeQueued), 1);
 			turn.queuedOffsets.delete(activeQueued.id);
+			clearPendingFileAttachments(turn.session.sessionDir, activeQueued.id, this.home);
 			this.saveState();
 			this.publish(turn, { kind: "follow-ups", items: this.followUps(id) });
 			return;
@@ -1304,6 +1316,7 @@ export class DesktopWorkspace {
 		const remaining = existing.filter((item) => item.id !== key);
 		if (remaining.length > 0) this.drafts.set(id, remaining);
 		else this.drafts.delete(id);
+		clearPendingFileAttachments(sessionPath(this.root, id), key, this.home);
 		this.saveState();
 		this.send({ revision: ++this.revision, sessionId: id, change: { kind: "follow-ups", items: this.followUps(id) } });
 	}
@@ -1397,6 +1410,17 @@ export class DesktopWorkspace {
 					const nextContent: ComposerContent =
 						prepared.length > 0 ? { ...content, images: prepared.map((entry) => entry.ref) } : content;
 					const updated: FollowUp = { ...prev, text, content: nextContent };
+					const updatedEntry = userEntryForContent(nextContent);
+					recordSentFileAttachments(
+						turn.session.sessionDir,
+						updatedEntry.text,
+						updatedEntry.filePaths ?? [],
+						this.home,
+						{
+							followUpId: prev.id,
+							pending: true,
+						},
+					);
 					turn.queued[idx] = updated;
 					try {
 						this.saveState();
@@ -1441,6 +1465,17 @@ export class DesktopWorkspace {
 		}
 		const nextList = [...existing];
 		nextList[idx] = { ...prev, text, content };
+		const updatedDraftEntry = userEntryForContent(content);
+		recordSentFileAttachments(
+			sessionPath(this.root, id),
+			updatedDraftEntry.text,
+			updatedDraftEntry.filePaths ?? [],
+			this.home,
+			{
+				followUpId: prev.id,
+				pending: true,
+			},
+		);
 		this.drafts.set(id, nextList);
 		this.saveState();
 		this.send({ revision: ++this.revision, sessionId: id, change: { kind: "follow-ups", items: this.followUps(id) } });
@@ -1500,7 +1535,10 @@ export class DesktopWorkspace {
 			if (!candidate) throw new Error("That draft is unavailable.");
 
 			const old = readDraft(directory, this.home, slot);
-			const fallback = candidate.content ? null : splitMessageFiles(candidate.text);
+			const knownPaths = candidate.content
+				? undefined
+				: readSentFileAttachmentsForFollowUp(directory, candidate.id, this.home);
+			const fallback = candidate.content ? null : splitMessageFiles(candidate.text, knownPaths);
 			const body = candidate.content ?? {
 				...emptyContent,
 				text: fallback!.text,
@@ -1877,8 +1915,51 @@ export class DesktopWorkspace {
 					: request.kind === "submit"
 						? request.content
 						: null;
+			const submitFollowUpId = randomUUID();
+			let acceptedUserEntry: Extract<Entry, { kind: "user" }> | null = null;
+			let userJournalCursor = turn.startingOffset;
+			let boundInitialSubmitOffset = false;
+			const recordPendingSubmittedAttachments = () => {
+				if (acceptedUserEntry?.filePaths?.length) {
+					recordSentFileAttachments(
+						session.sessionDir,
+						acceptedUserEntry.text,
+						acceptedUserEntry.filePaths,
+						this.home,
+						{
+							followUpId: turn.startingFollowUp?.id ?? submitFollowUpId,
+							pending: true,
+						},
+					);
+				}
+			};
+			const bindSubmittedFileAttachmentsInJournal = () => {
+				if (boundInitialSubmitOffset || request.kind !== "submit") return;
+				const expectedText = acceptedUserEntry?.text ?? request.text;
+				const loc = findUserJournalOccurrenceAtOrAfter(session.sessionDir, userJournalCursor, expectedText);
+				if (!loc) return;
+				boundInitialSubmitOffset = true;
+				userJournalCursor = loc.offset + 1;
+				if (acceptedUserEntry?.filePaths?.length) {
+					recordSentFileAttachments(
+						session.sessionDir,
+						acceptedUserEntry.text,
+						acceptedUserEntry.filePaths,
+						this.home,
+						{
+							followUpId: turn.startingFollowUp?.id ?? submitFollowUpId,
+							journalOffset: loc.offset,
+							...(loc.ordinal !== undefined ? { userOrdinal: loc.ordinal } : {}),
+						},
+					);
+				}
+			};
 			const publishAcceptedStart = () => {
-				if (effectiveContent) this.publish(turn, { kind: "entry", entry: userEntryForContent(effectiveContent) });
+				if (effectiveContent) {
+					acceptedUserEntry = userEntryForContent(effectiveContent);
+					recordPendingSubmittedAttachments();
+					this.publish(turn, { kind: "entry", entry: acceptedUserEntry });
+				}
 				this.publish(turn, { kind: "phase", text: request.kind === "retry" ? "Retrying reply" : "Starting turn" });
 				this.publish(turn, { kind: "follow-ups", items: this.followUps(turn.id) });
 			};
@@ -1890,7 +1971,7 @@ export class DesktopWorkspace {
 					if (turn.admission && !turn.admission.admitted) {
 						turn.admission.admitted = true;
 						if (request.kind === "submit" && effectiveContent && !turn.startingFollowUp) {
-							turn.startingFollowUp = { id: randomUUID(), text: request.text, content: effectiveContent, state: "queued", origin: "submit" };
+							turn.startingFollowUp = { id: submitFollowUpId, text: request.text, content: effectiveContent, state: "queued", origin: "submit" };
 							try { this.saveState(); } catch {}
 						}
 						publishAcceptedStart();
@@ -1906,41 +1987,77 @@ export class DesktopWorkspace {
 					preparedImages.map((item) => item.part),
 					onAccepted ? { onAccepted } : undefined,
 				);
-			for await (const event of events) {
-				if (event.type === "model_call" && turn.startingFollowUp && turn.startingFollowUp.state !== "started") {
-					turn.startingFollowUp = { ...turn.startingFollowUp, state: "started" };
-					this.saveState();
+			try {
+				for await (const event of events) {
+					if (event.type === "model_call") {
+						bindSubmittedFileAttachmentsInJournal();
+					}
+					if (event.type === "model_call" && turn.startingFollowUp && turn.startingFollowUp.state !== "started") {
+						turn.startingFollowUp = { ...turn.startingFollowUp, state: "started" };
+						this.saveState();
+					}
+					if (event.type === "model_call" && !this.activated.has(turn.id)) {
+						this.activated.add(turn.id);
+						session.notifySessionStart();
+					}
+					if (event.type === "retry" || event.type === "transport_fallback") {
+						this.publish(turn, { kind: "reset-delta" });
+					}
+					if (event.type === "delivered") {
+						bindSubmittedFileAttachmentsInJournal();
+						const index = turn.queued.findIndex((item) => item.state === "queued" && item.id === event.id);
+						const [delivered] = index !== -1 ? turn.queued.splice(index, 1) : [];
+						if (delivered) turn.queuedOffsets.delete(delivered.id);
+						this.saveState();
+						this.publish(turn, { kind: "follow-ups", items: this.followUps(turn.id) });
+						const deliveredEntry = delivered?.content ? userEntryForContent(delivered.content) : { kind: "user" as const, text: event.text };
+						const deliveredLoc = findUserJournalOccurrenceAtOrAfter(
+							session.sessionDir,
+							userJournalCursor,
+							deliveredEntry.text,
+						);
+						if (deliveredLoc) {
+							userJournalCursor = deliveredLoc.offset + 1;
+						}
+						if (deliveredEntry.filePaths?.length) {
+							const followId = delivered?.id ?? event.id;
+							recordSentFileAttachments(
+								session.sessionDir,
+								deliveredEntry.text,
+								deliveredEntry.filePaths,
+								this.home,
+								deliveredLoc
+									? {
+											...(followId !== undefined ? { followUpId: followId } : {}),
+											journalOffset: deliveredLoc.offset,
+											...(deliveredLoc.ordinal !== undefined ? { userOrdinal: deliveredLoc.ordinal } : {}),
+										}
+									: {
+											...(followId !== undefined ? { followUpId: followId } : {}),
+											afterJournalOffset: userJournalCursor,
+										},
+							);
+						}
+						this.publish(turn, {
+							kind: "entry",
+							entry: deliveredEntry,
+						});
+						this.publish(turn, { kind: "entry", entry: { kind: "note", text: event.steered ? "Delivered to the active response" : "Delivered at the next model request" } });
+					}
+					if (event.type === "turn_result") {
+						turn.accepting = false;
+						turn.result = event.result.status === "error" ? "failure" : "finished";
+						if (event.result.status !== "replied" && event.result.status !== "done" &&
+							event.result.summary !== "interrupted by the user") failure = event.result.summary || event.result.status;
+					}
+					const update = displayEvent(event, turn);
+					if (update) this.publish(turn, update);
+					if (event.type === "tool_start" || event.type === "model_call" || event.type === "turn_result") {
+						this.publish(turn, { kind: "meter", meter: meterFor(session, this.home) });
+					}
 				}
-				if (event.type === "model_call" && !this.activated.has(turn.id)) {
-					this.activated.add(turn.id);
-					session.notifySessionStart();
-				}
-				if (event.type === "retry" || event.type === "transport_fallback") {
-					this.publish(turn, { kind: "reset-delta" });
-				}
-				if (event.type === "delivered") {
-					const index = turn.queued.findIndex((item) => item.state === "queued" && item.id === event.id);
-					const [delivered] = index !== -1 ? turn.queued.splice(index, 1) : [];
-					if (delivered) turn.queuedOffsets.delete(delivered.id);
-					this.saveState();
-					this.publish(turn, { kind: "follow-ups", items: this.followUps(turn.id) });
-					this.publish(turn, {
-						kind: "entry",
-						entry: delivered?.content ? userEntryForContent(delivered.content) : { kind: "user", text: event.text },
-					});
-					this.publish(turn, { kind: "entry", entry: { kind: "note", text: event.steered ? "Delivered to the active response" : "Delivered at the next model request" } });
-				}
-				if (event.type === "turn_result") {
-					turn.accepting = false;
-					turn.result = event.result.status === "error" ? "failure" : "finished";
-					if (event.result.status !== "replied" && event.result.status !== "done" &&
-						event.result.summary !== "interrupted by the user") failure = event.result.summary || event.result.status;
-				}
-				const update = displayEvent(event, turn);
-				if (update) this.publish(turn, update);
-				if (event.type === "tool_start" || event.type === "model_call" || event.type === "turn_result") {
-					this.publish(turn, { kind: "meter", meter: meterFor(session, this.home) });
-				}
+			} finally {
+				bindSubmittedFileAttachmentsInJournal();
 			}
 		} catch (error) {
 			if (turn.admission && !turn.admission.admitted) {
@@ -2154,14 +2271,22 @@ function parseSessionImageRef(value: unknown): SessionImageRef {
 }
 
 function userEntryForContent(body: ComposerContent): Extract<Entry, { kind: "user" }> {
+	const filePaths = (body.files ?? [])
+		.filter((file): file is Extract<typeof file, { kind: "path" }> => file.kind === "path")
+		.map((file) => file.path);
 	if (body.images.length > 0) {
 		return {
 			kind: "user",
 			text: messageFor(body) || "(see the image)",
 			images: body.images.map(({ hash, name }) => ({ kind: "draft" as const, hash, name })),
+			...(filePaths.length > 0 ? { filePaths } : {}),
 		};
 	}
-	return { kind: "user", text: messageFor(body) };
+	return {
+		kind: "user",
+		text: messageFor(body),
+		...(filePaths.length > 0 ? { filePaths } : {}),
+	};
 }
 
 function submitRequest(body: ComposerContent): Extract<TurnRequest, { kind: "submit" }> {
@@ -2181,11 +2306,12 @@ function messageText(value: unknown): string {
 	return value.trim();
 }
 
-function sessionHistory(session: FreehandSession) {
+function sessionHistory(session: FreehandSession, home?: string) {
 	return readHistory({
 		directory: session.sessionDir,
 		items: session.agent.items,
 		provider: session.agent.cfg.provider,
+		...(home ? { homeDir: home } : {}),
 	});
 }
 

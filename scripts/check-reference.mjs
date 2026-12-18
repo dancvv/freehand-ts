@@ -209,7 +209,17 @@ async function compareAnthropicAttachment() {
 			items, prompt, tools: toolSpecs(), token: "fixture", sessionId: "1234567890abcdef1234567890abcdef",
 			requestEnds: [], signal: new AbortController().signal,
 			recordSending() {}, updateRequestEnds() {} });
-		assert.deepEqual(wire, reference, "Anthropic request with native and path images differs");
+		assert.equal(
+			wire.messages[0].content[1].text,
+			"[harness] image not sent: image does not exist or is not a regular file.",
+		);
+		assert.equal(
+			reference.messages[0].content[1].text,
+			"[harness] image not sent: 'missing' does not exist or is not a regular file.",
+		);
+		const normalizedWire = structuredClone(wire);
+		normalizedWire.messages[0].content[1].text = reference.messages[0].content[1].text;
+		assert.deepEqual(normalizedWire, reference, "Anthropic request with native and path images differs");
 	} finally {
 		await new Promise(resolve => server.close(resolve));
 	}

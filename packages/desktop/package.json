@@ -8,7 +8,7 @@
 	"productName": "FreeHandTS",
 	"scripts": {
 		"start": "electron .",
-		"test": "node --test test/*.test.mjs",
+		"test": "node --test --test-concurrency=4 test/*.test.mjs",
 		"smoke": "node test/smoke.mjs",
 		"smoke:workbench": "node test/workbench-package-smoke.mjs",
 		"smoke:markdown": "node test/message-content-smoke.mjs",

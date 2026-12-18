@@ -49,6 +49,8 @@ type TerminalProcess = {
 	output: string;
 	sequence: number;
 	exitCode: number | null;
+	exited: boolean;
+	killTimer: ReturnType<typeof setTimeout> | null;
 };
 
 export class HumanTerminals {
@@ -155,6 +157,8 @@ export class HumanTerminals {
 			output: "",
 			sequence: 0,
 			exitCode: null,
+			exited: false,
+			killTimer: null,
 		};
 
 		if (replaceTarget && mapAfter) {
@@ -182,9 +186,14 @@ export class HumanTerminals {
 			this.send({ kind: "data", sessionId, id: started.id, sequence: ++started.sequence, data });
 		});
 		pty.onExit(({ exitCode, signal }) => {
-			if (this.sessions.get(sessionId)?.get(started.id) !== started) return;
 			const code = signal && exitCode === 0 ? 128 + signal : exitCode;
+			started.exited = true;
 			started.exitCode = code;
+			if (started.killTimer !== null) {
+				clearTimeout(started.killTimer);
+				started.killTimer = null;
+			}
+			if (this.sessions.get(sessionId)?.get(started.id) !== started) return;
 			this.send({ kind: "exit", sessionId, id: started.id, sequence: ++started.sequence, exitCode: code });
 		});
 
@@ -297,11 +306,28 @@ export class HumanTerminals {
 	}
 
 	private kill(terminal: TerminalProcess): void {
-		if (terminal.exitCode !== null) return;
+		if (terminal.exited || terminal.exitCode !== null) return;
 		try {
 			terminal.pty.kill();
 		} catch (error) {
 			if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+			terminal.exited = true;
+			return;
+		}
+		if (terminal.exited || terminal.exitCode !== null) return;
+		if (process.platform !== "win32" && terminal.killTimer === null) {
+			const timer = setTimeout(() => {
+				terminal.killTimer = null;
+				if (!terminal.exited && terminal.exitCode === null) {
+					try {
+						terminal.pty.kill("SIGKILL");
+					} catch {
+						// Already exited.
+					}
+				}
+			}, 150);
+			timer.unref?.();
+			terminal.killTimer = timer;
 		}
 	}
 }

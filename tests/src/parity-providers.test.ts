@@ -684,8 +684,8 @@ test("Anthropic materializes path images at send time, including nested tool res
 		assert.deepEqual(body["messages"], [{ role: "user", content: [
 			{ type: "tool_result", tool_use_id: "tool", content: [{ type: "image", cache_control,
 				source: { type: "base64", media_type: "image/gif", data: bytes.toString("base64") } }] },
-			native, { type: "text", text: "[harness] image not sent: 'missing' does not exist or is not a regular file." },
-			{ type: "text", text: "[harness] image not sent: 'private.gif' is outside the session's readable paths." },
+			native, { type: "text", text: "[harness] image not sent: image does not exist or is not a regular file." },
+			{ type: "text", text: "[harness] image not sent: image is outside the working, attachment and temporary directories." },
 		] }]);
 		return Response.json({ stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] });
 	});

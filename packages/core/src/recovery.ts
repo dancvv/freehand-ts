@@ -63,6 +63,9 @@ export interface BatchCheckpointMeta {
 	readonly model_latency_s: number;
 	readonly tool_calls: number;
 	readonly bash_calls: number;
+	readonly cache_keepalives?: number;
+	readonly cache_keepalive_cost_usd?: number;
+	readonly journal_offset?: number;
 }
 
 export interface BatchCheckpointStart {
@@ -86,6 +89,9 @@ export interface BatchCheckpointResult {
 	readonly item: JsonObject;
 	readonly tool_calls: number;
 	readonly bash_calls: number;
+	readonly cache_keepalives?: number;
+	readonly cache_keepalive_cost_usd?: number;
+	readonly journal_offset?: number;
 }
 
 export interface LoadedBatchCheckpoint {
@@ -210,6 +216,9 @@ function parseCheckpointMeta(raw: unknown): BatchCheckpointMeta | null {
 	const modelLatencyS = raw["model_latency_s"];
 	const toolCalls = raw["tool_calls"];
 	const bashCalls = raw["bash_calls"];
+	const cacheKeepalives = raw["cache_keepalives"];
+	const cacheKeepaliveCostUsd = raw["cache_keepalive_cost_usd"];
+	const journalOffset = raw["journal_offset"];
 	if (
 		!isNonNegativeFinite(turn) ||
 		!isNonNegativeFinite(modelCalls) ||
@@ -223,7 +232,10 @@ function parseCheckpointMeta(raw: unknown): BatchCheckpointMeta | null {
 		!isNonNegativeFinite(lastContextTokens) ||
 		!isNonNegativeFinite(modelLatencyS) ||
 		!isNonNegativeFinite(toolCalls) ||
-		!isNonNegativeFinite(bashCalls)
+		!isNonNegativeFinite(bashCalls) ||
+		(cacheKeepalives !== undefined && (!Number.isSafeInteger(cacheKeepalives) || (cacheKeepalives as number) < 0)) ||
+		(cacheKeepaliveCostUsd !== undefined && !isNonNegativeFinite(cacheKeepaliveCostUsd)) ||
+		(journalOffset !== undefined && (!Number.isSafeInteger(journalOffset) || (journalOffset as number) < 0))
 	) {
 		return null;
 	}
@@ -241,6 +253,9 @@ function parseCheckpointMeta(raw: unknown): BatchCheckpointMeta | null {
 		model_latency_s: modelLatencyS,
 		tool_calls: toolCalls,
 		bash_calls: bashCalls,
+		...(typeof cacheKeepalives === "number" ? { cache_keepalives: cacheKeepalives } : {}),
+		...(typeof cacheKeepaliveCostUsd === "number" ? { cache_keepalive_cost_usd: cacheKeepaliveCostUsd } : {}),
+		...(typeof journalOffset === "number" ? { journal_offset: journalOffset } : {}),
 	};
 }
 

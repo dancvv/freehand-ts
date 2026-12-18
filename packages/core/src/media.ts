@@ -72,6 +72,9 @@ function isImageObject(v: JsonObject): boolean {
 	if (t === "input_image" || t === "image" || t === "image_url") {
 		return true;
 	}
+	if (isJsonObject(v["fileData"]) && typeof v["fileData"]["fileUri"] === "string" && v["fileData"]["fileUri"].startsWith("freehand-image:")) {
+		return true;
+	}
 	return isJsonObject(v["inlineData"]);
 }
 
@@ -128,6 +131,9 @@ function extractImagePayload(part: JsonObject): string {
 	}
 	if (isJsonObject(part["inlineData"])) {
 		return String(part["inlineData"]["data"] ?? "");
+	}
+	if (isJsonObject(part["fileData"]) && typeof part["fileData"]["fileUri"] === "string") {
+		return part["fileData"]["fileUri"];
 	}
 	const url = part["image_url"];
 	if (isJsonObject(url)) {

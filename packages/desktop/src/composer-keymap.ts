@@ -38,6 +38,93 @@ export function resolvePromptEnter(options: {
 	return options.ctrlKey || options.metaKey ? "queue" : "steer";
 }
 
+export interface ListContinuationEdit {
+	readonly start: number;
+	readonly end: number;
+	readonly text: string;
+}
+
+export function continueComposerList(text: string, at: number): ListContinuationEdit | null {
+	if (!Number.isInteger(at) || at < 0 || at > text.length) return null;
+	const start = text.lastIndexOf("\n", at - 1) + 1;
+	const nextNewline = text.indexOf("\n", at);
+	const end = nextNewline < 0 ? text.length : nextNewline;
+	const line = text.slice(start, end);
+	const taskMatch = /^(\s*)([-*+])( +)\[[ xX]\]( +)/.exec(line);
+	if (taskMatch) {
+		const prefixLen = taskMatch[0].length;
+		if (at < start + prefixLen) return null;
+		if (!line.slice(prefixLen).trim()) {
+			return { start, end: start + prefixLen, text: "" };
+		}
+		return {
+			start: at,
+			end: at,
+			text: `\n${taskMatch[1]}${taskMatch[2]}${taskMatch[3]}[ ]${taskMatch[4]}`,
+		};
+	}
+	const listMatch = /^(\s*)(?:(\d{1,9})([.)])|([-*+•]))( +)/.exec(line);
+	if (!listMatch) return null;
+	const prefixLen = listMatch[0].length;
+	if (at < start + prefixLen) return null;
+	if (!line.slice(prefixLen).trim()) {
+		return { start, end: start + prefixLen, text: "" };
+	}
+	const marker =
+		listMatch[2] !== undefined
+			? `${Math.min(999_999_999, Number(listMatch[2]) + 1)}${listMatch[3]}`
+			: listMatch[4]!;
+	return {
+		start: at,
+		end: at,
+		text: `\n${listMatch[1]}${marker}${listMatch[5]}`,
+	};
+}
+
+export function revealComposerLastLine(
+	input: Pick<HTMLTextAreaElement, "selectionStart" | "value"> & {
+		scrollTop: number;
+		readonly scrollHeight: number;
+	},
+): void {
+	if (input.selectionStart === input.value.length) {
+		input.scrollTop = input.scrollHeight;
+	}
+}
+
+export function applyComposerShiftEnterList(input: HTMLTextAreaElement): boolean {
+	if (input.readOnly || input.disabled || input.selectionStart !== input.selectionEnd) {
+		return false;
+	}
+	const next = continueComposerList(input.value, input.selectionStart);
+	if (!next) return false;
+	input.setSelectionRange(next.start, next.end);
+	let appliedWithCommand = false;
+	if (typeof document !== "undefined" && typeof document.execCommand === "function") {
+		try {
+			appliedWithCommand = document.execCommand(next.text ? "insertText" : "delete", false, next.text);
+		} catch {
+			appliedWithCommand = false;
+		}
+	}
+	if (!appliedWithCommand) {
+		input.setRangeText(next.text, next.start, next.end, "end");
+		if (typeof InputEvent === "function") {
+			input.dispatchEvent(
+				new InputEvent("input", {
+					bubbles: true,
+					inputType: next.text ? "insertText" : "deleteContentBackward",
+					data: next.text || null,
+				}),
+			);
+		} else if (typeof Event === "function") {
+			input.dispatchEvent(new Event("input", { bubbles: true }));
+		}
+	}
+	revealComposerLastLine(input);
+	return true;
+}
+
 export type GlobalShortcutAction =
 	| "none"
 	| "jump"

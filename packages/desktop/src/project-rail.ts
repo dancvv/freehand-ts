@@ -17,6 +17,8 @@ export interface SplitDisplayPath {
 	readonly tail: string;
 }
 
+export const UNGROUPED_RAIL_KEY = "__ungrouped__";
+
 export interface RailFolderModel {
 	readonly path: string;
 	readonly label: ProjectLabel;
@@ -26,6 +28,8 @@ export interface RailFolderModel {
 	readonly hasActiveSession: boolean;
 	readonly hasRunningSession: boolean;
 	readonly hasUnreadSession: boolean;
+	readonly runningCount: number;
+	readonly unreadCount: number;
 	readonly totalCount: number;
 	readonly sessions: readonly RecentSession[];
 }
@@ -34,6 +38,10 @@ export interface RailModel {
 	readonly folders: readonly RailFolderModel[];
 	readonly ungrouped: readonly RecentSession[];
 	readonly ungroupedHeading: string;
+	readonly ungroupedExpanded: boolean;
+	readonly ungroupedHasActiveSession: boolean;
+	readonly ungroupedRunningCount: number;
+	readonly ungroupedUnreadCount: number;
 	readonly hasQuery: boolean;
 	readonly isEmpty: boolean;
 }
@@ -216,8 +224,12 @@ export function computeRailModel(input: RailModelInput): RailModel {
 		if (hasQuery && !folderMatches && filteredSessions.length === 0) continue;
 
 		const hasActiveSession = sessions.some((item) => item.id === input.activeSessionId);
-		const hasRunningSession = sessions.some((item) => input.isRunning(item.id));
-		const hasUnreadSession = sessions.some((item) => item.id !== input.activeSessionId && input.isUnread(item.id));
+		const runningCount = sessions.filter((item) => input.isRunning(item.id)).length;
+		const unreadCount = sessions.filter(
+			(item) => !input.isRunning(item.id) && item.id !== input.activeSessionId && input.isUnread(item.id),
+		).length;
+		const hasRunningSession = runningCount > 0;
+		const hasUnreadSession = unreadCount > 0;
 		const expanded = hasQuery
 			? !(input.filterCollapsedPaths?.has(group.path) ?? false)
 			: input.isProjectExpanded(group.path);
@@ -231,24 +243,37 @@ export function computeRailModel(input: RailModelInput): RailModel {
 			hasActiveSession,
 			hasRunningSession,
 			hasUnreadSession,
+			runningCount,
+			unreadCount,
 			totalCount: sessions.length,
 			sessions: filteredSessions,
 		});
 	}
 
-	const ungrouped = input.recent.filter((item) => {
-		if (input.project !== null || item.project !== null) return false;
+	const allUngrouped = input.recent.filter((item) => input.project === null && item.project === null);
+	const ungrouped = allUngrouped.filter((item) => {
 		if (!hasQuery) return true;
 		if (input.searchSnippets?.has(item.id)) return true;
 		const shownTitle = input.displayTitle(item.id, item.title);
 		return matches(shownTitle) || matches(item.cwd) || matches("no project");
 	});
-
+	const ungroupedExpanded = hasQuery
+		? !(input.filterCollapsedPaths?.has(UNGROUPED_RAIL_KEY) ?? false)
+		: input.isProjectExpanded(UNGROUPED_RAIL_KEY);
+	const ungroupedHasActiveSession = allUngrouped.some((item) => item.id === input.activeSessionId);
+	const ungroupedRunningCount = allUngrouped.filter((item) => input.isRunning(item.id)).length;
+	const ungroupedUnreadCount = allUngrouped.filter(
+		(item) => !input.isRunning(item.id) && item.id !== input.activeSessionId && input.isUnread(item.id),
+	).length;
 
 	return {
 		folders,
 		ungrouped,
 		ungroupedHeading: "No project",
+		ungroupedExpanded,
+		ungroupedHasActiveSession,
+		ungroupedRunningCount,
+		ungroupedUnreadCount,
 		hasQuery,
 		isEmpty: folders.length === 0 && ungrouped.length === 0,
 	};
@@ -420,8 +445,9 @@ export class ProjectRail {
 		const target = event.target instanceof HTMLElement ? event.target : null;
 		if (!target) return;
 		const isFolder = target.matches(".project-group-select, .project-group-toggle");
+		const isUngroupedHeader = target.matches(".ungrouped-heading-toggle");
 		const isSession = target.matches(".session-item");
-		if (!isFolder && !isSession) return;
+		if (!isFolder && !isUngroupedHeader && !isSession) return;
 
 		if (event.key === "/") {
 			event.preventDefault();
@@ -478,8 +504,30 @@ export class ProjectRail {
 			return;
 		}
 
+		if (isUngroupedHeader && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+			const expanded = target.getAttribute("aria-expanded") === "true";
+			if (event.key === "ArrowRight") {
+				event.preventDefault();
+				if (!expanded) {
+					this.toggleProject(UNGROUPED_RAIL_KEY, false);
+				} else {
+					const firstChild = target.closest(".ungrouped-section")?.querySelector<HTMLElement>(".session-item");
+					if (firstChild) {
+						firstChild.focus({ preventScroll: true });
+						firstChild.scrollIntoView({ block: "nearest" });
+					}
+				}
+			} else if (event.key === "ArrowLeft" && expanded) {
+				event.preventDefault();
+				this.toggleProject(UNGROUPED_RAIL_KEY, true);
+			}
+			return;
+		}
+
 		if (isSession && event.key === "ArrowLeft") {
-			const parentToggle = target.closest(".project-group")?.querySelector<HTMLElement>(".project-group-select");
+			const parentToggle =
+				target.closest(".project-group")?.querySelector<HTMLElement>(".project-group-select") ??
+				target.closest(".ungrouped-section")?.querySelector<HTMLElement>(".ungrouped-heading-toggle");
 			if (parentToggle) {
 				event.preventDefault();
 				parentToggle.focus({ preventScroll: true });
@@ -658,6 +706,34 @@ export class ProjectRail {
 			return button;
 		};
 
+		const createFoldedStatusDot = (runningCount: number, unreadCount: number): HTMLElement | null => {
+			if (runningCount > 0) {
+				const dot = el("span", undefined, "run-dot project-group-status-dot");
+				const label = t(
+					runningCount === 1 ? "1 conversation working" : `${runningCount} conversations working`,
+					`${runningCount} 个会话正在运行`,
+				);
+				dot.title = label;
+				dot.setAttribute("role", "img");
+				dot.setAttribute("aria-label", label);
+				return dot;
+			}
+			if (unreadCount > 0) {
+				const dot = el("span", undefined, "unread-dot project-group-status-dot");
+				const label = t(
+					unreadCount === 1
+						? "1 conversation finished since you last looked"
+						: `${unreadCount} conversations finished since you last looked`,
+					`${unreadCount} 个会话已完成，尚未查看`,
+				);
+				dot.title = label;
+				dot.setAttribute("role", "img");
+				dot.setAttribute("aria-label", label);
+				return dot;
+			}
+			return null;
+		};
+
 		for (const folder of model.folders) {
 			const classes = ["project-group"];
 			if (folder.isActiveProject) classes.push("active");
@@ -699,18 +775,9 @@ export class ProjectRail {
 
 			selectBtn.append(folderIcon, nameEl);
 
-			if (!folder.expanded && folder.hasRunningSession) {
-				const collapsedDot = el("span", undefined, "run-dot project-group-status-dot");
-				const label = localizePhrase("Running task");
-				collapsedDot.title = label;
-				collapsedDot.setAttribute("aria-label", label);
-				selectBtn.append(collapsedDot);
-			} else if (!folder.expanded && folder.hasUnreadSession) {
-				const collapsedDot = el("span", undefined, "unread-dot project-group-status-dot");
-				const label = localizePhrase("Updated task");
-				collapsedDot.title = label;
-				collapsedDot.setAttribute("aria-label", label);
-				selectBtn.append(collapsedDot);
+			if (!folder.expanded) {
+				const collapsedDot = createFoldedStatusDot(folder.runningCount, folder.unreadCount);
+				if (collapsedDot) selectBtn.append(collapsedDot);
 			}
 
 			selectBtn.disabled = this.busy;
@@ -795,15 +862,45 @@ export class ProjectRail {
 		}
 
 		if (model.ungrouped.length > 0) {
-			const ungroupedSection = el("section", undefined, "ungrouped-section");
-			if (model.folders.length > 0 || workspace.projectGroups.length > 0) {
-				ungroupedSection.append(el("div", localizePhrase(model.ungroupedHeading), "standalone-heading"));
+			const hasFolderSections = model.folders.length > 0 || workspace.projectGroups.length > 0;
+			const sectionHeading = localizePhrase(hasFolderSections ? model.ungroupedHeading : "Sessions");
+			const sectionClasses = ["ungrouped-section"];
+			if (!model.ungroupedExpanded) sectionClasses.push("is-collapsed");
+			if (model.ungroupedHasActiveSession) sectionClasses.push("has-active-session");
+			const ungroupedSection = el("section", undefined, sectionClasses.join(" "));
+			ungroupedSection.dataset.projectPath = UNGROUPED_RAIL_KEY;
+
+			const headingBtn = el(
+				"button",
+				undefined,
+				`standalone-heading ungrouped-heading-toggle${hasFolderSections ? "" : " is-top"}`,
+			);
+			headingBtn.type = "button";
+			headingBtn.setAttribute("aria-expanded", String(model.ungroupedExpanded));
+			headingBtn.title = model.ungroupedExpanded
+				? t(`Collapse ${sectionHeading}`, `折叠 ${sectionHeading}`)
+				: t(`Expand ${sectionHeading}`, `展开 ${sectionHeading}`);
+			headingBtn.setAttribute("aria-label", headingBtn.title);
+			headingBtn.append(chevronSvg(model.ungroupedExpanded), el("span", sectionHeading, "ungrouped-heading-label"));
+			if (!model.ungroupedExpanded) {
+				const collapsedDot = createFoldedStatusDot(model.ungroupedRunningCount, model.ungroupedUnreadCount);
+				if (collapsedDot) headingBtn.append(collapsedDot);
 			}
-			const listWrap = el("div", undefined, "ungrouped-list");
-			for (const item of model.ungrouped) {
-				listWrap.append(createSessionRow(item));
+			headingBtn.disabled = this.busy;
+			headingBtn.addEventListener("click", () => {
+				this.toggleProject(UNGROUPED_RAIL_KEY, model.ungroupedExpanded);
+			});
+			ungroupedSection.append(headingBtn);
+
+			if (model.ungroupedExpanded) {
+				const listWrap = el("div", undefined, "ungrouped-list");
+				listWrap.setAttribute("role", "group");
+				listWrap.setAttribute("aria-label", sectionHeading);
+				for (const item of model.ungrouped) {
+					listWrap.append(createSessionRow(item));
+				}
+				ungroupedSection.append(listWrap);
 			}
-			ungroupedSection.append(listWrap);
 			fragment.append(ungroupedSection);
 		}
 
@@ -1037,14 +1134,17 @@ export class ProjectRail {
 	}
 
 	private focusableRows(): HTMLElement[] {
-		return Array.from(this.opts.list.querySelectorAll<HTMLElement>(".project-group-select, .session-item"))
+		return Array.from(
+			this.opts.list.querySelectorAll<HTMLElement>(".project-group-select, .ungrouped-heading-toggle, .session-item"),
+		)
 			.filter((el) => !el.hidden && el.getClientRects().length > 0);
 	}
 
 	private captureFocus(): FocusDescriptor | null {
 		const active = document.activeElement;
 		if (!(active instanceof HTMLElement) || !this.opts.list.contains(active)) return null;
-		const section = active.closest<HTMLElement>(".project-group");
+		if (active.matches(".ungrouped-heading-toggle")) return { kind: "toggle", path: UNGROUPED_RAIL_KEY };
+		const section = active.closest<HTMLElement>(".project-group, .ungrouped-section");
 		const path = section?.dataset.projectPath ?? null;
 		if (path && active.matches(".project-group-select")) return { kind: "select", path };
 		if (path && active.matches(".project-group-toggle")) return { kind: "toggle", path };
@@ -1058,7 +1158,7 @@ export class ProjectRail {
 
 	private restoreFocus(descriptor: FocusDescriptor): void {
 		const findSection = (path: string): HTMLElement | null => {
-			for (const candidate of this.opts.list.querySelectorAll<HTMLElement>(".project-group")) {
+			for (const candidate of this.opts.list.querySelectorAll<HTMLElement>(".project-group, .ungrouped-section")) {
 				if (candidate.dataset.projectPath === path) return candidate;
 			}
 			return null;
@@ -1069,7 +1169,10 @@ export class ProjectRail {
 				target = findSection(descriptor.path)?.querySelector<HTMLElement>(".project-group-select") ?? null;
 				break;
 			case "toggle":
-				target = findSection(descriptor.path)?.querySelector<HTMLElement>(".project-group-toggle") ?? null;
+				target =
+					findSection(descriptor.path)?.querySelector<HTMLElement>(
+						".project-group-toggle, .ungrouped-heading-toggle",
+					) ?? null;
 				break;
 			case "overflow":
 				target = findSection(descriptor.path)?.querySelector<HTMLElement>(".project-group-overflow") ?? null;
@@ -1085,7 +1188,10 @@ export class ProjectRail {
 					}
 				}
 				if (!target && descriptor.parentPath) {
-					target = findSection(descriptor.parentPath)?.querySelector<HTMLElement>(".project-group-select") ?? null;
+					target =
+						findSection(descriptor.parentPath)?.querySelector<HTMLElement>(
+							".project-group-select, .ungrouped-heading-toggle",
+						) ?? null;
 				}
 				break;
 			}

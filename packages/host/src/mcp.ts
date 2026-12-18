@@ -248,7 +248,6 @@ class StdioMcpTransport implements McpTransport {
 }
 
 const MCP_HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const MAX_MCP_HTTP_REDIRECTS = 5;
 
 class HttpMcpTransport implements McpTransport {
 	private readonly url: string;
@@ -283,44 +282,24 @@ class HttpMcpTransport implements McpTransport {
 		const sseAbort = new AbortController();
 		const signal = AbortSignal.any([sseAbort.signal, AbortSignal.timeout(timeoutMs)]);
 		const body = JSON.stringify(msg);
-		let currentUrl = new URL(this.url);
-		let method: "POST" | "GET" = "POST";
-		let resp!: Response;
-		for (let hop = 0; ; hop += 1) {
-			resp = await proxyFetch(currentUrl, {
-				method,
-				headers,
-				...(method === "POST" ? { body } : {}),
-				redirect: "manual",
-				signal,
-			});
-			const location = resp.headers.get("location");
-			if (!MCP_HTTP_REDIRECT_STATUSES.has(resp.status) || !location) {
-				break;
-			}
+		const resp = await proxyFetch(new URL(this.url), {
+			method: "POST",
+			headers,
+			body,
+			redirect: "manual",
+			signal,
+		});
+		if (MCP_HTTP_REDIRECT_STATUSES.has(resp.status)) {
 			void resp.body?.cancel().catch(() => {});
-			if (hop >= MAX_MCP_HTTP_REDIRECTS) {
-				throw new McpError("MCP HTTP server exceeded maximum redirects");
-			}
-			let nextUrl: URL;
-			try {
-				nextUrl = new URL(location, currentUrl);
-			} catch {
-				throw new McpError("MCP HTTP server returned an invalid redirect location");
-			}
-			if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
-				throw new McpError("MCP HTTP server redirected to an unsupported protocol");
-			}
-			if (nextUrl.username || nextUrl.password) {
-				throw new McpError("MCP HTTP server redirect must not include credentials");
-			}
-			if (nextUrl.origin !== currentUrl.origin) {
-				throw new McpError("MCP HTTP server attempted a cross-origin redirect");
-			}
-			if (resp.status === 301 || resp.status === 302 || resp.status === 303) {
-				method = "GET";
-			}
-			currentUrl = nextUrl;
+			const rawLocation = resp.headers.get("location");
+			const where = rawLocation
+				? rawLocation.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").trim().slice(0, 500) || "another address"
+				: "another address";
+			throw new McpError(
+				`the server redirected (HTTP ${resp.status}) to ${where}; redirects are not followed, ` +
+					"because the configured headers are for this address only. Check the complete " +
+					"endpoint with the service provider before changing the server's url",
+			);
 		}
 		if (!resp.ok) {
 			const detail = (await resp.text()).slice(0, 500).trim();

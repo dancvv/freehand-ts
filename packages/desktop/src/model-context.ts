@@ -6,7 +6,9 @@ import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
+	effectiveContextWindow,
 	formatModelJson,
+	IMAGE_SNAPSHOT_PREFIX,
 	isJsonObject,
 	parseAgentConfig,
 	type JsonObject,
@@ -90,7 +92,7 @@ export async function readModelContext(options: ReadModelContextOptions): Promis
 		path: transcriptPath,
 		tokens: meta.lastContextTokens,
 		estimatedTokens: 0,
-		window: normalizeWindow(config.context_window),
+		window: normalizeWindow(effectiveContextWindow(config, meta.raw)),
 		provider: config.provider,
 		transcriptEdits: meta.transcriptEdits,
 	};
@@ -290,7 +292,13 @@ function summarizeGeminiExtensionItem(item: JsonObject, index: number): RawConte
 	const texts: string[] = [];
 	let images = 0;
 	for (const part of parts) {
-		if (isJsonObject(part["inlineData"])) { images += 1; continue; }
+		if (
+			isJsonObject(part["inlineData"]) ||
+			(isJsonObject(part["fileData"]) && stringField(part["fileData"]["fileUri"]).startsWith(IMAGE_SNAPSHOT_PREFIX))
+		) {
+			images += 1;
+			continue;
+		}
 		if (part["thought"] === true) continue;
 		if (stringField(part["text"])) texts.push(stringField(part["text"]));
 		if (isJsonObject(part["functionCall"])) {
@@ -403,22 +411,27 @@ async function readSmallFile(handle: FileHandle, limit: number): Promise<string 
 	}
 }
 
-async function readMetaSummary(path: string): Promise<{ readonly lastContextTokens: number; readonly transcriptEdits: number }> {
+async function readMetaSummary(path: string): Promise<{
+	readonly lastContextTokens: number;
+	readonly transcriptEdits: number;
+	readonly raw: JsonObject | null;
+}> {
 	let handle: FileHandle | null = null;
 	try {
 		handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		const stat = await handle.stat();
-		if (!stat.isFile() || stat.size > MAX_META_BYTES) return { lastContextTokens: 0, transcriptEdits: 0 };
+		if (!stat.isFile() || stat.size > MAX_META_BYTES) return { lastContextTokens: 0, transcriptEdits: 0, raw: null };
 		const text = await readSmallFile(handle, MAX_META_BYTES);
-		if (text === null) return { lastContextTokens: 0, transcriptEdits: 0 };
+		if (text === null) return { lastContextTokens: 0, transcriptEdits: 0, raw: null };
 		const parsed: unknown = JSON.parse(text);
-		if (!isJsonObject(parsed)) return { lastContextTokens: 0, transcriptEdits: 0 };
+		if (!isJsonObject(parsed)) return { lastContextTokens: 0, transcriptEdits: 0, raw: null };
 		return {
 			lastContextTokens: nonNegativeInt(parsed["last_context_tokens"]),
 			transcriptEdits: nonNegativeInt(parsed["transcript_edits"]),
+			raw: parsed,
 		};
 	} catch {
-		return { lastContextTokens: 0, transcriptEdits: 0 };
+		return { lastContextTokens: 0, transcriptEdits: 0, raw: null };
 	} finally {
 		if (handle) await handle.close().catch(() => {});
 	}

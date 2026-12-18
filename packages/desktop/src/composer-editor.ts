@@ -12,6 +12,7 @@ import {
 import type { PickedComposerFile } from "./composer-files-protocol.js";
 import { emptyContent, maxImages, maxImageBytes, maxImageInputBytes, type ComposerContent, type ComposerDraft, type ImageReference, type ReviewComment } from "./composer-types.js";
 import { button, el } from "./dom.js";
+import { revealComposerLastLine } from "./composer-keymap.js";
 import { t } from "./i18n.js";
 import { optimizeImageInBrowser, sha256HexBrowser } from "./image-optimize-browser.js";
 import type { DesktopBridge, Reply } from "./protocol.js";
@@ -134,8 +135,11 @@ export class ComposerEditor {
 			readonly onImagePreview?: (request: ComposerImagePreviewRequest) => void;
 		},
 	) {
-		prompt.addEventListener("input", () => {
+		prompt.addEventListener("input", (event) => {
 			this.mutationSeq += 1;
+			if (typeof InputEvent === "function" && event instanceof InputEvent && event.inputType === "insertLineBreak") {
+				revealComposerLastLine(prompt);
+			}
 			this.changed();
 		});
 		prompt.addEventListener("keydown", (event) => {

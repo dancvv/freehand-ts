@@ -9,6 +9,7 @@ export * from "./message-records.js";
 export * from "./model-metadata.js";
 export * from "./project-files.js";
 export * from "./releases.js";
+export * from "./safepath.js";
 export * from "./sandbox.js";
 export * from "./session-html-export.js";
 export * from "./session-log.js";

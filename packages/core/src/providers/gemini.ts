@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { expandOutgoingImages, IMAGE_SNAPSHOT_PREFIX } from "../image-files.js";
 import type { ToolSpec } from "../prompt.js";
 import { proxyFetch } from "../proxy.js";
 import {
@@ -99,6 +100,12 @@ export class GeminiProvider implements ModelProvider {
 				if (parsed) {
 					geminiParts.push({
 						inlineData: { mimeType: parsed.mediaType, data: parsed.data },
+					});
+					continue;
+				}
+				if (p.image_url) {
+					geminiParts.push({
+						fileData: { fileUri: p.image_url },
 					});
 					continue;
 				}
@@ -260,7 +267,13 @@ export class GeminiProvider implements ModelProvider {
 			if (!Array.isArray(it["parts"])) continue;
 			const nextParts: JsonValue[] = [];
 			for (const p of it["parts"]) {
-				if (isJsonObject(p) && isJsonObject(p["inlineData"])) {
+				if (
+					isJsonObject(p) &&
+					(isJsonObject(p["inlineData"]) ||
+						(isJsonObject(p["fileData"]) &&
+							typeof p["fileData"]["fileUri"] === "string" &&
+							p["fileData"]["fileUri"].startsWith(IMAGE_SNAPSHOT_PREFIX)))
+				) {
 					removed += 1;
 					nextParts.push({ text: IMAGE_REMOVED_NOTE });
 				} else {
@@ -338,7 +351,7 @@ export class GeminiProvider implements ModelProvider {
 
 		const body: Record<string, JsonValue> = {
 			systemInstruction: { parts: [{ text: ctx.prompt }] },
-			contents: ctx.items,
+			contents: expandOutgoingImages(ctx.items, this.name, ctx.sessionDir, cfg.image_max_bytes),
 			tools: this.formatTools(ctx.tools),
 			...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
 		};

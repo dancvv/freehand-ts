@@ -1,6 +1,84 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, join, posix as posixPath, relative, resolve, win32 as win32Path } from "node:path";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, delimiter, dirname, isAbsolute, join, posix as posixPath, relative, resolve, win32 as win32Path } from "node:path";
+
+let cachedDarwinRealGit: { readonly resolved: string } | null = null;
+
+function isPathSearchContinuationError(error: unknown): boolean {
+	if (typeof error !== "object" || error === null || !("code" in error)) return false;
+	const code = (error as { code?: unknown }).code;
+	return code === "ENOENT" || code === "ENOTDIR" || code === "EACCES";
+}
+
+export function resolveSystemGitBinary(pathEnv: string | undefined = process.env["PATH"]): string {
+	if (process.platform !== "darwin") return "git";
+	if (process.env["DEVELOPER_DIR"] || process.env["TOOLCHAINS"]) return "git";
+	if (pathEnv === undefined || pathEnv.length === 0) return "git";
+
+	let selectsSystemTrampoline = false;
+	for (const rawDir of pathEnv.split(delimiter)) {
+		if (rawDir.length === 0 || !isAbsolute(rawDir)) {
+			return "git";
+		}
+		const candidate = join(rawDir, "git");
+		try {
+			const st = statSync(candidate);
+			if (!st.isFile() || (st.mode & 0o111) === 0) {
+				continue;
+			}
+			accessSync(candidate, constants.X_OK);
+			if (realpathSync(candidate) === "/usr/bin/git") {
+				selectsSystemTrampoline = true;
+			}
+			break;
+		} catch (error) {
+			if (isPathSearchContinuationError(error)) {
+				continue;
+			}
+			return "git";
+		}
+	}
+
+	if (!selectsSystemTrampoline) return "git";
+
+	if (
+		cachedDarwinRealGit &&
+		cachedDarwinRealGit.resolved !== "git" &&
+		!statSync(cachedDarwinRealGit.resolved, { throwIfNoEntry: false })?.isFile()
+	) {
+		cachedDarwinRealGit = null;
+	}
+	if (!cachedDarwinRealGit) {
+		let resolved = "git";
+		const cltGit = "/Library/Developer/CommandLineTools/usr/bin/git";
+		const xcodeGit = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
+		try {
+			const found = execFileSync("/usr/bin/xcrun", ["--find", "git"], {
+				encoding: "utf8",
+				timeout: 2_000,
+				stdio: ["ignore", "pipe", "ignore"],
+			}).trim();
+			if (found && isAbsolute(found) && statSync(found, { throwIfNoEntry: false })?.isFile()) {
+				accessSync(found, constants.X_OK);
+				resolved = found;
+			}
+		} catch {
+			for (const fallback of [cltGit, xcodeGit]) {
+				try {
+					if (statSync(fallback, { throwIfNoEntry: false })?.isFile()) {
+						accessSync(fallback, constants.X_OK);
+						resolved = fallback;
+						break;
+					}
+				} catch {
+					// Continue checking fallback candidates.
+				}
+			}
+		}
+		cachedDarwinRealGit = { resolved };
+	}
+	return cachedDarwinRealGit.resolved;
+}
 
 export interface LinkedWorktree {
 	readonly root: string;
@@ -22,10 +100,10 @@ function cleanGitEnv(): NodeJS.ProcessEnv {
 
 function runGitWorktreeQuery(cwd: string, args: readonly string[]): string | null {
 	try {
-		return execFileSync("git", ["-c", "core.fsmonitor=false", "-C", cwd, ...args], {
+		return execFileSync(resolveSystemGitBinary(), ["-c", "core.fsmonitor=false", "-C", cwd, ...args], {
 			env: cleanGitEnv(),
 			encoding: "utf8",
-			timeout: 3000,
+			timeout: 15_000,
 			stdio: ["ignore", "pipe", "ignore"],
 		});
 	} catch {

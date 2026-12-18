@@ -26,6 +26,7 @@ export {
 	type CopilotStatus,
 } from "./copilot-sdk.js";
 export * from "./executor.js";
+export * from "./image-files.js";
 export * from "./media.js";
 export * from "./pricing.js";
 export * from "./progress.js";

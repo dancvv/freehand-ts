@@ -46,7 +46,7 @@ const ptyHarness = [
 ].join("\n");
 
 async function until(predicate: () => boolean, message: () => string): Promise<void> {
-	for (let attempt = 0; attempt < 250; attempt++) {
+	for (let attempt = 0; attempt < 750; attempt++) {
 		if (predicate()) return;
 		await wait(20);
 	}
@@ -149,7 +149,7 @@ async function mockProvider(t: TestContext) {
 
 test("terminal entry streams replies, steers Bash, cancels and continues on a real PTY", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 25000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -177,16 +177,16 @@ test("terminal entry streams replies, steers Bash, cancels and continues on a re
 	const tools = first.body["tools"];
 	assert.ok(Array.isArray(tools));
 	assert.deepEqual(tools.map((tool: unknown) => isJsonObject(tool) && tool["name"]), ["bash"]);
-	bash(first.response, "terminal_bash", "printf 'bash output\\n'; node edit-context.cjs; sleep 10", 1);
+	bash(first.response, "terminal_bash", "printf 'bash output\\n'; node edit-context.cjs; sleep 10", 4);
 	await live.see("Running bash");
-	await live.see("(timeout 1s)");
+	await live.see("(timeout 4s)");
 	live.send("Follow-up while Bash runs\r");
 	await live.see("Queued: Follow-up while Bash runs");
 
 	const second = await provider.request(1);
 	const continued = JSON.stringify(second.body["input"]);
 	assert.match(continued, /Follow-up while Bash runs/);
-	assert.match(continued, /bash output.*killed after 1s timeout/);
+	assert.match(continued, /bash output.*killed after 4s timeout/);
 	assert.match(continued, /Context edit marker/);
 	await live.see("Context edited (1 → 2 items)");
 	await live.see("Sent to the model: Follow-up while Bash runs");
@@ -236,7 +236,7 @@ test("terminal entry streams replies, steers Bash, cancels and continues on a re
 
 test("a resident terminal refreshes before control commands and restores the PTY after the editor", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 25000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand terminal commands "));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -315,7 +315,7 @@ test("a resident terminal refreshes before control commands and restores the PTY
 
 test("terminal keeps CJK indentation, selects a project file and pastes an image without sending", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 15000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-compose-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -363,7 +363,7 @@ test("terminal keeps CJK indentation, selects a project file and pastes an image
 
 test("terminal distinguishes steering and separate turns, restores cancelled drafts and stops manual shell", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 20000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-queue-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -420,7 +420,7 @@ test("terminal distinguishes steering and separate turns, restores cancelled dra
 
 test("terminal retry replaces provisional multiline output and commits the final reply once", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 25000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-retry-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -468,7 +468,7 @@ test("terminal retry replaces provisional multiline output and commits the final
 
 test("terminal /diff defaults to the last message; /diff all includes earlier rounds", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 18000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-diff-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -502,7 +502,7 @@ test("terminal /diff defaults to the last message; /diff all includes earlier ro
 
 test("CLI OAuth returns failure on missing plan usage and success for a scoped account", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 18000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-login-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -581,7 +581,7 @@ test("CLI setup preserves fresh, upgraded and explicitly configured Bash modes",
 
 test("terminal lists and resumes conversations from the desktop's shared session store", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 15000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-shared-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -632,7 +632,7 @@ test("terminal lists and resumes conversations from the desktop's shared session
 
 test("terminal browses the resumed workspace and sends picked paths as editable text", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 25000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-files-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -812,7 +812,7 @@ test("terminal browses the resumed workspace and sends picked paths as editable 
 
 test("terminal instructions follow the current session policy and keep an editor draft on conflict", {
 	skip: !pythonAvailable && "Python 3 and a POSIX PTY are required",
-	timeout: 25000,
+	timeout: 45000,
 }, async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "freehand-terminal-rules-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));

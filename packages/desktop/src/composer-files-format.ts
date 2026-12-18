@@ -26,7 +26,7 @@ export type ComposerFileAttachment =
 
 export type ComposerAttachmentKind = "image" | "text" | "binary";
 
-// Exact upstream FreeHand bbf24ccf classification rules (src/freehand/web/app.js).
+// File attachment classification rules for image, inline text, and path-referenced binary attachments.
 const TEXTISH_EXTENSION_RE = new RegExp(
 	"\\.(txt|md|markdown|rst|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|" +
 		"scss|less|js|mjs|cjs|jsx|ts|tsx|py|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|hpp|cs|m|mm|php|pl|lua|r|sql|sh|bash|" +
@@ -38,7 +38,8 @@ const TEXTISH_EXTENSION_RE = new RegExp(
 const TEXT_MIME_RE =
 	/^application\/(?:(?:[\w.-]+\+)?(?:json|xml)|(?:x-)?(?:yaml|toml|javascript|typescript|sh|sql))(?:;|$)/i;
 
-const KNOWN_TEXT_BASENAME_RE = /^(Makefile|Dockerfile|LICENSE|README|Gemfile|Procfile)$/i;
+const KNOWN_TEXT_BASENAME_RE =
+	/^(?:Makefile|GNUmakefile|BSDmakefile|Dockerfile|Containerfile|LICENSE|LICENCE|UNLICENSE|NOTICE|COPYING|COPYRIGHT|README|CHANGELOG|CHANGES|AUTHORS|CONTRIBUTORS|MAINTAINERS|CODEOWNERS|OWNERS|Gemfile|Procfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Brewfile|Earthfile|Caddyfile|Tiltfile|Snakefile|SConstruct|SConscript|BUILD|WORKSPACE|MODULE)$/i;
 const IMAGE_MIME_RE = /^image\/(png|jpeg|gif|webp)$/i;
 const IMAGE_EXTENSION_RE = /\.(png|jpe?g|gif|webp)$/i;
 export const THUMBNAIL_EXTENSION_RE = /\.(pdf|xlsx?|ods|docx?|odt|pptx?|odp|pages|numbers|key)$/i;
@@ -73,7 +74,7 @@ export function quotePath(filePath: string): string {
 	return /[\s"'`|<>;$]/.test(filePath) ? JSON.stringify(filePath) : filePath;
 }
 
-// Keep the official FreeHand model-facing representation: local paths, or text contents fenced under their name.
+// Model-facing attachment representation: local paths, or text contents fenced under their name.
 export function formatFileAttachmentForModel(file: ComposerFileAttachment): string {
 	if (file.kind === "path") {
 		return quotePath(file.path);
@@ -111,7 +112,10 @@ export function isValidPreviewDataUrl(value: unknown): value is string {
 	);
 }
 
-function parseMessageFileToken(token: string): Extract<ComposerFileAttachment, { kind: "path" }> | null {
+function parseMessageFileToken(
+	token: string,
+	knownSet?: ReadonlySet<string>,
+): Extract<ComposerFileAttachment, { kind: "path" }> | null {
 	let parsed: unknown = token;
 	if (token.startsWith('"')) {
 		try {
@@ -129,17 +133,34 @@ function parseMessageFileToken(token: string): Extract<ComposerFileAttachment, {
 	) {
 		return null;
 	}
-	const name = parsed.startsWith("/") ? parsed.split("/").pop() : parsed.split(/[\\/]/).pop();
-	if (!name || !/\.[a-z0-9]{1,12}$/i.test(name)) return null;
+	const trimmedForName = parsed.replace(/[\\/]+$/, "");
+	const name = trimmedForName.startsWith("/")
+		? trimmedForName.split("/").pop()
+		: trimmedForName.split(/[\\/]/).pop();
+	if (knownSet?.has(parsed)) {
+		return { kind: "path", name: name || parsed, path: parsed };
+	}
+	if (!name || name === "." || name === ".." || /[\\/]$/.test(parsed)) return null;
+	const hasExtension = /\.[a-z0-9]{1,12}$/i.test(name);
+	const isDotFile = /^\.[a-z0-9][a-z0-9._-]{0,31}$/i.test(name);
+	const isKnownBasename = KNOWN_TEXT_BASENAME_RE.test(name);
+	if (!hasExtension && !isDotFile && !isKnownBasename) return null;
 	return { kind: "path", name, path: parsed };
 }
 
-// Upstream bbf24ccf splitMessageFiles: recognize standalone absolute file references while keeping prose/code verbatim.
-export function splitMessageFiles(text: string): {
+// Recognize standalone absolute file references while keeping prose and code blocks verbatim.
+export function splitMessageFiles(
+	text: string,
+	knownPaths?: Iterable<string>,
+): {
 	readonly text: string;
 	readonly files: readonly Extract<ComposerFileAttachment, { kind: "path" }>[];
 } {
-	const raw = String(text || "");
+	const fullRaw = String(text || "");
+	const imageFallbackMatch = /((?:\r?\n)+\[\d+ images?\])$/.exec(fullRaw);
+	const raw = imageFallbackMatch ? fullRaw.slice(0, fullRaw.length - imageFallbackMatch[1]!.length) : fullRaw;
+	const imageFallbackSuffix = imageFallbackMatch ? imageFallbackMatch[1]! : "";
+	const knownSet = knownPaths ? new Set(knownPaths) : undefined;
 	const chunks = raw.split(/(\r?\n[ \t]*\r?\n)/);
 	const files: Extract<ComposerFileAttachment, { kind: "path" }>[] = [];
 	let fence: string | null = null;
@@ -165,7 +186,7 @@ export function splitMessageFiles(text: string): {
 			end = tokenRe.lastIndex;
 		}
 		if (tokens.length === 0 || end !== source.length) continue;
-		const refs = tokens.map(parseMessageFileToken);
+		const refs = tokens.map((tok) => parseMessageFileToken(tok, knownSet));
 		if (refs.some((item) => item === null)) continue;
 		for (const ref of refs) {
 			if (ref) files.push(ref);
@@ -174,7 +195,14 @@ export function splitMessageFiles(text: string): {
 		if (i > 0) chunks[i - 1] = "";
 		else if (i + 1 < chunks.length) chunks[i + 1] = "";
 	}
-	return { text: files.length > 0 ? chunks.join("").trim() : raw, files };
+	if (files.length === 0) {
+		return { text: fullRaw, files };
+	}
+	const strippedText = chunks.join("").trim();
+	const restoredText = imageFallbackSuffix
+		? [strippedText, imageFallbackSuffix.trim()].filter(Boolean).join("\n")
+		: strippedText;
+	return { text: restoredText, files };
 }
 
 function utf8ByteLength(text: string): number {

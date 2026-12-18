@@ -17,6 +17,7 @@ export interface GitFileEntry {
 	readonly unstaged: boolean;
 	readonly untracked: boolean;
 	readonly conflicted: boolean;
+	readonly unchecked?: boolean;
 }
 
 export interface GitWorktreeEntry {
@@ -35,6 +36,25 @@ export interface GitRemoteEntry {
 	readonly name: string;
 	readonly fetchUrl: string;
 	readonly pushUrl: string;
+	readonly pushUrls?: readonly string[];
+}
+
+export type GitPushPlanMode = "policy" | "publish";
+
+export interface GitPushExpectation {
+	readonly branch: string;
+	readonly remote: string;
+	readonly into: string;
+	readonly pushUrls: readonly string[];
+	readonly mode?: GitPushPlanMode;
+	readonly setUpstream?: boolean;
+}
+
+export interface GitPrPlan {
+	readonly push: GitPushExpectation;
+	readonly repoWebUrl: string;
+	readonly base: string;
+	readonly head: string;
 }
 
 export interface GitCommitEntry {
@@ -66,6 +86,12 @@ export type GitStatusSnapshot =
 			readonly defaultBranch: string;
 			readonly branches: readonly string[];
 			readonly upstream: string;
+			readonly pushTo?: string;
+			readonly pushTarget?: GitPushExpectation | null;
+			readonly pushTargetMode?: GitPushPlanMode;
+			readonly pushSetUpstream?: boolean;
+			readonly prTarget?: GitPrPlan | null;
+			readonly prDisabledReason?: string;
 			readonly ahead: number;
 			readonly behind: number;
 			readonly files: readonly GitFileEntry[];
@@ -116,7 +142,14 @@ export type GitActionInput =
 	| { readonly action: "remote-remove"; readonly name: string; readonly confirm: boolean }
 	| { readonly action: "fetch"; readonly remote?: string; readonly confirm: boolean }
 	| { readonly action: "pull"; readonly confirm: boolean }
-	| { readonly action: "push"; readonly upstream?: string; readonly confirm: boolean }
+	| {
+			readonly action: "push";
+			readonly upstream?: string;
+			readonly mode?: GitPushPlanMode;
+			readonly expectSetUpstream?: boolean;
+			readonly expect?: GitPushExpectation;
+			readonly confirm: boolean;
+	  }
 	| {
 			readonly action: "worktree-add";
 			readonly branch: string;
@@ -126,7 +159,16 @@ export type GitActionInput =
 	  }
 	| { readonly action: "worktree-open"; readonly path: string }
 	| { readonly action: "worktree-remove"; readonly path: string; readonly confirm: boolean }
-	| { readonly action: "create-pr"; readonly title?: string; readonly body?: string; readonly confirm: boolean };
+	| {
+			readonly action: "create-pr";
+			readonly title?: string;
+			readonly body?: string;
+			readonly expect?: GitPushExpectation;
+			readonly expectPr?: GitPrPlan;
+			readonly expectPushMode?: GitPushPlanMode;
+			readonly expectSetUpstream?: boolean;
+			readonly confirm: boolean;
+	  };
 
 export interface GitPrResult {
 	readonly url: string;

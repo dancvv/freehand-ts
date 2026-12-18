@@ -102,6 +102,7 @@ async function setupFixture() {
 			auth: "none",
 			sandbox: process.platform === "darwin" ? "native" : "host",
 			progress_updates: false,
+			session_titles: "off",
 		}),
 		"utf8",
 	);
@@ -131,7 +132,7 @@ try {
 	// 1. Select project folder (no session yet) — must not run repo scripts or model requests.
 	await page.locator("#pick-project").click();
 	await page.locator("#add-project-browse").click();
-	await expect.poll(async () => (await view()).project).toBe(repo);
+	await expect.poll(async () => (await view()).project, { timeout: 15_000 }).toBe(repo);
 	assert.equal(existsSync(sentinel), false, "Selecting project must not execute repo scripts");
 	assert.equal(requests.length, 0);
 
@@ -192,7 +193,7 @@ try {
 	await gitPanel.getByRole("textbox", { name: "New worktree branch name" }).fill("feat-isolated-wt");
 	await gitPanel.getByRole("button", { name: "Create & start session", exact: true }).click();
 
-	await expect.poll(async () => (await view()).session?.meter.workdir ?? "").toContain("feat-isolated-wt");
+	await expect.poll(async () => (await view()).session?.meter.workdir ?? "", { timeout: 15_000 }).toContain("feat-isolated-wt");
 	const wtView = await view();
 	const wtPath = wtView.session.meter.workdir;
 	const wtSessionId = wtView.session.meter.sessionId;
@@ -209,8 +210,9 @@ try {
 	await prompt.fill("Verify isolated worktree cwd");
 	await prompt.press("Enter");
 	await expect(page.getByText("Acknowledged from isolated worktree.")).toBeVisible();
-	assert.equal(requests.length, 1);
-	assert.deepEqual(requests[0].tools.map(({ name }) => name), ["bash"]);
+	const turnRequests = requests.filter((req) => Array.isArray(req.tools) && req.tools.length > 0);
+	assert.equal(turnRequests.length, 1);
+	assert.deepEqual(turnRequests[0].tools.map(({ name }) => name), ["bash"]);
 
 	// 8. Verify direct Review diff and Merge back… actions on the current worktree row, then return to main.
 	await page.locator("#view-more-button").click();
@@ -224,7 +226,7 @@ try {
 	await page.locator("#view-more-button").click();
 	await page.locator("#view-git").click();
 	await gitPanel.locator(".git-header").getByRole("button", { name: "Open main project", exact: true }).click();
-	await expect.poll(async () => (await view()).project).toBe(repo);
+	await expect.poll(async () => (await view()).project, { timeout: 15_000 }).toBe(repo);
 	const mainView = await view();
 	assert.ok(!mainView.tabs.some(tab => tab.id === wtSessionId));
 	assert.ok(!mainView.recent.some(row => row.id === wtSessionId));

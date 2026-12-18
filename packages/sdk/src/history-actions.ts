@@ -15,10 +15,12 @@ import { basename, join } from "node:path";
 import {
 	Agent,
 	IMAGE_REMOVED_NOTE,
+	IMAGE_SNAPSHOT_PREFIX,
 	imageMime,
 	imagePart,
 	isJsonObject,
 	parseSessionId,
+	readImageSnapshotBytes,
 	withoutContextPrefix,
 	type JsonObject,
 	type ResponseImagePart,
@@ -402,7 +404,7 @@ interface ParsedTranscriptUserItem {
 function isImageRemovedPlaceholderBlock(block: JsonObject, inGeminiParts: boolean): boolean {
 	if (block["text"] !== IMAGE_REMOVED_NOTE) return false;
 	if (inGeminiParts) {
-		return !("functionResponse" in block) && !("inlineData" in block);
+		return !("functionResponse" in block) && !("inlineData" in block) && !("fileData" in block);
 	}
 	return block["type"] === "input_text" || block["type"] === "text";
 }
@@ -484,13 +486,21 @@ function userItemImageCount(item: JsonObject): number {
 	const geminiParts = item["parts"];
 	if (Array.isArray(geminiParts)) {
 		for (const block of geminiParts) {
-			if (isJsonObject(block) && isJsonObject(block["inlineData"])) count += 1;
+			if (
+				isJsonObject(block) &&
+				(isJsonObject(block["inlineData"]) ||
+					(isJsonObject(block["fileData"]) &&
+						typeof block["fileData"]["fileUri"] === "string" &&
+						block["fileData"]["fileUri"].startsWith(IMAGE_SNAPSHOT_PREFIX)))
+			) {
+				count += 1;
+			}
 		}
 	}
 	return count;
 }
 
-export function extractInlineImagesFromUserItem(item: JsonObject): StoredPicture[] {
+export function extractInlineImagesFromUserItem(item: JsonObject, sessionDir?: string): StoredPicture[] {
 	if (item["role"] !== "user") return [];
 	const out: StoredPicture[] = [];
 	const pushBytes = (bytes: Buffer) => {
@@ -505,26 +515,48 @@ export function extractInlineImagesFromUserItem(item: JsonObject): StoredPicture
 			part,
 		});
 	};
+	const pushUrlOrSnapshot = (url: string) => {
+		if (url.startsWith(IMAGE_SNAPSHOT_PREFIX)) {
+			if (!sessionDir) return;
+			try {
+				pushBytes(readImageSnapshotBytes(sessionDir, url).bytes);
+			} catch {
+				// Ignore missing or corrupt snapshot blob during best-effort extraction.
+			}
+			return;
+		}
+		const parsed = parseDataUrl(url);
+		if (parsed) pushBytes(parsed.bytes);
+	};
 	const content = item["content"];
 	if (Array.isArray(content)) {
 		for (const block of content) {
 			if (!isJsonObject(block)) continue;
 			if (block["type"] === "input_image" && typeof block["image_url"] === "string") {
-				const parsed = parseDataUrl(block["image_url"]);
-				if (parsed) pushBytes(parsed.bytes);
+				pushUrlOrSnapshot(block["image_url"]);
 			} else if (block["type"] === "image_url" && isJsonObject(block["image_url"]) && typeof block["image_url"]["url"] === "string") {
-				const parsed = parseDataUrl(block["image_url"]["url"]);
-				if (parsed) pushBytes(parsed.bytes);
-			} else if (block["type"] === "image" && isJsonObject(block["source"]) && block["source"]["type"] === "base64" && typeof block["source"]["data"] === "string") {
-				pushBytes(Buffer.from(block["source"]["data"], "base64"));
+				pushUrlOrSnapshot(block["image_url"]["url"]);
+			} else if (block["type"] === "image" && isJsonObject(block["source"])) {
+				if (block["source"]["type"] === "base64" && typeof block["source"]["data"] === "string") {
+					pushBytes(Buffer.from(block["source"]["data"], "base64"));
+				} else if (block["source"]["type"] === "url" && typeof block["source"]["url"] === "string") {
+					pushUrlOrSnapshot(block["source"]["url"]);
+				}
 			}
 		}
 	}
 	const geminiParts = item["parts"];
 	if (Array.isArray(geminiParts)) {
 		for (const block of geminiParts) {
-			if (isJsonObject(block) && isJsonObject(block["inlineData"]) && typeof block["inlineData"]["data"] === "string") {
+			if (!isJsonObject(block)) continue;
+			if (isJsonObject(block["inlineData"]) && typeof block["inlineData"]["data"] === "string") {
 				pushBytes(Buffer.from(block["inlineData"]["data"], "base64"));
+			} else if (
+				isJsonObject(block["fileData"]) &&
+				typeof block["fileData"]["fileUri"] === "string" &&
+				block["fileData"]["fileUri"].startsWith(IMAGE_SNAPSHOT_PREFIX)
+			) {
+				pushUrlOrSnapshot(block["fileData"]["fileUri"]);
 			}
 		}
 	}
@@ -910,7 +942,7 @@ function resolvePicturesForMessage(
 			const item = items[i]!;
 			if (item["role"] !== "user" || isToolResponseUserItem(item)) continue;
 			if (!allowHarness && isHarnessNoteItem(item)) continue;
-			return extractInlineImagesFromUserItem(item);
+			return extractInlineImagesFromUserItem(item, sessionDir);
 		}
 	}
 	return [];

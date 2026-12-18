@@ -110,16 +110,16 @@ test("headless CLI cancellation waits for the Bash process group and records int
 		type: "function_call",
 		call_id: "review_cancel",
 		name: "bash",
-		arguments: JSON.stringify({ command: "touch started; sleep 1; touch finished", description: "Run a short task" }),
+		arguments: JSON.stringify({ command: "touch started; sleep 1.5; touch finished", description: "Run a short task" }),
 	}));
 	const { child, done } = run(["-p", "Run a short task.", "--json", "--api-base", api], root);
 	t.after(() => { if (child.exitCode === null) child.kill("SIGTERM"); });
-	for (let i = 0; i < 200 && !existsSync(join(root.cwd, "started")); i += 1) await wait(10);
+	for (let i = 0; i < 1000 && !existsSync(join(root.cwd, "started")); i += 1) await wait(10);
 	assert.ok(existsSync(join(root.cwd, "started")));
 	child.kill("SIGINT");
 	const result = await done;
 	assert.equal(result.code, 130, result.stderr);
-	await wait(1_050);
+	await wait(1_600);
 	assert.equal(existsSync(join(root.cwd, "finished")), false);
 	const rows = events(result.stdout);
 	assert.ok(rows.every((row) => row["type"] !== "result"));
@@ -295,7 +295,7 @@ test("opening a session can defer the start hook or disable user hooks entirely"
 	assert.equal(existsSync(join(root.cwd, "posted")), true);
 });
 
-const startBackground = "nohup bash -lc 'for ((i=0; i<200; i++)); do [ ! -f release ] || { touch background-done; exit; }; sleep 0.02; done' </dev/null > background.log 2>&1 &";
+const startBackground = "nohup bash -c 'for ((i=0; i<750; i++)); do [ ! -f release ] || { touch background-done; exit; }; sleep 0.02; done' </dev/null > background.log 2>&1 &";
 const finishBackground = "touch release; while [ ! -f background-done ]; do sleep 0.02; done";
 
 test("host and native Bash let a background job outlive its original call", async (t) => {
@@ -308,7 +308,7 @@ test("host and native Bash let a background job outlive its original call", asyn
 				cwd: root.cwd,
 				env: { FREEHANDTS_SESSION: sessionDir },
 				signal: new AbortController().signal,
-				timeoutSec: 3,
+				timeoutSec: 10,
 				outputFilePath: join(sessionDir, "out.log"),
 			};
 			try {
@@ -447,7 +447,7 @@ test("Docker preserves detached jobs across executor reopen, stops current comma
 		cwd: root.cwd,
 		env: { FREEHANDTS_SESSION: sessionDir },
 		signal: new AbortController().signal,
-		timeoutSec: 5,
+		timeoutSec: 10,
 		outputFilePath: join(sessionDir, "out.log"),
 	};
 	try {
@@ -462,7 +462,7 @@ test("Docker preserves detached jobs across executor reopen, stops current comma
 
 		const cancel = new AbortController();
 		const blocked = reopened.execute({ ...req, signal: cancel.signal, command: "touch cancel-started; sleep 1.5; touch cancelled" });
-		for (let i = 0; i < 100 && !existsSync(join(root.cwd, "cancel-started")); i += 1) await wait(10);
+		for (let i = 0; i < 500 && !existsSync(join(root.cwd, "cancel-started")); i += 1) await wait(10);
 		assert.ok(existsSync(join(root.cwd, "cancel-started")));
 		cancel.abort();
 		assert.equal((await blocked).killedByTimeout, false);

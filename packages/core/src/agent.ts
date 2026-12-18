@@ -4,11 +4,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
+	closeSync,
 	existsSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
+	readSync,
 	readdirSync,
 	renameSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
@@ -32,8 +36,9 @@ import {
 	resolvedCompactionSettings,
 } from "./compaction.js";
 import { HostBashExecutor, readOutputWithMiddleCap } from "./executor.js";
+import { captureLocalImages } from "./image-files.js";
 import { estimateTokensAfterEdit, truncateMiddle, viewedImages } from "./media.js";
-import { computeUsageCost, normalizePersistedCost } from "./pricing.js";
+import { computeUsageCost, normalizePersistedCost, resolveTokenRate } from "./pricing.js";
 import { PROGRESS_PROMPT, ProgressReminder } from "./progress.js";
 import { renderPrompt, toolSpecs, VERBATIM_PROMPT, type ToolSpec } from "./prompt.js";
 import {
@@ -53,6 +58,7 @@ import {
 	USER_AGENT,
 	type ModelProvider,
 	type ProviderSendContext,
+	type CacheKeepaliveSendOptions,
 } from "./providers/index.js";
 import {
 	appendBatchCheckpointResult,
@@ -75,7 +81,9 @@ import {
 	parseAgentConfig,
 	type AgentConfig,
 	type AgentMeta,
+	type BashExecutionResult,
 	type BashExecutor,
+	type CacheKeepaliveWire,
 	type JsonObject,
 	type JsonValue,
 	type NormalizedModelResponse,
@@ -84,6 +92,7 @@ import {
 	type ResponseImagePart,
 	type StreamEvent,
 	type TurnResult,
+	type UsageDetails,
 } from "./types.js";
 
 export { CORE_VERSION, USER_AGENT };
@@ -577,11 +586,19 @@ export class Agent {
 		requestEnds: number[];
 	} | null = null;
 	private requestEnds: number[] = [];
+	private lastCacheWire: CacheKeepaliveWire | null = null;
+	private cacheStartedAtSec = 0;
+	private lastCacheTokens = 0;
+	private keepaliveCountOnWire = 0;
+	private keepaliveSpentOnWireUsd = 0;
+	private keepaliveDisabled = false;
+	public configuredContextWindow: number | null | undefined;
 	private retryWaitedSec = 0;
 	private failedRequestHistory: string | null = null;
 	private readonly user: string;
 	private configSource: string | null = null;
 	private savedMeta: string | null = null;
+	private diskMetaBeforeReplay: AgentMeta | null = null;
 	private diskTranscriptLen = 0;
 
 	public constructor(options?: AgentOptions) {
@@ -754,6 +771,7 @@ export class Agent {
 		try {
 			const parsed: unknown = JSON.parse(rawText);
 			this.cfg = parseAgentConfig(parsed);
+			this.configuredContextWindow = this.cfg.context_window;
 		} catch (err) {
 			this.notes.push(
 				`[harness] config.json is not valid JSON (${err instanceof Error ? err.message : String(err)}); the previous settings stay in effect.`,
@@ -794,7 +812,18 @@ export class Agent {
 		}
 	}
 
+	private captureLocalTranscriptImages(): JsonObject[] {
+		return captureLocalImages(this.items, {
+			provider: this.provider.name,
+			sessionDir: this.sessionDir,
+			workdir: this.cfg.workdir || "/app",
+			imageMaxBytes: this.cfg.image_max_bytes,
+			allowLocalImage: (path) => this.bashExecutor.allowLocalImage?.(path, this.cfg.workdir, this.sessionDir) ?? true,
+		});
+	}
+
 	public saveTranscript(good: boolean = true): void {
+		this.items = this.captureLocalTranscriptImages();
 		this.meta.transcript_edit_pending = this.editedPending;
 		const transcriptPath = join(this.sessionDir, "transcript.json");
 		const raw = writeJsonAtomic(transcriptPath, { items: this.items });
@@ -825,7 +854,18 @@ export class Agent {
 	}
 
 	private appendUserItem(text: string, images: readonly ResponseImagePart[] = []): void {
-		const item = this.provider.user([{ type: "input_text", text }, ...images]);
+		const rawItem = this.provider.user([{ type: "input_text", text }, ...images]);
+		const item =
+			images.length > 0
+				? (captureLocalImages([rawItem], {
+						provider: this.provider.name,
+						sessionDir: this.sessionDir,
+						workdir: this.cfg.workdir || "/app",
+						imageMaxBytes: this.cfg.image_max_bytes,
+						allowLocalImage: (path) =>
+							this.bashExecutor.allowLocalImage?.(path, this.cfg.workdir, this.sessionDir) ?? true,
+					})[0] ?? rawItem)
+				: rawItem;
 		this.items.push(item);
 		if (this.editedPending) {
 			const good = this.readLastGood();
@@ -878,6 +918,140 @@ export class Agent {
 		this.items = items ?? this.readLastGood() ?? [];
 		this.savedLen = this.items.length;
 		this.diskTranscriptLen = this.items.length;
+		this.diskMetaBeforeReplay = structuredClone(this.meta);
+		this.replayUnaccountedKeepalives(undefined, !existsSync(this.batchCheckpointPath()));
+		return true;
+	}
+
+	private replayUnaccountedKeepalives(fromOffset?: number, persistMeta = true): boolean {
+		const journalPath = join(this.logDir, "journal.jsonl");
+		if (!existsSync(journalPath)) return false;
+		let fileSize: number;
+		try {
+			const st = statSync(journalPath);
+			if (!st.isFile() || st.size === 0) return false;
+			fileSize = st.size;
+		} catch {
+			return false;
+		}
+
+		const currentSeq = this.meta.cache_keepalives ?? 0;
+		const collectFromOffset = (
+			startByte: number,
+			alignToNewline: boolean,
+		): { readonly found: Map<number, JsonObject>; readonly sawCurrentSeq: boolean } => {
+			const found = new Map<number, JsonObject>();
+			let sawCurrentSeq = false;
+			const clampedStart = Math.max(0, Math.min(startByte, fileSize));
+			if (clampedStart >= fileSize) return { found, sawCurrentSeq };
+			let fd: number;
+			try {
+				fd = openSync(journalPath, "r");
+			} catch {
+				return { found, sawCurrentSeq };
+			}
+			try {
+				const chunkSize = 64 * 1024;
+				const buf = Buffer.allocUnsafe(chunkSize);
+				let pos = clampedStart;
+				let carry = "";
+				let skipPartialFirstLine = alignToNewline && clampedStart > 0;
+				const ingestLine = (line: string): void => {
+					if (!line.includes('"cache_keepalive"')) return;
+					try {
+						const parsed: unknown = JSON.parse(line);
+						if (!isJsonObject(parsed) || parsed["kind"] !== "cache_keepalive" || parsed["ok"] !== true) return;
+						const seq = parsed["seq"];
+						if (typeof seq === "number" && Number.isSafeInteger(seq)) {
+							if (currentSeq > 0 && seq === currentSeq) {
+								sawCurrentSeq = true;
+							} else if (seq > currentSeq) {
+								found.set(seq, parsed);
+							}
+						}
+					} catch {
+						// Ignore partial trailing line after crash.
+					}
+				};
+				while (pos < fileSize) {
+					const toRead = Math.min(chunkSize, fileSize - pos);
+					const bytesRead = readSync(fd, buf, 0, toRead, pos);
+					if (bytesRead <= 0) break;
+					pos += bytesRead;
+					carry += buf.subarray(0, bytesRead).toString("utf8");
+					let nl = carry.indexOf("\n");
+					while (nl >= 0) {
+						const line = carry.slice(0, nl);
+						carry = carry.slice(nl + 1);
+						if (skipPartialFirstLine) {
+							skipPartialFirstLine = false;
+						} else {
+							ingestLine(line);
+						}
+						nl = carry.indexOf("\n");
+					}
+				}
+				if (!skipPartialFirstLine && carry.length > 0) {
+					ingestLine(carry);
+				}
+			} finally {
+				closeSync(fd);
+			}
+			return { found, sawCurrentSeq };
+		};
+
+		let pendingBySeq: Map<number, JsonObject>;
+		if (fromOffset !== undefined) {
+			pendingBySeq = collectFromOffset(fromOffset, false).found;
+		} else {
+			const tailWindow = 2 * 1024 * 1024;
+			const tailStart = Math.max(0, fileSize - tailWindow);
+			const tailScan = collectFromOffset(tailStart, tailStart > 0);
+			pendingBySeq = tailScan.found;
+			if (tailStart > 0) {
+				const watermarkEstablished =
+					pendingBySeq.has(currentSeq + 1) || (currentSeq > 0 && tailScan.sawCurrentSeq);
+				if (!watermarkEstablished) {
+					pendingBySeq = collectFromOffset(0, false).found;
+				}
+			}
+		}
+		if (pendingBySeq.size === 0) return false;
+
+		let expectedSeq = currentSeq + 1;
+		if (!pendingBySeq.has(expectedSeq) && fromOffset !== undefined && fromOffset > 0) {
+			pendingBySeq = collectFromOffset(0, false).found;
+		}
+		let appliedAny = false;
+		while (pendingBySeq.has(expectedSeq)) {
+			const rec = pendingBySeq.get(expectedSeq)!;
+			const num = (k: string): number => {
+				const v = rec[k];
+				return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+			};
+			this.meta.input_tokens += num("input_tokens");
+			this.meta.cached_tokens += num("cached_tokens");
+			this.meta.cache_write_tokens += num("cache_write_tokens");
+			this.meta.output_tokens += num("output_tokens");
+			this.meta.reasoning_tokens += num("reasoning_tokens");
+			const rawCost = rec["raw_cost_usd"] ?? rec["cost_usd"];
+			const known = rec["cost_known"] !== false && typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0;
+			if (!known) {
+				this.unknownCostPermanent = true;
+			} else {
+				this.meta.cost_usd = Math.round((this.meta.cost_usd + rawCost) * 1e6) / 1e6;
+				this.meta.cache_keepalive_cost_usd =
+					Math.round(((this.meta.cache_keepalive_cost_usd ?? 0) + rawCost) * 1e6) / 1e6;
+			}
+			this.recomputeCostKnown();
+			this.meta.cache_keepalives = expectedSeq;
+			appliedAny = true;
+			expectedSeq += 1;
+		}
+		if (!appliedAny) return false;
+		if (persistMeta) {
+			this.saveMeta();
+		}
 		return true;
 	}
 
@@ -961,7 +1135,7 @@ export class Agent {
 		if (providerChanged) {
 			const nextProvider = this.providerFactory(this.cfg.provider);
 			if (this.items.length > 0 && !metaChanged) {
-				this.items = convertTranscript(this.items, prevProvider, nextProvider.name);
+				this.items = convertTranscript(this.captureLocalTranscriptImages(), prevProvider, nextProvider.name);
 			}
 			this.provider = nextProvider;
 			this.requestEnds = [];
@@ -971,9 +1145,15 @@ export class Agent {
 		if (configChanged || providerChanged || !this.prompt) this.loadPrompt();
 		if (metaChanged) {
 			this.loadState();
+			if (this.provider.name === "copilot") {
+				this.provider.applyWindow?.(this);
+			}
 			this.contextEst = null;
 			this.requestEnds = [];
 			return true;
+		}
+		if ((configChanged || providerChanged) && this.provider.name === "copilot") {
+			this.provider.applyWindow?.(this);
 		}
 		return configChanged;
 	}
@@ -987,6 +1167,15 @@ export class Agent {
 	}
 
 	private batchCheckpointMeta(): BatchCheckpointMeta {
+		let journalOffset: number | undefined;
+		try {
+			const jSt = statSync(join(this.logDir, "journal.jsonl"), { throwIfNoEntry: false });
+			if (jSt?.isFile()) {
+				journalOffset = jSt.size;
+			}
+		} catch {
+			// Optional journal offset hint.
+		}
 		return {
 			turn: this.meta.turn,
 			model_calls: this.meta.model_calls,
@@ -1001,21 +1190,181 @@ export class Agent {
 			model_latency_s: this.meta.model_latency_s,
 			tool_calls: this.meta.tool_calls,
 			bash_calls: this.meta.bash_calls,
+			cache_keepalives: this.meta.cache_keepalives ?? 0,
+			cache_keepalive_cost_usd: this.meta.cache_keepalive_cost_usd ?? 0,
+			...(journalOffset !== undefined ? { journal_offset: journalOffset } : {}),
 		};
+	}
+
+	private inferLegacyCheckpointKeepaliveWatermark(
+		start: BatchCheckpointStart,
+	): { readonly seq: number; readonly costUsd: number } {
+		const m = start.meta;
+		let bestSeq = 0;
+		let bestCost = 0;
+		if (this.diskMetaBeforeReplay && this.diskMetaBeforeReplay.model_calls <= m.model_calls) {
+			const diskSeq = this.diskMetaBeforeReplay.cache_keepalives ?? 0;
+			if (diskSeq > 0) {
+				bestSeq = diskSeq;
+				bestCost = this.diskMetaBeforeReplay.cache_keepalive_cost_usd ?? 0;
+			}
+		}
+
+		const journalPath = join(this.logDir, "journal.jsonl");
+		if (!existsSync(journalPath)) {
+			return { seq: bestSeq, costUsd: bestCost };
+		}
+		let fileSize: number;
+		try {
+			const st = statSync(journalPath);
+			if (!st.isFile() || st.size === 0) return { seq: bestSeq, costUsd: bestCost };
+			fileSize = st.size;
+		} catch {
+			return { seq: bestSeq, costUsd: bestCost };
+		}
+
+		const callIds = new Set(Array.isArray(start.call_ids) ? start.call_ids.filter(Boolean) : []);
+		const preTurnBySeq = new Map<number, number>();
+		const preToolBySeq = new Map<number, number>();
+		let sawBatchToolCall = false;
+
+		let fd: number;
+		try {
+			fd = openSync(journalPath, "r");
+		} catch {
+			return { seq: bestSeq, costUsd: bestCost };
+		}
+		try {
+			const chunkSize = 64 * 1024;
+			const buf = Buffer.allocUnsafe(chunkSize);
+			let pos = 0;
+			let carry = "";
+			const inspectLine = (line: string): void => {
+				if (!line.includes('"cache_keepalive"') && (callIds.size === 0 || sawBatchToolCall || !line.includes('"tool_call"'))) {
+					return;
+				}
+				try {
+					const parsed: unknown = JSON.parse(line);
+					if (!isJsonObject(parsed)) return;
+					if (!sawBatchToolCall && callIds.size > 0 && parsed["kind"] === "tool_call") {
+						const cid = parsed["call_id"];
+						if (typeof cid === "string" && callIds.has(cid)) {
+							sawBatchToolCall = true;
+						}
+						return;
+					}
+					if (parsed["kind"] !== "cache_keepalive" || parsed["ok"] !== true) return;
+					const seq = parsed["seq"];
+					if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= 0) return;
+					const rawCost = parsed["raw_cost_usd"] ?? parsed["cost_usd"];
+					const cost =
+						parsed["cost_known"] !== false && typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0
+							? rawCost
+							: 0;
+					const turn = parsed["turn"];
+					if (typeof turn === "number" && Number.isFinite(turn) && turn < m.turn) {
+						preTurnBySeq.set(seq, cost);
+					}
+					if (!sawBatchToolCall) {
+						preToolBySeq.set(seq, cost);
+					}
+				} catch {
+					// Ignore partial trailing line.
+				}
+			};
+			while (pos < fileSize) {
+				const toRead = Math.min(chunkSize, fileSize - pos);
+				const bytesRead = readSync(fd, buf, 0, toRead, pos);
+				if (bytesRead <= 0) break;
+				pos += bytesRead;
+				carry += buf.subarray(0, bytesRead).toString("utf8");
+				let nl = carry.indexOf("\n");
+				while (nl >= 0) {
+					inspectLine(carry.slice(0, nl));
+					carry = carry.slice(nl + 1);
+					nl = carry.indexOf("\n");
+				}
+			}
+			if (carry.length > 0) {
+				inspectLine(carry);
+			}
+		} finally {
+			closeSync(fd);
+		}
+
+		const accumulateContiguous = (bySeq: ReadonlyMap<number, number>): { seq: number; cost: number } => {
+			let s = 0;
+			let c = 0;
+			while (bySeq.has(s + 1)) {
+				s += 1;
+				c = Math.round((c + (bySeq.get(s) ?? 0)) * 1e6) / 1e6;
+			}
+			return { seq: s, cost: c };
+		};
+
+		const fromTurn = accumulateContiguous(preTurnBySeq);
+		if (fromTurn.seq > bestSeq) {
+			bestSeq = fromTurn.seq;
+			bestCost = fromTurn.cost;
+		}
+		if (sawBatchToolCall) {
+			const fromTool = accumulateContiguous(preToolBySeq);
+			if (fromTool.seq > bestSeq) {
+				bestSeq = fromTool.seq;
+				bestCost = fromTool.cost;
+			}
+		}
+		return { seq: bestSeq, costUsd: bestCost };
 	}
 
 	private applyCheckpointMeta(start: BatchCheckpointStart, results: readonly BatchCheckpointResult[]): void {
 		const m = start.meta;
 		const last = results.at(-1);
 		const hadNewModelCall = m.model_calls > this.meta.model_calls;
-		this.meta.turn = Math.max(this.meta.turn, m.turn);
-		this.meta.model_calls = Math.max(this.meta.model_calls, m.model_calls);
-		this.meta.input_tokens = Math.max(this.meta.input_tokens, m.input_tokens);
-		this.meta.cached_tokens = Math.max(this.meta.cached_tokens, m.cached_tokens);
-		this.meta.cache_write_tokens = Math.max(this.meta.cache_write_tokens, m.cache_write_tokens);
-		this.meta.output_tokens = Math.max(this.meta.output_tokens, m.output_tokens);
-		this.meta.reasoning_tokens = Math.max(this.meta.reasoning_tokens, m.reasoning_tokens);
-		this.meta.cost_usd = Math.max(this.meta.cost_usd, m.cost_usd);
+		const isLegacyCheckpoint = m.cache_keepalives === undefined && m.journal_offset === undefined;
+		const legacyWatermark = isLegacyCheckpoint ? this.inferLegacyCheckpointKeepaliveWatermark(start) : null;
+		const cpKeepalives = m.cache_keepalives ?? legacyWatermark?.seq ?? 0;
+		const cpKeepaliveCost = m.cache_keepalive_cost_usd ?? legacyWatermark?.costUsd ?? 0;
+		const curKeepalives = this.meta.cache_keepalives ?? 0;
+		const curKeepaliveCost = this.meta.cache_keepalive_cost_usd ?? 0;
+		const postCpKeepaliveDelta = Math.max(0, curKeepaliveCost - cpKeepaliveCost);
+		const expectedMinCostWithCheckpoint = Math.round((m.cost_usd + postCpKeepaliveDelta) * 1e6) / 1e6;
+		const persistedAlreadyContainsCheckpointCall =
+			this.meta.model_calls >= m.model_calls &&
+			this.meta.input_tokens >= m.input_tokens &&
+			this.meta.output_tokens >= m.output_tokens &&
+			(!m.cost_known || !this.meta.cost_known || this.meta.cost_usd >= expectedMinCostWithCheckpoint);
+
+		if (curKeepalives > cpKeepalives && !persistedAlreadyContainsCheckpointCall) {
+			this.meta.turn = Math.max(this.meta.turn, m.turn);
+			this.meta.model_calls = m.model_calls;
+			this.meta.input_tokens = m.input_tokens;
+			this.meta.cached_tokens = m.cached_tokens;
+			this.meta.cache_write_tokens = m.cache_write_tokens;
+			this.meta.output_tokens = m.output_tokens;
+			this.meta.reasoning_tokens = m.reasoning_tokens;
+			this.meta.cost_usd = m.cost_usd;
+			if (cpKeepalives > 0) {
+				this.meta.cache_keepalives = cpKeepalives;
+				this.meta.cache_keepalive_cost_usd = cpKeepaliveCost;
+			} else {
+				delete this.meta.cache_keepalives;
+				delete this.meta.cache_keepalive_cost_usd;
+			}
+		} else {
+			this.meta.turn = Math.max(this.meta.turn, m.turn);
+			this.meta.model_calls = Math.max(this.meta.model_calls, m.model_calls);
+			this.meta.input_tokens = Math.max(this.meta.input_tokens, m.input_tokens);
+			this.meta.cached_tokens = Math.max(this.meta.cached_tokens, m.cached_tokens);
+			this.meta.cache_write_tokens = Math.max(this.meta.cache_write_tokens, m.cache_write_tokens);
+			this.meta.output_tokens = Math.max(this.meta.output_tokens, m.output_tokens);
+			this.meta.reasoning_tokens = Math.max(this.meta.reasoning_tokens, m.reasoning_tokens);
+			this.meta.cost_usd = Math.max(this.meta.cost_usd, m.cost_usd);
+			if (cpKeepalives > curKeepalives) {
+				this.meta.cache_keepalives = cpKeepalives;
+				this.meta.cache_keepalive_cost_usd = Math.max(curKeepaliveCost, cpKeepaliveCost);
+			}
+		}
 		this.meta.model_latency_s = Math.max(this.meta.model_latency_s, m.model_latency_s);
 		if (hadNewModelCall && m.last_context_tokens > 0) {
 			this.meta.last_context_tokens = m.last_context_tokens;
@@ -1027,6 +1376,7 @@ export class Agent {
 		}
 		this.meta.tool_calls = Math.max(this.meta.tool_calls, last?.tool_calls ?? m.tool_calls);
 		this.meta.bash_calls = Math.max(this.meta.bash_calls, last?.bash_calls ?? m.bash_calls);
+		this.replayUnaccountedKeepalives(m.journal_offset ?? 0);
 	}
 
 	private recoverInterruptedBatch(): boolean {
@@ -1191,7 +1541,7 @@ export class Agent {
 	public switchApi(model: string, nextProvider: ProviderName, extraSettings?: Partial<AgentConfig>): void {
 		this.loadTranscriptIfEdited("between turns");
 		const oldName = this.provider.name;
-		const converted = convertTranscript(this.items, oldName, nextProvider);
+		const converted = convertTranscript(this.captureLocalTranscriptImages(), oldName, nextProvider);
 		const beforeLen = this.items.length;
 		const previousModel = this.cfg.model;
 		this.items = converted;
@@ -1201,9 +1551,19 @@ export class Agent {
 			model,
 			provider: nextProvider,
 		};
+		if (extraSettings && "context_window" in extraSettings) {
+			this.configuredContextWindow = extraSettings.context_window ?? null;
+		} else if (this.configuredContextWindow === undefined) {
+			this.configuredContextWindow = this.cfg.context_window;
+		}
 		this.provider = this.providerFactory(nextProvider);
+		if (this.provider.name === "copilot") {
+			this.provider.applyWindow?.(this);
+		}
 		this.loadPrompt();
 		this.requestEnds = [];
+		this.lastCacheWire = null;
+		this.keepaliveDisabled = false;
 		this.editedPending = false;
 		if (beforeLen > 0) {
 			this.notes.push(
@@ -1232,9 +1592,11 @@ export class Agent {
 			typeof this.cfg.context_window === "number"
 				? ` / ${this.cfg.context_window.toLocaleString("en-US")}`
 				: "";
+		const usedTokens =
+			this.cfg.provider === "copilot" && this.contextEst !== null ? this.contextEst : m.last_context_tokens;
 		const elapsedMin = ((Date.now() / 1000 - m.t0) / 60).toFixed(1);
 		return (
-			`[harness] turn ${m.turn} | context ${m.last_context_tokens.toLocaleString("en-US")}${windowStr} tokens | ` +
+			`[harness] turn ${m.turn} | context ${usedTokens.toLocaleString("en-US")}${windowStr} tokens | ` +
 			`total in ${m.input_tokens.toLocaleString("en-US")} (cached ${m.cached_tokens.toLocaleString("en-US")}) ` +
 			`out ${m.output_tokens.toLocaleString("en-US")}${cost} | ${elapsedMin} min elapsed`
 		);
@@ -1244,6 +1606,9 @@ export class Agent {
 		const resumed = this.loadState();
 		this.loadConfig();
 		this.provider = this.providerFactory(this.cfg.provider);
+		if (this.provider.name === "copilot") {
+			this.provider.applyWindow?.(this);
+		}
 		this.loadPrompt();
 		return resumed;
 	}
@@ -1296,7 +1661,16 @@ export class Agent {
 
 		const ctx: ProviderSendContext = {
 			homeDir: this.authStore.root,
+			sessionDir: this.sessionDir,
 			allowLocalImage: (path) => this.bashExecutor.allowLocalImage?.(path, this.cfg.workdir, this.sessionDir) ?? true,
+			...(!summary
+				? {
+						applyProviderWindow: (model: string, limit: number) => {
+							this.meta.copilot_window = { model, limit };
+							this.provider.applyWindow?.(this);
+						},
+					}
+				: {}),
 			cfg: request.cfg,
 			prompt: request.prompt,
 			items: request.items,
@@ -1719,6 +2093,57 @@ export class Agent {
 		this.meta.cost_known = true;
 	}
 
+	public accountKeepaliveUsage(usage: UsageDetails): void {
+		const inp = usage.input_tokens;
+		const cached = usage.input_tokens_details.cached_tokens;
+		const written = usage.input_tokens_details.cache_write_tokens;
+		const out = usage.output_tokens;
+		const reasoning = usage.output_tokens_details.reasoning_tokens;
+		const { costUsd, known } = computeUsageCost({
+			model: this.cfg.model,
+			usage,
+			overridePricing: this.cfg.pricing_per_token,
+			homeDir: this.authStore.root,
+		});
+		// Stop refreshing if the server performed even a partial rewrite or emitted output tokens.
+		const hit = cached >= this.lastCacheTokens && written === 0 && out === 0;
+		if (!hit) {
+			this.lastCacheWire = null;
+		}
+		const seq = (this.meta.cache_keepalives ?? 0) + 1;
+		// Record the uniquely sequenced journal entry before updating meta.json so a crash
+		// between the two writes is deterministically replayed once on resume.
+		this.journal("cache_keepalive", {
+			ok: true,
+			seq,
+			hit,
+			input_tokens: inp,
+			cached_tokens: cached,
+			cache_write_tokens: written,
+			output_tokens: out,
+			reasoning_tokens: reasoning,
+			cost_usd: known ? Math.round(costUsd * 1e6) / 1e6 : null,
+			raw_cost_usd: known ? costUsd : null,
+			cost_known: known,
+		});
+		if (!known) {
+			this.unknownCostPermanent = true;
+		}
+		this.recomputeCostKnown();
+		this.meta.input_tokens += inp;
+		this.meta.cached_tokens += cached;
+		this.meta.cache_write_tokens += written;
+		this.meta.output_tokens += out;
+		this.meta.reasoning_tokens += reasoning;
+		this.meta.cost_usd = Math.round((this.meta.cost_usd + costUsd) * 1e6) / 1e6;
+		this.keepaliveCountOnWire += 1;
+		this.keepaliveSpentOnWireUsd += costUsd;
+		this.meta.cache_keepalives = seq;
+		this.meta.cache_keepalive_cost_usd =
+			Math.round(((this.meta.cache_keepalive_cost_usd ?? 0) + costUsd) * 1e6) / 1e6;
+		this.saveMeta();
+	}
+
 	public accountUsage(resp: NormalizedModelResponse): void {
 		const u = resp.usage;
 		const key = resp.response_id
@@ -1765,7 +2190,14 @@ export class Agent {
 			this.meta.reasoning_tokens += reasoning;
 			this.meta.cost_usd = Math.round((this.meta.cost_usd + costUsd) * 1e6) / 1e6;
 			if (needCall || (key !== null && key === this.lastResponseId)) {
-				this.meta.last_context_tokens = inp;
+				const providerContext =
+					this.cfg.provider === "copilot" &&
+					typeof resp._provider_context_tokens === "number" &&
+					Number.isSafeInteger(resp._provider_context_tokens) &&
+					resp._provider_context_tokens > 0
+						? resp._provider_context_tokens
+						: null;
+				this.meta.last_context_tokens = providerContext ?? inp;
 				this.contextEst = null;
 			}
 
@@ -1788,6 +2220,16 @@ export class Agent {
 			return;
 		}
 
+		if (
+			this.cfg.provider === "copilot" &&
+			typeof resp._provider_context_tokens === "number" &&
+			Number.isSafeInteger(resp._provider_context_tokens) &&
+			resp._provider_context_tokens > 0 &&
+			(needCall || (key !== null && key === this.lastResponseId))
+		) {
+			this.meta.last_context_tokens = resp._provider_context_tokens;
+			this.contextEst = null;
+		}
 		if (key) {
 			this.setAccountedResponse(key, { callCounted: true, usageCounted: false, costKnown: false });
 		} else {
@@ -2045,7 +2487,7 @@ export class Agent {
 		const outputFilePath = this.outPath(callIndex);
 
 		this.onBashStart?.();
-		const execResult = await this.bashExecutor.execute({
+		const execPromise = this.bashExecutor.execute({
 			command: cmd,
 			cwd: this.cfg.workdir || "/app",
 			timeoutSec,
@@ -2054,6 +2496,7 @@ export class Agent {
 			outputFilePath,
 			signal: this.abortController.signal,
 		});
+		const execResult = await this.awaitBashWithKeepalive(execPromise, timeoutSec);
 		this.checkCancel();
 
 		if (this.postBashHook) {
@@ -2080,6 +2523,263 @@ export class Agent {
 			? `[killed after ${timeoutSec}s timeout]`
 			: `[exit ${execResult.exitCode}, ${execResult.durationSec.toFixed(1)}s]`;
 		return (shown.trim() ? `${shown.replace(/\n+$/, "")}\n` : "") + tail;
+	}
+
+	public shiftCacheKeepaliveStart(deltaSec: number): void {
+		this.cacheStartedAtSec += deltaSec;
+	}
+
+	private async awaitBashWithKeepalive(
+		execPromise: Promise<BashExecutionResult>,
+		timeoutSec: number,
+	): Promise<BashExecutionResult> {
+		const interval = this.cfg.cache_keepalive_s;
+		const refreshFn = this.provider.keepalive?.bind(this.provider);
+		if (
+			!this.lastCacheWire ||
+			!refreshFn ||
+			this.keepaliveDisabled ||
+			typeof interval !== "number" ||
+			!(interval > 0 && interval < 300)
+		) {
+			return await execPromise;
+		}
+		const rates = resolveTokenRate({
+			model: this.cfg.model,
+			tokens: this.meta.last_context_tokens,
+			overridePricing: this.cfg.pricing_per_token,
+			homeDir: this.authStore.root,
+		});
+		const readRate = rates?.cached_input ?? 0;
+		const writeRate = rates ? (rates.cache_write ?? rates.input) : 0;
+		if (!rates || !(readRate > 0 && readRate < writeRate)) {
+			return await execPromise;
+		}
+
+		const nowSec = () => performance.now() / 1000;
+		const deadlineSec = nowSec() + timeoutSec;
+		const cap = this.cfg.cache_keepalive_max;
+		const maxRefreshes =
+			typeof cap === "number" && Number.isInteger(cap) ? Math.max(0, cap) : 200;
+		const wireWriteSavings = this.lastCacheTokens * (writeRate - readRate);
+
+		let commandDone = false;
+		const keepaliveAbort = new AbortController();
+		const onParentAbort = () => keepaliveAbort.abort();
+		if (this.abortController.signal.aborted) {
+			keepaliveAbort.abort();
+		} else {
+			this.abortController.signal.addEventListener("abort", onParentAbort, { once: true });
+		}
+
+		const trackedExec = execPromise.finally(() => {
+			commandDone = true;
+			keepaliveAbort.abort();
+		});
+
+		const loopPromise = (async () => {
+			while (this.keepaliveCountOnWire < maxRefreshes) {
+				if (!this.lastCacheWire || commandDone || keepaliveAbort.signal.aborted) {
+					break;
+				}
+				const now = nowSec();
+				const dueSec = Math.max(0, this.cacheStartedAtSec + interval - now);
+				if (dueSec >= deadlineSec - now) {
+					break;
+				}
+				if (dueSec > 0) {
+					const wokeEarly = await new Promise<boolean>((resolve) => {
+						if (commandDone || keepaliveAbort.signal.aborted) {
+							resolve(true);
+							return;
+						}
+						const onAbort = () => {
+							clearTimeout(timer);
+							resolve(true);
+						};
+						const timer = setTimeout(() => {
+							keepaliveAbort.signal.removeEventListener("abort", onAbort);
+							resolve(false);
+						}, dueSec * 1000);
+						timer.unref?.();
+						keepaliveAbort.signal.addEventListener("abort", onAbort, { once: true });
+					});
+					if (wokeEarly || commandDone || keepaliveAbort.signal.aborted || !this.lastCacheWire) {
+						break;
+					}
+				}
+
+				const activeWire = this.lastCacheWire;
+				if (!activeWire) break;
+				const measuredPromptTokens = Math.max(
+					this.lastCacheTokens,
+					activeWire.totalInputTokens ?? 0,
+				);
+				const uncachedTokens = Math.max(0, measuredPromptTokens - this.lastCacheTokens);
+				const expectedHitCost = this.lastCacheTokens * readRate + uncachedTokens * rates.input;
+				if (this.keepaliveSpentOnWireUsd + expectedHitCost >= wireWriteSavings) {
+					break;
+				}
+				if (this.cfg.max_cost_usd !== null || this.cfg.max_session_cost_usd !== null) {
+					const wireByteEstTokens = Math.ceil(Buffer.byteLength(activeWire.body, "utf8") / 3);
+					const reserveTokens = Math.max(measuredPromptTokens, this.meta.last_context_tokens);
+					const probePoints = [
+						0,
+						measuredPromptTokens,
+						reserveTokens,
+						wireByteEstTokens,
+						1_000_000_000,
+					];
+					let worstPerToken = 0;
+					let anyRateMissing = false;
+					for (const probeTokens of probePoints) {
+						const tierRate = resolveTokenRate({
+							model: this.cfg.model,
+							tokens: probeTokens,
+							overridePricing: this.cfg.pricing_per_token,
+							homeDir: this.authStore.root,
+						});
+						if (!tierRate) {
+							anyRateMissing = true;
+							break;
+						}
+						const candidate = Math.max(tierRate.cache_write ?? tierRate.input, tierRate.input);
+						if (candidate > worstPerToken) {
+							worstPerToken = candidate;
+						}
+					}
+					if (anyRateMissing || !(worstPerToken > 0)) {
+						break;
+					}
+					const worstRefreshCost = reserveTokens * worstPerToken;
+					const worstAfterCost = this.meta.cost_usd + worstRefreshCost;
+					if (
+						(this.cfg.max_cost_usd !== null && worstAfterCost > this.cfg.max_cost_usd) ||
+						(this.cfg.max_session_cost_usd !== null && worstAfterCost > this.cfg.max_session_cost_usd)
+					) {
+						break;
+					}
+				}
+				if (nowSec() - this.cacheStartedAtSec >= 300) {
+					break;
+				}
+				if (commandDone || keepaliveAbort.signal.aborted || nowSec() >= deadlineSec) {
+					break;
+				}
+				await this.refreshPromptCache(
+					activeWire,
+					refreshFn,
+					deadlineSec,
+					() => commandDone,
+					keepaliveAbort.signal,
+				);
+			}
+		})().catch((err) => {
+			this.lastCacheWire = null;
+			if (!commandDone && !this.abortController.signal.aborted) {
+				this.log(`prompt cache keep-alive failed (${err instanceof Error ? err.name : "Error"})`);
+			}
+		});
+
+		try {
+			return await trackedExec;
+		} finally {
+			commandDone = true;
+			keepaliveAbort.abort();
+			this.abortController.signal.removeEventListener("abort", onParentAbort);
+			await loopPromise;
+		}
+	}
+
+	private async refreshPromptCache(
+		wire: CacheKeepaliveWire,
+		refreshFn: (wire: CacheKeepaliveWire, options: CacheKeepaliveSendOptions) => Promise<UsageDetails>,
+		deadlineSec: number,
+		isCommandDone: () => boolean,
+		signal: AbortSignal,
+	): Promise<void> {
+		const nowSec = () => performance.now() / 1000;
+		const leftSec = deadlineSec - nowSec();
+		if (leftSec <= 0 || isCommandDone() || signal.aborted) {
+			this.lastCacheWire = null;
+			return;
+		}
+
+		this.cacheStartedAtSec = nowSec();
+		const reqController = new AbortController();
+		const abortedSentinel = Symbol("keepaliveAborted");
+		let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+		const onParentAbort = () => reqController.abort();
+		if (signal.aborted) {
+			reqController.abort();
+		} else {
+			signal.addEventListener("abort", onParentAbort, { once: true });
+		}
+
+		const abortWait = new Promise<typeof abortedSentinel>((resolve) => {
+			if (reqController.signal.aborted || isCommandDone()) {
+				reqController.abort();
+				resolve(abortedSentinel);
+				return;
+			}
+			const finishAbort = () => {
+				if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+				reqController.abort();
+				resolve(abortedSentinel);
+			};
+			reqController.signal.addEventListener("abort", finishAbort, { once: true });
+			deadlineTimer = setTimeout(finishAbort, Math.max(1, leftSec * 1000));
+			deadlineTimer.unref?.();
+		});
+
+		let status: number | null = null;
+		const sendTask = (async (): Promise<UsageDetails | null> => {
+			try {
+				const creds = await resolveConnectionCredentials(this.cfg, this.authStore, {
+					signal: reqController.signal,
+				});
+				if (!creds.token && creds.kind !== "none") {
+					return null;
+				}
+				const timeoutMs = Math.min(Math.max(1_000, this.cfg.stream_idle_timeout_ms), 30_000);
+				return await refreshFn(wire, {
+					token: creds.token,
+					credentialKind: creds.kind,
+					googleQuotaProject: creds.quotaProjectId ?? null,
+					timeoutMs,
+					signal: reqController.signal,
+				});
+			} catch (err) {
+				if (err instanceof HTTPStatusError || err instanceof ModelError) {
+					status = err.status;
+				}
+				return null;
+			}
+		})();
+
+		let outcome: UsageDetails | null | typeof abortedSentinel;
+		try {
+			outcome = await Promise.race([sendTask, abortWait]);
+		} finally {
+			if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+			signal.removeEventListener("abort", onParentAbort);
+			reqController.abort();
+			void sendTask.catch(() => {});
+		}
+
+		if (outcome === abortedSentinel || isCommandDone() || signal.aborted || nowSec() >= deadlineSec) {
+			this.lastCacheWire = null;
+			return;
+		}
+		if (outcome === null) {
+			this.lastCacheWire = null;
+			if (status === 400 || status === 404 || status === 422) {
+				this.keepaliveDisabled = true;
+			}
+			this.journal("cache_keepalive", { ok: false, status });
+			return;
+		}
+		this.accountKeepaliveUsage(outcome);
 	}
 
 	private handleRefusal(resp: NormalizedModelResponse): string | null {
@@ -2152,6 +2852,7 @@ export class Agent {
 			this.items.push(kept.item);
 		}
 		this.meta.status = "idle";
+		this.lastCacheWire = null;
 		this.abortController = new AbortController();
 		this.saveTranscript();
 		this.saveMeta();
@@ -2194,12 +2895,21 @@ export class Agent {
 
 			this.checkCancel();
 			this.loadTranscriptIfEdited();
+			const frozen = this.captureLocalTranscriptImages();
+			if (frozen !== this.items) {
+				this.items = frozen;
+				this.saveTranscript();
+			}
 			this.flushNotes();
 
-			for (const pending of this.takePending()) {
+			const drained = this.takePending();
+			for (const pending of drained) {
 				this.appendUserItem(pending.text, pending.images);
 				this.journal("user", { text: pending.text, queued: true, images: pending.images.length });
 				this.observe({ kind: "delivered", text: pending.text, images: pending.images.length, ...(pending.id === undefined ? {} : { id: pending.id }) });
+			}
+			if (drained.length > 0) {
+				this.saveTranscript();
 			}
 
 			this.meta.turn += 1;
@@ -2238,6 +2948,7 @@ export class Agent {
 				: null;
 
 			this.failedRequestHistory = null;
+			this.lastCacheWire = null;
 			let resp: NormalizedModelResponse;
 			try {
 				resp = await this.callModel();
@@ -2330,6 +3041,18 @@ export class Agent {
 				this.markSteered(resp._steered);
 			}
 			this.accountUsage(resp);
+			if (
+				resp._cache_keepalive &&
+				!this.keepaliveDisabled &&
+				typeof this.cfg.cache_keepalive_s === "number" &&
+				this.cfg.cache_keepalive_s > 0
+			) {
+				this.lastCacheWire = resp._cache_keepalive;
+				this.cacheStartedAtSec = resp._cache_keepalive.startedAtSec;
+				this.lastCacheTokens = resp._cache_keepalive.cachedTokens;
+				this.keepaliveCountOnWire = 0;
+				this.keepaliveSpentOnWireUsd = 0;
+			}
 			overflowCompacted = false;
 			if (usageCheckpoint && resp.usage !== null) {
 				this.meta.compaction_usage = { ...usageCheckpoint, tokens: this.meta.last_context_tokens };
@@ -2481,6 +3204,10 @@ export class Agent {
 				});
 			}
 
+			if (digest.calls.length > 0 && this.cfg.provider === "copilot") {
+				this.contextEst = this.meta.last_context_tokens + estimateTokensForValue(this.items.slice(digestStartIdx));
+			}
+
 			this.loadTranscriptIfEdited("mid-turn");
 			this.flushNotes();
 			if (this.cfg.status_line) {
@@ -2519,6 +3246,7 @@ export class Agent {
 	}
 
 	public finish(status: string, summary: string): void {
+		this.lastCacheWire = null;
 		this.meta.status = status;
 		this.meta.finish_summary = summary;
 		writeFileSync(join(this.logDir, "result.md"), `# ${status}\n\n${summary}\n`, "utf8");
@@ -2581,6 +3309,7 @@ export class Agent {
 		this.meta.finish_summary = summary;
 		delete this.meta.failed_request;
 		this.failedRequestHistory = null;
+		this.lastCacheWire = null;
 		try {
 			writeFileSync(join(this.stateDir, "last_error.txt"), stack, "utf8");
 			this.loadTranscriptIfEdited("mid-turn");

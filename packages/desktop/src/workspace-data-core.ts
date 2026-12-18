@@ -25,7 +25,7 @@ import {
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { isJsonObject, type JsonObject, type SessionId } from "@freehandts/core";
-import { readSettings, sessionInfo, sessionsRootDir, sessionUiDirectory, settingsPath } from "@freehandts/host";
+import { readSettings, safeRemove, sessionInfo, sessionsRootDir, sessionUiDirectory, settingsPath } from "@freehandts/host";
 import { content as parseComposerContent, hasDraftContent } from "./composer-store.js";
 import { liveOwner } from "./history.js";
 import { desktopSessionId } from "./paths.js";
@@ -1646,7 +1646,8 @@ export function cleanupWorkspace(ctx: WorkspaceDataContext, request: CleanupWork
 	if (ctx.hasRunningTerminalInDir(ws.canonicalPath)) {
 		throw new Error("Close terminals in this workspace before removing it.");
 	}
-	rmSync(ws.rawPath, { recursive: true, force: true });
+	const workspacesRoot = workspacesRootDir(ctx.homeDir);
+	safeRemove(workspacesRoot, join(workspacesRoot, ws.id));
 	recordWorkspaceDataDiagnostic("workspace-cleanup", `Removed unowned workspace ${ws.id}`);
 	return {
 		workspaceId: ws.id,

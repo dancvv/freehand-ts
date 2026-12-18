@@ -18,10 +18,12 @@ import { ContextDrawer } from "./context-drawer.js";
 import { ConversationFind } from "./conversation-find.js";
 import { ExternalPanel } from "./external-panel.js";
 import { ComposerEditor, type ComposerImagePreviewRequest, type DraftPreviewRequest } from "./composer-editor.js";
+import { fileExtensionLabel, splitMessageFiles, type ComposerFileAttachment } from "./composer-files-format.js";
 import type { ComposerContent } from "./composer-types.js";
 import { ComposerFilesPopup } from "./composer-files-popup.js";
 import type { ComposerSlashCommand } from "./composer-files-protocol.js";
 import {
+	applyComposerShiftEnterList,
 	composerHints,
 	loadKeymapScheme,
 	resolveGlobalShortcut,
@@ -2321,6 +2323,27 @@ function renderUserImages(sessionId: string | undefined, images: readonly Sessio
 	return strip;
 }
 
+const IMAGE_ONLY_USER_TEXT = "(see the image)";
+
+function renderUserFilePills(
+	files: readonly Extract<ComposerFileAttachment, { readonly kind: "path" }>[],
+): HTMLElement {
+	const strip = node("div", undefined, "user-files");
+	strip.setAttribute("aria-label", t("Attached files", "附加的文件"));
+	for (const file of files) {
+		const pill = node("span", undefined, "user-file-pill");
+		pill.title = file.path;
+		pill.dataset.filePath = file.path;
+		const ext = fileExtensionLabel(file.name);
+		if (ext) {
+			pill.append(node("span", ext, "user-file-badge"));
+		}
+		pill.append(node("span", file.name, "user-file-name"));
+		strip.append(pill);
+	}
+	return strip;
+}
+
 function renderEntry(entry: Entry, streaming = false, actions = messageActions()): HTMLElement {
 	switch (entry.kind) {
 		case "assistant": {
@@ -2334,15 +2357,31 @@ function renderEntry(entry: Entry, streaming = false, actions = messageActions()
 			return message;
 		}
 		case "user": {
-			const message = node("article", undefined, "message user");
+			const { text: cleanedText, files } = splitMessageFiles(entry.text, entry.filePaths);
+			const hasImages = Boolean(entry.images?.length);
+			const hasFiles = files.length > 0;
+			const hasAttachments = hasImages || hasFiles;
+			const visibleText = hasImages && entry.text === IMAGE_ONLY_USER_TEXT ? "" : cleanedText;
+			const message = node("article", undefined, hasAttachments ? "message user has-attachments" : "message user");
 			message.dataset.entryRole = "user";
-			message.dataset.entryFingerprint = fingerprintSourceText("user", entry.text);
+			message.dataset.entryFingerprint = fingerprintSourceText("user", visibleText);
 			message.tabIndex = -1;
-			const body = node("div", entry.text, "message-text");
-			if (/^ {0,3}>/m.test(entry.text)) renderSafeMarkdown(body, entry.text, actions);
-			message.append(node("h2", localizePhrase("You"), "sr-only"), createMessageHeader("user"), body);
-			if (entry.images?.length) {
-				message.append(renderUserImages(actions.session, entry.images));
+			message.append(node("h2", localizePhrase("You"), "sr-only"), createMessageHeader("user"));
+			if (hasAttachments) {
+				const attachments = node("div", undefined, "user-attachments");
+				attachments.dataset.findIgnore = "true";
+				if (entry.images?.length) {
+					attachments.append(renderUserImages(actions.session, entry.images));
+				}
+				if (hasFiles) {
+					attachments.append(renderUserFilePills(files));
+				}
+				message.append(attachments);
+			}
+			if (visibleText || !hasAttachments) {
+				const body = node("div", visibleText, "message-text");
+				if (/^ {0,3}>/m.test(visibleText)) renderSafeMarkdown(body, visibleText, actions);
+				message.append(body);
 			}
 			return message;
 		}
@@ -4066,13 +4105,26 @@ layout.prompt.addEventListener("keydown", (event) => {
 			return;
 		}
 	}
+	const isComposing = composing || event.isComposing || event.keyCode === 229;
+	if (
+		event.key === "Enter" &&
+		event.shiftKey &&
+		!event.ctrlKey &&
+		!event.metaKey &&
+		!event.altKey &&
+		!isComposing &&
+		applyComposerShiftEnterList(layout.prompt)
+	) {
+		event.preventDefault();
+		return;
+	}
 	const action = resolvePromptEnter({
 		key: event.key,
 		shiftKey: event.shiftKey,
 		ctrlKey: event.ctrlKey,
 		metaKey: event.metaKey,
 		altKey: event.altKey,
-		composing: composing || event.isComposing || event.keyCode === 229,
+		composing: isComposing,
 		running: Boolean(sid && running),
 	});
 	if (action === "none") return;

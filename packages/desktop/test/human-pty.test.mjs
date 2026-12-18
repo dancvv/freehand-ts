@@ -51,7 +51,6 @@ function createHarness(sessionsById) {
 
 test("HumanTerminals supports multi-PTY tabs, session isolation, explicit exit codes, restart-in-place, resize, and multi-window survival", async (t) => {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "freehand-human-pty-")));
-	t.after(() => rm(root, { recursive: true, force: true }));
 	const dirA = join(root, "work-a");
 	const dirB = join(root, "work-b");
 	const homeDir = join(root, "home");
@@ -77,7 +76,10 @@ test("HumanTerminals supports multi-PTY tabs, session isolation, explicit exit c
 		[sessB, { workdir: dirB, busy: false, snapshotFailure: null, open: () => { throw new Error("unused"); }, undoTurn: async () => {} }],
 	]);
 	const { hooks, invoke, connectWindow } = createHarness(sessions);
-	t.after(() => hooks.dispose());
+	t.after(async () => {
+		hooks.dispose();
+		await rm(root, { recursive: true, force: true });
+	});
 
 	const win1 = connectWindow();
 	const win2 = connectWindow();
@@ -197,7 +199,6 @@ test("HumanTerminals supports multi-PTY tabs, session isolation, explicit exit c
 
 test("HumanTerminals enforces the 12-terminal service cap while allowing in-place restart of an exited terminal", async (t) => {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "freehand-human-pty-cap-")));
-	t.after(() => rm(root, { recursive: true, force: true }));
 	const dir = join(root, "work");
 	const homeDir = join(root, "home");
 	await Promise.all([mkdir(dir), mkdir(homeDir)]);
@@ -220,7 +221,10 @@ test("HumanTerminals enforces the 12-terminal service cap while allowing in-plac
 		[sid, { workdir: dir, busy: false, snapshotFailure: null, open: () => { throw new Error("unused"); }, undoTurn: async () => {} }],
 	]);
 	const { hooks, invoke, connectWindow } = createHarness(sessions);
-	t.after(() => hooks.dispose());
+	t.after(async () => {
+		hooks.dispose();
+		await rm(root, { recursive: true, force: true });
+	});
 	const win = connectWindow();
 
 	const opened = [];
@@ -350,4 +354,92 @@ test("HumanTerminals reports clean capability errors, never leaks raw import err
 	const real = new HumanTerminals(() => {});
 	t.after(() => real.dispose());
 	assert.deepEqual(await real.availability(), { available: true });
+});
+
+test("HumanTerminals cancels delayed SIGKILL escalation once PTY reports exit during or after close/dispose", async (t) => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "freehand-human-pty-shutdown-")));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const dir = join(root, "work");
+	const homeDir = join(root, "home");
+	await Promise.all([mkdir(dir), mkdir(homeDir)]);
+	const sid = createSession({ cwd: dir, homeDir, interactive: true }).id;
+
+	const spawned = [];
+	let mode = "sync-exit";
+	const importPty = async () => ({
+		spawn: () => {
+			let onExitCb = null;
+			const signals = [];
+			const proc = {
+				mode,
+				signals,
+				onData: () => {},
+				onExit: (cb) => {
+					onExitCb = cb;
+				},
+				write: () => {},
+				resize: () => {},
+				kill: (sig) => {
+					signals.push(sig ?? "DEFAULT");
+					if (proc.mode === "sync-exit" && signals.length === 1) {
+						onExitCb?.({ exitCode: 0, signal: 15 });
+					} else if (proc.mode === "delayed-exit" && signals.length === 1) {
+						setTimeout(() => {
+							onExitCb?.({ exitCode: 0, signal: 15 });
+						}, 15);
+					}
+				},
+			};
+			spawned.push(proc);
+			return proc;
+		},
+	});
+
+	const service = new HumanTerminals(() => {}, importPty);
+	t.after(() => service.dispose());
+
+	// 1. Synchronous exit callback firing inside `pty.kill()` during `close()` must NOT schedule or fire SIGKILL after 150ms.
+	mode = "sync-exit";
+	const t1 = await service.attach({
+		sessionId: sid,
+		resolveWorkdir: () => dir,
+		size: { cols: 80, rows: 24 },
+		start: true,
+		create: true,
+	});
+	assert.ok(t1);
+	service.close(sid, dir, t1.id);
+
+	// 2. Asynchronous exit callback arriving 15ms after `close()` (after session map deletion) cancels the 150ms escalation timer.
+	mode = "delayed-exit";
+	const t2 = await service.attach({
+		sessionId: sid,
+		resolveWorkdir: () => dir,
+		size: { cols: 80, rows: 24 },
+		start: true,
+		create: true,
+	});
+	assert.ok(t2);
+	service.close(sid, dir, t2.id);
+
+	// 3. Unresponsive PTY that ignores the initial terminate signal still escalates to SIGKILL on non-Windows.
+	mode = "hang";
+	const t3 = await service.attach({
+		sessionId: sid,
+		resolveWorkdir: () => dir,
+		size: { cols: 80, rows: 24 },
+		start: true,
+		create: true,
+	});
+	assert.ok(t3);
+	service.dispose();
+
+	await new Promise((resolve) => setTimeout(resolve, 230));
+	assert.deepEqual(spawned[0].signals, ["DEFAULT"], "sync-exiting PTY must receive only the initial kill signal");
+	assert.deepEqual(spawned[1].signals, ["DEFAULT"], "fast-exiting PTY must cancel the 150ms SIGKILL timer");
+	if (windows) {
+		assert.deepEqual(spawned[2].signals, ["DEFAULT"]);
+	} else {
+		assert.deepEqual(spawned[2].signals, ["DEFAULT", "SIGKILL"], "unresponsive PTY must still escalate to SIGKILL");
+	}
 });

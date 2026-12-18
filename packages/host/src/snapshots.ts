@@ -2,25 +2,46 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
+	type BigIntStats,
 	chmodSync,
+	closeSync,
+	constants,
 	copyFileSync,
 	existsSync,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	realpathSync,
 	renameSync,
 	rmdirSync,
 	rmSync,
 	statSync,
+	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensurePrivateHome, freehandHome, isJsonObject, withFileLock } from "@freehandts/core";
+import { resolveSystemGitBinary } from "./linked-worktree.js";
+import {
+	checkWithinRoot,
+	disposeRegisteredPendingCleanup,
+	getVaultWrapperOnlyCleanupId,
+	inspectNativeDirectoryIdentity,
+	OutsideRootError,
+	type PersistedSafeWriteCleanup,
+	probeDirectoryCaseInsensitive,
+	retrySafeWriteCleanup,
+	SafeWriteAbortCleanupError,
+	safeRemove,
+	safeWriteBytes,
+} from "./safepath.js";
 
 const SNAPSHOT_TIMEOUT_MS = 30_000;
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -49,10 +70,25 @@ const GIT_IDENTITY_ARGS = [
 	"commit.gpgsign=false",
 ] as const;
 
+export interface SnapshotErrorOptions {
+	readonly cause?: unknown;
+	readonly pendingCleanupPath?: string;
+	readonly cleanupError?: Error;
+}
+
 export class SnapshotError extends Error {
-	public constructor(message: string) {
-		super(message);
+	public readonly pendingCleanupPath?: string;
+	public readonly cleanupError?: Error;
+
+	public constructor(message: string, options?: SnapshotErrorOptions) {
+		super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
 		this.name = "SnapshotError";
+		if (options?.pendingCleanupPath !== undefined) {
+			this.pendingCleanupPath = options.pendingCleanupPath;
+		}
+		if (options?.cleanupError !== undefined) {
+			this.cleanupError = options.cleanupError;
+		}
 	}
 }
 
@@ -273,10 +309,15 @@ function sameExistingInode(left: string, right: string): boolean | null {
 
 function swapCase(name: string): string {
 	let out = "";
-	for (const ch of name) {
-		const lower = ch.toLowerCase();
-		const upper = ch.toUpperCase();
-		out += ch === lower ? upper : lower;
+	for (let i = 0; i < name.length; i += 1) {
+		const code = name.charCodeAt(i);
+		if (code >= 0x41 && code <= 0x5a) {
+			out += String.fromCharCode(code + 0x20);
+		} else if (code >= 0x61 && code <= 0x7a) {
+			out += String.fromCharCode(code - 0x20);
+		} else {
+			out += name[i]!;
+		}
 	}
 	return out;
 }
@@ -286,13 +327,23 @@ function swapCase(name: string): string {
  * Checks up to 200 entries by looking up each entry under its case-swapped name, falling back to `folder` itself.
  */
 export function ignoresCase(folder: string): boolean {
+	const folderSt = statSync(folder, { bigint: true, throwIfNoEntry: false });
+	if (!folderSt || !folderSt.isDirectory()) {
+		return false;
+	}
 	let entries: string[];
 	try {
 		entries = readdirSync(folder).slice(0, 200).map((name) => join(folder, name));
 	} catch {
 		return false;
 	}
-	for (const candidate of [...entries, folder]) {
+	const isLinuxHost = process.platform === "linux" || existsSync("/proc/self/fd");
+	const parentSt = lstatSync(dirname(folder), { bigint: true, throwIfNoEntry: false });
+	const canCheckFolderInParent =
+		!isLinuxHost &&
+		Boolean(parentSt && !parentSt.isSymbolicLink() && parentSt.isDirectory() && parentSt.dev === folderSt.dev);
+	const candidates = canCheckFolderInParent ? [...entries, folder] : entries;
+	for (const candidate of candidates) {
 		const base = basename(candidate);
 		const swapped = swapCase(base);
 		if (swapped === base) continue;
@@ -304,12 +355,65 @@ export function ignoresCase(folder: string): boolean {
 		}
 		try {
 			const other = lstatSync(join(dirname(candidate), swapped), { bigint: true });
-			return own.dev === other.dev && own.ino === other.ino;
+			if (own.dev === other.dev && own.ino === other.ino) {
+				if (own.isDirectory() || own.nlink === 1n) {
+					return true;
+				}
+				continue;
+			}
+			let stillThere = false;
+			try {
+				const again = lstatSync(candidate, { bigint: true });
+				stillThere = again.dev === own.dev && again.ino === own.ino;
+			} catch {
+				stillThere = false;
+			}
+			if (stillThere) return false;
 		} catch {
-			return false;
+			let stillThere = false;
+			try {
+				const again = lstatSync(candidate, { bigint: true });
+				stillThere = again.dev === own.dev && again.ino === own.ino;
+			} catch {
+				stillThere = false;
+			}
+			if (stillThere) return false;
 		}
 	}
-	return false;
+	return probeDirectoryCaseInsensitive(folder);
+}
+
+function writeAtomicExclusiveUtf8(targetPath: string, content: string): void {
+	const temp = `${targetPath}.${randomUUID()}.tmp`;
+	const fd = openSync(
+		temp,
+		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+		0o600,
+	);
+	let fdOpen = true;
+	let renamed = false;
+	try {
+		writeFileSync(fd, content, "utf8");
+		closeSync(fd);
+		fdOpen = false;
+		renameSync(temp, targetPath);
+		renamed = true;
+	} finally {
+		if (fdOpen) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Already closed.
+			}
+		}
+		if (!renamed) {
+			try {
+				unlinkSync(temp);
+			} catch {
+				// Already renamed or removed.
+			}
+		}
+	}
 }
 
 function directoryIsCaseInsensitive(dirPath: string): boolean {
@@ -415,7 +519,7 @@ function computeLineCounts(oldBytes: Uint8Array, newBytes: Uint8Array): { readon
 		writeFileSync(oldFile, oldBytes);
 		writeFileSync(newFile, newBytes);
 		const res = spawnSync(
-			"git",
+			resolveSystemGitBinary(),
 			[...SAFE_GIT_ARGS, "diff", "--no-index", "--numstat", "--", oldFile, newFile],
 			{
 				env: cleanGitEnv(),
@@ -451,6 +555,16 @@ function checkRestorePaths(workdir: string, changes: readonly FileChange[]): voi
 	try {
 		for (const [status, path] of changes) {
 			const target = join(workdir, path);
+			const relTarget = relative(workdir, resolve(target));
+			if (
+				!relTarget ||
+				relTarget === ".." ||
+				relTarget.startsWith(`..${sep}`) ||
+				isAbsolute(relTarget) ||
+				path.split("/").some((part) => part === "" || part === "." || part === "..")
+			) {
+				throw new SnapshotError(`Cannot restore files: ${path} lies outside ${workdir}. No files were changed; checkpoints were kept.`);
+			}
 			let directory = workdir;
 			for (const component of path.split("/").slice(0, -1)) {
 				directory = join(directory, component);
@@ -500,15 +614,71 @@ export function snapshotStoreForWorkdir(workdir: string, homeDir: string = freeh
 	return storePath(physicalPath(workdir), homeDir);
 }
 
-function hasCheckpoint(repo: string, commit: string): boolean {
+function hasCheckpoint(
+	repo: string,
+	commit: string,
+	gitBin: string = resolveSystemGitBinary(),
+	timeoutMs: number = SNAPSHOT_TIMEOUT_MS,
+): boolean {
 	if (!existsSync(join(repo, "HEAD"))) return false;
 	try {
-		execFileSync("git", [...SAFE_GIT_ARGS, `--git-dir=${repo}`, "cat-file", "-e", `${commit}^{commit}`],
-			{ stdio: "ignore", env: cleanGitEnv(), timeout: 5000 });
+		execFileSync(gitBin, [...SAFE_GIT_ARGS, `--git-dir=${repo}`, "cat-file", "-e", `${commit}^{commit}`],
+			{ stdio: "ignore", env: cleanGitEnv(), timeout: timeoutMs });
 		return true;
-	} catch {
+	} catch (err) {
+		const code = err && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
+		const killed = err && typeof err === "object" && "killed" in err ? (err as { killed?: unknown }).killed : undefined;
+		const signal = err && typeof err === "object" && "signal" in err ? (err as { signal?: unknown }).signal : undefined;
+		if (code === "ETIMEDOUT" || (killed === true && signal === "SIGTERM")) {
+			const secs = Math.max(1, Math.round(timeoutMs / 1000));
+			throw new SnapshotTimeout(`snapshot took longer than ${secs}s (too many files?)`);
+		}
 		return false;
 	}
+}
+
+const PENDING_CLEANUP_EXCLUDE_START = "# --- pending-safe-write-cleanups-start ---";
+const PENDING_CLEANUP_EXCLUDE_END = "# --- pending-safe-write-cleanups-end ---";
+
+interface PersistedSnapshotCleanupRecord {
+	readonly relPath: string;
+	readonly txRelPath: string | null;
+	readonly entryName: string;
+	readonly txName: string | null;
+	readonly markerOnly?: boolean;
+	readonly parentDev?: string;
+	readonly parentIno?: string;
+	readonly txParentDev?: string;
+	readonly txParentIno?: string;
+	readonly winParentId?: string;
+	readonly txWinParentId?: string;
+	readonly winEntryId?: string | null;
+	readonly winTxEntryId?: string | null;
+	readonly entryDev?: string | null;
+	readonly entryIno?: string | null;
+	readonly txEntryDev?: string | null;
+	readonly txEntryIno?: string | null;
+}
+
+function isTxOnlyRemainingCleanupError(err: unknown): boolean {
+	return Boolean(
+		err &&
+			typeof err === "object" &&
+			"txOnlyRemaining" in err &&
+			(err as { txOnlyRemaining?: unknown }).txOnlyRemaining === true,
+	);
+}
+
+function isPersistedSnapshotCleanupRecord(value: unknown): value is PersistedSnapshotCleanupRecord {
+	if (!isJsonObject(value)) return false;
+	return (
+		typeof value["relPath"] === "string" &&
+		value["relPath"].length > 0 &&
+		(value["txRelPath"] === null || typeof value["txRelPath"] === "string") &&
+		typeof value["entryName"] === "string" &&
+		value["entryName"].length > 0 &&
+		(value["txName"] === null || typeof value["txName"] === "string")
+	);
 }
 
 export class Snapshots {
@@ -517,7 +687,7 @@ export class Snapshots {
 	private readonly overwrittenPath: string;
 	private readonly sharedStore: string;
 	private readonly homeDir: string;
-	private readonly gitBin: string;
+	private readonly customGitBin: string | undefined;
 	private readonly timeoutMs: number;
 	private readonly lockTimeoutMs: number;
 	private permanentDisabled = false;
@@ -538,7 +708,7 @@ export class Snapshots {
 		const session = physicalPath(options.sessionDir);
 		const home = options.homeDir ?? freehandHome();
 		this.homeDir = home;
-		this.gitBin = options.gitBin ?? "git";
+		this.customGitBin = options.gitBin;
 		this.timeoutMs = options.timeoutMs ?? SNAPSHOT_TIMEOUT_MS;
 		this.lockTimeoutMs = options.lockTimeoutMs ?? 15_000;
 		this.workdir = physicalPath(options.workdir);
@@ -613,24 +783,17 @@ export class Snapshots {
 			return;
 		}
 		mkdirSync(dirname(this.overwrittenPath), { recursive: true });
-		const temp = `${this.overwrittenPath}.${randomUUID()}.tmp`;
-		try {
-			writeFileSync(
-				temp,
-				`${JSON.stringify({
-					commit: backup.commit,
-					...(backup.baseCommit ? { baseCommit: backup.baseCommit } : {}),
-					paths: [...backup.paths],
-					...(backup.backupCases && Object.keys(backup.backupCases).length > 0 ? { backupCases: backup.backupCases } : {}),
-					...(backup.baseCases && Object.keys(backup.baseCases).length > 0 ? { baseCases: backup.baseCases } : {}),
-					workdir: this.workdir,
-				}, null, 1)}\n`,
-				{ mode: 0o600, flag: "wx" },
-			);
-			renameSync(temp, this.overwrittenPath);
-		} finally {
-			rmSync(temp, { force: true });
-		}
+		writeAtomicExclusiveUtf8(
+			this.overwrittenPath,
+			`${JSON.stringify({
+				commit: backup.commit,
+				...(backup.baseCommit ? { baseCommit: backup.baseCommit } : {}),
+				paths: [...backup.paths],
+				...(backup.backupCases && Object.keys(backup.backupCases).length > 0 ? { backupCases: backup.backupCases } : {}),
+				...(backup.baseCases && Object.keys(backup.baseCases).length > 0 ? { baseCases: backup.baseCases } : {}),
+				workdir: this.workdir,
+			}, null, 1)}\n`,
+		);
 	}
 
 	private createCommitFromTree(treeSha: string, message: string, parentCommit?: string): string {
@@ -682,6 +845,10 @@ export class Snapshots {
 			if (path !== this.workdir && physicalPath(path) === this.workdir && hasCheckpoint(repo, first)) return repo;
 		}
 		return this.sharedStore;
+	}
+
+	private get gitBin(): string {
+		return this.customGitBin ?? resolveSystemGitBinary();
 	}
 
 	private isCaseInsensitive(): boolean {
@@ -897,13 +1064,7 @@ export class Snapshots {
 	}
 
 	private saveEntries(entries: readonly SnapshotCheckpoint[]): void {
-		const temp = `${this.indexPath}.${randomUUID()}.tmp`;
-		try {
-			writeFileSync(temp, `${JSON.stringify(entries, null, 1)}\n`, { mode: 0o600, flag: "wx" });
-			renameSync(temp, this.indexPath);
-		} finally {
-			rmSync(temp, { force: true });
-		}
+		writeAtomicExclusiveUtf8(this.indexPath, `${JSON.stringify(entries, null, 1)}\n`);
 	}
 
 	private ensureRepoInitialized(): void {
@@ -921,7 +1082,7 @@ export class Snapshots {
 
 	private borrowProjectObjects(): void {
 		try {
-			const common = execFileSync("git", [...SAFE_GIT_ARGS, "rev-parse", "--git-common-dir"], {
+			const common = execFileSync(resolveSystemGitBinary(), [...SAFE_GIT_ARGS, "rev-parse", "--git-common-dir"], {
 				cwd: this.workdir,
 				env: cleanGitEnv(),
 				encoding: "utf8",
@@ -954,7 +1115,7 @@ export class Snapshots {
 	private syncProjectExclusions(): boolean {
 		let output: string;
 		try {
-			output = execFileSync("git", [...SAFE_GIT_ARGS, "rev-parse", "--show-prefix", "--git-path", "info/exclude"], {
+			output = execFileSync(resolveSystemGitBinary(), [...SAFE_GIT_ARGS, "rev-parse", "--show-prefix", "--git-path", "info/exclude"], {
 				cwd: this.workdir, env: cleanGitEnv(), encoding: "utf8", timeout: 5_000,
 				stdio: ["ignore", "pipe", "ignore"],
 			});
@@ -974,7 +1135,7 @@ export class Snapshots {
 		if (!paths.length) return new Set();
 		// When working in a subdirectory, root-relative patterns need Git's original
 		// worktree context. Ask Git which visible paths match instead of copying them.
-		const result = spawnSync("git", [...SAFE_GIT_ARGS, "check-ignore", "--no-index", "--stdin", "-z"], {
+		const result = spawnSync(resolveSystemGitBinary(), [...SAFE_GIT_ARGS, "check-ignore", "--no-index", "--stdin", "-z"], {
 			cwd: this.workdir, env: cleanGitEnv(), encoding: "utf8", timeout: 5_000,
 			input: `${paths.join("\0")}\0`, maxBuffer: 32 * 1024 * 1024,
 		});
@@ -1032,16 +1193,1332 @@ export class Snapshots {
 		return nestedRepoAdded;
 	}
 
+	private get pendingCleanupsPath(): string {
+		return join(this.gitDir, "pending-cleanups.json");
+	}
+
+	private readPendingCleanupRecords(): PersistedSnapshotCleanupRecord[] {
+		if (!existsSync(this.pendingCleanupsPath)) return [];
+		try {
+			const raw: unknown = JSON.parse(readFileSync(this.pendingCleanupsPath, "utf8"));
+			if (!Array.isArray(raw)) return [];
+			return raw.filter(isPersistedSnapshotCleanupRecord);
+		} catch {
+			return [];
+		}
+	}
+
+	private isVerifiedVaultHoldingOriginal(
+		vaultFullPath: string,
+		vaultLstat: BigIntStats,
+		expOrigDev: string,
+		expOrigIno: string,
+	): boolean {
+		if (vaultLstat.isSymbolicLink() || !vaultLstat.isDirectory()) {
+			return false;
+		}
+		let vfd = -1;
+		try {
+			vfd = openSync(
+				vaultFullPath,
+				constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0),
+			);
+			const vst = fstatSync(vfd, { bigint: true });
+			const myUid = typeof process.geteuid === "function" ? BigInt(process.geteuid()) : vst.uid;
+			if (!vst.isDirectory() || vst.dev !== vaultLstat.dev || vst.ino !== vaultLstat.ino || vst.uid !== myUid) {
+				return false;
+			}
+			const listTarget = process.platform === "linux" ? `/proc/self/fd/${vfd}` : vaultFullPath;
+			const kids = readdirSync(listTarget).filter((n) => n && n !== "." && n !== "..");
+			if (kids.length !== 1) {
+				return false;
+			}
+			const inner = kids[0]!;
+			if (!inner.startsWith(".fht-safe-") || !inner.endsWith(".tmp")) {
+				return false;
+			}
+			const innerTarget =
+				process.platform === "linux" ? `/proc/self/fd/${vfd}/${inner}` : join(vaultFullPath, inner);
+			const ist = lstatSync(innerTarget, { bigint: true, throwIfNoEntry: false });
+			if (!ist) {
+				return false;
+			}
+			const postVst = lstatSync(vaultFullPath, { bigint: true, throwIfNoEntry: false });
+			if (
+				!postVst ||
+				postVst.isSymbolicLink() ||
+				!postVst.isDirectory() ||
+				postVst.dev !== vst.dev ||
+				postVst.ino !== vst.ino
+			) {
+				return false;
+			}
+			return String(ist.dev) === expOrigDev && String(ist.ino) === expOrigIno;
+		} catch {
+			return false;
+		} finally {
+			if (vfd >= 0) {
+				try {
+					closeSync(vfd);
+				} catch {
+					// Already closed.
+				}
+			}
+		}
+	}
+
+	private isVerifiedPrimaryCleanupEntryAtPath(
+		entryFullPath: string,
+		est: BigIntStats | undefined,
+		rec: PersistedSnapshotCleanupRecord,
+	): boolean {
+		if (est === undefined) {
+			return false;
+		}
+		if (rec.markerOnly && (est.isSymbolicLink() || !est.isFile())) {
+			return false;
+		}
+		if (!rec.entryDev || !rec.entryIno) {
+			return true;
+		}
+		if (String(est.dev) === rec.entryDev && String(est.ino) === rec.entryIno) {
+			return true;
+		}
+		if (!rec.markerOnly && rec.entryName.startsWith(".fht-vlt-") && rec.entryName.endsWith(".d")) {
+			return this.isVerifiedVaultHoldingOriginal(entryFullPath, est, rec.entryDev, rec.entryIno);
+		}
+		return false;
+	}
+
+	private collectVerifiedPendingArtifactRelPaths(rec: PersistedSnapshotCleanupRecord): readonly string[] {
+		const out: string[] = [];
+		const slashIdx = rec.relPath.lastIndexOf("/");
+		const recDir = slashIdx >= 0 ? rec.relPath.slice(0, slashIdx) : "";
+		const recParentFull = recDir ? join(this.workdir, ...recDir.split("/")) : this.workdir;
+		const recEntryFull = join(this.workdir, ...rec.relPath.split("/"));
+		const est = lstatSync(recEntryFull, { bigint: true, throwIfNoEntry: false });
+		if (est !== undefined) {
+			let parentOk = true;
+			if (rec.parentDev && rec.parentIno) {
+				const pst = lstatSync(recParentFull, { bigint: true, throwIfNoEntry: false });
+				parentOk = Boolean(
+					pst &&
+						!pst.isSymbolicLink() &&
+						pst.isDirectory() &&
+						String(pst.dev) === rec.parentDev &&
+						String(pst.ino) === rec.parentIno,
+				);
+			}
+			const hasId = Boolean(rec.entryDev && rec.entryIno);
+			const verifiedPrimary = hasId
+				? this.isVerifiedPrimaryCleanupEntryAtPath(recEntryFull, est, rec)
+				: parentOk && (!rec.markerOnly || (!est.isSymbolicLink() && est.isFile()));
+			if (parentOk && verifiedPrimary) {
+				out.push(rec.relPath);
+			}
+		}
+
+		if (rec.txName && rec.txRelPath) {
+			const txSlash = rec.txRelPath.lastIndexOf("/");
+			const txDir = txSlash >= 0 ? rec.txRelPath.slice(0, txSlash) : "";
+			const txParentFull = txDir ? join(this.workdir, ...txDir.split("/")) : this.workdir;
+			const txFull = join(this.workdir, ...rec.txRelPath.split("/"));
+			const tst = lstatSync(txFull, { bigint: true, throwIfNoEntry: false });
+			if (tst !== undefined && !tst.isSymbolicLink() && tst.isFile()) {
+				const effTxParentDev = rec.txParentDev ?? rec.parentDev;
+				const effTxParentIno = rec.txParentIno ?? rec.parentIno;
+				let txParentOk = true;
+				if (effTxParentDev && effTxParentIno) {
+					const tpst = lstatSync(txParentFull, { bigint: true, throwIfNoEntry: false });
+					txParentOk = Boolean(
+						tpst &&
+							!tpst.isSymbolicLink() &&
+							tpst.isDirectory() &&
+							String(tpst.dev) === effTxParentDev &&
+							String(tpst.ino) === effTxParentIno,
+					);
+				}
+				const txIdOk =
+					!rec.txEntryDev ||
+					!rec.txEntryIno ||
+					(String(tst.dev) === rec.txEntryDev && String(tst.ino) === rec.txEntryIno);
+				if (txParentOk && txIdOk) {
+					out.push(rec.txRelPath);
+				}
+			}
+		}
+		return out;
+	}
+
+	private writePendingCleanupRecords(records: readonly PersistedSnapshotCleanupRecord[]): void {
+		if (records.length === 0) {
+			rmSync(this.pendingCleanupsPath, { force: true });
+			this.syncPendingCleanupExcludeBlock([]);
+			return;
+		}
+		if (this.gitDir === this.sharedStore) {
+			ensurePrivateHome(this.homeDir);
+		}
+		mkdirSync(this.gitDir, { recursive: true });
+		writeAtomicExclusiveUtf8(this.pendingCleanupsPath, `${JSON.stringify(records, null, 1)}\n`);
+		const rules: string[] = [];
+		for (const rec of records) {
+			for (const verifiedRel of this.collectVerifiedPendingArtifactRelPaths(rec)) {
+				if (!/[\r\n]/.test(verifiedRel)) {
+					rules.push(`/${escapeGitignoreLiteral(verifiedRel)}`);
+				}
+			}
+		}
+		this.syncPendingCleanupExcludeBlock(rules);
+	}
+
+	private syncPendingCleanupExcludeBlock(rules: readonly string[]): void {
+		const infoDir = join(this.gitDir, "info");
+		if (!existsSync(join(this.gitDir, "HEAD")) && !existsSync(infoDir) && rules.length === 0) {
+			return;
+		}
+		mkdirSync(infoDir, { recursive: true });
+		const excludePath = join(infoDir, "exclude");
+		const existing = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+		const lines = existing === "" ? [] : existing.replace(/\r\n/g, "\n").split("\n");
+		if (lines.length > 0 && lines.at(-1) === "") {
+			lines.pop();
+		}
+		const kept: string[] = [];
+		let insideBlock = false;
+		for (const line of lines) {
+			if (line === PENDING_CLEANUP_EXCLUDE_START) {
+				insideBlock = true;
+				continue;
+			}
+			if (line === PENDING_CLEANUP_EXCLUDE_END) {
+				insideBlock = false;
+				continue;
+			}
+			if (!insideBlock) {
+				kept.push(line);
+			}
+		}
+		const uniqueRules = [...new Set(rules)].filter(Boolean);
+		if (uniqueRules.length > 0) {
+			kept.push(PENDING_CLEANUP_EXCLUDE_START, ...uniqueRules, PENDING_CLEANUP_EXCLUDE_END);
+		}
+		const nextContent = kept.length > 0 ? `${kept.join("\n")}\n` : "";
+		if (nextContent === existing) return;
+		writeAtomicExclusiveUtf8(excludePath, nextContent);
+	}
+
+	private toWorkdirRelPath(targetPath: string, entryName: string): string | null {
+		let parentPhys: string;
+		try {
+			parentPhys = physicalPath(dirname(targetPath));
+		} catch {
+			parentPhys = resolve(dirname(targetPath));
+		}
+		const candidate = join(parentPhys, entryName);
+		const rel = relative(this.workdir, candidate);
+		if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+			return null;
+		}
+		const normalized = rel.split(sep).join("/");
+		if (normalized.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+			return null;
+		}
+		return normalized;
+	}
+
+	private pendingCleanupSearchBudget = 65_536;
+
+	private searchWorktreeForPendingCleanup(rec: {
+		readonly entryName: string;
+		readonly txName: string | null;
+		readonly txRelPath?: string | null;
+		readonly markerOnly?: boolean;
+		readonly parentDev?: string;
+		readonly parentIno?: string;
+		readonly txParentDev?: string;
+		readonly txParentIno?: string;
+		readonly entryDev?: string | null;
+		readonly entryIno?: string | null;
+		readonly txEntryDev?: string | null;
+		readonly txEntryIno?: string | null;
+	}): {
+		readonly status: "completed" | "inconclusive";
+		readonly parentRelDir: string | null;
+		readonly txParentRelDir: string | null;
+		readonly matchedEntry: {
+			readonly relPath: string;
+			readonly entryName: string;
+			readonly parentDev: string;
+			readonly parentIno: string;
+		} | null;
+		readonly matchedTxEntry: {
+			readonly relPath: string;
+			readonly entryName: string;
+			readonly parentDev: string;
+			readonly parentIno: string;
+		} | null;
+		readonly matchedArtifactRelPaths: readonly string[];
+	} {
+		const rootSt = lstatSync(this.workdir, { bigint: true, throwIfNoEntry: false });
+		if (!rootSt || rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+			return {
+				status: "inconclusive",
+				parentRelDir: null,
+				txParentRelDir: null,
+				matchedEntry: null,
+				matchedTxEntry: null,
+				matchedArtifactRelPaths: [],
+			};
+		}
+		const rootDev = String(rootSt.dev);
+		const rootIno = String(rootSt.ino);
+		const wantParent = Boolean(rec.parentDev && rec.parentIno);
+		const effTxParentDev = rec.txParentDev ?? rec.parentDev;
+		const effTxParentIno = rec.txParentIno ?? rec.parentIno;
+		const wantTxParent = Boolean(effTxParentDev && effTxParentIno);
+		let parentRelDir: string | null =
+			wantParent && rootDev === rec.parentDev && rootIno === rec.parentIno ? "" : null;
+		let txParentRelDir: string | null =
+			wantTxParent && rootDev === effTxParentDev && rootIno === effTxParentIno ? "" : null;
+		let matchedEntry: {
+			readonly relPath: string;
+			readonly entryName: string;
+			readonly parentDev: string;
+			readonly parentIno: string;
+		} | null = null;
+		let matchedTxEntry: {
+			readonly relPath: string;
+			readonly entryName: string;
+			readonly parentDev: string;
+			readonly parentIno: string;
+		} | null = null;
+		const matchedArtifactRelPaths = new Set<string>();
+		const seenDirs = new Set<string>([`${rootDev}:${rootIno}`]);
+		const queue: Array<{
+			readonly dirPath: string;
+			readonly relDir: string;
+			readonly dev: string;
+			readonly ino: string;
+			readonly dirName?: string;
+			readonly parentDev?: string;
+			readonly parentIno?: string;
+		}> = [{ dirPath: this.workdir, relDir: "", dev: rootDev, ino: rootIno }];
+		let visited = 0;
+		let exhausted = false;
+		let hadReadError = false;
+		const budget = Math.max(1, this.pendingCleanupSearchBudget);
+
+		while (queue.length > 0) {
+			if (visited >= budget) {
+				exhausted = true;
+				break;
+			}
+			const cur = queue.shift()!;
+			visited += 1;
+			let names: string[];
+			try {
+				names = readdirSync(cur.dirPath);
+			} catch {
+				hadReadError = true;
+				continue;
+			}
+			const nonDotCount = names.filter((n) => n && n !== "." && n !== "..").length;
+			for (const name of names) {
+				if (!name || name === "." || name === ".." || name === ".git") continue;
+				const subPath = join(cur.dirPath, name);
+				const nextRel = cur.relDir ? `${cur.relDir}/${name}` : name;
+				let st: ReturnType<typeof lstatSync>;
+				try {
+					st = lstatSync(subPath, { bigint: true, throwIfNoEntry: false });
+				} catch {
+					hadReadError = true;
+					continue;
+				}
+				if (!st) continue;
+				const stDev = String(st.dev);
+				const stIno = String(st.ino);
+				if (
+					rec.entryDev &&
+					rec.entryIno &&
+					stDev === rec.entryDev &&
+					stIno === rec.entryIno &&
+					(!rec.markerOnly || (!st.isSymbolicLink() && st.isFile()))
+				) {
+					const insideOwnedVaultWrapper =
+						!rec.markerOnly &&
+						cur.dirName !== undefined &&
+						cur.parentDev !== undefined &&
+						cur.parentIno !== undefined &&
+						cur.dirName.startsWith(".fht-vlt-") &&
+						cur.dirName.endsWith(".d") &&
+						name.startsWith(".fht-safe-") &&
+						name.endsWith(".tmp") &&
+						nonDotCount === 1;
+					if (insideOwnedVaultWrapper) {
+						matchedArtifactRelPaths.add(cur.relDir);
+						matchedArtifactRelPaths.add(nextRel);
+						if (matchedEntry === null) {
+							matchedEntry = {
+								relPath: cur.relDir,
+								entryName: cur.dirName!,
+								parentDev: cur.parentDev!,
+								parentIno: cur.parentIno!,
+							};
+						}
+					} else {
+						matchedArtifactRelPaths.add(nextRel);
+						if (matchedEntry === null) {
+							matchedEntry = {
+								relPath: nextRel,
+								entryName: name,
+								parentDev: cur.dev,
+								parentIno: cur.ino,
+							};
+						}
+					}
+				} else if (
+					!rec.entryDev &&
+					!rec.entryIno &&
+					rec.entryName.length > 0 &&
+					name === rec.entryName &&
+					(!rec.markerOnly || (!st.isSymbolicLink() && st.isFile())) &&
+					(!wantParent || (cur.dev === rec.parentDev && cur.ino === rec.parentIno))
+				) {
+					matchedArtifactRelPaths.add(nextRel);
+				}
+				if (rec.txEntryDev && rec.txEntryIno) {
+					if (!st.isSymbolicLink() && st.isFile() && stDev === rec.txEntryDev && stIno === rec.txEntryIno) {
+						matchedArtifactRelPaths.add(nextRel);
+						if (matchedTxEntry === null || nextRel === rec.txRelPath) {
+							matchedTxEntry = {
+								relPath: nextRel,
+								entryName: name,
+								parentDev: cur.dev,
+								parentIno: cur.ino,
+							};
+						}
+					}
+				} else if (
+					rec.txName &&
+					name === rec.txName &&
+					!st.isSymbolicLink() &&
+					st.isFile() &&
+					(!wantTxParent || (cur.dev === effTxParentDev && cur.ino === effTxParentIno))
+				) {
+					matchedArtifactRelPaths.add(nextRel);
+					if (matchedTxEntry === null || nextRel === rec.txRelPath) {
+						matchedTxEntry = {
+							relPath: nextRel,
+							entryName: name,
+							parentDev: cur.dev,
+							parentIno: cur.ino,
+						};
+					}
+				}
+				if (st.isSymbolicLink() || !st.isDirectory()) continue;
+				if (parentRelDir === null && wantParent && stDev === rec.parentDev && stIno === rec.parentIno) {
+					parentRelDir = nextRel;
+				}
+				if (txParentRelDir === null && wantTxParent && stDev === effTxParentDev && stIno === effTxParentIno) {
+					txParentRelDir = nextRel;
+				}
+				const dirId = `${stDev}:${stIno}`;
+				if (seenDirs.has(dirId)) continue;
+				seenDirs.add(dirId);
+				queue.push({
+					dirPath: subPath,
+					relDir: nextRel,
+					dev: stDev,
+					ino: stIno,
+					dirName: name,
+					parentDev: cur.dev,
+					parentIno: cur.ino,
+				});
+			}
+		}
+
+		return {
+			status: exhausted || hadReadError ? "inconclusive" : "completed",
+			parentRelDir,
+			txParentRelDir,
+			matchedEntry,
+			matchedTxEntry,
+			matchedArtifactRelPaths: [...matchedArtifactRelPaths],
+		};
+	}
+
+	private locateParentRelDirByIdentity(
+		parentDev: string,
+		parentIno: string,
+	): { readonly status: "found"; readonly relDir: string } | { readonly status: "absent_verified" } | { readonly status: "inconclusive" } {
+		const res = this.searchWorktreeForPendingCleanup({
+			entryName: "",
+			txName: null,
+			parentDev,
+			parentIno,
+		});
+		if (res.parentRelDir !== null) {
+			return { status: "found", relDir: res.parentRelDir };
+		}
+		return res.status === "completed" ? { status: "absent_verified" } : { status: "inconclusive" };
+	}
+
+	private recordPendingCleanup(item: PersistedSafeWriteCleanup): void {
+		const entryName = item.entryName || basename(item.path);
+		let relPath = this.toWorkdirRelPath(item.path, entryName);
+		if (!relPath && item.parentDev && item.parentIno) {
+			const located = this.locateParentRelDirByIdentity(item.parentDev, item.parentIno);
+			if (located.status === "found") {
+				relPath = located.relDir ? `${located.relDir}/${entryName}` : entryName;
+			}
+		}
+		if (!relPath) return;
+		const slashIdx = relPath.lastIndexOf("/");
+		const relDir = slashIdx >= 0 ? relPath.slice(0, slashIdx) : "";
+		const txName = item.txName && item.txName.length > 0 ? item.txName : null;
+		const txRelPath = txName ? (relDir ? `${relDir}/${txName}` : txName) : null;
+		const record: PersistedSnapshotCleanupRecord = {
+			relPath,
+			txRelPath,
+			entryName,
+			txName,
+			...(item.markerOnly ? { markerOnly: true } : {}),
+			...(item.parentDev ? { parentDev: item.parentDev } : {}),
+			...(item.parentIno ? { parentIno: item.parentIno } : {}),
+			...(txName && item.parentDev ? { txParentDev: item.parentDev } : {}),
+			...(txName && item.parentIno ? { txParentIno: item.parentIno } : {}),
+			...(item.winParentId ? { winParentId: item.winParentId } : {}),
+			...(txName && item.winParentId ? { txWinParentId: item.winParentId } : {}),
+			...(item.winEntryId !== undefined ? { winEntryId: item.winEntryId } : {}),
+			...(item.winTxEntryId !== undefined ? { winTxEntryId: item.winTxEntryId } : {}),
+			...(item.entryDev !== undefined ? { entryDev: item.entryDev } : {}),
+			...(item.entryIno !== undefined ? { entryIno: item.entryIno } : {}),
+			...(item.txEntryDev !== undefined ? { txEntryDev: item.txEntryDev } : {}),
+			...(item.txEntryIno !== undefined ? { txEntryIno: item.txEntryIno } : {}),
+		};
+		const list = this.readPendingCleanupRecords();
+		const idx = list.findIndex((existing) => existing.relPath === record.relPath);
+		if (idx >= 0) {
+			list[idx] = record;
+		} else {
+			list.push(record);
+		}
+		this.writePendingCleanupRecords(list);
+	}
+
+	private runGitWithStdin(
+		args: readonly string[],
+		input: string,
+		extraEnv?: Readonly<Record<string, string>>,
+	): string {
+		const caseArgs = this.isCaseInsensitive() ? (["-c", "core.ignorecase=true"] as const) : ([] as const);
+		const res = spawnSync(
+			this.gitBin,
+			[
+				...SAFE_GIT_ARGS,
+				...caseArgs,
+				`--git-dir=${this.gitDir}`,
+				`--work-tree=${this.workdir}`,
+				...GIT_IDENTITY_ARGS,
+				...args,
+			],
+			{
+				cwd: this.workdir,
+				env: cleanGitEnv(extraEnv),
+				input,
+				encoding: "utf8",
+				timeout: this.timeoutMs,
+				maxBuffer: 32 * 1024 * 1024,
+			},
+		);
+		if (res.error) {
+			const code = "code" in res.error ? (res.error as NodeJS.ErrnoException).code : undefined;
+			if (code === "ENOENT") {
+				this.permanentDisabled = true;
+				throw new SnapshotError("git is not installed");
+			}
+			if (code === "ETIMEDOUT") {
+				this.clearStaleIndexLock();
+				const secs = Math.max(1, Math.round(this.timeoutMs / 1000));
+				throw new SnapshotTimeout(`snapshot took longer than ${secs}s (too many files?)`);
+			}
+			throw new SnapshotError(res.error.message.trim().slice(0, 500) || "git snapshot command failed");
+		}
+		if (res.signal === "SIGTERM" && res.status === null) {
+			this.clearStaleIndexLock();
+			const secs = Math.max(1, Math.round(this.timeoutMs / 1000));
+			throw new SnapshotTimeout(`snapshot took longer than ${secs}s (too many files?)`);
+		}
+		if (res.status !== 0) {
+			const msg = String(res.stderr ?? "");
+			const errors = msg.split(/\r?\n/).filter((line) => /^(?:error|fatal):/.test(line));
+			throw new SnapshotError((errors.length ? errors.join("\n") : msg).trim().slice(0, 500) || "git snapshot command failed");
+		}
+		return String(res.stdout ?? "");
+	}
+
+	private inspectWinDirectoryIdentity(targetDir: string): string | null {
+		return inspectNativeDirectoryIdentity(this.workdir, targetDir);
+	}
+
+	private buildRelocatedCleanupRecord(
+		rec: PersistedSnapshotCleanupRecord,
+		matchedEntry: {
+			readonly relPath: string;
+			readonly entryName: string;
+			readonly parentDev: string;
+			readonly parentIno: string;
+		},
+		nextTxRelPath: string | null,
+	): PersistedSnapshotCleanupRecord {
+		const effTxParentDev = rec.txParentDev ?? rec.parentDev;
+		const effTxParentIno = rec.txParentIno ?? rec.parentIno;
+		const effTxWinParentId = rec.txWinParentId ?? rec.winParentId;
+		const parentChanged =
+			matchedEntry.parentDev !== rec.parentDev || matchedEntry.parentIno !== rec.parentIno;
+		let nextWinParentId: string | undefined = rec.winParentId;
+		if (parentChanged) {
+			nextWinParentId = undefined;
+			if (rec.winParentId || process.platform === "win32") {
+				const slashIdx = matchedEntry.relPath.lastIndexOf("/");
+				const newParentRel = slashIdx >= 0 ? matchedEntry.relPath.slice(0, slashIdx) : "";
+				const newParentFull = newParentRel ? join(this.workdir, ...newParentRel.split("/")) : this.workdir;
+				const inspected = this.inspectWinDirectoryIdentity(newParentFull);
+				if (inspected) {
+					const postSt = lstatSync(newParentFull, { bigint: true, throwIfNoEntry: false });
+					const postEst = lstatSync(join(newParentFull, matchedEntry.entryName), {
+						bigint: true,
+						throwIfNoEntry: false,
+					});
+					const parentMatches = Boolean(
+						postSt &&
+							!postSt.isSymbolicLink() &&
+							postSt.isDirectory() &&
+							String(postSt.dev) === matchedEntry.parentDev &&
+							String(postSt.ino) === matchedEntry.parentIno,
+					);
+					const entryMatches = Boolean(
+						postEst &&
+							(!rec.entryDev ||
+								!rec.entryIno ||
+								(String(postEst.dev) === rec.entryDev && String(postEst.ino) === rec.entryIno)),
+					);
+					if (parentMatches && entryMatches) {
+						nextWinParentId = inspected;
+					}
+				}
+			}
+		}
+		const {
+			winParentId: _oldWinParentId,
+			txWinParentId: _oldTxWinParentId,
+			txParentDev: _oldTxParentDev,
+			txParentIno: _oldTxParentIno,
+			...baseRec
+		} = rec;
+		return {
+			...baseRec,
+			relPath: matchedEntry.relPath,
+			entryName: matchedEntry.entryName,
+			parentDev: matchedEntry.parentDev,
+			parentIno: matchedEntry.parentIno,
+			...(nextWinParentId ? { winParentId: nextWinParentId } : {}),
+			...(rec.txName && effTxParentDev ? { txParentDev: effTxParentDev } : {}),
+			...(rec.txName && effTxParentIno ? { txParentIno: effTxParentIno } : {}),
+			...(rec.txName && effTxWinParentId ? { txWinParentId: effTxWinParentId } : {}),
+			txRelPath: nextTxRelPath,
+		};
+	}
+
+	private isTxVerifiedAtRecordedPath(rec: PersistedSnapshotCleanupRecord): boolean {
+		if (!rec.txName) return true;
+		if (!rec.txRelPath) return false;
+		const txSlash = rec.txRelPath.lastIndexOf("/");
+		const txDir = txSlash >= 0 ? rec.txRelPath.slice(0, txSlash) : "";
+		const txParentFull = txDir ? join(this.workdir, ...txDir.split("/")) : this.workdir;
+		const effTxParentDev = rec.txParentDev ?? rec.parentDev;
+		const effTxParentIno = rec.txParentIno ?? rec.parentIno;
+		if (effTxParentDev && effTxParentIno) {
+			const tpst = lstatSync(txParentFull, { bigint: true, throwIfNoEntry: false });
+			if (
+				!tpst ||
+				tpst.isSymbolicLink() ||
+				!tpst.isDirectory() ||
+				String(tpst.dev) !== effTxParentDev ||
+				String(tpst.ino) !== effTxParentIno
+			) {
+				return false;
+			}
+		}
+		const txFull = join(this.workdir, ...rec.txRelPath.split("/"));
+		const tst = lstatSync(txFull, { bigint: true, throwIfNoEntry: false });
+		if (!tst || tst.isSymbolicLink() || !tst.isFile()) {
+			return false;
+		}
+		if (rec.txEntryDev && rec.txEntryIno) {
+			if (String(tst.dev) !== rec.txEntryDev || String(tst.ino) !== rec.txEntryIno) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private applyRelocatedTxMatch(
+		rec: PersistedSnapshotCleanupRecord,
+		matchedTxEntry: {
+			readonly relPath: string;
+			readonly entryName: string;
+			readonly parentDev: string;
+			readonly parentIno: string;
+		} | null,
+		txParentRelDir: string | null,
+	): PersistedSnapshotCleanupRecord {
+		if (!rec.txName && !(rec.txEntryDev && rec.txEntryIno)) {
+			return rec;
+		}
+		if (matchedTxEntry !== null) {
+			const effTxParentDev = rec.txParentDev ?? rec.parentDev;
+			const effTxParentIno = rec.txParentIno ?? rec.parentIno;
+			const effTxWinParentId = rec.txWinParentId ?? rec.winParentId;
+			const txParentChanged =
+				matchedTxEntry.parentDev !== effTxParentDev || matchedTxEntry.parentIno !== effTxParentIno;
+			let nextTxWinParentId: string | undefined = effTxWinParentId;
+			if (txParentChanged) {
+				nextTxWinParentId = undefined;
+				if (effTxWinParentId || process.platform === "win32") {
+					const slashIdx = matchedTxEntry.relPath.lastIndexOf("/");
+					const newParentRel = slashIdx >= 0 ? matchedTxEntry.relPath.slice(0, slashIdx) : "";
+					const newParentFull = newParentRel ? join(this.workdir, ...newParentRel.split("/")) : this.workdir;
+					const inspected = this.inspectWinDirectoryIdentity(newParentFull);
+					if (inspected) {
+						const postSt = lstatSync(newParentFull, { bigint: true, throwIfNoEntry: false });
+						const postEst = lstatSync(join(newParentFull, matchedTxEntry.entryName), {
+							bigint: true,
+							throwIfNoEntry: false,
+						});
+						const parentMatches = Boolean(
+							postSt &&
+								!postSt.isSymbolicLink() &&
+								postSt.isDirectory() &&
+								String(postSt.dev) === matchedTxEntry.parentDev &&
+								String(postSt.ino) === matchedTxEntry.parentIno,
+						);
+						const entryMatches = Boolean(
+							postEst &&
+								!postEst.isSymbolicLink() &&
+								postEst.isFile() &&
+								(!rec.txEntryDev ||
+									!rec.txEntryIno ||
+									(String(postEst.dev) === rec.txEntryDev && String(postEst.ino) === rec.txEntryIno)),
+						);
+						if (parentMatches && entryMatches) {
+							nextTxWinParentId = inspected;
+						}
+					}
+				}
+			}
+			const {
+				txWinParentId: _oldTxWinParentId,
+				txParentDev: _oldTxParentDev,
+				txParentIno: _oldTxParentIno,
+				...baseRec
+			} = rec;
+			return {
+				...baseRec,
+				txName: matchedTxEntry.entryName,
+				txRelPath: matchedTxEntry.relPath,
+				txParentDev: matchedTxEntry.parentDev,
+				txParentIno: matchedTxEntry.parentIno,
+				...(nextTxWinParentId ? { txWinParentId: nextTxWinParentId } : {}),
+			};
+		}
+		if (rec.txName && txParentRelDir !== null) {
+			const nextTxRelPath = txParentRelDir ? `${txParentRelDir}/${rec.txName}` : rec.txName;
+			if (nextTxRelPath !== rec.txRelPath) {
+				return {
+					...rec,
+					txRelPath: nextTxRelPath,
+				};
+			}
+		}
+		return rec;
+	}
+
+	private buildMarkerOnlyCleanupRecord(
+		rec: PersistedSnapshotCleanupRecord,
+		txRelOverride?: string,
+	): PersistedSnapshotCleanupRecord {
+		const txName = rec.txName!;
+		const effTxParentDev = rec.txParentDev ?? rec.parentDev;
+		const effTxParentIno = rec.txParentIno ?? rec.parentIno;
+		const effTxWinParentId = rec.txWinParentId ?? rec.winParentId;
+		const fallbackDir = rec.relPath.includes("/") ? rec.relPath.slice(0, rec.relPath.lastIndexOf("/")) : "";
+		const txRel = txRelOverride ?? rec.txRelPath ?? (fallbackDir ? `${fallbackDir}/${txName}` : txName);
+		const txEntryDev: string | null = rec.txEntryDev ?? null;
+		const txEntryIno: string | null = rec.txEntryIno ?? null;
+		return {
+			relPath: txRel,
+			txRelPath: null,
+			entryName: txName,
+			txName: null,
+			markerOnly: true,
+			...(effTxParentDev ? { parentDev: effTxParentDev } : {}),
+			...(effTxParentIno ? { parentIno: effTxParentIno } : {}),
+			...(effTxWinParentId ? { winParentId: effTxWinParentId } : {}),
+			winEntryId: rec.winTxEntryId ?? null,
+			winTxEntryId: rec.winTxEntryId ?? null,
+			entryDev: txEntryDev,
+			entryIno: txEntryIno,
+			txEntryDev,
+			txEntryIno,
+		};
+	}
+
+	private verifyAndRefreshPendingCleanupPathsBeforeStage(): {
+		readonly activeRecords: readonly PersistedSnapshotCleanupRecord[];
+		readonly allExcludedRelPaths: readonly string[];
+	} {
+		const records = this.readPendingCleanupRecords();
+		if (records.length === 0) {
+			return { activeRecords: [], allExcludedRelPaths: [] };
+		}
+		let recordsChanged = false;
+		const refreshed: PersistedSnapshotCleanupRecord[] = [];
+		const excludedSet = new Set<string>();
+
+		for (const rec of records) {
+			let cur = rec;
+			const slashIdx = cur.relPath.lastIndexOf("/");
+			const recDir = slashIdx >= 0 ? cur.relPath.slice(0, slashIdx) : "";
+			const recParentFull = recDir ? join(this.workdir, ...recDir.split("/")) : this.workdir;
+			const recEntryFull = join(this.workdir, ...cur.relPath.split("/"));
+
+			let verifiedAtRecordedPath = false;
+			if (cur.parentDev && cur.parentIno) {
+				const pst = lstatSync(recParentFull, { bigint: true, throwIfNoEntry: false });
+				if (
+					pst &&
+					!pst.isSymbolicLink() &&
+					pst.isDirectory() &&
+					String(pst.dev) === cur.parentDev &&
+					String(pst.ino) === cur.parentIno
+				) {
+					const est = lstatSync(recEntryFull, { bigint: true, throwIfNoEntry: false });
+					const entryMatches = this.isVerifiedPrimaryCleanupEntryAtPath(recEntryFull, est, cur);
+					if (entryMatches && this.isTxVerifiedAtRecordedPath(cur)) {
+						verifiedAtRecordedPath = true;
+					}
+				}
+			} else {
+				const est = lstatSync(recEntryFull, { bigint: true, throwIfNoEntry: false });
+				const entryMatches = this.isVerifiedPrimaryCleanupEntryAtPath(recEntryFull, est, cur);
+				if (entryMatches && this.isTxVerifiedAtRecordedPath(cur)) {
+					verifiedAtRecordedPath = true;
+				}
+			}
+
+			if (!verifiedAtRecordedPath) {
+				const scan = this.searchWorktreeForPendingCleanup(cur);
+				let candidate = cur;
+				if (scan.matchedEntry !== null) {
+					candidate = this.buildRelocatedCleanupRecord(candidate, scan.matchedEntry, candidate.txRelPath);
+					for (const extra of scan.matchedArtifactRelPaths) {
+						excludedSet.add(extra);
+					}
+				} else if (scan.parentRelDir !== null) {
+					const nextRelPath = scan.parentRelDir ? `${scan.parentRelDir}/${candidate.entryName}` : candidate.entryName;
+					if (nextRelPath !== candidate.relPath) {
+						candidate = {
+							...candidate,
+							relPath: nextRelPath,
+						};
+					}
+					for (const extra of scan.matchedArtifactRelPaths) {
+						excludedSet.add(extra);
+					}
+					const locatedEntryFull = join(this.workdir, ...candidate.relPath.split("/"));
+					const locatedEst = lstatSync(locatedEntryFull, { bigint: true, throwIfNoEntry: false });
+					const entryConfirmedHere = this.isVerifiedPrimaryCleanupEntryAtPath(
+						locatedEntryFull,
+						locatedEst,
+						candidate,
+					);
+					if (!entryConfirmedHere && scan.status === "inconclusive") {
+						throw new SnapshotError(
+							"Cannot capture snapshot while relocated pending cleanup artifacts could not be exhaustively verified.",
+						);
+					}
+				} else if (scan.status === "inconclusive") {
+					throw new SnapshotError(
+						"Cannot capture snapshot while unlocated pending cleanup artifacts could not be proven absent from worktree.",
+					);
+				} else {
+					for (const extra of scan.matchedArtifactRelPaths) {
+						excludedSet.add(extra);
+					}
+				}
+				if (cur.txEntryDev && cur.txEntryIno && scan.matchedTxEntry === null && scan.status === "inconclusive") {
+					throw new SnapshotError(
+						"Cannot capture snapshot while relocated pending cleanup artifacts could not be exhaustively verified.",
+					);
+				}
+				candidate = this.applyRelocatedTxMatch(candidate, scan.matchedTxEntry, scan.txParentRelDir);
+				if (
+					candidate.relPath !== cur.relPath ||
+					candidate.entryName !== cur.entryName ||
+					candidate.parentDev !== cur.parentDev ||
+					candidate.parentIno !== cur.parentIno ||
+					candidate.winParentId !== cur.winParentId ||
+					candidate.txName !== cur.txName ||
+					candidate.txRelPath !== cur.txRelPath ||
+					candidate.txParentDev !== cur.txParentDev ||
+					candidate.txParentIno !== cur.txParentIno ||
+					candidate.txWinParentId !== cur.txWinParentId
+				) {
+					cur = candidate;
+					recordsChanged = true;
+				}
+			}
+
+			refreshed.push(cur);
+			for (const verifiedRel of this.collectVerifiedPendingArtifactRelPaths(cur)) {
+				excludedSet.add(verifiedRel);
+			}
+		}
+
+		if (recordsChanged) {
+			this.writePendingCleanupRecords(refreshed);
+		} else {
+			const verifiedRules: string[] = [];
+			for (const rel of excludedSet) {
+				if (!/[\r\n]/.test(rel)) {
+					verifiedRules.push(`/${escapeGitignoreLiteral(rel)}`);
+				}
+			}
+			this.syncPendingCleanupExcludeBlock(verifiedRules);
+		}
+		return {
+			activeRecords: refreshed,
+			allExcludedRelPaths: [...excludedSet],
+		};
+	}
+
+	private stageWorktreeExcludingPendingCleanups(extraEnv?: Readonly<Record<string, string>>): void {
+		const { allExcludedRelPaths } = this.verifyAndRefreshPendingCleanupPathsBeforeStage();
+		if (allExcludedRelPaths.length === 0) {
+			this.runGit(["add", "-A"], extraEnv);
+			return;
+		}
+		const excludeBlockSet = new Set<string>();
+		for (const relPath of allExcludedRelPaths) {
+			if (!/[\r\n]/.test(relPath)) excludeBlockSet.add(relPath);
+		}
+		const literalSpecs: string[] = [];
+		const unignoredCandidates: string[] = [];
+		for (const relPath of allExcludedRelPaths) {
+			literalSpecs.push(`:(literal)${relPath}`);
+			if (/[\r\n]/.test(relPath) || !excludeBlockSet.has(relPath)) {
+				unignoredCandidates.push(relPath);
+			}
+		}
+		let alreadyIgnored = new Set<string>();
+		if (unignoredCandidates.length > 0) {
+			const checkRes = spawnSync(
+				this.gitBin,
+				[
+					...SAFE_GIT_ARGS,
+					`--git-dir=${this.gitDir}`,
+					`--work-tree=${this.workdir}`,
+					"check-ignore",
+					"--stdin",
+					"-z",
+				],
+				{
+					cwd: this.workdir,
+					env: cleanGitEnv(extraEnv),
+					input: `${unignoredCandidates.join("\0")}\0`,
+					encoding: "utf8",
+					timeout: this.timeoutMs,
+					maxBuffer: 32 * 1024 * 1024,
+				},
+			);
+			if (checkRes.status === 0 && checkRes.stdout) {
+				alreadyIgnored = new Set(checkRes.stdout.split("\0").filter(Boolean));
+			}
+		}
+		const dynamicExcludeSpecs = unignoredCandidates
+			.filter((p) => !alreadyIgnored.has(p))
+			.map((p) => `:(exclude,literal)${p}`);
+		if (dynamicExcludeSpecs.length === 0) {
+			this.runGit(["add", "-A"], extraEnv);
+		} else {
+			this.runGitWithStdin(
+				["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+				`${[".", ...dynamicExcludeSpecs].join("\0")}\0`,
+				extraEnv,
+			);
+		}
+		this.runGitWithStdin(
+			["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"],
+			`${literalSpecs.join("\0")}\0`,
+			extraEnv,
+		);
+		const leaked = this.runGit(["ls-files", "-z", "--", ...literalSpecs], extraEnv);
+		if (leaked.split("\0").some(Boolean)) {
+			throw new SnapshotError("Cannot capture snapshot while internal pending cleanup artifacts remain staged.");
+		}
+	}
+
+	private retireSeparateTxOrKeepMarker(
+		rec: PersistedSnapshotCleanupRecord,
+		remaining: PersistedSnapshotCleanupRecord[],
+	): boolean {
+		if (!rec.txName) return true;
+		let markerRec = this.buildMarkerOnlyCleanupRecord(rec);
+		const hasOwnedTxId = Boolean((markerRec.entryDev && markerRec.entryIno) || markerRec.winEntryId);
+		const tryCleanupMarkerRecord = (target: PersistedSnapshotCleanupRecord): void => {
+			const fullPath = join(this.workdir, ...target.relPath.split("/"));
+			disposeRegisteredPendingCleanup({
+				path: fullPath,
+				entryDev: target.entryDev,
+				entryIno: target.entryIno,
+				winEntryId: target.winEntryId,
+			});
+			retrySafeWriteCleanup(this.workdir, {
+				path: fullPath,
+				entryName: target.entryName,
+				txName: null,
+				markerOnly: true,
+				parentDev: target.parentDev,
+				parentIno: target.parentIno,
+				winParentId: target.winParentId,
+				winEntryId: target.winEntryId ?? null,
+				winTxEntryId: target.winTxEntryId ?? null,
+				entryDev: target.entryDev ?? null,
+				entryIno: target.entryIno ?? null,
+				txEntryDev: target.entryDev ?? null,
+				txEntryIno: target.entryIno ?? null,
+			});
+		};
+
+		try {
+			tryCleanupMarkerRecord(markerRec);
+			return true;
+		} catch (txErr) {
+			const txCode =
+				txErr && typeof txErr === "object" && "code" in txErr && typeof (txErr as { code?: unknown }).code === "string"
+					? (txErr as { code: string }).code
+					: "";
+			const txOutcome =
+				txErr &&
+				typeof txErr === "object" &&
+				"cleanupOutcome" in txErr &&
+				typeof (txErr as { cleanupOutcome?: unknown }).cleanupOutcome === "string"
+					? (txErr as { cleanupOutcome: string }).cleanupOutcome
+					: "";
+			if (txCode === "ENOENT" && (txOutcome === "entry_missing" || txOutcome === "entry_replaced" || txOutcome === "parent_unlocated")) {
+				if (!hasOwnedTxId) {
+					if (txOutcome === "entry_missing" || txOutcome === "entry_replaced") {
+						return true;
+					}
+					remaining.push(markerRec);
+					return false;
+				}
+				if (markerRec.entryDev && markerRec.entryIno) {
+					const scan = this.searchWorktreeForPendingCleanup(markerRec);
+					if (scan.matchedEntry !== null) {
+						markerRec = this.buildRelocatedCleanupRecord(markerRec, scan.matchedEntry, null);
+						try {
+							tryCleanupMarkerRecord(markerRec);
+							return true;
+						} catch {
+							remaining.push(markerRec);
+							return false;
+						}
+					}
+					if (scan.parentRelDir !== null) {
+						const nextRelPath = scan.parentRelDir ? `${scan.parentRelDir}/${markerRec.entryName}` : markerRec.entryName;
+						if (nextRelPath !== markerRec.relPath) {
+							markerRec = { ...markerRec, relPath: nextRelPath };
+						}
+					}
+				}
+				remaining.push(markerRec);
+				return false;
+			}
+			remaining.push(markerRec);
+			return false;
+		}
+	}
+
+	private syncPendingCleanups(): number {
+		const records = this.readPendingCleanupRecords();
+		if (records.length === 0) {
+			this.syncPendingCleanupExcludeBlock([]);
+			return 0;
+		}
+		const remaining: PersistedSnapshotCleanupRecord[] = [];
+		let cleanedCount = 0;
+		for (const rec of records) {
+			const effTxParentDev = rec.txParentDev ?? rec.parentDev;
+			const effTxParentIno = rec.txParentIno ?? rec.parentIno;
+			const effTxWinParentId = rec.txWinParentId ?? rec.winParentId;
+			const slashIdx = rec.relPath.lastIndexOf("/");
+			const recDir = slashIdx >= 0 ? rec.relPath.slice(0, slashIdx) : "";
+			const expectedSameDirTxRel = rec.txName ? (recDir ? `${recDir}/${rec.txName}` : rec.txName) : null;
+			const txSharesParent =
+				Boolean(rec.txName) &&
+				rec.txRelPath === expectedSameDirTxRel &&
+				(!effTxParentDev || (effTxParentDev === rec.parentDev && effTxParentIno === rec.parentIno)) &&
+				(!effTxWinParentId || (Boolean(rec.winParentId) && effTxWinParentId === rec.winParentId));
+			const txBundledInPlace = txSharesParent && this.isTxVerifiedAtRecordedPath(rec);
+			const primaryFullPath = join(this.workdir, ...rec.relPath.split("/"));
+			if (rec.txName && !txBundledInPlace) {
+				disposeRegisteredPendingCleanup({
+					path: primaryFullPath,
+					entryDev: rec.entryDev,
+					entryIno: rec.entryIno,
+					winEntryId: rec.winEntryId,
+				});
+			}
+			try {
+				retrySafeWriteCleanup(this.workdir, {
+					path: primaryFullPath,
+					entryName: rec.entryName,
+					txName: txBundledInPlace ? rec.txName : null,
+					...(rec.markerOnly ? { markerOnly: true } : {}),
+					parentDev: rec.parentDev,
+					parentIno: rec.parentIno,
+					winParentId: rec.winParentId,
+					winEntryId: rec.winEntryId,
+					winTxEntryId: rec.winTxEntryId,
+					entryDev: rec.entryDev,
+					entryIno: rec.entryIno,
+					txEntryDev: rec.txEntryDev,
+					txEntryIno: rec.txEntryIno,
+				});
+				if (!txBundledInPlace && rec.txName) {
+					if (this.retireSeparateTxOrKeepMarker(rec, remaining)) {
+						cleanedCount += 1;
+					}
+				} else {
+					cleanedCount += 1;
+				}
+			} catch (err) {
+				const wrapperOnly = getVaultWrapperOnlyCleanupId(err);
+				if (wrapperOnly) {
+					remaining.push({
+						...rec,
+						entryDev: wrapperOnly.dev,
+						entryIno: wrapperOnly.ino,
+					});
+					continue;
+				}
+				if (txBundledInPlace && rec.txName && isTxOnlyRemainingCleanupError(err)) {
+					remaining.push(this.buildMarkerOnlyCleanupRecord(rec));
+					continue;
+				}
+				const code =
+					err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+						? (err as { code: string }).code
+						: "";
+				const outcome =
+					err && typeof err === "object" && "cleanupOutcome" in err && typeof (err as { cleanupOutcome?: unknown }).cleanupOutcome === "string"
+						? (err as { cleanupOutcome: string }).cleanupOutcome
+						: "";
+				const hasOwnedEntryId = Boolean((rec.entryDev && rec.entryIno) || rec.winEntryId);
+				if (code === "ENOENT" && (outcome === "entry_missing" || outcome === "entry_replaced" || outcome === "parent_unlocated")) {
+					if (!hasOwnedEntryId) {
+						if (outcome === "entry_missing" || (outcome === "entry_replaced" && rec.markerOnly)) {
+							if (this.retireSeparateTxOrKeepMarker(rec, remaining)) {
+								cleanedCount += 1;
+							}
+						} else {
+							remaining.push(rec);
+						}
+						continue;
+					}
+					if (rec.entryDev && rec.entryIno) {
+						const scan = this.searchWorktreeForPendingCleanup(rec);
+						if (scan.matchedEntry !== null) {
+							let relocatedRec = this.buildRelocatedCleanupRecord(rec, scan.matchedEntry, rec.txRelPath);
+							relocatedRec = this.applyRelocatedTxMatch(relocatedRec, scan.matchedTxEntry, scan.txParentRelDir);
+							const relSlash = relocatedRec.relPath.lastIndexOf("/");
+							const relDir = relSlash >= 0 ? relocatedRec.relPath.slice(0, relSlash) : "";
+							const expectedRelTx = relocatedRec.txName
+								? relDir
+									? `${relDir}/${relocatedRec.txName}`
+									: relocatedRec.txName
+								: null;
+							const relEffTxParentDev = relocatedRec.txParentDev ?? relocatedRec.parentDev;
+							const relEffTxParentIno = relocatedRec.txParentIno ?? relocatedRec.parentIno;
+							const relEffTxWinParentId = relocatedRec.txWinParentId ?? relocatedRec.winParentId;
+							const relocatedSharesParent =
+								Boolean(relocatedRec.txName) &&
+								relocatedRec.txRelPath === expectedRelTx &&
+								Boolean(relEffTxParentDev && relEffTxParentIno) &&
+								relEffTxParentDev === relocatedRec.parentDev &&
+								relEffTxParentIno === relocatedRec.parentIno &&
+								(!relEffTxWinParentId ||
+									(Boolean(relocatedRec.winParentId) && relEffTxWinParentId === relocatedRec.winParentId));
+							const relocatedBundled = relocatedSharesParent && this.isTxVerifiedAtRecordedPath(relocatedRec);
+							const relocatedFullPath = join(this.workdir, ...relocatedRec.relPath.split("/"));
+							disposeRegisteredPendingCleanup({
+								path: relocatedFullPath,
+								entryDev: relocatedRec.entryDev,
+								entryIno: relocatedRec.entryIno,
+								winEntryId: relocatedRec.winEntryId,
+							});
+							try {
+								retrySafeWriteCleanup(this.workdir, {
+									path: relocatedFullPath,
+									entryName: relocatedRec.entryName,
+									txName: relocatedBundled ? relocatedRec.txName : null,
+									...(relocatedRec.markerOnly ? { markerOnly: true } : {}),
+									parentDev: relocatedRec.parentDev,
+									parentIno: relocatedRec.parentIno,
+									winParentId: relocatedRec.winParentId,
+									winEntryId: relocatedRec.winEntryId,
+									winTxEntryId: relocatedRec.winTxEntryId,
+									entryDev: relocatedRec.entryDev,
+									entryIno: relocatedRec.entryIno,
+									txEntryDev: relocatedRec.txEntryDev,
+									txEntryIno: relocatedRec.txEntryIno,
+								});
+								if (!relocatedBundled && relocatedRec.txName) {
+									if (this.retireSeparateTxOrKeepMarker(relocatedRec, remaining)) {
+										cleanedCount += 1;
+									}
+								} else {
+									cleanedCount += 1;
+								}
+							} catch (relocErr) {
+								const relocWrapperOnly = getVaultWrapperOnlyCleanupId(relocErr);
+								if (relocWrapperOnly) {
+									remaining.push({
+										...relocatedRec,
+										entryDev: relocWrapperOnly.dev,
+										entryIno: relocWrapperOnly.ino,
+									});
+								} else if (relocatedBundled && relocatedRec.txName && isTxOnlyRemainingCleanupError(relocErr)) {
+									remaining.push(this.buildMarkerOnlyCleanupRecord(relocatedRec));
+								} else {
+									remaining.push(relocatedRec);
+								}
+							}
+							continue;
+						}
+						let unfoundRec = rec;
+						if (scan.parentRelDir !== null) {
+							const nextRelPath = scan.parentRelDir ? `${scan.parentRelDir}/${rec.entryName}` : rec.entryName;
+							if (nextRelPath !== rec.relPath) {
+								unfoundRec = {
+									...unfoundRec,
+									relPath: nextRelPath,
+								};
+							}
+						}
+						unfoundRec = this.applyRelocatedTxMatch(unfoundRec, scan.matchedTxEntry, scan.txParentRelDir);
+						remaining.push(unfoundRec);
+						continue;
+					}
+					remaining.push(rec);
+					continue;
+				}
+				// Any unresolved owned entry identity (including when temporarily moved outside the worktree)
+				// stays in `remaining` without incrementing `cleanedCount` until cleanup confirms deletion or
+				// `abandonPendingCleanups()` is called.
+				let updatedRec = rec;
+				const scan = this.searchWorktreeForPendingCleanup(rec);
+				if (scan.matchedEntry !== null) {
+					updatedRec = this.buildRelocatedCleanupRecord(updatedRec, scan.matchedEntry, updatedRec.txRelPath);
+				} else if (scan.parentRelDir !== null) {
+					const nextRelPath = scan.parentRelDir ? `${scan.parentRelDir}/${updatedRec.entryName}` : updatedRec.entryName;
+					updatedRec = {
+						...updatedRec,
+						relPath: nextRelPath,
+					};
+				}
+				updatedRec = this.applyRelocatedTxMatch(updatedRec, scan.matchedTxEntry, scan.txParentRelDir);
+				remaining.push(updatedRec);
+			}
+		}
+		this.writePendingCleanupRecords(remaining);
+		if (remaining.length > 0 && existsSync(join(this.gitDir, "HEAD")) && existsSync(join(this.gitDir, "index"))) {
+			const literalSpecs: string[] = [];
+			for (const rec of remaining) {
+				for (const verifiedRel of this.collectVerifiedPendingArtifactRelPaths(rec)) {
+					literalSpecs.push(`:(literal)${verifiedRel}`);
+				}
+			}
+			if (literalSpecs.length > 0) {
+				try {
+					const cached = this.runGit(["ls-files", "-z", "--", ...literalSpecs]).trim();
+					if (cached.length > 0) {
+						this.runGitWithStdin(
+							["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"],
+							`${literalSpecs.join("\0")}\0`,
+						);
+					}
+				} catch {
+					// Staging path enforces NUL-delimited pathspec exclusion fail-closed.
+				}
+			}
+		}
+		return cleanedCount;
+	}
+
+	public async drainPendingCleanups(): Promise<number> {
+		return await this.withRepoLock(() => this.syncPendingCleanups());
+	}
+
+	public async abandonPendingCleanups(relPath?: string): Promise<number> {
+		return await this.withRepoLock(() => {
+			const records = this.readPendingCleanupRecords();
+			if (records.length === 0) return 0;
+			if (relPath === undefined) {
+				for (const rec of records) {
+					disposeRegisteredPendingCleanup({
+						path: join(this.workdir, ...rec.relPath.split("/")),
+						entryDev: rec.entryDev,
+						entryIno: rec.entryIno,
+						winEntryId: rec.winEntryId,
+					});
+				}
+				this.writePendingCleanupRecords([]);
+				return records.length;
+			}
+			const abandoned = records.filter((rec) => rec.relPath === relPath || rec.txRelPath === relPath);
+			const remaining = records.filter((rec) => rec.relPath !== relPath && rec.txRelPath !== relPath);
+			const removed = abandoned.length;
+			if (removed > 0) {
+				for (const rec of abandoned) {
+					disposeRegisteredPendingCleanup({
+						path: join(this.workdir, ...rec.relPath.split("/")),
+						entryDev: rec.entryDev,
+						entryIno: rec.entryIno,
+						winEntryId: rec.winEntryId,
+					});
+				}
+				this.writePendingCleanupRecords(remaining);
+			}
+			return removed;
+		});
+	}
+
 	private commitCurrentTree(message: string): string {
 		this.ensureRepoInitialized();
+		this.syncPendingCleanups();
 		this.excludeUntrackedFiles();
-		this.runGit(["add", "-A"]);
+		this.stageWorktreeExcludingPendingCleanups();
 		this.runGit(["commit", "-q", "--allow-empty", "--no-verify", "-m", message]);
 		return this.runGit(["rev-parse", "HEAD"]).trim();
 	}
 
 	private snapshotReadOnlyTreeSha(onNestedRepoAdded?: () => void): string {
 		this.ensureRepoInitialized();
+		this.syncPendingCleanups();
 		if (this.excludeUntrackedFiles()) onNestedRepoAdded?.();
 		const tmpIdx = join(tmpdir(), `fh-idx-${process.pid}-${randomUUID().slice(0, 8)}`);
 		const mainIdx = join(this.gitDir, "index");
@@ -1052,7 +2529,7 @@ export class Snapshots {
 				// Preserve mainIdx mtime so Git's read-cache.c racy-git check (istate->timestamp) re-hashes same-second edits.
 				utimesSync(tmpIdx, st.atime, st.mtime);
 			}
-			this.runGit(["add", "-A"], { GIT_INDEX_FILE: tmpIdx });
+			this.stageWorktreeExcludingPendingCleanups({ GIT_INDEX_FILE: tmpIdx });
 			return this.runGit(["write-tree"], { GIT_INDEX_FILE: tmpIdx }).trim();
 		} finally {
 			rmSync(tmpIdx, { force: true });
@@ -1149,7 +2626,7 @@ export class Snapshots {
 
 	public async worktreeDiff(pathSpec?: string): Promise<SnapshotDiffResult | null> {
 		if (this.disabledReason) return null;
-		const readGit = (args: string[]) => execFileSync("git", [...SAFE_GIT_ARGS, ...args], {
+		const readGit = (args: string[]) => execFileSync(resolveSystemGitBinary(), [...SAFE_GIT_ARGS, ...args], {
 			cwd: this.workdir, env: cleanGitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
 		}).trim();
 		let prefix: string;
@@ -1279,7 +2756,7 @@ export class Snapshots {
 
 	private readBlob(oid: string): Buffer {
 		const res = spawnSync(
-			"git",
+			this.gitBin,
 			[...SAFE_GIT_ARGS, `--git-dir=${this.gitDir}`, "cat-file", "blob", oid],
 			{
 				cwd: this.workdir,
@@ -1324,7 +2801,7 @@ export class Snapshots {
 			writeFileSync(baseFile, baseBytes);
 			writeFileSync(otherFile, theirsBytes);
 			const res = spawnSync(
-				"git",
+				this.gitBin,
 				[...SAFE_GIT_ARGS, "merge-file", "-p", currentFile, baseFile, otherFile],
 				{
 					env: cleanGitEnv(),
@@ -1677,10 +3154,12 @@ export class Snapshots {
 	}
 
 	private removePath(relPath: string): void {
-		const fullTarget = join(this.workdir, relPath);
-		rmSync(fullTarget, { recursive: true, force: true });
+		const fullTarget = checkWithinRoot(this.workdir, join(this.workdir, relPath));
+		safeRemove(this.workdir, fullTarget);
 		let parent = dirname(fullTarget);
 		while (parent !== this.workdir) {
+			const st = lstatSync(parent, { throwIfNoEntry: false });
+			if (!st || st.isSymbolicLink() || !st.isDirectory()) break;
 			try {
 				rmdirSync(parent);
 			} catch {
@@ -1691,35 +3170,146 @@ export class Snapshots {
 	}
 
 	private clearDirectoryTarget(relPath: string): void {
-		const fullTarget = join(this.workdir, relPath);
+		const fullTarget = checkWithinRoot(this.workdir, join(this.workdir, relPath));
 		const stat = lstatSync(fullTarget, { throwIfNoEntry: false });
 		if (stat?.isDirectory() && !stat.isSymbolicLink()) {
-			rmSync(fullTarget, { recursive: true, force: true });
+			safeRemove(this.workdir, fullTarget);
 		}
 	}
 
-	private writeMergedFile(relPath: string, bytes: Uint8Array, onBeforeMutate?: () => void): void {
-		const fullTarget = join(this.workdir, relPath);
-		const parent = dirname(fullTarget);
-		mkdirSync(parent, { recursive: true });
-		let mode: number | undefined;
-		try {
-			const st = lstatSync(fullTarget);
-			if (st.isFile()) mode = st.mode & 0o777;
-		} catch {
-			/* Creating file. */
+	private applyPartialCleanupRetryTransition(
+		baseItem: PersistedSafeWriteCleanup,
+		retryErr: unknown,
+	): PersistedSafeWriteCleanup {
+		const wrapperOnly = getVaultWrapperOnlyCleanupId(retryErr);
+		if (wrapperOnly) {
+			return {
+				...baseItem,
+				entryDev: wrapperOnly.dev,
+				entryIno: wrapperOnly.ino,
+			};
 		}
-		const temp = join(parent, `.freehand-merge-${randomUUID().slice(0, 8)}.tmp`);
-		try {
-			writeFileSync(temp, bytes, { mode: mode ?? 0o666, flag: "wx" });
-			if (mode !== undefined && process.platform !== "win32") {
-				chmodSync(temp, mode);
+		if (!baseItem.markerOnly && baseItem.txName && isTxOnlyRemainingCleanupError(retryErr)) {
+			const markerPath = join(dirname(baseItem.path), baseItem.txName);
+			return {
+				path: markerPath,
+				entryName: baseItem.txName,
+				txName: null,
+				markerOnly: true,
+				parentDev: baseItem.parentDev,
+				parentIno: baseItem.parentIno,
+				winParentId: baseItem.winParentId,
+				winEntryId: baseItem.winTxEntryId ?? null,
+				winTxEntryId: baseItem.winTxEntryId ?? null,
+				entryDev: baseItem.txEntryDev ?? null,
+				entryIno: baseItem.txEntryIno ?? null,
+				txEntryDev: baseItem.txEntryDev ?? null,
+				txEntryIno: baseItem.txEntryIno ?? null,
+			};
+		}
+		return baseItem;
+	}
+
+	private settleSafeWriteFailure(err: unknown): {
+		readonly message: string;
+		readonly options: SnapshotErrorOptions;
+	} {
+		if (err instanceof SafeWriteAbortCleanupError) {
+			try {
+				err.retryCleanup();
+				const baseErr = err.cancellationError;
+				return {
+					message: baseErr instanceof Error ? baseErr.message : String(baseErr),
+					options: { cause: baseErr },
+				};
+			} catch (retryErr) {
+				const latestCleanupErr = retryErr instanceof Error ? retryErr : err.cleanupError;
+				const rawItem: PersistedSafeWriteCleanup = err.pendingCleanup ?? {
+					path: err.pendingCleanupPath,
+					entryName: basename(err.pendingCleanupPath),
+				};
+				const settledItem = this.applyPartialCleanupRetryTransition(rawItem, retryErr);
+				try {
+					this.recordPendingCleanup(settledItem);
+				} catch {
+					// Preserve original failure details even if recording metadata fails.
+				}
+				return {
+					message: err.message,
+					options: {
+						cause: err,
+						pendingCleanupPath: settledItem.path,
+						cleanupError: latestCleanupErr,
+					},
+				};
+			} finally {
+				err.disposeCleanupState();
 			}
-			onBeforeMutate?.();
-			this.clearDirectoryTarget(relPath);
-			renameSync(temp, fullTarget);
-		} finally {
-			rmSync(temp, { force: true });
+		}
+		return {
+			message: err instanceof Error ? err.message : String(err),
+			options: { cause: err },
+		};
+	}
+
+	private writeMergedFile(relPath: string, bytes: Uint8Array, onBeforeMutate?: () => void): void {
+		try {
+			const res = safeWriteBytes(this.workdir, join(this.workdir, relPath), bytes, {
+				...(onBeforeMutate ? { onBeforeMutate } : {}),
+			});
+			if (res.pendingCleanup || res.pendingCleanupPath) {
+				try {
+					retrySafeWriteCleanup(this.workdir, res);
+				} catch (retryErr) {
+					const rawItem: PersistedSafeWriteCleanup = res.pendingCleanup ?? {
+						path: res.pendingCleanupPath!,
+						entryName: basename(res.pendingCleanupPath!),
+					};
+					this.recordPendingCleanup(this.applyPartialCleanupRetryTransition(rawItem, retryErr));
+				} finally {
+					res.pendingCleanup?.disposeCleanupState();
+				}
+			}
+		} catch (err) {
+			if (err instanceof OutsideRootError) {
+				throw new SnapshotError(
+					`Cannot restore files: ${relPath} is reached through a link or lies outside ${this.workdir}. No files were changed; checkpoints were kept.`,
+					{ cause: err },
+				);
+			}
+			throw err;
+		}
+	}
+
+	private diskAlreadyMatchesTreeEntry(relPath: string, expected: TreeEntry): boolean {
+		try {
+			const fullTarget = checkWithinRoot(this.workdir, join(this.workdir, relPath));
+			const st = lstatSync(fullTarget, { throwIfNoEntry: false });
+			if (!st) return false;
+			const hashAlgo = expected.oid.length === 64 ? "sha256" : "sha1";
+			if (expected.mode === "120000") {
+				if (!st.isSymbolicLink()) return false;
+				const linkBytes = readlinkSync(fullTarget, { encoding: "buffer" });
+				const oid = createHash(hashAlgo)
+					.update(`blob ${linkBytes.length}\0`, "ascii")
+					.update(linkBytes)
+					.digest("hex");
+				return oid === expected.oid;
+			}
+			if (!st.isFile() || st.isSymbolicLink()) return false;
+			if (process.platform !== "win32") {
+				const exec = (st.mode & 0o100) !== 0;
+				const diskMode = exec ? "100755" : "100644";
+				if (expected.mode !== diskMode) return false;
+			}
+			const bytes = readFileSync(fullTarget);
+			const oid = createHash(hashAlgo)
+				.update(`blob ${bytes.length}\0`, "ascii")
+				.update(bytes)
+				.digest("hex");
+			return oid === expected.oid;
+		} catch {
+			return false;
 		}
 	}
 
@@ -1735,11 +3325,17 @@ export class Snapshots {
 		try {
 			for (const relPath of unique) {
 				if (!current.has(relPath)) {
-					this.removePath(relPath);
+					const fullTarget = checkWithinRoot(this.workdir, join(this.workdir, relPath));
+					if (lstatSync(fullTarget, { throwIfNoEntry: false })) {
+						this.removePath(relPath);
+					}
 				} else {
-					const treePath = currentTreePath.get(relPath) ?? relPath;
-					this.clearDirectoryTarget(treePath);
-					toRestore.push(treePath);
+					const expected = current.get(relPath)!;
+					if (!this.diskAlreadyMatchesTreeEntry(relPath, expected)) {
+						const treePath = currentTreePath.get(relPath) ?? relPath;
+						this.clearDirectoryTarget(treePath);
+						toRestore.push(treePath);
+					}
 				}
 			}
 			for (let i = 0; i < toRestore.length; i += 200) {
@@ -1837,6 +3433,7 @@ export class Snapshots {
 		try {
 			this.executeSteps(plan.steps, plan.current, touched);
 		} catch (err) {
+			const settled = this.settleSafeWriteFailure(err);
 			const rollbackErr = this.rollbackTouchedPaths(
 				plan.nowTree,
 				plan.current,
@@ -1857,12 +3454,14 @@ export class Snapshots {
 					...(Object.keys(backupCases).length > 0 ? { backupCases } : {}),
 				});
 				throw new SnapshotError(
-					`Restore failed partway (${err instanceof Error ? err.message : String(err)}) and automatic rollback could not finish. Your previous files were saved and can be put back.`,
+					`Restore failed partway (${settled.message}) and automatic rollback could not finish. Your previous files were saved and can be put back.`,
+					settled.options,
 				);
 			}
 			if (err instanceof SnapshotError) throw err;
 			throw new SnapshotError(
-				`Cannot restore files: ${err instanceof Error ? err.message : String(err)}. Previous file contents were restored; checkpoints were kept.`,
+				`Cannot restore files: ${settled.message}. Previous file contents were restored; checkpoints were kept.`,
+				settled.options,
 			);
 		}
 
@@ -2026,7 +3625,7 @@ export class Snapshots {
 
 			// Legacy or recovery backups without a valid post-revert baseline cannot distinguish
 			// later user edits from the reverted state; never silently overwrite or consume them.
-			if (!backup.baseCommit || !hasCheckpoint(this.gitDir, backup.baseCommit)) {
+			if (!backup.baseCommit || !hasCheckpoint(this.gitDir, backup.baseCommit, this.gitBin, this.timeoutMs)) {
 				const differing = paths.filter((path) => {
 					if (!sameTreeEntry(current.get(path) ?? null, target.get(path) ?? null)) return true;
 					const savedCase = backup.backupCases?.[path];
@@ -2158,15 +3757,18 @@ export class Snapshots {
 			try {
 				this.executeSteps(steps, current, touched);
 			} catch (err) {
+				const settled = this.settleSafeWriteFailure(err);
 				const rollbackErr = this.rollbackTouchedPaths(nowTree, current, currentTreePath, currentDiskCase, touched);
 				if (rollbackErr) {
 					throw new SnapshotError(
-						`Put back failed partway (${err instanceof Error ? err.message : String(err)}) and automatic rollback could not finish. Your backup was kept (commit ${backup.commit.slice(0, 12)}).`,
+						`Put back failed partway (${settled.message}) and automatic rollback could not finish. Your backup was kept (commit ${backup.commit.slice(0, 12)}).`,
+						settled.options,
 					);
 				}
 				if (err instanceof SnapshotError) throw err;
 				throw new SnapshotError(
-					`Cannot put back files: ${err instanceof Error ? err.message : String(err)}. Previous file contents were restored and your backup was kept.`,
+					`Cannot put back files: ${settled.message}. Previous file contents were restored and your backup was kept.`,
+					settled.options,
 				);
 			}
 

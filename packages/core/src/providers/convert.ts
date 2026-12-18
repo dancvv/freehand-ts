@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { IMAGE_SNAPSHOT_PREFIX } from "../image-files.js";
 import { parseDataUrl } from "./base.js";
 import { isJsonObject, type JsonObject, type JsonValue, type ProviderName } from "../types.js";
 
@@ -79,11 +80,15 @@ function toResponsesParts(blocks: readonly JsonValue[]): JsonObject[] {
 			out.push({ type: "input_text", text: b["text"] });
 		} else if (typ === "image" && isJsonObject(b["source"])) {
 			const src = b["source"];
-			if (src["type"] === "base64" && typeof src["media_type"] === "string" && typeof src["data"] === "string") {
+			if (src["type"] === "url" && typeof src["url"] === "string" && src["url"].startsWith(IMAGE_SNAPSHOT_PREFIX)) {
+				out.push({ type: "input_image", image_url: src["url"] });
+			} else if (src["type"] === "base64" && typeof src["media_type"] === "string" && typeof src["data"] === "string") {
 				out.push({ type: "input_image", image_url: `data:${src["media_type"]};base64,${src["data"]}` });
 			} else {
 				out.push({ type: "input_text", text: OTHER_URL_IMAGE });
 			}
+		} else if (isJsonObject(b["fileData"]) && typeof b["fileData"]["fileUri"] === "string" && b["fileData"]["fileUri"].startsWith(IMAGE_SNAPSHOT_PREFIX)) {
+			out.push({ type: "input_image", image_url: b["fileData"]["fileUri"] });
 		} else if (isJsonObject(b["inlineData"])) {
 			const inl = b["inlineData"];
 			if (typeof inl["mimeType"] === "string" && typeof inl["data"] === "string") {
@@ -288,6 +293,10 @@ export function responsesToAnthropic(items: readonly JsonObject[]): JsonObject[]
 			} else if (typ === "input_image" || typ === "image_url") {
 				const rawUrl = p["image_url"];
 				const url = isJsonObject(rawUrl) ? String(rawUrl["url"] ?? "") : String(rawUrl ?? "");
+				if (url.startsWith(IMAGE_SNAPSHOT_PREFIX)) {
+					blocks.push({ type: "image", source: { type: "url", url } });
+					continue;
+				}
 				const parsed = parseDataUrl(url);
 				blocks.push(
 					parsed
@@ -453,6 +462,10 @@ export function responsesToGemini(items: readonly JsonObject[]): JsonObject[] {
 			const gParts: JsonObject[] = [];
 			for (const p of rParts) {
 				if (p["type"] === "input_image" && typeof p["image_url"] === "string") {
+					if (p["image_url"].startsWith(IMAGE_SNAPSHOT_PREFIX)) {
+						gParts.push({ fileData: { fileUri: p["image_url"] } });
+						continue;
+					}
 					const parsed = parseDataUrl(p["image_url"]);
 					gParts.push(
 						parsed

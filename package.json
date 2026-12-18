@@ -22,7 +22,7 @@
 		"check:invariants": "node scripts/check-invariants.mjs",
 		"check": "npm run typecheck && npm run check:invariants",
 		"test": "npm run build && npm run test:only",
-		"test:only": "node --test 'tests/dist/**/*.test.js'",
+		"test:only": "node --test --test-concurrency=4 'tests/dist/**/*.test.js'",
 		"desktop": "npm run build && npm run start -w @freehandts/desktop",
 		"package:desktop": "tsc -b packages/cli packages/desktop && node packages/desktop/build.mjs && node packages/desktop/package.mjs",
 		"build:npm": "npm run build && node scripts/build-npm-package.mjs",

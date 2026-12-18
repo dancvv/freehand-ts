@@ -463,7 +463,12 @@ export interface SessionImageData {
 }
 
 export type Entry =
-	| { readonly kind: "user"; readonly text: string; readonly images?: readonly SessionImageRef[] }
+	| {
+			readonly kind: "user";
+			readonly text: string;
+			readonly images?: readonly SessionImageRef[];
+			readonly filePaths?: readonly string[];
+	  }
 	| { readonly kind: "assistant" | "reasoning" | "note" | "failure"; readonly text: string }
 	| {
 			readonly kind: "tool";

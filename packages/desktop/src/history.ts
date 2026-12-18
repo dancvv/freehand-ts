@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { convertTranscript, isProcessAlive, isJsonObject, withoutContextPrefix, type JsonObject, type ProviderName } from "@freehandts/core";
 import {
 	alignMessageRecords,
 	alignTranscriptUserItems,
+	atomicWriteJson,
 	normalizeTranscriptItems,
 	readBoundedSessionFile,
 	readBoundedSessionJournal,
@@ -11,6 +13,7 @@ import {
 	readTranscriptInlineImages,
 	resolveSessionToolOutputPath,
 	SESSION_TOOL_OUTPUT_FILE_RE,
+	sessionUiDirectory,
 } from "@freehandts/host";
 import { listStoredImages, readMessageRecords } from "@freehandts/sdk";
 import type { Entry, SessionImageRef, ToolState } from "./protocol.js";
@@ -22,6 +25,305 @@ const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 const MAX_TRANSCRIPT_ITEM_INDEX = 100_000;
 const MAX_TRANSCRIPT_IMAGE_INDEX = 1_000;
 const SAFE_STORED_IMAGE_RE = /^[0-9a-zA-Z._-]{1,120}$/;
+const SENT_FILE_META_NAME = "sent-files.json";
+const MAX_SENT_FILE_META_BYTES = 512 * 1024;
+const MAX_SENT_FILE_RECORDS = 512;
+
+export interface SentFileAttachmentRecord {
+	readonly followUpId?: string;
+	readonly journalOffset?: number;
+	readonly userOrdinal?: number;
+	readonly textHash: string;
+	readonly paths: readonly string[];
+}
+
+function sentTextKey(text: string): string {
+	return createHash("sha256").update(withoutContextPrefix(text).trim()).digest("hex");
+}
+
+function inspectUserJournalOccurrences(directory: string): {
+	readonly size: number;
+	readonly clipped: boolean;
+	readonly occurrences: ReadonlyArray<{
+		readonly offset: number;
+		readonly ordinal: number | undefined;
+		readonly textHash: string;
+	}>;
+} {
+	const journal = readBoundedSessionJournal(directory);
+	if (!journal) {
+		return { size: 0, clipped: false, occurrences: [] };
+	}
+	const lines = journal.text.split("\n");
+	let cursorBytes = Math.max(0, journal.size - Buffer.byteLength(journal.text, "utf8"));
+	let ordinal = 0;
+	const occurrences: Array<{ readonly offset: number; readonly ordinal: number | undefined; readonly textHash: string }> = [];
+	for (let i = 0; i < lines.length; i += 1) {
+		const line = lines[i]!;
+		const lineOffset = cursorBytes;
+		cursorBytes += Buffer.byteLength(line, "utf8") + (i < lines.length - 1 ? 1 : 0);
+		const event = parseObject(line);
+		if (!event || event["kind"] !== "user") continue;
+		occurrences.push({
+			offset: lineOffset,
+			ordinal: journal.clipped ? undefined : ordinal,
+			textHash: sentTextKey(string(event["text"])),
+		});
+		ordinal += 1;
+	}
+	return { size: journal.size, clipped: journal.clipped, occurrences };
+}
+
+export function readSentFileAttachmentRecords(
+	directory: string,
+	homeDir?: string,
+): SentFileAttachmentRecord[] {
+	const out: SentFileAttachmentRecord[] = [];
+	try {
+		const uiDir = sessionUiDirectory(directory, "drafts", homeDir, false);
+		const slice = readRegularFileSlice(join(uiDir, SENT_FILE_META_NAME), MAX_SENT_FILE_META_BYTES, "head");
+		if (!slice || slice.clipped) return out;
+		const parsed = parseObject(slice.text);
+		if (!parsed || !Array.isArray(parsed["records"])) return out;
+		for (const rec of parsed["records"]) {
+			if (!isJsonObject(rec) || typeof rec["textHash"] !== "string" || !Array.isArray(rec["paths"])) continue;
+			const paths = rec["paths"].filter((p): p is string => typeof p === "string" && p.length > 0 && p.length <= 4096);
+			if (paths.length === 0) continue;
+			const journalOffset =
+				typeof rec["journalOffset"] === "number" && Number.isSafeInteger(rec["journalOffset"]) && rec["journalOffset"] >= 0
+					? rec["journalOffset"]
+					: undefined;
+			const userOrdinal =
+				typeof rec["userOrdinal"] === "number" && Number.isSafeInteger(rec["userOrdinal"]) && rec["userOrdinal"] >= 0
+					? rec["userOrdinal"]
+					: undefined;
+			const followUpId =
+				typeof rec["followUpId"] === "string" && rec["followUpId"].length > 0 && rec["followUpId"].length <= 128
+					? rec["followUpId"]
+					: undefined;
+			if (journalOffset === undefined && userOrdinal === undefined && followUpId === undefined) continue;
+			out.push({
+				...(followUpId !== undefined ? { followUpId } : {}),
+				...(journalOffset !== undefined ? { journalOffset } : {}),
+				...(userOrdinal !== undefined ? { userOrdinal } : {}),
+				textHash: rec["textHash"],
+				paths: paths.slice(0, 32),
+			});
+		}
+	} catch {
+		// UI directory may not exist yet.
+	}
+	return out;
+}
+
+export function readSentFileAttachmentsForFollowUp(
+	directory: string,
+	followUpId: string,
+	homeDir?: string,
+): readonly string[] {
+	if (!followUpId) return [];
+	const records = readSentFileAttachmentRecords(directory, homeDir);
+	for (let i = records.length - 1; i >= 0; i -= 1) {
+		const rec = records[i]!;
+		if (rec.followUpId === followUpId) {
+			return rec.paths;
+		}
+	}
+	return [];
+}
+
+export function findUserJournalOccurrenceAtOrAfter(
+	directory: string,
+	minOffset: number,
+	expectedText?: string,
+): { readonly offset: number; readonly ordinal: number | undefined } | null {
+	const scan = inspectUserJournalOccurrences(directory);
+	const wantedHash = expectedText !== undefined ? sentTextKey(expectedText) : undefined;
+	for (const occ of scan.occurrences) {
+		if (occ.offset < minOffset) continue;
+		if (wantedHash !== undefined && occ.textHash !== wantedHash) continue;
+		return { offset: occ.offset, ordinal: occ.ordinal };
+	}
+	return null;
+}
+
+function writeSentFileAttachmentRecords(
+	directory: string,
+	records: SentFileAttachmentRecord[],
+	homeDir?: string,
+	createIfEmpty = false,
+): void {
+	while (records.length > MAX_SENT_FILE_RECORDS) {
+		records.shift();
+	}
+	// Enforce the same 512 KiB byte ceiling on write that `readSentFileAttachmentRecords` enforces on read.
+	while (
+		records.length > 0 &&
+		Buffer.byteLength(`${JSON.stringify({ version: 2, records }, null, 1)}\n`, "utf8") >= MAX_SENT_FILE_META_BYTES
+	) {
+		records.shift();
+	}
+	if (records.length === 0 && !createIfEmpty) return;
+	const uiDir = sessionUiDirectory(directory, "drafts", homeDir, true);
+	const metaPath = join(uiDir, SENT_FILE_META_NAME);
+	atomicWriteJson(metaPath, { version: 2, records: records as unknown as readonly JsonObject[] });
+}
+
+export function clearPendingFileAttachments(
+	directory: string,
+	followUpId: string,
+	homeDir?: string,
+): void {
+	if (!followUpId) return;
+	try {
+		const existing = readSentFileAttachmentRecords(directory, homeDir);
+		if (existing.length === 0) return;
+		const filtered = existing.filter(
+			(rec) => !(rec.followUpId === followUpId && rec.journalOffset === undefined && rec.userOrdinal === undefined),
+		);
+		if (filtered.length === existing.length) return;
+		writeSentFileAttachmentRecords(directory, filtered, homeDir, true);
+	} catch {
+		// Host UI metadata is best-effort.
+	}
+}
+
+export function recordSentFileAttachments(
+	directory: string,
+	text: string,
+	filePaths: readonly string[],
+	homeDir?: string,
+	options?: {
+		readonly followUpId?: string;
+		readonly journalOffset?: number;
+		readonly userOrdinal?: number;
+		readonly afterJournalOffset?: number;
+		readonly pending?: boolean;
+	},
+): void {
+	const cleaned = filePaths.filter((p) => typeof p === "string" && p.length > 0 && p.length <= 4096).slice(0, 32);
+	const followUpId = options?.followUpId;
+	const isPendingOnly =
+		options?.pending === true ||
+		(followUpId !== undefined &&
+			options?.journalOffset === undefined &&
+			options?.userOrdinal === undefined &&
+			options?.afterJournalOffset === undefined);
+	if (cleaned.length === 0) {
+		if (isPendingOnly && followUpId) {
+			clearPendingFileAttachments(directory, followUpId, homeDir);
+		}
+		return;
+	}
+	try {
+		const textHash = sentTextKey(text);
+		const existing = readSentFileAttachmentRecords(directory, homeDir);
+
+		if (isPendingOnly && followUpId !== undefined) {
+			const records = existing.filter((rec) => rec.followUpId !== followUpId);
+			records.push({
+				followUpId,
+				textHash,
+				paths: cleaned,
+			});
+			writeSentFileAttachmentRecords(directory, records, homeDir);
+			return;
+		}
+
+		let journalOffset = options?.journalOffset;
+		let userOrdinal = options?.userOrdinal;
+
+		if (journalOffset === undefined && userOrdinal === undefined) {
+			const scan = inspectUserJournalOccurrences(directory);
+			const minOffset = options?.afterJournalOffset ?? 0;
+			const claimedOffsets = new Set<number>();
+			for (const rec of existing) {
+				if (rec.followUpId !== followUpId && rec.journalOffset !== undefined) {
+					claimedOffsets.add(rec.journalOffset);
+				}
+			}
+			let matched: { readonly offset: number; readonly ordinal: number | undefined } | undefined;
+			for (let i = scan.occurrences.length - 1; i >= 0; i -= 1) {
+				const occ = scan.occurrences[i]!;
+				if (occ.offset >= minOffset && occ.textHash === textHash && !claimedOffsets.has(occ.offset)) {
+					matched = occ;
+					break;
+				}
+			}
+			if (matched) {
+				journalOffset = matched.offset;
+				if (matched.ordinal !== undefined) {
+					userOrdinal = matched.ordinal;
+				}
+			} else if (followUpId !== undefined) {
+				const records = existing.filter((rec) => rec.followUpId !== followUpId);
+				records.push({
+					followUpId,
+					textHash,
+					paths: cleaned,
+				});
+				writeSentFileAttachmentRecords(directory, records, homeDir);
+				return;
+			} else {
+				return;
+			}
+		}
+
+		const records = existing.filter((rec) => {
+			if (followUpId !== undefined && rec.followUpId === followUpId) return false;
+			if (journalOffset !== undefined && rec.journalOffset === journalOffset) return false;
+			if (journalOffset === undefined && userOrdinal !== undefined && rec.userOrdinal === userOrdinal && rec.journalOffset === undefined) {
+				return false;
+			}
+			return true;
+		});
+		records.push({
+			...(followUpId !== undefined ? { followUpId } : {}),
+			...(journalOffset !== undefined ? { journalOffset } : {}),
+			...(userOrdinal !== undefined ? { userOrdinal } : {}),
+			textHash,
+			paths: cleaned,
+		});
+		writeSentFileAttachmentRecords(directory, records, homeDir);
+	} catch {
+		// Host UI metadata is best-effort and never blocks sending a turn.
+	}
+}
+
+function attachRecordedUserFilePaths(
+	directory: string,
+	entries: Entry[],
+	entryLocations: ReadonlyMap<
+		number,
+		{ readonly journalOffset?: number; readonly userOrdinal?: number; readonly textHash?: string }
+	>,
+	homeDir?: string,
+): void {
+	const records = readSentFileAttachmentRecords(directory, homeDir);
+	if (records.length === 0) return;
+	for (let i = 0; i < entries.length; i += 1) {
+		const entry = entries[i]!;
+		if (entry.kind !== "user") continue;
+		const loc = entryLocations.get(i);
+		if (!loc) continue;
+		const hash = loc.textHash ?? sentTextKey(entry.text);
+		let matched: SentFileAttachmentRecord | undefined;
+		if (loc.journalOffset !== undefined) {
+			matched = records.find((rec) => rec.journalOffset === loc.journalOffset && rec.textHash === hash);
+		}
+		if (!matched && loc.userOrdinal !== undefined) {
+			matched = records.find(
+				(rec) =>
+					rec.userOrdinal === loc.userOrdinal &&
+					(rec.journalOffset === undefined || loc.journalOffset === undefined) &&
+					rec.textHash === hash,
+			);
+		}
+		if (matched && matched.paths.length > 0) {
+			entries[i] = { ...entry, filePaths: matched.paths };
+		}
+	}
+}
 
 export function normalizeToolDescription(value: unknown): string {
 	return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 120) : "";
@@ -110,7 +412,7 @@ export function readTranscriptSessionImage(
 	if (!items || itemIndex >= items.length) {
 		throw new Error("This session image is unavailable.");
 	}
-	const image = readTranscriptInlineImages(items[itemIndex]!, MAX_STORED_IMAGE_BYTES)
+	const image = readTranscriptInlineImages(items[itemIndex]!, MAX_STORED_IMAGE_BYTES, directory)
 		.find((entry) => entry.imageIndex === imageIndex);
 	if (!image) throw new Error("This session image is unavailable.");
 	const name = typeof requestedName === "string" && requestedName.trim() && requestedName.length <= 255
@@ -212,7 +514,7 @@ function attachAlignedUserImages(options: {
 		if (!existing || existing.kind !== "user" || (existing.images && existing.images.length > 0)) continue;
 		const itemIndex = itemIndexes[idx];
 		if (itemIndex == null) continue;
-		const refs = readTranscriptInlineImages(items[itemIndex]!, MAX_STORED_IMAGE_BYTES).map(({ mimeType, imageIndex }) => ({
+		const refs = readTranscriptInlineImages(items[itemIndex]!, MAX_STORED_IMAGE_BYTES, directory).map(({ mimeType, imageIndex }) => ({
 			kind: "transcript" as const,
 			itemIndex,
 			imageIndex,
@@ -249,6 +551,7 @@ export function readHistory(options: {
 	readonly provider: ProviderName;
 	readonly checkInterrupted?: boolean;
 	readonly persistedStatus?: string;
+	readonly homeDir?: string;
 }): Entry[] {
 	return readHistoryReplay(options).entries;
 }
@@ -259,6 +562,7 @@ export function readHistoryReplay(options: {
 	readonly provider: ProviderName;
 	readonly checkInterrupted?: boolean;
 	readonly persistedStatus?: string;
+	readonly homeDir?: string;
 }): HistoryReplay {
 	const { directory, items, provider } = options;
 	const journal = readBoundedSessionJournal(directory);
@@ -295,7 +599,17 @@ export function readHistoryReplay(options: {
 		}
 	}
 	if (journal?.clipped) entries.push({ kind: "note", text: "Showing recent activity." });
-	for (const line of journal?.text.split("\n") ?? []) {
+	const entryLocations = new Map<
+		number,
+		{ readonly journalOffset?: number; readonly userOrdinal?: number; readonly textHash?: string }
+	>();
+	const journalLines = journal?.text.split("\n") ?? [];
+	let journalByteCursor = journal ? Math.max(0, journal.size - Buffer.byteLength(journal.text, "utf8")) : 0;
+	let journalUserOrdinal = 0;
+	for (let lineIdx = 0; lineIdx < journalLines.length; lineIdx += 1) {
+		const line = journalLines[lineIdx]!;
+		const lineByteOffset = journalByteCursor;
+		journalByteCursor += Buffer.byteLength(line, "utf8") + (lineIdx < journalLines.length - 1 ? 1 : 0);
 		const event = parseObject(line);
 		if (!event) continue;
 		switch (event["kind"]) {
@@ -309,6 +623,12 @@ export function readHistoryReplay(options: {
 				const isAsked = !event["queued"] && !event["context_only"];
 				const visibleTrimmed = withoutContextPrefix(rawText).trim();
 				const entryIndex = entries.length;
+				entryLocations.set(entryIndex, {
+					journalOffset: lineByteOffset,
+					...(!journal?.clipped ? { userOrdinal: journalUserOrdinal } : {}),
+					textHash: sentTextKey(rawText),
+				});
+				journalUserOrdinal += 1;
 				if (isAsked) {
 					reportInterrupted(false);
 					unfinished.length = 0;
@@ -494,10 +814,42 @@ export function readHistoryReplay(options: {
 				storedImages,
 				allowSequentialFallback: !rewindBeforeVisibleHistory,
 			});
+			const nativeLocations = new Map<number, { readonly userOrdinal: number; readonly textHash: string }>();
+			let nativeOrdinal = 0;
+			for (let idx = 0; idx < native.replay.entries.length; idx += 1) {
+				const nativeEntry = native.replay.entries[idx];
+				if (nativeEntry?.kind === "user") {
+					const rawUser = native.allUsers[nativeOrdinal]?.rawText ?? nativeEntry.text;
+					nativeLocations.set(idx, {
+						userOrdinal: nativeOrdinal++,
+						textHash: sentTextKey(rawUser),
+					});
+				}
+			}
+			attachRecordedUserFilePaths(directory, native.replay.entries, nativeLocations, options.homeDir);
 			return native.replay;
 		}
 		const first = native.replay.entries.find((entry) => entry.kind === "user");
 		if (first) {
+			const shiftedLocations = new Map<
+				number,
+				{ readonly journalOffset?: number; readonly userOrdinal?: number; readonly textHash?: string }
+			>();
+			shiftedLocations.set(0, {
+				userOrdinal: 0,
+				textHash: sentTextKey(native.allUsers[0]?.rawText ?? first.text),
+			});
+			for (const [k, loc] of entryLocations) {
+				shiftedLocations.set(k + 1, {
+					...(loc.journalOffset !== undefined ? { journalOffset: loc.journalOffset } : {}),
+					...(loc.userOrdinal !== undefined ? { userOrdinal: loc.userOrdinal + 1 } : {}),
+					...(loc.textHash !== undefined ? { textHash: loc.textHash } : {}),
+				});
+			}
+			entryLocations.clear();
+			for (const [k, v] of shiftedLocations) {
+				entryLocations.set(k, v);
+			}
 			entries.unshift(first);
 			for (const meta of askedUsers) meta.entryIndex += 1;
 			for (const meta of allUsers) meta.entryIndex += 1;
@@ -532,6 +884,7 @@ export function readHistoryReplay(options: {
 		storedImages,
 		allowSequentialFallback: !journal?.clipped,
 	});
+	attachRecordedUserFilePaths(directory, entries, entryLocations, options.homeDir);
 	const last = entries.at(-1);
 	return {
 		entries,

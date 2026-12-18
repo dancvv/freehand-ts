@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -67,6 +67,7 @@ import {
 	createBashExecutor,
 	createSession,
 	credentialsProblem,
+	checkWithinRoot,
 	cloudCatalogMessage,
 	DEFAULT_SESSION_MODEL,
 	discoverSkills,
@@ -96,6 +97,7 @@ import {
 	nativeSandbox,
 	newSessionConfig,
 	normalizeEffortInput,
+	OutsideRootError,
 	planActivateConnection,
 	planSwitchProviderProfile,
 	probeRemoteModels,
@@ -108,6 +110,7 @@ import {
 	resumeConfig,
 	runAcpMcpWorker,
 	safeProbeError,
+	safeRemove,
 	sameConnectionService,
 	savedModelsForConfig,
 	SERVICES,
@@ -147,6 +150,7 @@ export interface CliIo {
 	readonly homeDir?: string;
 	readonly providerFactory?: (name: ProviderName) => ModelProvider;
 	readonly cliEntryPath?: string;
+	readonly removePathImpl?: (rootDir: string, targetPath: string) => void;
 }
 
 const SUBCOMMANDS = new Set([
@@ -257,14 +261,15 @@ function whichBinary(name: string): string | null {
 }
 
 function dirBytes(targetPath: string): number {
-	if (!existsSync(targetPath)) return 0;
+	let rootStat;
 	try {
-		const st = statSync(targetPath);
-		if (st.isFile()) return st.size;
-		if (!st.isDirectory()) return 0;
+		rootStat = lstatSync(targetPath);
 	} catch {
 		return 0;
 	}
+	if (rootStat.isSymbolicLink()) return 0;
+	if (rootStat.isFile()) return rootStat.size;
+	if (!rootStat.isDirectory()) return 0;
 	let total = 0;
 	const stack = [targetPath];
 	while (stack.length > 0) {
@@ -278,7 +283,8 @@ function dirBytes(targetPath: string): number {
 		for (const c of children) {
 			const full = join(cur, c);
 			try {
-				const st = statSync(full);
+				const st = lstatSync(full);
+				if (st.isSymbolicLink()) continue;
 				if (st.isDirectory()) stack.push(full);
 				else if (st.isFile()) total += st.size;
 			} catch {
@@ -688,8 +694,9 @@ async function runHeadlessCli(options: {
 		if (!io.providerFactory && isJsonObject(cfgProbe)) {
 			const prob = credentialsProblem(cfgProbe, io.homeDir);
 			if (prob) {
-				rmSync(activeDir, { recursive: true, force: true });
-				rmSync(traceDir(activeDir), { recursive: true, force: true });
+				try { safeRemove(io.homeDir, activeDir); } catch { /* ignore */ }
+				const trace = traceDir(activeDir);
+				try { safeRemove(io.homeDir, trace); } catch { /* ignore */ }
 				io.stderr.write(`${prob}\n`);
 				if (options.asJson) {
 					emitJson({ type: "result", status: "error", summary: prob });
@@ -1310,7 +1317,12 @@ async function handleSessionsCommand(
 	io: Required<Pick<CliIo, "stdout" | "stderr" | "cwd" | "homeDir">>,
 ): Promise<number> {
 	const firstArg = args[0];
-	const isSubAction = firstArg === "list" || firstArg === "export" || firstArg === "rm" || firstArg === "follow";
+	const isSubAction =
+		firstArg === "list" ||
+		firstArg === "export" ||
+		firstArg === "rm" ||
+		firstArg === "delete" ||
+		firstArg === "follow";
 	const action = isSubAction ? firstArg : "list";
 	const actionArgs = isSubAction ? args.slice(1) : args;
 
@@ -1370,8 +1382,8 @@ async function handleSessionsCommand(
 		return 0;
 	}
 
-	if (action === "rm" || action === "follow") {
-		const idPrefix = actionArgs[0];
+	if (action === "rm" || action === "delete" || action === "follow") {
+		const idPrefix = actionArgs.find((arg) => !arg.startsWith("-"));
 		if (!idPrefix) {
 			io.stderr.write(`Usage: freehandts sessions ${action} <session-id-prefix>\n`);
 			return 2;
@@ -1412,6 +1424,19 @@ async function handleSessionsCommand(
 					else if (frame.kind === "interrupted") io.stderr.write("\nThe session owner disconnected before recording the end of this turn.\n");
 					else io.stdout.write("\n");
 				}
+				return 0;
+			} catch (error) {
+				io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+				return 1;
+			}
+		}
+		if (action === "delete") {
+			try {
+				const checkedTrace = checkWithinRoot(io.homeDir, traceDir(found));
+				const trashed = await trashSession(found, io.homeDir);
+				safeRemove(io.homeDir, trashed);
+				safeRemove(io.homeDir, checkedTrace);
+				io.stdout.write(`Deleted ${basename(found)}\n`);
 				return 0;
 			} catch (error) {
 				io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
@@ -2371,45 +2396,66 @@ async function handleCheckCommand(
 
 function handleGcCommand(
 	args: readonly string[],
-	io: Required<Pick<CliIo, "stdout" | "homeDir">>,
+	io: Required<Pick<CliIo, "stdout" | "homeDir">> & Pick<CliIo, "removePathImpl">,
 ): number {
 	const dry = args.includes("--dry-run");
 	const daysIdx = args.indexOf("--days");
 	const days = daysIdx >= 0 && args[daysIdx + 1] ? Number(args[daysIdx + 1]) : 30;
 	const cutoffMs = Date.now() - Math.max(0, days) * 86_400_000;
+	const removeFn = io.removePathImpl ?? safeRemove;
 	let freed = 0;
+	let failures = 0;
 	const actions: string[] = [];
 
-	const removePath = (p: string, label: string) => {
-		const size = dirBytes(p);
-		freed += size;
-		actions.push(`  ${dry ? "would remove" : "removed"} ${label} (${formatBytes(size)})`);
-		if (!dry) {
-			rmSync(p, { recursive: true, force: true });
+	const removePath = (p: string, label: string): boolean => {
+		let checked: string;
+		try {
+			checked = checkWithinRoot(io.homeDir, p);
+		} catch (err) {
+			if (err instanceof OutsideRootError || err instanceof Error) {
+				actions.push(`  skipped ${label}: it is reached through a link or is not under ${io.homeDir}`);
+				return false;
+			}
+			throw err;
+		}
+		const st = lstatSync(checked, { throwIfNoEntry: false });
+		if (!st) return false;
+		const size = st.isSymbolicLink() ? 0 : dirBytes(checked);
+		if (dry) {
+			freed += size;
+			actions.push(`  would remove ${label} (${formatBytes(size)})`);
+			return true;
+		}
+		try {
+			removeFn(io.homeDir, checked);
+			freed += size;
+			actions.push(`  removed ${label} (${formatBytes(size)})`);
+			return true;
+		} catch (err) {
+			failures += 1;
+			actions.push(`  could not remove ${label}: ${err instanceof Error ? err.message : String(err)}`);
+			return false;
 		}
 	};
 
 	// 1. Trash entries older than --days
 	const trashDir = join(io.homeDir, "trash");
 	const expiredTrash = new Set<string>();
-	if (existsSync(trashDir) && statSync(trashDir).isDirectory()) {
+	const initialTrashStat = lstatSync(trashDir, { throwIfNoEntry: false });
+	if (initialTrashStat?.isDirectory() && !initialTrashStat.isSymbolicLink()) {
 		for (const name of readdirSync(trashDir).sort()) {
 			const full = join(trashDir, name);
 			try {
-				let trashedAtMs: number;
-				try {
-					trashedAtMs = statSync(join(full, TRASHED_AT)).mtimeMs;
-				} catch (err) {
-					const code = err instanceof Error && "code" in err ? err.code : undefined;
-					if (code === "ENOENT" || code === "ENOTDIR") {
-						trashedAtMs = statSync(full).mtimeMs;
-					} else {
-						throw err;
-					}
-				}
+				const fullStat = lstatSync(full);
+				const markerStat = fullStat.isDirectory() && !fullStat.isSymbolicLink()
+					? lstatSync(join(full, TRASHED_AT), { throwIfNoEntry: false })
+					: undefined;
+				const trashedAtMs =
+					markerStat && !markerStat.isSymbolicLink() ? markerStat.mtimeMs : fullStat.mtimeMs;
 				if (trashedAtMs < cutoffMs) {
-					removePath(full, `trash/${name}`);
-					expiredTrash.add(name);
+					if (removePath(full, `trash/${name}`)) {
+						expiredTrash.add(name);
+					}
 				}
 			} catch {
 				continue;
@@ -2431,28 +2477,36 @@ function handleGcCommand(
 				})
 			: [],
 	);
-	if (existsSync(trashDir) && statSync(trashDir).isDirectory()) {
+	const trashRootStat = lstatSync(trashDir, { throwIfNoEntry: false });
+	if (trashRootStat?.isDirectory() && !trashRootStat.isSymbolicLink()) {
 		for (const name of readdirSync(trashDir)) {
 			if (expiredTrash.has(name)) continue;
 			const full = join(trashDir, name);
 			try {
-				if (!statSync(full).isDirectory()) continue;
+				const fullStat = lstatSync(full);
+				if (fullStat.isSymbolicLink() || !fullStat.isDirectory()) continue;
 				knownIds.add(name);
 				// A collision suffix can outlive the metadata.
 				knownIds.add(name.replace(/-\d{10,}$/, ""));
-				const info: unknown = JSON.parse(readFileSync(join(full, "session.json"), "utf8"));
-				if (isJsonObject(info) && typeof info["id"] === "string") knownIds.add(info["id"]);
+				const infoPath = join(full, "session.json");
+				const infoStat = lstatSync(infoPath, { throwIfNoEntry: false });
+				if (infoStat?.isFile() && !infoStat.isSymbolicLink()) {
+					const info: unknown = JSON.parse(readFileSync(infoPath, "utf8"));
+					if (isJsonObject(info) && typeof info["id"] === "string") knownIds.add(info["id"]);
+				}
 			} catch {
 				// Keep the directory IDs even if metadata cannot be read.
 			}
 		}
 	}
 	const traceRoot = join(io.homeDir, "trace");
-	if (existsSync(traceRoot) && statSync(traceRoot).isDirectory()) {
+	const traceRootStat = lstatSync(traceRoot, { throwIfNoEntry: false });
+	if (traceRootStat?.isDirectory() && !traceRootStat.isSymbolicLink()) {
 		for (const name of readdirSync(traceRoot).sort()) {
 			const full = join(traceRoot, name);
 			try {
-				if (statSync(full).isDirectory() && !knownIds.has(name)) {
+				const fullStat = lstatSync(full);
+				if ((fullStat.isSymbolicLink() || fullStat.isDirectory()) && !knownIds.has(name)) {
 					removePath(full, `trace/${name} (orphaned)`);
 				}
 			} catch {
@@ -2466,12 +2520,15 @@ function handleGcCommand(
 		for (const name of readdirSync(sRoot).sort()) {
 			const entry = join(sRoot, name);
 			try {
-				if (!statSync(entry).isDirectory()) continue;
+				const entryStat = lstatSync(entry);
+				if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue;
 				const outDir = join(entry, "log", "outputs");
-				if (!existsSync(outDir) || !statSync(outDir).isDirectory()) continue;
+				if (!existsSync(outDir)) continue;
 				const metaPath = join(entry, ".state", "meta.json");
-				const mtimeMs = existsSync(metaPath) ? statSync(metaPath).mtimeMs : statSync(entry).mtimeMs;
-				if (mtimeMs < cutoffMs && readdirSync(outDir).length > 0) {
+				const metaStat = lstatSync(metaPath, { throwIfNoEntry: false });
+				const mtimeMs =
+					metaStat?.isFile() && !metaStat.isSymbolicLink() ? metaStat.mtimeMs : entryStat.mtimeMs;
+				if (mtimeMs < cutoffMs && (lstatSync(outDir).isSymbolicLink() || readdirSync(outDir).length > 0)) {
 					removePath(outDir, `sessions/${name}/log/outputs`);
 				}
 			} catch {
@@ -2482,17 +2539,20 @@ function handleGcCommand(
 
 	// 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
 	const snapsRoot = join(io.homeDir, "snapshots");
-	if (existsSync(snapsRoot) && statSync(snapsRoot).isDirectory()) {
+	const snapsRootStat = lstatSync(snapsRoot, { throwIfNoEntry: false });
+	if (snapsRootStat?.isDirectory() && !snapsRootStat.isSymbolicLink()) {
 		const gitBin = !dry ? whichBinary("git") : null;
 		for (const name of readdirSync(snapsRoot).sort()) {
 			const repo = join(snapsRoot, name);
 			try {
-				if (!statSync(repo).isDirectory()) continue;
+				const repoStat = lstatSync(repo);
+				if (repoStat.isSymbolicLink() || !repoStat.isDirectory()) continue;
 				const wf = join(repo, "workdir");
-				if (existsSync(wf) && statSync(wf).isFile()) {
+				const wfStat = lstatSync(wf, { throwIfNoEntry: false });
+				if (wfStat?.isFile() && !wfStat.isSymbolicLink()) {
 					const target = readFileSync(wf, "utf8").trim();
 					if (!existsSync(target)) {
-						if (statSync(repo).mtimeMs < cutoffMs) removePath(repo, `snapshots/${name} (missing workdir)`);
+						if (repoStat.mtimeMs < cutoffMs) removePath(repo, `snapshots/${name} (missing workdir)`);
 						continue;
 					}
 				}
@@ -2526,7 +2586,7 @@ function handleGcCommand(
 	} else {
 		io.stdout.write(`Nothing to clean (threshold: ${days} days).\n`);
 	}
-	return 0;
+	return failures > 0 ? 1 : 0;
 }
 
 interface WebServerModule {
@@ -2728,6 +2788,7 @@ export async function runCli(argv: readonly string[], customIo?: CliIo): Promise
 		homeDir: resolve(customIo?.homeDir ?? freehandHome({ initialize: parsed.subcommand !== "doctor" })),
 		providerFactory: customIo?.providerFactory,
 		cliEntryPath: customIo?.cliEntryPath ?? process.argv[1],
+		removePathImpl: customIo?.removePathImpl,
 	};
 
 	if (parsed.subcommand === "mcp") {

@@ -186,3 +186,4 @@
 .web-preview-empty h3 { margin: 0; font-size: 15px; }
 .web-preview-empty p { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
 .web-preview-empty-actions { display: flex; gap: 8px; }
+.git-unchecked { margin-left: auto; padding-left: 6px; font-size: 11px; color: var(--muted, #6b7280); white-space: nowrap; }

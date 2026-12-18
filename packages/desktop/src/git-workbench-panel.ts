@@ -13,6 +13,8 @@ import type {
 	GitDiffResult,
 	GitFileEntry,
 	GitPrResult,
+	GitPushExpectation,
+	GitPushPlanMode,
 	GitStatusSnapshot,
 } from "./git-workbench-protocol.js";
 
@@ -592,6 +594,13 @@ export class GitWorkbenchPanel {
 				);
 				const pathBtn = btn("", "git-file-btn");
 				pathBtn.append(codeBadge, el("span", file.from ? `${file.from} → ${file.path}` : file.path, "git-file-path"));
+				if (file.unchecked) {
+					row.title = t(
+						"A content filter this repository configures was not run, so this file may not have changed.",
+						"此仓库配置的内容过滤器未运行，该文件可能并未改动。",
+					);
+					pathBtn.append(el("span", t("not checked", "未计算"), "git-unchecked"));
+				}
 				pathBtn.addEventListener("click", () => {
 					const defaultStaged = file.staged && !file.unstaged && !file.untracked;
 					void this.loadFileDiff(file, defaultStaged);
@@ -960,7 +969,7 @@ export class GitWorkbenchPanel {
 		baseSelect.setAttribute("aria-label", "Worktree base branch");
 		baseSelect.append(new Option("Base: current HEAD", ""));
 		for (const branch of snap.branches) {
-			baseSelect.append(new Option(`Base: ${branch}`, branch));
+			baseSelect.append(new Option(`Base: ${branch}`, `refs/heads/${branch}`));
 		}
 
 		const createOpenBtn = btn("Create & open worktree", "primary");
@@ -1131,22 +1140,83 @@ export class GitWorkbenchPanel {
 			});
 		});
 
+		const isPolicyBranch = Boolean(snap.upstream) || snap.pushTargetMode === "policy";
+		const resolveSelectedPushSelection = (): {
+			readonly expect: GitPushExpectation;
+			readonly mode: GitPushPlanMode;
+			readonly setUpstream: boolean;
+		} | null => {
+			if (snap.detached || !snap.branch) return null;
+			if (isPolicyBranch) {
+				if (!snap.pushTarget || snap.pushTarget.pushUrls.length === 0) return null;
+				return {
+					expect: snap.pushTarget,
+					mode: "policy",
+					setUpstream: snap.pushSetUpstream ?? false,
+				};
+			}
+			const chosenRemote = upstreamSelect.value || snap.primaryRemote;
+			if (!chosenRemote) return null;
+			if (chosenRemote === snap.primaryRemote) {
+				if (!snap.pushTarget || snap.pushTarget.pushUrls.length === 0) return null;
+				return {
+					expect: snap.pushTarget,
+					mode: "publish",
+					setUpstream: true,
+				};
+			}
+			const remoteEntry = snap.remotes.find((r) => r.name === chosenRemote);
+			const urls = remoteEntry?.pushUrls ?? (remoteEntry?.pushUrl ? [remoteEntry.pushUrl] : []);
+			if (urls.length === 0) return null;
+			return {
+				expect: {
+					branch: snap.branch,
+					remote: chosenRemote,
+					into: snap.branch,
+					pushUrls: urls,
+				},
+				mode: "publish",
+				setUpstream: true,
+			};
+		};
+
 		const pushBtn = btn("Push…", "outline");
-		pushBtn.disabled = !hasRemotes || snap.detached || this.acting || this.state.busy;
+		const updatePushDisabled = () => {
+			pushBtn.disabled = !hasRemotes || snap.detached || this.acting || this.state.busy || resolveSelectedPushSelection() === null;
+		};
+		updatePushDisabled();
+		upstreamSelect.addEventListener("change", updatePushDisabled);
 		pushBtn.addEventListener("click", () => {
-			const upstream = !snap.upstream ? (upstreamSelect.value || undefined) : undefined;
-			const targetLabel = snap.upstream || `${upstream ?? snap.primaryRemote}/${snap.branch}`;
+			const selection = resolveSelectedPushSelection();
+			if (!selection) {
+				this.errorText = "Git's configuration does not name one remote branch and URL this push would update.";
+				this.paint();
+				return;
+			}
+			const { expect, mode, setUpstream } = selection;
+			const upstream = mode === "publish" ? expect.remote : undefined;
+			const targetLabel = `${expect.remote}/${expect.into}`;
 			this.requestConfirm({
-				title: `Push "${snap.branch}" to ${targetLabel}?`,
-				detail: "Uses your configured Git credentials and hooks. Never force-pushes.",
+				title: `Push "${expect.branch}" to ${targetLabel}?`,
+				detail: `Destination: ${expect.pushUrls.join(", ")}. Uses your configured Git credentials and hooks. Never force-pushes.`,
 				confirmLabel: "Push",
 				run: async () => {
-					await this.executeAction({ action: "push", upstream, confirm: true }, `Pushed ${snap.branch}.`);
+					await this.executeAction(
+						{
+							action: "push",
+							...(upstream !== undefined ? { upstream } : {}),
+							mode,
+							expectSetUpstream: setUpstream,
+							expect,
+							confirm: true,
+						},
+						`Pushed ${expect.branch}.`,
+					);
 				},
 			});
 		});
 
-		if (!snap.upstream && hasRemotes) syncBar.append(upstreamSelect);
+		if (!isPolicyBranch && hasRemotes) syncBar.append(upstreamSelect);
 		syncBar.append(fetchBtn, pullBtn, pushBtn);
 		syncCard.append(syncBar);
 		nodes.push(syncCard);
@@ -1155,18 +1225,13 @@ export class GitWorkbenchPanel {
 		const prCard = el("section", undefined, "git-card");
 		prCard.append(el("h3", "Pull request"));
 		const prBox = el("div", undefined, "git-pr-box");
-		const canPr = !snap.detached && Boolean(snap.branch) && snap.branch !== snap.defaultBranch && Boolean(snap.webUrl);
-		const prReason = snap.detached
-			? "Switch to a branch before creating a pull request."
-			: snap.branch === snap.defaultBranch
-				? `You are on the default branch (${snap.defaultBranch}). Create a feature branch for a pull request.`
-				: !snap.primaryRemote
-					? "Add a GitHub-compatible remote before creating a pull request."
-					: !snap.webUrl
-						? "Current remote is not a GitHub-compatible HTTPS/SSH URL."
-						: snap.ghAvailable
-							? `Ready to push if needed and create a PR (${snap.branch} → ${snap.defaultBranch || "main"}) using gh CLI.`
-							: `Ready to push if needed and generate a compare URL (${snap.branch} → ${snap.defaultBranch || "main"}).`;
+		const prPlan = snap.prTarget ?? null;
+		const canPr = prPlan !== null;
+		const prReason = prPlan
+			? snap.ghAvailable
+				? `Ready to push to ${prPlan.push.remote}/${prPlan.push.into} and create a PR (${prPlan.head} → ${prPlan.base} on ${prPlan.repoWebUrl}) using gh CLI.`
+				: `Ready to push to ${prPlan.push.remote}/${prPlan.push.into} and generate a compare URL (${prPlan.head} → ${prPlan.base} on ${prPlan.repoWebUrl}).`
+			: (snap.prDisabledReason || "Switch to a feature branch with a GitHub-compatible remote before creating a pull request.");
 		prBox.append(el("p", prReason, "git-empty-copy"));
 
 		const prTitle = el("input", undefined, "git-input");
@@ -1180,13 +1245,24 @@ export class GitWorkbenchPanel {
 		const prBtn = btn(snap.ghAvailable ? "Create PR…" : "Prepare PR compare URL…", "outline");
 		prBtn.disabled = !canPr || this.acting || this.state.busy;
 		prBtn.addEventListener("click", () => {
+			if (!prPlan) return;
+			const targetPush = `${prPlan.push.remote}/${prPlan.push.into}`;
 			this.requestConfirm({
-				title: `Create pull request for "${snap.branch}"?`,
-				detail: `Target base: ${snap.defaultBranch || "main"}. Pushes unpushed commits to ${snap.primaryRemote} first if needed.`,
+				title: `Create pull request for "${prPlan.head}" into "${prPlan.base}"?`,
+				detail: `Repository: ${prPlan.repoWebUrl}. Pushes "${prPlan.push.branch}" to ${targetPush} (${prPlan.push.pushUrls.join(", ")}) first.`,
 				confirmLabel: "Create PR",
 				run: async () => {
 					await this.executeAction(
-						{ action: "create-pr", title: prTitle.value.trim() || undefined, body: prBody.value.trim() || undefined, confirm: true },
+						{
+							action: "create-pr",
+							title: prTitle.value.trim() || undefined,
+							body: prBody.value.trim() || undefined,
+							expect: prPlan.push,
+							expectPr: prPlan,
+							...(snap.pushTargetMode !== undefined ? { expectPushMode: snap.pushTargetMode } : {}),
+							...(snap.pushSetUpstream !== undefined ? { expectSetUpstream: snap.pushSetUpstream } : {}),
+							confirm: true,
+						},
 						"Pull request action completed.",
 					);
 				},

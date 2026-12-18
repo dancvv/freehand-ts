@@ -552,7 +552,9 @@ function isCopyIgnoredElement(el: HTMLElement): boolean {
 		el.tagName === "FIGCAPTION" ||
 		el.classList.contains("code-head") ||
 		el.classList.contains("markdown-image-figure") ||
-		el.classList.contains("user-images")
+		el.classList.contains("user-attachments") ||
+		el.classList.contains("user-images") ||
+		el.classList.contains("user-files")
 	);
 }
 

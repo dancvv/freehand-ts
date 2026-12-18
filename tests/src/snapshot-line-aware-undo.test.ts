@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -390,6 +391,80 @@ test("partial failure during restore rolls back earlier touched files and keeps 
 	assert.equal(readFileSync(join(work, "locked/z-second.txt"), "utf8"), secondBefore);
 	assert.equal(snaps.entries().length, 1, "checkpoint must be preserved on failed restore");
 	assert.equal(snaps.overwritten, null, "clean rollback leaves no dangling backup");
+
+	// Equal content with differing owner execute bits (`0o755` vs `0o645`) must NOT be treated as matching `100755`,
+	// and rollback must restore the owner execute bit (`0o100`).
+	const execRel = "a-first.txt";
+	const execFull = join(work, execRel);
+	const expectedBytes = readFileSync(execFull);
+	const expectedOid = createHash("sha1")
+		.update(`blob ${expectedBytes.length}\0`, "ascii")
+		.update(expectedBytes)
+		.digest("hex");
+	const matchesEntry = (
+		snaps as unknown as {
+			diskAlreadyMatchesTreeEntry: (relPath: string, expected: { mode: string; oid: string }) => boolean;
+		}
+	).diskAlreadyMatchesTreeEntry.bind(snaps);
+	chmodSync(execFull, 0o755);
+	assert.equal(matchesEntry(execRel, { mode: "100755", oid: expectedOid }), true);
+	assert.equal(matchesEntry(execRel, { mode: "100644", oid: expectedOid }), false);
+	chmodSync(execFull, 0o645);
+	assert.equal(
+		matchesEntry(execRel, { mode: "100755", oid: expectedOid }),
+		false,
+		"0o645 lacks owner execute bit 0o100 and is 100644 in Git, not 100755",
+	);
+	assert.equal(matchesEntry(execRel, { mode: "100644", oid: expectedOid }), true);
+
+	// End-to-end rollback restores owner execute bit `0o100` after an earlier checkout actually cleared it before a later step failed.
+	chmodSync(execFull, 0o755);
+	const { work: modeWork, snaps: modeSnaps } = makeTurnsFixture(t, {
+		"a-run.sh": "#!/bin/sh\necho one\n",
+		"locked/other.txt": LINES,
+	});
+	chmodSync(join(modeWork, "a-run.sh"), 0o644);
+	const mc1 = await modeSnaps.checkpoint("turn mode 1");
+	assert.ok(mc1);
+	chmodSync(join(modeWork, "a-run.sh"), 0o755);
+	assert.ok(await modeSnaps.finishTurn(mc1, true));
+
+	const mc2 = await modeSnaps.checkpoint("turn locked 2");
+	assert.ok(mc2);
+	writeFileSync(join(modeWork, "locked/other.txt"), LINES.replace("line 1\n", "agent locked 2\n"));
+	assert.ok(await modeSnaps.finishTurn(mc2, true));
+
+	assert.equal((lstatSync(join(modeWork, "a-run.sh")).mode & 0o100) !== 0, true);
+	let touchedAtRollback: string[] = [];
+	let intermediateModeBeforeRollback = -1;
+	const rawSnaps = modeSnaps as unknown as {
+		rollbackTouchedPaths: (
+			nowTree: string,
+			current: ReadonlyMap<string, { mode: string; oid: string }>,
+			currentTreePath: ReadonlyMap<string, string>,
+			currentDiskCase: ReadonlyMap<string, string | null>,
+			touched: readonly string[],
+		) => Error | null;
+	};
+	const origRollback = rawSnaps.rollbackTouchedPaths.bind(modeSnaps);
+	rawSnaps.rollbackTouchedPaths = (nowTree, current, currentTreePath, currentDiskCase, touched) => {
+		touchedAtRollback = [...touched];
+		intermediateModeBeforeRollback = lstatSync(join(modeWork, "a-run.sh")).mode & 0o777;
+		// Set group/other execute (`0o645`) while keeping owner execute (`0o100`) cleared to prove rollback restores `0o100`!
+		chmodSync(join(modeWork, "a-run.sh"), 0o645);
+		return origRollback(nowTree, current, currentTreePath, currentDiskCase, touched);
+	};
+
+	chmodSync(join(modeWork, "locked"), 0o555);
+	try {
+		await assert.rejects(modeSnaps.restoreTo(mc1, { requireEnd: true }), SnapshotError);
+	} finally {
+		chmodSync(join(modeWork, "locked"), 0o755);
+	}
+	assert.deepEqual(touchedAtRollback, ["a-run.sh", "locked/other.txt"]);
+	assert.equal(intermediateModeBeforeRollback & 0o100, 0, "first checkout must actually clear owner execute bit before failure");
+	assert.equal((lstatSync(join(modeWork, "a-run.sh")).mode & 0o100) !== 0, true, "rollback must restore owner execute bit 0o100 from 0o645 -> 0o755");
+	assert.equal(modeSnaps.overwritten, null);
 });
 
 test("putBack on the 3-line adjacent post-revert edit fixture stops cleanly, preserves newer edit and backup across restart", async (t) => {

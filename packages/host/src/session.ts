@@ -19,6 +19,7 @@ import {
 	renameSync,
 	rmSync,
 	statSync,
+	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -44,6 +45,7 @@ import {
 	freehandHome,
 	getProvider,
 	hasCloudModelCatalog,
+	IMAGE_SNAPSHOT_DIRECTORY,
 	isJsonObject,
 	isProviderName,
 	normalizePersistedCost,
@@ -79,6 +81,7 @@ import {
 	lookupModelMetadata,
 	type CanonicalEffort,
 } from "./model-metadata.js";
+import { checkWithinRoot, makeParentsWithinRoot, OutsideRootError, safeRemove } from "./safepath.js";
 import {
 	defaultDeniedReadPaths,
 	dockerBindMounts,
@@ -136,6 +139,8 @@ const USER_SETTINGS_KEYS = new Set([
 	"image_max_bytes",
 	"service_tier",
 	"cache_control_mode",
+	"cache_keepalive_s",
+	"cache_keepalive_max",
 	"session_titles",
 ]);
 
@@ -186,6 +191,13 @@ export const SERVICES: Readonly<Record<string, ServicePreset>> = {
 		provider: "openai-chat",
 		api_key_env: "OPENROUTER_API_KEY",
 		api_base: "https://openrouter.ai/api/v1",
+		model: "anthropic/claude-opus-5.5",
+	},
+	aimlapi: {
+		label: "AI/ML API",
+		provider: "openai-chat",
+		api_key_env: "AIMLAPI_API_KEY",
+		api_base: "https://api.aimlapi.com/v1",
 		model: "anthropic/claude-opus-5.5",
 	},
 	gemini: {
@@ -395,10 +407,18 @@ export function sessionsRootDir(homeDir: string = freehandHome()): string {
 
 /** UI state belongs to the host, outside the model-editable session directory. */
 export function sessionUiDirectory(sessionDir: string, area: "drafts" | "observations", homeDir?: string, create = false): string {
-	const parent = dirname(resolve(sessionDir));
+	const resolvedSession = resolve(sessionDir);
+	const parent = dirname(resolvedSession);
 	const home = homeDir ?? (basename(parent) === "sessions" ? dirname(parent) : freehandHome());
-	const local = resolve(sessionsRootDir(home)) === parent;
-	const key = createHash("sha256").update(local ? basename(sessionDir) : resolve(sessionDir)).digest("hex");
+	const expectedSessions = resolve(sessionsRootDir(home));
+	const realParent = (() => {
+		try { return realpathSync(parent); } catch { return parent; }
+	})();
+	const realExpected = (() => {
+		try { return realpathSync(expectedSessions); } catch { return expectedSessions; }
+	})();
+	const local = expectedSessions === parent || realExpected === realParent;
+	const key = createHash("sha256").update(local ? basename(resolvedSession) : resolvedSession).digest("hex");
 	let directory = home;
 	for (const component of ["ui", area, key]) {
 		directory = join(directory, component);
@@ -1184,6 +1204,9 @@ export function modelEfforts(
 	homeDir: string = freehandHome(),
 ): CanonicalEffort[] {
 	const name = String(model !== undefined && model !== null ? model : (config["model"] ?? "")).trim();
+	if (config["provider"] === "copilot" && name === "auto") {
+		return [...DEFAULT_EFFORTS];
+	}
 	const apiBase = effectiveApiBase(config, name);
 	const cached = cleanEffortsTable(readModelsCache(homeDir)["efforts"]);
 	const found = lookupEffortsFromTables([cached, bundledModelEfforts()], apiBase, name);
@@ -2075,12 +2098,14 @@ export function buildContextBlock(
 export function modelChanges(config: JsonObject, model: string, homeDir: string): MutableJsonObject {
 	const defaults = isJsonObject(config["model_defaults"]) ? config["model_defaults"] : {};
 	const options = config["model_options"];
+	const isCopilotAuto = config["provider"] === "copilot" && model === "auto";
+	const catalogWindow = () => (isCopilotAuto ? null : contextWindowForModel(model, homeDir));
 	let changed: MutableJsonObject;
 	const hasImageBudgetOption =
 		isJsonObject(options) &&
 		Object.values(options).some((entry) => isJsonObject(entry) && entry["image_max_bytes"] !== undefined);
 	if (!isJsonObject(options) || Object.keys(options).length === 0) {
-		changed = { context_window: defaults["context_window"] || contextWindowForModel(model, homeDir) };
+		changed = { context_window: defaults["context_window"] || catalogWindow() };
 	} else {
 		changed = {
 			context_window: defaults["context_window"] ?? null,
@@ -2096,7 +2121,7 @@ export function modelChanges(config: JsonObject, model: string, homeDir: string)
 		if (isJsonObject(overrides)) {
 			for (const [key, value] of Object.entries(overrides)) if (value != null) changed[key] = value;
 		}
-		if (!changed["context_window"]) changed["context_window"] = contextWindowForModel(model, homeDir);
+		if (!changed["context_window"]) changed["context_window"] = catalogWindow();
 	}
 	const effort = changed["reasoning_effort"] !== undefined ? changed["reasoning_effort"] : config["reasoning_effort"];
 	if (effort !== undefined) {
@@ -2776,9 +2801,10 @@ export function forkSession(
 		messages = parsedMessages;
 	}
 	atomicWriteJson(join(targetDir, "messages.json"), messages);
-	for (const folder of ["images", "snapshots.git"]) {
+	for (const folder of ["images", IMAGE_SNAPSHOT_DIRECTORY, "snapshots.git"]) {
 		const from = join(sourceDir, folder);
-		if (existsSync(from) && statSync(from).isDirectory()) {
+		const st = lstatSync(from, { throwIfNoEntry: false });
+		if (st && !st.isSymbolicLink() && st.isDirectory()) {
 			cpSync(from, join(targetDir, folder), { recursive: true });
 		}
 	}
@@ -2830,26 +2856,66 @@ export function forkSession(
 }
 
 export async function trashSession(sessionDir: string, homeDir: string = freehandHome()): Promise<string> {
-	const lockFile = join(sessionDir, ".state", "session.lock");
+	const realHome = checkWithinRoot(homeDir, homeDir, { allowRoot: true });
+	const checkedSessionsRoot = checkWithinRoot(realHome, sessionsRootDir(realHome));
+	const checkedSessionDir = checkWithinRoot(realHome, sessionDir);
+	if (dirname(checkedSessionDir) !== checkedSessionsRoot) {
+		throw new OutsideRootError(`${sessionDir} is outside ${checkedSessionsRoot}`);
+	}
+	const sessionStat = lstatSync(checkedSessionDir, { throwIfNoEntry: false });
+	if (!sessionStat || sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) {
+		throw new OutsideRootError(`${sessionDir} is a link or not a session directory`);
+	}
+	const lockFile = makeParentsWithinRoot(checkedSessionDir, join(checkedSessionDir, ".state", "session.lock"));
+	const lockStat = lstatSync(lockFile, { throwIfNoEntry: false });
+	if (lockStat && (lockStat.isSymbolicLink() || !lockStat.isFile())) {
+		throw new OutsideRootError(`${lockFile} is a link or not a regular file`);
+	}
 	return await withFileLock(lockFile, async () => {
-		await removeDockerSession(sessionDir);
-		const trashRoot = join(homeDir, "trash");
-		mkdirSync(trashRoot, { recursive: true });
-		const name = basename(sessionDir);
-		const target = existsSync(join(trashRoot, name))
+		await removeDockerSession(checkedSessionDir);
+		const trashProbe = checkWithinRoot(realHome, join(realHome, "trash"));
+		mkdirSync(trashProbe, { recursive: true });
+		const trashRoot = checkWithinRoot(realHome, join(realHome, "trash"));
+		const trashStat = lstatSync(trashRoot, { throwIfNoEntry: false });
+		if (!trashStat || trashStat.isSymbolicLink() || !trashStat.isDirectory()) {
+			throw new OutsideRootError(`${trashRoot} is a link or not a directory`);
+		}
+		const name = basename(checkedSessionDir);
+		const candidateTarget = existsSync(join(trashRoot, name))
 			? join(trashRoot, `${name}-${Math.trunc(Date.now() / 1000)}`)
 			: join(trashRoot, name);
-		// Write the timestamp before the session becomes visible to gc.
-		const trashedAt = join(sessionDir, TRASHED_AT);
+		const target = checkWithinRoot(trashRoot, candidateTarget);
+		// Write a fresh timestamp marker and rename it over any existing entry so a symbolic link
+		// at TRASHED_AT is replaced rather than opened or truncated.
+		const trashedAt = checkWithinRoot(checkedSessionDir, join(checkedSessionDir, TRASHED_AT));
+		const tempMarker = join(checkedSessionDir, `.trashed-at-${randomUUID().slice(0, 8)}.tmp`);
 		const now = new Date();
-		writeFileSync(trashedAt, "", "utf8");
-		utimesSync(trashedAt, now, now);
-		renameSync(sessionDir, target);
+		writeFileSync(tempMarker, "", { encoding: "utf8", mode: 0o600, flag: "wx" });
+		let markerRenamed = false;
+		try {
+			utimesSync(tempMarker, now, now);
+			const existingMarker = lstatSync(trashedAt, { throwIfNoEntry: false });
+			if (existingMarker && existingMarker.isDirectory() && !existingMarker.isSymbolicLink()) {
+				safeRemove(checkedSessionDir, trashedAt);
+			}
+			renameSync(tempMarker, trashedAt);
+			markerRenamed = true;
+		} finally {
+			if (!markerRenamed) {
+				try {
+					unlinkSync(tempMarker);
+				} catch {
+					// Temp marker was already renamed or removed.
+				}
+			}
+		}
+		renameSync(checkedSessionDir, target);
 		for (const area of ["drafts", "observations"] as const) {
-			try { rmSync(sessionUiDirectory(sessionDir, area, homeDir), { recursive: true, force: true }); }
+			try { safeRemove(realHome, sessionUiDirectory(checkedSessionDir, area, realHome)); }
 			catch { /* UI clients may never have created state for this session. */ }
 		}
-		rmSync(join(target, ".state", "session.lock"), { force: true });
+		try { safeRemove(trashRoot, join(target, ".state", "session.lock")); }
+		catch { /* Lock file may already be gone. */ }
 		return target;
 	}, { nonBlocking: true });
 }

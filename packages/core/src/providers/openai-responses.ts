@@ -1,4 +1,5 @@
 import { cloudEndpoint } from "../cloud-presets.js";
+import { expandOutgoingImages } from "../image-files.js";
 import { proxyFetch, resolveProxyForUrl } from "../proxy.js";
 import { ProxiedWebSocket, type WebSocketLike } from "../ws-proxy.js";
 import {
@@ -316,7 +317,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
 		const body: Record<string, JsonValue> = {
 			model: cloudEndpoint(cfg.api_base, this.name) ? cfg.model : deploymentName(cfg.model, cfg.accounts),
 			instructions: ctx.prompt,
-			input: sendableItems(ctx.items),
+			input: sendableItems(expandOutgoingImages(ctx.items, this.name, ctx.sessionDir, cfg.image_max_bytes)),
 			tools: ctx.tools as unknown as readonly JsonValue[],
 			parallel_tool_calls: cfg.parallel_tool_calls,
 			reasoning,

@@ -150,6 +150,13 @@ export class HostBashExecutor implements BashExecutor {
 			});
 
 			child.on("close", (code, sig) => {
+				if ((killedByTimeout || req.signal.aborted) && process.platform !== "win32" && child.pid) {
+					try {
+						process.kill(-child.pid, "SIGKILL");
+					} catch {
+						// Process group already exited.
+					}
+				}
 				const normalizedCode = code ?? (sig ? -osConstants.signals[sig] : 1);
 				finish(normalizedCode);
 			});

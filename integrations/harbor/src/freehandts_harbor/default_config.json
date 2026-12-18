@@ -24,6 +24,8 @@
   },
   "workdir": "/app",
   "bash_timeout_s": 120,
+  "cache_keepalive_s": 240,
+  "cache_keepalive_max": null,
   "tool_output_max_chars": 40000,
   "image_max_bytes": 4000000,
   "status_line": true,

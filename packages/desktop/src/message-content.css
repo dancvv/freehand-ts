@@ -276,12 +276,63 @@
 	.image-lightbox-stage { padding: 12px 44px; }
 }
 
-/* User message attached image thumbnails */
+/* User message attached image thumbnails and file pills */
+.message.user:not(:has(.message-text)) .message-quote {
+	display: none;
+}
+.user-attachments {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	margin-top: 6px;
+}
+.user-attachments + .message-text {
+	margin-top: 10px;
+}
 .user-images {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 8px;
 	margin-top: 8px;
+}
+.user-attachments > .user-images {
+	margin-top: 0;
+}
+.user-files {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	max-width: 100%;
+}
+.user-file-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	max-width: 100%;
+	padding: 6px 12px;
+	border: 1px solid var(--line);
+	border-radius: 999px;
+	background: var(--surface);
+	color: var(--ink);
+	font-size: 12.5px;
+	font-weight: 500;
+	white-space: nowrap;
+}
+.user-file-badge {
+	flex: 0 0 auto;
+	padding: 1px 6px;
+	border: 1px solid var(--line);
+	border-radius: 999px;
+	background: var(--canvas);
+	color: var(--muted);
+	font: 600 10px/1.35 var(--mono);
+	letter-spacing: 0.03em;
+}
+.user-file-name {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 .user-image-trigger {
 	display: inline-flex;

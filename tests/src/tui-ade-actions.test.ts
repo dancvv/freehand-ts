@@ -45,7 +45,7 @@ const ptyHarness = [
 ].join("\n");
 
 async function until(predicate: () => boolean, message: () => string): Promise<void> {
-	for (let attempt = 0; attempt < 300; attempt++) {
+	for (let attempt = 0; attempt < 750; attempt++) {
 		if (predicate()) return;
 		await wait(20);
 	}

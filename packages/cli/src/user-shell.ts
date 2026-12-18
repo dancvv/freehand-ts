@@ -16,18 +16,90 @@ export function runUserShell(
 	const headSize = Math.floor(limit / 2);
 	const tailSize = limit - headSize;
 	return new Promise((resolve, reject) => {
+		const detachedGroup = process.platform !== "win32";
 		const child = spawn(shell.bin, [...shell.argsPrefix, "exec 2>&1\n" + command], {
 			cwd,
-			detached: process.platform !== "win32",
+			detached: detachedGroup,
 			stdio: ["ignore", "pipe", "pipe"],
 			windowsHide: true,
 			...(env ? { env } : {}),
 		});
-		const stop = () => killProcessTree(child.pid);
-		if (signal.aborted) stop();
-		else signal.addEventListener("abort", stop, { once: true });
+		let settled = false;
+		let childExited = false;
+		let exitCode: number | null = null;
+		let exitSignal: NodeJS.Signals | null = null;
+		let abortRetryTimer: ReturnType<typeof setInterval> | null = null;
+		let postExitDrainTimer: ReturnType<typeof setTimeout> | null = null;
+
+		const clearTimers = () => {
+			if (abortRetryTimer !== null) {
+				clearInterval(abortRetryTimer);
+				abortRetryTimer = null;
+			}
+			if (postExitDrainTimer !== null) {
+				clearTimeout(postExitDrainTimer);
+				postExitDrainTimer = null;
+			}
+		};
+
+		const killActiveGroup = () => {
+			const pid = child.pid;
+			if (!pid) return;
+			if (!childExited) {
+				killProcessTree(pid);
+			} else if (detachedGroup) {
+				try {
+					process.kill(-pid, "SIGKILL");
+				} catch {
+					// Process group already exited.
+				}
+			}
+		};
+
 		let length = 0, head = "", tail = "";
+		const finish = (code: number | null, killed: NodeJS.Signals | null) => {
+			if (settled) return;
+			settled = true;
+			clearTimers();
+			signal.removeEventListener("abort", onAbort);
+			const omitted = length > limit ? `\n…[${length - limit} chars truncated]…\n` : "";
+			resolve({ output: head + omitted + tail, exitCode: code ?? (killed ? -constants.signals[killed] : 1) });
+		};
+
+		const armPostExitAbortDrain = () => {
+			if (!signal.aborted || !childExited || settled || postExitDrainTimer !== null) return;
+			killActiveGroup();
+			postExitDrainTimer = setTimeout(() => {
+				postExitDrainTimer = null;
+				if (settled) return;
+				killActiveGroup();
+				child.stdout.destroy();
+				child.stderr.destroy();
+				finish(exitCode, exitSignal);
+			}, 40);
+			postExitDrainTimer.unref?.();
+		};
+
+		const onAbort = () => {
+			killActiveGroup();
+			if (abortRetryTimer === null && !settled) {
+				abortRetryTimer = setInterval(() => {
+					if (settled) {
+						clearTimers();
+						return;
+					}
+					killActiveGroup();
+				}, 25);
+				abortRetryTimer.unref?.();
+			}
+			armPostExitAbortDrain();
+		};
+
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+
 		const append = (chunk: string) => {
+			if (settled) return;
 			const chars = Array.from(chunk);
 			const take = Math.min(Math.max(headSize - length, 0), chars.length);
 			head += chars.slice(0, take).join("");
@@ -37,11 +109,22 @@ export function runUserShell(
 		};
 		child.stdout.setEncoding("utf8").on("data", append);
 		child.stderr.setEncoding("utf8").on("data", append);
-		child.once("error", reject);
+		child.once("error", (err) => {
+			if (settled) return;
+			settled = true;
+			clearTimers();
+			signal.removeEventListener("abort", onAbort);
+			reject(err);
+		});
+		child.once("exit", (code, killed) => {
+			childExited = true;
+			exitCode = code;
+			exitSignal = killed;
+			armPostExitAbortDrain();
+		});
 		child.once("close", (code, killed) => {
-			signal.removeEventListener("abort", stop);
-			const omitted = length > limit ? `\n…[${length - limit} chars truncated]…\n` : "";
-			resolve({ output: head + omitted + tail, exitCode: code ?? (killed ? -constants.signals[killed] : 1) });
+			if (signal.aborted) killActiveGroup();
+			finish(code ?? exitCode, killed ?? exitSignal);
 		});
 	});
 }

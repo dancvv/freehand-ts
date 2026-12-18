@@ -1,4 +1,7 @@
 import { resolveProviderKeyEnv } from "./connection-auth.js";
+import { isJsonObject, isProviderName } from "./runtime-info.js";
+
+export { isJsonObject, isProviderName };
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | JsonObject;
@@ -98,6 +101,8 @@ export interface AgentConfig {
 	compaction: CompactionSettings;
 	workdir: string;
 	bash_timeout_s: number;
+	cache_keepalive_s: number | null;
+	cache_keepalive_max: number | null;
 	tool_output_max_chars: number;
 	image_max_bytes: number;
 	status_line: boolean;
@@ -147,6 +152,8 @@ export const DEFAULT_CONFIG: AgentConfig = {
 	compaction: DEFAULT_COMPACTION,
 	workdir: "/app",
 	bash_timeout_s: 120,
+	cache_keepalive_s: 240,
+	cache_keepalive_max: null,
 	tool_output_max_chars: 40_000,
 	image_max_bytes: 4_000_000,
 	status_line: true,
@@ -167,20 +174,6 @@ export const DEFAULT_CONFIG: AgentConfig = {
 	stream_idle_timeout_ms: 300_000,
 	include_tool_description: true,
 };
-
-export function isJsonObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function isProviderName(value: unknown): value is ProviderName {
-	return (
-		value === "openai-responses" ||
-		value === "anthropic" ||
-		value === "gemini" ||
-		value === "openai-chat" ||
-		value === "copilot"
-	);
-}
 
 export function isValidServiceTier(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= 100 && !/\s/.test(value);
@@ -370,6 +363,24 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
 	if (typeof raw["keep_reasoning_items"] === "boolean") cfg.keep_reasoning_items = raw["keep_reasoning_items"];
 	if (typeof raw["workdir"] === "string" && raw["workdir"]) cfg.workdir = raw["workdir"];
 	if (typeof raw["bash_timeout_s"] === "number") cfg.bash_timeout_s = raw["bash_timeout_s"];
+	if (raw["cache_keepalive_s"] === null) {
+		cfg.cache_keepalive_s = null;
+	} else if (
+		typeof raw["cache_keepalive_s"] === "number" &&
+		Number.isFinite(raw["cache_keepalive_s"]) &&
+		raw["cache_keepalive_s"] >= 0
+	) {
+		cfg.cache_keepalive_s = raw["cache_keepalive_s"];
+	}
+	if (raw["cache_keepalive_max"] === null) {
+		cfg.cache_keepalive_max = null;
+	} else if (
+		typeof raw["cache_keepalive_max"] === "number" &&
+		Number.isSafeInteger(raw["cache_keepalive_max"]) &&
+		raw["cache_keepalive_max"] >= 0
+	) {
+		cfg.cache_keepalive_max = raw["cache_keepalive_max"];
+	}
 	if (typeof raw["tool_output_max_chars"] === "number") cfg.tool_output_max_chars = raw["tool_output_max_chars"];
 	if (typeof raw["image_max_bytes"] === "number" && Number.isFinite(raw["image_max_bytes"]) && raw["image_max_bytes"] >= 1) {
 		cfg.image_max_bytes = Math.floor(raw["image_max_bytes"]);
@@ -502,6 +513,18 @@ export interface UsageDetails {
 	readonly cost_usd?: number;
 }
 
+export interface CacheKeepaliveWire {
+	readonly apiBase: string;
+	readonly model: string;
+	readonly vertex: boolean;
+	readonly cloud: boolean;
+	readonly blockCache: boolean;
+	readonly body: string;
+	readonly startedAtSec: number;
+	readonly cachedTokens: number;
+	readonly totalInputTokens?: number;
+}
+
 export interface NormalizedModelResponse {
 	readonly output: readonly JsonObject[] | JsonObject;
 	readonly usage: UsageDetails | null;
@@ -513,6 +536,9 @@ export interface NormalizedModelResponse {
 	readonly incomplete_details?: JsonObject | null;
 	readonly input_transformations?: JsonValue;
 	readonly _steered?: readonly string[];
+	readonly _cache_keepalive?: CacheKeepaliveWire;
+	readonly _provider_context_window?: number;
+	readonly _provider_context_tokens?: number;
 	_latency_s?: number;
 }
 
@@ -638,6 +664,8 @@ export interface AgentMeta {
 	output_tokens: number;
 	reasoning_tokens: number;
 	cost_usd: number;
+	cache_keepalives?: number;
+	cache_keepalive_cost_usd?: number;
 	last_context_tokens: number;
 	model_latency_s: number;
 	throttle_waits: number;
@@ -660,6 +688,10 @@ export interface AgentMeta {
 	cost_known: boolean;
 	session_id: string;
 	auth: string | null;
+	copilot_window?: {
+		readonly model: string;
+		readonly limit: number;
+	};
 	compaction_usage?: {
 		readonly count: number;
 		readonly prefix: string;

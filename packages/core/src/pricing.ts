@@ -232,6 +232,17 @@ export function cachedPricing(model: string, homeDir: string = freehandHome()): 
 	return null;
 }
 
+export function resolveTokenRate(options: {
+	readonly model: string;
+	readonly tokens: number;
+	readonly overridePricing: ModelPricing | null;
+	readonly homeDir?: string;
+}): TokenRate | null {
+	const pricing = options.overridePricing ?? PRICING[baseModel(options.model)] ?? cachedPricing(options.model, options.homeDir);
+	if (!pricing) return null;
+	return pricing.long && options.tokens > (pricing.long_above ?? LONG_CONTEXT_ABOVE) ? pricing.long : pricing;
+}
+
 export function computeUsageCost(options: {
 	readonly model: string;
 	readonly usage: UsageDetails;
@@ -239,14 +250,17 @@ export function computeUsageCost(options: {
 	readonly homeDir?: string;
 }): { readonly costUsd: number; readonly known: boolean } {
 	const { model, usage, overridePricing } = options;
-	const pricing = overridePricing ?? PRICING[baseModel(model)] ?? cachedPricing(model, options.homeDir);
-	if (pricing) {
+	const rate = resolveTokenRate({
+		model,
+		tokens: usage.input_tokens,
+		overridePricing,
+		...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+	});
+	if (rate) {
 		const inp = usage.input_tokens;
 		const cached = usage.input_tokens_details.cached_tokens;
 		const written = usage.input_tokens_details.cache_write_tokens;
 		const out = usage.output_tokens;
-		const rate: TokenRate =
-			pricing.long && inp > (pricing.long_above ?? LONG_CONTEXT_ABOVE) ? pricing.long : pricing;
 		const plain = Math.max(inp - cached - written, 0);
 		const cost =
 			plain * rate.input +
@@ -265,6 +279,7 @@ export interface PersistedCostMeta {
 	readonly cost_usd?: unknown;
 	readonly cost_known?: unknown;
 	readonly model_calls?: unknown;
+	readonly cache_keepalives?: unknown;
 	readonly input_tokens?: unknown;
 	readonly cached_tokens?: unknown;
 	readonly cache_write_tokens?: unknown;
@@ -280,6 +295,7 @@ function hasPositiveNumber(value: unknown): boolean {
 function hasUsageEvidence(raw: PersistedCostMeta): boolean {
 	return (
 		hasPositiveNumber(raw.model_calls) ||
+		hasPositiveNumber(raw.cache_keepalives) ||
 		hasPositiveNumber(raw.input_tokens) ||
 		hasPositiveNumber(raw.cached_tokens) ||
 		hasPositiveNumber(raw.cache_write_tokens) ||

@@ -3,11 +3,14 @@ import type { ToolSpec } from "../prompt.js";
 import {
 	isJsonObject,
 	type AgentConfig,
+	type AgentMeta,
+	type CacheKeepaliveWire,
 	type JsonObject,
 	type NormalizedModelResponse,
 	type ParsedToolCall,
 	type ProviderName,
 	type StreamEvent,
+	type UsageDetails,
 	type UserInputPart,
 } from "../types.js";
 
@@ -433,7 +436,9 @@ export class TimeoutError extends Error {
 
 export interface ProviderSendContext {
 	readonly homeDir?: string;
+	readonly sessionDir?: string;
 	readonly allowLocalImage?: (path: string) => boolean;
+	readonly applyProviderWindow?: (model: string, limit: number) => void;
 	readonly cfg: AgentConfig;
 	readonly prompt: string;
 	readonly items: readonly JsonObject[];
@@ -466,6 +471,14 @@ export interface DigestResult {
 	readonly reply: string;
 }
 
+export interface CacheKeepaliveSendOptions {
+	readonly token: string | null;
+	readonly credentialKind: "chatgpt" | "api_key" | "google" | "none";
+	readonly googleQuotaProject?: string | null;
+	readonly timeoutMs: number;
+	readonly signal: AbortSignal;
+}
+
 export interface ModelProvider {
 	readonly name: ProviderName;
 	readonly defaultApiBase: string;
@@ -482,4 +495,10 @@ export interface ModelProvider {
 	stripImages(items: JsonObject[]): number;
 	stripReasoning(items: JsonObject[]): number;
 	send(ctx: ProviderSendContext): Promise<NormalizedModelResponse>;
+	keepalive?(wire: CacheKeepaliveWire, options: CacheKeepaliveSendOptions): Promise<UsageDetails>;
+	applyWindow?(target: {
+		cfg: AgentConfig;
+		meta: AgentMeta;
+		configuredContextWindow?: number | null;
+	}): void;
 }

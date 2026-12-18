@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, real
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { cloudEndpoint } from "../cloud-presets.js";
+import { expandOutgoingImages, readLocalImageBytes } from "../image-files.js";
 import { imageMime } from "../media.js";
 import { markCachePoints } from "../calltrace.js";
 import type { ToolSpec } from "../prompt.js";
@@ -20,6 +21,7 @@ import {
 	StreamFailure,
 	StreamInterrupted,
 	withDefaultUserAgent,
+	type CacheKeepaliveSendOptions,
 	type DigestResult,
 	type ModelProvider,
 	type ProviderSendContext,
@@ -27,10 +29,12 @@ import {
 import {
 	isJsonObject,
 	type AgentConfig,
+	type CacheKeepaliveWire,
 	type JsonObject,
 	type JsonValue,
 	type NormalizedModelResponse,
 	type ParsedToolCall,
+	type UsageDetails,
 	type UserInputPart,
 } from "../types.js";
 
@@ -101,25 +105,16 @@ function materializeBlock(block: JsonValue, ctx: ProviderSendContext): JsonValue
 	const missing = (reason: string): JsonObject => ({ type: "text", text: "[harness] image not sent: " + reason, ...cache });
 	const raw = block["path"];
 	if (typeof raw !== "string" || !raw) return missing("missing or invalid source and no local image path.");
-	if (raw.includes("\0")) return missing("local image path contains a NUL byte.");
-	const label = "'" + raw.replaceAll("\\", "\\\\").replaceAll("'", "\\'") + "'";
-	const path = resolve(ctx.cfg.workdir || "/app", raw.startsWith("~/") ? resolve(homedir(), raw.slice(2)) : raw);
-	let fd: number | undefined;
 	try {
-		if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return missing(label + " does not exist or is not a regular file.");
-		const resolved = realpathSync(path);
-		if (ctx.allowLocalImage && !ctx.allowLocalImage(resolved)) return missing(label + " is outside the session's readable paths.");
-		fd = openSync(resolved, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
-		if (!fstatSync(fd).isFile()) return missing(label + " does not exist or is not a regular file.");
-		const head = Buffer.alloc(12);
-		const size = readSync(fd, head, 0, head.length, 0);
-		const mime = imageMime(head.subarray(0, size));
-		if (!mime) return missing(label + " is not a supported PNG, JPEG, GIF or WEBP image.");
-		return { type: "image", source: { type: "base64", media_type: mime, data: readFileSync(fd).toString("base64") }, ...cache };
+		const data = readLocalImageBytes(raw, ctx.cfg.workdir || "/app", {
+			sessionDir: ctx.sessionDir ?? null,
+			maxBytes: ctx.cfg.image_max_bytes,
+			...(ctx.allowLocalImage ? { allowLocalImage: ctx.allowLocalImage } : {}),
+		});
+		const mime = imageMime(data);
+		return { type: "image", source: { type: "base64", media_type: mime, data: data.toString("base64") }, ...cache };
 	} catch (error) {
-		return missing("could not read " + label + ": " + (error instanceof Error ? error.message : String(error)));
-	} finally {
-		if (fd !== undefined) closeSync(fd);
+		return missing(error instanceof Error ? error.message : String(error));
 	}
 }
 
@@ -259,6 +254,13 @@ export class AnthropicProvider implements ModelProvider {
 					content.push({
 						type: "image",
 						source: { type: "base64", media_type: parsed.mediaType, data: parsed.data },
+					});
+					continue;
+				}
+				if (p.image_url) {
+					content.push({
+						type: "image",
+						source: { type: "url", url: p.image_url },
 					});
 					continue;
 				}
@@ -469,8 +471,13 @@ export class AnthropicProvider implements ModelProvider {
 		const cName = claudeModelName(cfg.model);
 		const isOld = NO_ADAPTIVE_THINKING_PREFIXES.some((p) => cName.startsWith(p));
 		const maxTokens = cfg.max_output_tokens ?? (isOld ? MAX_TOKENS_LEGACY : MAX_TOKENS_MODERN);
-		const rawSendable = sendableMessages(ctx.items).map(m => Array.isArray(m["content"])
-			? { ...m, content: m["content"].map(b => materializeBlock(b, ctx)) } : m);
+		const rawSendable = sendableMessages(
+			expandOutgoingImages(ctx.items, this.name, ctx.sessionDir, cfg.image_max_bytes),
+		).map((m) =>
+			m["role"] === "user" && Array.isArray(m["content"])
+				? { ...m, content: m["content"].map((b) => materializeBlock(b, ctx)) }
+				: m,
+		);
 		const modelTakesSystem = takesMidConversationSystem(cfg.model);
 
 		const baseParams: Record<string, JsonValue> = {
@@ -511,6 +518,9 @@ export class AnthropicProvider implements ModelProvider {
 		if (vertex && ctx.credentialKind === "google" && ctx.googleQuotaProject) {
 			headers["x-goog-user-project"] = ctx.googleQuotaProject;
 		}
+		let lastKeepaliveBody: string | null = null;
+		let lastBlockCache = false;
+		let lastStartedAtSec = 0;
 		const post = async (blockCache: boolean): Promise<Response> => {
 			const allowSys = !blockCache && modelTakesSystem;
 			const messages: JsonObject[] = rawSendable.map((m, idx) =>
@@ -532,9 +542,15 @@ export class AnthropicProvider implements ModelProvider {
 			const points = computeAnthropicCachePoints(ctx.requestEnds, cacheMessages, blockCache ? 2 : 1, blockCache);
 			ctx.recordSending(params, "messages", points);
 			const body = points.length > 0 ? { ...params, messages: markCachePoints(cacheMessages, points) } : params;
+			lastKeepaliveBody =
+				typeof cfg.cache_keepalive_s === "number" && cfg.cache_keepalive_s > 0
+					? JSON.stringify({ ...body, max_tokens: 0, stream: false })
+					: null;
+			lastBlockCache = blockCache;
+			lastStartedAtSec = performance.now() / 1000;
 			const response = await proxyFetch(cloud || blockCache ? url : `${url}?beta=true`, {
 				method: "POST",
-				...(cloud ? { redirect: "error" as const } : {}),
+				redirect: "error",
 				headers: withDefaultUserAgent(blockCache && !vertex ? {
 					...headers,
 					"anthropic-beta": "prompt-caching-2024-07-31,fine-grained-tool-streaming-2025-05-14",
@@ -593,6 +609,27 @@ export class AnthropicProvider implements ModelProvider {
 		ctx.updateRequestEnds(rawSendable.length);
 		const isIncomplete = stopReason === "max_tokens" || stopReason === "model_context_window_exceeded";
 		const stopDetails = isJsonObject(finalMsg["stop_details"]) ? finalMsg["stop_details"] : null;
+		const usage = parseAnthropicUsage(finalMsg["usage"]);
+		const cachedTokens = usage
+			? usage.input_tokens_details.cached_tokens + usage.input_tokens_details.cache_write_tokens
+			: 0;
+		const totalInputTokens = Math.max(cachedTokens, usage?.input_tokens ?? 0);
+		const keepaliveWire: CacheKeepaliveWire | undefined =
+			stopReason === "tool_use" &&
+			cachedTokens > 0 &&
+			lastKeepaliveBody !== null
+				? {
+						apiBase,
+						model: cfg.model,
+						vertex,
+						cloud: Boolean(cloud),
+						blockCache: lastBlockCache,
+						body: lastKeepaliveBody,
+						startedAtSec: lastStartedAtSec,
+						cachedTokens,
+						totalInputTokens,
+					}
+				: undefined;
 		return {
 			output: Array.isArray(finalMsg["content"]) ? finalMsg["content"].filter(isJsonObject) : [],
 			model: typeof finalMsg["model"] === "string" ? finalMsg["model"] : null,
@@ -605,8 +642,65 @@ export class AnthropicProvider implements ModelProvider {
 			...(finalMsg["input_transformations"] !== undefined
 				? { input_transformations: finalMsg["input_transformations"] }
 				: {}),
-			usage: parseAnthropicUsage(finalMsg["usage"]),
+			...(keepaliveWire ? { _cache_keepalive: keepaliveWire } : {}),
+			usage,
 		};
+	}
+
+	public async keepalive(wire: CacheKeepaliveWire, options: CacheKeepaliveSendOptions): Promise<UsageDetails> {
+		if (!options.token && isDirectAnthropicHost(wire.apiBase)) {
+			throw new HTTPStatusError(401, "missing authentication token");
+		}
+		const baseUrl = wire.vertex
+			? `${wire.apiBase}/publishers/anthropic/models/${wire.model}:rawPredict`
+			: wire.apiBase.endsWith("/v1")
+				? `${wire.apiBase}/messages`
+				: `${wire.apiBase}/v1/messages`;
+		const fetchUrl = wire.cloud || wire.blockCache ? baseUrl : `${baseUrl}?beta=true`;
+		const headers: Record<string, string> = {
+			"Content-Type": "application/json",
+			...(!wire.vertex ? { "anthropic-version": "2023-06-01" } : {}),
+			...(wire.blockCache && !wire.vertex
+				? { "anthropic-beta": "prompt-caching-2024-07-31,fine-grained-tool-streaming-2025-05-14" }
+				: {}),
+		};
+		if (options.token) {
+			if (wire.vertex) headers["Authorization"] = `Bearer ${options.token}`;
+			else headers["x-api-key"] = options.token;
+		}
+		if (wire.vertex && options.credentialKind === "google" && options.googleQuotaProject) {
+			headers["x-goog-user-project"] = options.googleQuotaProject;
+		}
+		const response = await proxyFetch(fetchUrl, {
+			method: "POST",
+			redirect: "error",
+			headers: withDefaultUserAgent(headers),
+			body: wire.body,
+			signal: AbortSignal.any([options.signal, AbortSignal.timeout(Math.max(100, options.timeoutMs))]),
+		});
+		if (!response.ok) {
+			throw new HTTPStatusError(
+				response.status,
+				await responseErrorBody(response, options.token),
+				parseRetryAfter(response.headers),
+			);
+		}
+		const jsonRaw: unknown = await response.json();
+		if (!isJsonObject(jsonRaw)) {
+			throw new StreamInterrupted("Anthropic keep-alive returned a non-object JSON body");
+		}
+		if (jsonRaw["type"] === "error" || jsonRaw["error"]) {
+			const errObj = isJsonObject(jsonRaw["error"]) ? jsonRaw["error"] : jsonRaw;
+			throw new StreamFailure(
+				typeof errObj["type"] === "string" ? errObj["type"] : null,
+				JSON.stringify({ error: errObj }),
+			);
+		}
+		const usage = parseAnthropicUsage(jsonRaw["usage"]);
+		if (!usage) {
+			throw new StreamInterrupted("Anthropic keep-alive returned no usage");
+		}
+		return usage;
 	}
 
 	private async readAnthropicStream(

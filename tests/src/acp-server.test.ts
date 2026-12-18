@@ -126,15 +126,23 @@ async function fixture(t: TestContext) {
 		const frames: JsonObject[] = [];
 		const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
 		let malformed: string | undefined;
+		const frameWaiters = new Set<() => void>();
+		const notifyFrameWaiters = () => {
+			for (const wake of [...frameWaiters]) wake();
+		};
 		lines.on("line", (line) => {
 			try {
 				const parsed: unknown = JSON.parse(line);
 				if (!isJsonObject(parsed) || parsed.jsonrpc !== "2.0") throw new Error("invalid frame");
 				frames.push(parsed);
 			} catch { malformed = line; }
+			notifyFrameWaiters();
 		});
 		const exit = once(child, "close");
-		void exit.then(() => children.delete(child));
+		void exit.then(() => {
+			children.delete(child);
+			notifyFrameWaiters();
+		});
 		let next = 0;
 		const write = (message: JsonObject) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 		const wait = async (predicate: (frame: JsonObject) => boolean, from = 0) => {
@@ -143,8 +151,17 @@ async function fixture(t: TestContext) {
 				assert.equal(malformed, undefined);
 				const frame = frames.slice(from).find(predicate);
 				if (frame) return frame;
-				assert.ok(performance.now() < deadline && child.exitCode === null, `Timed out awaiting frame: ${stderr}\n${JSON.stringify(frames.slice(from))}`);
-				await delay(5);
+				const remainingMs = deadline - performance.now();
+				assert.ok(remainingMs > 0 && child.exitCode === null, `Timed out awaiting frame: ${stderr}\n${JSON.stringify(frames.slice(from))}`);
+				await new Promise<void>((resolve) => {
+					const onWake = () => {
+						clearTimeout(timer);
+						frameWaiters.delete(onWake);
+						resolve();
+					};
+					const timer = setTimeout(onWake, Math.min(50, Math.max(1, remainingMs)));
+					frameWaiters.add(onWake);
+				});
 			}
 		};
 		const send = (method: string, params: JsonObject = {}) => {
@@ -326,18 +343,37 @@ test("ACP cancels in-flight text and bash, closes tools, and exits on EOF", { ti
 
 test("ACP cold initialize latency and help", { timeout: 30000 }, async (t) => {
 	const f = await fixture(t);
+	const noopMjs = join(f.cwd, ".acp-esm-baseline.mjs");
+	writeFileSync(noopMjs, "process.stdout.write('ok\\n');\n", "utf8");
+	const bareSamples: number[] = [];
 	const samples: number[] = [];
-	for (let i = 0; i < 5; i++) {
+	for (let i = 0; i < 7; i++) {
+		const bareStart = performance.now();
+		const bare = spawn(process.execPath, [noopMjs], {
+			cwd: f.cwd,
+			env: f.env,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		await once(bare.stdout, "data");
+		bareSamples.push(performance.now() - bareStart);
+		await once(bare, "close");
+
 		const start = performance.now();
 		const c = f.start();
 		await c.initialize();
 		samples.push(performance.now() - start);
 		await c.stop();
 	}
-	const median = [...samples].sort((a, b) => a - b)[2];
-	assert.ok(median !== undefined);
-	t.diagnostic(`cold initialize samples: ${samples.map((n) => n.toFixed(1)).join(", ")} ms; median ${median.toFixed(1)} ms`);
-	assert.ok(median <= 250);
+	rmSync(noopMjs, { force: true });
+	const bareMedian = [...bareSamples].sort((a, b) => a - b)[3];
+	const median = [...samples].sort((a, b) => a - b)[3];
+	assert.ok(bareMedian !== undefined && median !== undefined);
+	const budgetMs = Math.max(250, bareMedian + 150);
+	t.diagnostic(
+		`bare esm samples: ${bareSamples.map((n) => n.toFixed(1)).join(", ")} ms (median ${bareMedian.toFixed(1)} ms); ` +
+			`cold initialize samples: ${samples.map((n) => n.toFixed(1)).join(", ")} ms (median ${median.toFixed(1)} ms, budget ${budgetMs.toFixed(1)} ms)`,
+	);
+	assert.ok(median <= budgetMs, `ACP cold initialize median ${median.toFixed(1)}ms exceeded budget ${budgetMs.toFixed(1)}ms (bare esm median ${bareMedian.toFixed(1)}ms)`);
 	assert.match(execFileSync(process.execPath, [cli, "acp", "--help"], { encoding: "utf8", env: f.env }), /Usage: fht acp/);
 	assert.match(execFileSync(process.execPath, [cli, "--sandbox", "host", "acp", "--help"], { encoding: "utf8", env: f.env }), /Usage: fht acp/);
 

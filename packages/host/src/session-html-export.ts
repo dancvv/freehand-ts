@@ -10,11 +10,13 @@ import { basename, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
 	IMAGE_REMOVED_NOTE,
+	IMAGE_SNAPSHOT_PREFIX,
 	convertTranscript,
 	imageMime,
 	isJsonObject,
 	isProviderName,
 	normalizePersistedCost,
+	readImageSnapshotBytes,
 	withoutContextPrefix,
 	type JsonObject,
 	type MutableJsonObject,
@@ -236,10 +238,23 @@ function isToolResponseUserItem(item: JsonObject): boolean {
 	return false;
 }
 
+function parseUrlOrSnapshotImage(url: string, maxBytes: number, sessionDir?: string): InlineImageData | null {
+	if (url.startsWith(IMAGE_SNAPSHOT_PREFIX)) {
+		if (!sessionDir) return null;
+		try {
+			const { bytes, mime } = readImageSnapshotBytes(sessionDir, url, maxBytes);
+			return { mimeType: mime, data: bytes.toString("base64") };
+		} catch {
+			return null;
+		}
+	}
+	return parseDataUrlImage(url, maxBytes);
+}
+
 function isImageRemovedPlaceholderBlock(block: JsonObject, inGeminiParts: boolean): boolean {
 	if (block["text"] !== IMAGE_REMOVED_NOTE) return false;
 	if (inGeminiParts) {
-		return !("functionResponse" in block) && !("inlineData" in block);
+		return !("functionResponse" in block) && !("inlineData" in block) && !("fileData" in block);
 	}
 	return block["type"] === "input_text" || block["type"] === "text";
 }
@@ -257,7 +272,11 @@ interface ParsedTranscriptUserForInlineMatch {
 	readonly inlineImages: readonly IndexedInlineImage[];
 }
 
-function parseTranscriptUserForInlineMatch(item: JsonObject, maxImageBytes: number): ParsedTranscriptUserForInlineMatch {
+function parseTranscriptUserForInlineMatch(
+	item: JsonObject,
+	maxImageBytes: number,
+	sessionDir?: string,
+): ParsedTranscriptUserForInlineMatch {
 	const content = item["content"];
 	if (typeof content === "string") {
 		const text = normalizeUserMatchText(content);
@@ -292,14 +311,14 @@ function parseTranscriptUserForInlineMatch(item: JsonObject, maxImageBytes: numb
 				imagesCount += 1;
 				if (!maxImageBytes) continue;
 				if (typeof block["image_url"] === "string") {
-					const parsed = parseDataUrlImage(block["image_url"], maxImageBytes);
+					const parsed = parseUrlOrSnapshotImage(block["image_url"], maxImageBytes, sessionDir);
 					if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
 				}
 			} else if (block["type"] === "image_url") {
 				imagesCount += 1;
 				if (!maxImageBytes) continue;
 				if (isJsonObject(block["image_url"]) && typeof block["image_url"]["url"] === "string") {
-					const parsed = parseDataUrlImage(block["image_url"]["url"], maxImageBytes);
+					const parsed = parseUrlOrSnapshotImage(block["image_url"]["url"], maxImageBytes, sessionDir);
 					if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
 				}
 			} else if (block["type"] === "image") {
@@ -307,6 +326,13 @@ function parseTranscriptUserForInlineMatch(item: JsonObject, maxImageBytes: numb
 				if (!maxImageBytes) continue;
 				if (isJsonObject(block["source"]) && block["source"]["type"] === "base64" && typeof block["source"]["data"] === "string") {
 					const parsed = decodeBase64Image(block["source"]["data"], maxImageBytes);
+					if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
+				} else if (
+					isJsonObject(block["source"]) &&
+					block["source"]["type"] === "url" &&
+					typeof block["source"]["url"] === "string"
+				) {
+					const parsed = parseUrlOrSnapshotImage(block["source"]["url"], maxImageBytes, sessionDir);
 					if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
 				}
 			}
@@ -317,6 +343,15 @@ function parseTranscriptUserForInlineMatch(item: JsonObject, maxImageBytes: numb
 				const parsed = decodeBase64Image(block["inlineData"]["data"], maxImageBytes);
 				if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
 			}
+		} else if (
+			isJsonObject(block["fileData"]) &&
+			typeof block["fileData"]["fileUri"] === "string" &&
+			block["fileData"]["fileUri"].startsWith(IMAGE_SNAPSHOT_PREFIX)
+		) {
+			imagesCount += 1;
+			if (!maxImageBytes) continue;
+			const parsed = parseUrlOrSnapshotImage(block["fileData"]["fileUri"], maxImageBytes, sessionDir);
+			if (parsed) inlineImages.push({ ...parsed, imageIndex: imagesCount - 1 });
 		}
 	}
 	const rawText = literalParts.join(" ");
@@ -410,19 +445,27 @@ export function alignTranscriptUserItems(
 	});
 }
 
-export function readTranscriptInlineImages(item: JsonObject, maxBytes: number): readonly IndexedInlineImage[] {
+export function readTranscriptInlineImages(
+	item: JsonObject,
+	maxBytes: number,
+	sessionDir?: string,
+): readonly IndexedInlineImage[] {
 	if (item["role"] !== "user" || isToolResponseUserItem(item)) return [];
-	return parseTranscriptUserForInlineMatch(item, maxBytes).inlineImages;
+	return parseTranscriptUserForInlineMatch(item, maxBytes, sessionDir).inlineImages;
 }
 
 export function alignTranscriptInlineImages(
 	items: readonly JsonObject[],
 	timelineUsers: readonly TimelineUserForInlineMatch[],
 	maxImageBytes = MAX_EXPORT_IMAGE_BYTES,
+	sessionDir?: string,
 ): ReadonlyArray<readonly InlineImageData[]> {
 	return alignTranscriptUserItems(items, timelineUsers).map((index) => {
 		if (index === null) return [];
-		return readTranscriptInlineImages(items[index]!, maxImageBytes).map(({ mimeType, data }) => ({ mimeType, data }));
+		return readTranscriptInlineImages(items[index]!, maxImageBytes, sessionDir).map(({ mimeType, data }) => ({
+			mimeType,
+			data,
+		}));
 	});
 }
 
@@ -475,7 +518,7 @@ function extractTranscriptMessages(
 		if (role !== "user" && role !== "assistant") continue;
 		if (role === "user") {
 			if (isToolResponseUserItem(item)) continue;
-			const parsed = parseTranscriptUserForInlineMatch(item, MAX_EXPORT_IMAGE_BYTES);
+			const parsed = parseTranscriptUserForInlineMatch(item, 0);
 			const isHarness =
 				parsed.strippedImageBlocks === 0 &&
 				parsed.text !== IMAGE_REMOVED_NOTE &&
@@ -904,7 +947,12 @@ export function renderSessionHtmlExport(sessionDir: string): string {
 		}
 	}
 	const inlineImagesByUser = needsInlineFallback
-		? alignTranscriptInlineImages(readSafeTranscriptItems(sessionDir), allTimelineUsers, MAX_EXPORT_IMAGE_BYTES)
+		? alignTranscriptInlineImages(
+			readSafeTranscriptItems(sessionDir),
+			allTimelineUsers,
+			MAX_EXPORT_IMAGE_BYTES,
+			sessionDir,
+		)
 		: [];
 	let acceptedIndex = 0;
 	const parts: string[] = [];

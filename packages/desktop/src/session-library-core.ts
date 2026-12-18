@@ -10,7 +10,6 @@ import {
 	readSync,
 	realpathSync,
 	renameSync,
-	rmSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -23,6 +22,7 @@ import {
 	buildRewindAwareTimeline,
 	renderSessionHtmlExport,
 	renderSessionMarkdownExport,
+	safeRemove,
 	sessionInfo,
 	sessionsRootDir,
 	trashSession,
@@ -748,7 +748,7 @@ export function purgeTrashEntryInLibrary(options: {
 	}
 	const trashRoot = trashRootDir(homeDir);
 	const targetDir = safeDirectChildSessionDir(trashRoot, id);
-	rmSync(targetDir, { recursive: true, force: false });
+	safeRemove(trashRoot, targetDir);
 	return { removedId: id };
 }
 
@@ -778,7 +778,7 @@ export function emptyTrashInLibrary(options: {
 			// Skip non-session artifacts or unsafe entries without deleting outside session records.
 			continue;
 		}
-		rmSync(targetDir, { recursive: true, force: false });
+		safeRemove(realTrashRoot, targetDir);
 		removedIds.push(id);
 	}
 	return { removedIds };

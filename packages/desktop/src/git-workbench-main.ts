@@ -9,11 +9,14 @@ import type { ProjectWorkbenchTarget } from "./protocol.js";
 import { isSegmentContained } from "./workspace-project-group.js";
 import type { DesktopWorkspace } from "./workspace.js";
 import {
+	isWellFormedUnicodeString,
 	readGitCommitDiff,
 	readGitDiff,
 	readGitStatus,
 	runGitAction,
+	validateExistingRemoteName,
 	validateExternalHttpsUrl,
+	validateRemoteName,
 	type GitCommandHooks,
 } from "./git-workbench-core.js";
 import {
@@ -23,6 +26,9 @@ import {
 	type GitCommitDiffResult,
 	type GitDiffRequest,
 	type GitDiffResult,
+	type GitPrPlan,
+	type GitPushExpectation,
+	type GitPushPlanMode,
 	type GitStatusSnapshot,
 } from "./git-workbench-protocol.js";
 
@@ -52,6 +58,58 @@ function requireString(value: unknown, label: string, maxLen = 4096): string {
 function optionalString(value: unknown, label: string, maxLen = 4096): string | undefined {
 	if (value === undefined) return undefined;
 	return requireString(value, label, maxLen);
+}
+
+function optionalPushPlanMode(value: unknown, label: string): GitPushPlanMode | undefined {
+	if (value === undefined) return undefined;
+	if (value === "policy" || value === "publish") return value;
+	throw new Error(`Invalid ${label}.`);
+}
+
+function optionalBoolean(value: unknown, label: string): boolean | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value === "boolean") return value;
+	throw new Error(`Invalid ${label}.`);
+}
+
+function requirePushExpectation(value: unknown): GitPushExpectation {
+	if (!isJsonObject(value)) {
+		throw new Error("Missing or invalid push target expectation.");
+	}
+	const branch = requireString(value["branch"], "expected branch", 256);
+	const remote = validateExistingRemoteName(requireString(value["remote"], "expected remote", 200));
+	const into = requireString(value["into"], "expected destination branch", 256);
+	if (!branch || !isWellFormedUnicodeString(branch) || !into || !isWellFormedUnicodeString(into)) {
+		throw new Error("Invalid push branch expectation.");
+	}
+	const pushUrls = parseStringArray(value["pushUrls"], "expected push URLs");
+	if (pushUrls.length === 0) {
+		throw new Error("Push confirmation requires at least one destination URL.");
+	}
+	const mode = optionalPushPlanMode(value["mode"], "expected push mode");
+	const setUpstream = optionalBoolean(value["setUpstream"], "expected upstream tracking flag");
+	return {
+		branch,
+		remote,
+		into,
+		pushUrls,
+		...(mode !== undefined ? { mode } : {}),
+		...(setUpstream !== undefined ? { setUpstream } : {}),
+	};
+}
+
+function requirePrPlanExpectation(value: unknown): GitPrPlan {
+	if (!isJsonObject(value)) {
+		throw new Error("Missing or invalid pull request plan expectation.");
+	}
+	const push = requirePushExpectation(value["push"]);
+	const repoWebUrl = validateExternalHttpsUrl(value["repoWebUrl"]).replace(/\/$/, "");
+	const base = requireString(value["base"], "expected pull request base branch", 256);
+	const head = requireString(value["head"], "expected pull request head branch", 256);
+	if (!base.trim() || !head.trim()) {
+		throw new Error("Invalid pull request branch expectation.");
+	}
+	return { push, repoWebUrl, base, head };
 }
 
 function parseStringArray(value: unknown, label: string): readonly string[] {
@@ -133,7 +191,7 @@ export function parseGitActionRequest(value: unknown): { readonly target: Projec
 				target,
 				action: {
 					action,
-					name: requireString(value["name"], "remote name", 128),
+					name: validateRemoteName(requireString(value["name"], "remote name", 200)),
 					url: requireString(value["url"], "remote URL", 2048),
 					confirm: value["confirm"] === true,
 				},
@@ -143,28 +201,46 @@ export function parseGitActionRequest(value: unknown): { readonly target: Projec
 				target,
 				action: {
 					action,
-					name: requireString(value["name"], "remote name", 128),
+					name: validateRemoteName(requireString(value["name"], "remote name", 200)),
 					confirm: value["confirm"] === true,
 				},
 			};
-		case "fetch":
+		case "fetch": {
+			const rawRemote = optionalString(value["remote"], "remote name", 200);
+			const trimmedAscii = rawRemote?.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
 			return {
 				target,
 				action: {
 					action,
-					remote: optionalString(value["remote"], "remote name", 128),
+					remote:
+						rawRemote !== undefined && trimmedAscii !== ""
+							? validateExistingRemoteName(rawRemote)
+							: undefined,
 					confirm: value["confirm"] === true,
 				},
 			};
-		case "push":
+		}
+		case "push": {
+			const expect = requirePushExpectation(value["expect"]);
+			const rawUpstream = optionalString(value["upstream"], "upstream remote", 200);
+			const trimmedAscii = rawUpstream?.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+			const mode = optionalPushPlanMode(value["mode"], "push plan mode");
+			const expectSetUpstream = optionalBoolean(value["expectSetUpstream"], "expected upstream tracking flag");
 			return {
 				target,
 				action: {
 					action,
-					upstream: optionalString(value["upstream"], "upstream remote", 128),
+					upstream:
+						rawUpstream !== undefined && trimmedAscii !== ""
+							? validateExistingRemoteName(rawUpstream)
+							: undefined,
+					...(mode !== undefined ? { mode } : {}),
+					...(expectSetUpstream !== undefined ? { expectSetUpstream } : {}),
+					expect,
 					confirm: value["confirm"] === true,
 				},
 			};
+		}
 		case "worktree-add":
 			return {
 				target,
@@ -190,16 +266,24 @@ export function parseGitActionRequest(value: unknown): { readonly target: Projec
 					confirm: value["confirm"] === true,
 				},
 			};
-		case "create-pr":
+		case "create-pr": {
+			const expectPr = requirePrPlanExpectation(value["expectPr"]);
+			const expectPushMode = optionalPushPlanMode(value["expectPushMode"], "pull request push mode");
+			const expectSetUpstream = optionalBoolean(value["expectSetUpstream"], "pull request upstream tracking flag");
 			return {
 				target,
 				action: {
 					action,
 					title: optionalString(value["title"], "PR title", 300),
 					body: optionalString(value["body"], "PR description", 20_000),
+					expect: expectPr.push,
+					expectPr,
+					...(expectPushMode !== undefined ? { expectPushMode } : {}),
+					...(expectSetUpstream !== undefined ? { expectSetUpstream } : {}),
 					confirm: value["confirm"] === true,
 				},
 			};
+		}
 		default:
 			throw new Error("Unknown Git action.");
 	}

@@ -361,6 +361,10 @@ interface SdkSessionLike {
 		readonly history: {
 			importConversation(params: { readonly events: readonly CopilotHistoryEvent[] }): Promise<unknown>;
 		};
+		readonly metadata?: {
+			getContextAttribution?(params?: unknown): Promise<unknown>;
+			get_context_attribution?(params?: unknown): Promise<unknown>;
+		};
 		sendMessages(params: { readonly messages: readonly []; readonly maxToolTurns: 1 }): Promise<unknown>;
 	};
 }
@@ -808,7 +812,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => 
 }
 
 async function withAbortAndTimeout<T>(
-	promise: Promise<T>,
+	promiseOrFactory: Promise<T> | (() => Promise<T>),
 	signal: AbortSignal | undefined,
 	ms: number,
 	timeoutMessage: string,
@@ -816,20 +820,31 @@ async function withAbortAndTimeout<T>(
 	if (signal?.aborted) {
 		throw new CancelledError();
 	}
+	const promise = typeof promiseOrFactory === "function" ? promiseOrFactory() : promiseOrFactory;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let onAbort: (() => void) | undefined;
+	let racedEarly = false;
 	try {
 		return await Promise.race([
 			promise,
 			new Promise<never>((_, reject) => {
 				if (signal) {
-					onAbort = () => reject(new CancelledError());
+					onAbort = () => {
+						racedEarly = true;
+						reject(new CancelledError());
+					};
 					signal.addEventListener("abort", onAbort, { once: true });
 				}
-				timer = setTimeout(() => reject(new CopilotError(timeoutMessage, 408)), Math.max(10, ms));
+				timer = setTimeout(() => {
+					racedEarly = true;
+					reject(new CopilotError(timeoutMessage, 408));
+				}, Math.max(10, ms));
 			}),
 		]);
 	} finally {
+		if (racedEarly) {
+			promise.catch(() => {});
+		}
 		if (timer !== undefined) clearTimeout(timer);
 		if (signal && onAbort) signal.removeEventListener("abort", onAbort);
 	}
@@ -931,13 +946,15 @@ async function verifySessionManagedPolicy(session: SdkSessionLike, signal: Abort
 	let snapshot: unknown;
 	try {
 		snapshot = await withAbortAndTimeout(
-			session.rpc.managedSettings.refresh(),
+			() => session.rpc.managedSettings.refresh(),
 			signal,
 			DEFAULT_OPERATION_TIMEOUT_MS,
 			"Copilot timed out while verifying managed policy.",
 		);
 	} catch (err) {
-		if (err instanceof CancelledError) throw err;
+		if (err instanceof CancelledError || signal.aborted) {
+			throw err instanceof CancelledError ? err : new CancelledError();
+		}
 		throw new CopilotError(MANAGED_POLICY_ERROR_MESSAGE, 403);
 	}
 	checkManagedPolicy(snapshot);
@@ -1131,6 +1148,8 @@ class CopilotTurnCollector {
 	private chunkCount = 0;
 	private apiCallId?: string;
 	private usage: UsageDetails | null = null;
+	private windowLimit: number | null = null;
+	private contextTokens: number | null = null;
 	private error: CopilotError | null = null;
 	private finish = "";
 	private refusal = false;
@@ -1146,6 +1165,15 @@ class CopilotTurnCollector {
 
 	public throwIfFailed(): void {
 		if (this.error) throw this.error;
+	}
+
+	public setContextAttribution(promptTokenLimit: number, totalTokens?: number | null): void {
+		if (typeof promptTokenLimit === "number" && Number.isSafeInteger(promptTokenLimit) && promptTokenLimit > 0) {
+			this.windowLimit = promptTokenLimit;
+			if (typeof totalTokens === "number" && Number.isSafeInteger(totalTokens) && totalTokens > 0) {
+				this.contextTokens = totalTokens;
+			}
+		}
 	}
 
 	private addChunk(message: SdkAssistantMessageData): void {
@@ -1185,6 +1213,12 @@ class CopilotTurnCollector {
 		}
 
 		const kind = event.type;
+		if (kind === "session.usage_info") {
+			const limit = data["tokenLimit"];
+			if (typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0) {
+				this.windowLimit = this.windowLimit !== null ? Math.min(this.windowLimit, limit) : limit;
+			}
+		}
 		if (kind === "assistant.turn_start" && !this.active) {
 			this.active = true;
 			this.onActivity();
@@ -1258,6 +1292,10 @@ class CopilotTurnCollector {
 
 	public buildResult(model: string): NormalizedModelResponse {
 		this.throwIfFailed();
+		const extra = {
+			...(this.windowLimit !== null ? { _provider_context_window: this.windowLimit } : {}),
+			...(this.contextTokens !== null ? { _provider_context_tokens: this.contextTokens } : {}),
+		};
 		if (this.refusal) {
 			return {
 				output: {},
@@ -1266,6 +1304,7 @@ class CopilotTurnCollector {
 				status: "completed",
 				refusal: { type: "content_filter" },
 				incomplete_details: null,
+				...extra,
 			};
 		}
 		if (this.chunks.size === 0) {
@@ -1312,6 +1351,7 @@ class CopilotTurnCollector {
 			status: isIncomplete ? "incomplete" : "completed",
 			refusal: null,
 			incomplete_details: isIncomplete ? { reason: "max_output_tokens" } : null,
+			...extra,
 		};
 	}
 }
@@ -1322,7 +1362,7 @@ async function readAuthStatus(
 	timeoutMs = DEFAULT_OPERATION_TIMEOUT_MS,
 ): Promise<CopilotStatus> {
 	const info = await withAbortAndTimeout(
-		client.getAuthStatus(),
+		() => client.getAuthStatus(),
 		signal,
 		timeoutMs,
 		"Copilot timed out while checking authentication status.",
@@ -1449,7 +1489,7 @@ export async function copilotLogin(
 		return Math.min(ms, limit);
 	}
 
-	const sdk = await withAbortAndTimeout(loadTrustedCopilotSdk(home), signal, remaining(), timeoutMessage);
+	const sdk = await withAbortAndTimeout(() => loadTrustedCopilotSdk(home), signal, remaining(), timeoutMessage);
 	const { client } = createIsolatedClient(sdk, home, { createPersistentState: true });
 	let api: SdkDeviceCodeLoginApi | null = null;
 	let flowId: string | null = null;
@@ -1458,14 +1498,15 @@ export async function copilotLogin(
 
 	try {
 		await withAbortAndTimeout(
-			client.start(),
+			() => client.start(),
 			signal,
 			remaining(),
 			"Copilot timed out while starting the runtime.",
 		);
 		api = resolveDeviceCodeLoginApi(client);
+		const loginApi = api;
 		const flow = await withAbortAndTimeout(
-			api.begin({ host: GITHUB_HOST }),
+			() => loginApi.begin({ host: GITHUB_HOST }),
 			signal,
 			remaining(),
 			"Copilot timed out while starting GitHub device login.",
@@ -1525,7 +1566,7 @@ export async function copilotLogin(
 			const timeLeft = remaining(DEFAULT_LOGIN_TIMEOUT_MS);
 			const advanceParams = decision === undefined ? { flowId } : { flowId, allowPlaintext: decision };
 			try {
-				step = await withAbortAndTimeout(api.advance(advanceParams), signal, timeLeft, timeoutMessage);
+				step = await withAbortAndTimeout(() => loginApi.advance(advanceParams), signal, timeLeft, timeoutMessage);
 			} catch (err) {
 				if (decision === undefined && err instanceof Error && err.message.toLowerCase().includes("expired")) {
 					throw new CopilotError(
@@ -1572,7 +1613,7 @@ export async function copilotTurn(ctx: ProviderSendContext): Promise<NormalizedM
 		const effort = ctx.cfg.reasoning_effort;
 		if (effort && effort !== "none" && effort !== "off") {
 			const models = await withAbortAndTimeout(
-				client.listModels(),
+				() => client.listModels(),
 				ctx.signal,
 				DEFAULT_OPERATION_TIMEOUT_MS,
 				"Copilot timed out while checking model capabilities.",
@@ -1586,18 +1627,19 @@ export async function copilotTurn(ctx: ProviderSendContext): Promise<NormalizedM
 		const historyEvents = convertTranscriptToCopilotEvents(ctx.items);
 
 		session = await withAbortAndTimeout(
-			client.createSession(
-				isolatedSessionOptions(workingDirectory, {
-					model: ctx.cfg.model,
-					systemMessage: { mode: "replace", content: ctx.prompt },
-					tools: {
-						definitions,
-						availableTools,
-						manageScheduleEnabled: false,
-					},
-					inference,
-				}),
-			),
+			() =>
+				client.createSession(
+					isolatedSessionOptions(workingDirectory, {
+						model: ctx.cfg.model,
+						systemMessage: { mode: "replace", content: ctx.prompt },
+						tools: {
+							definitions,
+							availableTools,
+							manageScheduleEnabled: false,
+						},
+						inference,
+					}),
+				),
 			ctx.signal,
 			DEFAULT_OPERATION_TIMEOUT_MS,
 			"Copilot timed out while creating session.",
@@ -1649,18 +1691,58 @@ export async function copilotTurn(ctx: ProviderSendContext): Promise<NormalizedM
 		try {
 			await verifySessionManagedPolicy(session, ctx.signal);
 			collector.throwIfFailed();
+			const activeTurnSession = session;
 			if (historyEvents.length > 0) {
 				await withAbortAndTimeout(
-					session.rpc.history.importConversation({ events: historyEvents }),
+					() => activeTurnSession.rpc.history.importConversation({ events: historyEvents }),
 					ctx.signal,
 					DEFAULT_OPERATION_TIMEOUT_MS,
 					"Copilot timed out while importing conversation history.",
 				);
 			}
+			try {
+				const metadataRpc = activeTurnSession.rpc.metadata;
+				const getAttr = metadataRpc?.getContextAttribution ?? metadataRpc?.get_context_attribution;
+				if (typeof getAttr === "function") {
+					const attrRes = await withAbortAndTimeout(
+						() => Promise.resolve().then(() => getAttr.call(metadataRpc)),
+						ctx.signal,
+						1_000,
+						"Copilot context attribution timed out.",
+					);
+					if (isRecord(attrRes)) {
+						const info = isRecord(attrRes["contextAttribution"])
+							? attrRes["contextAttribution"]
+							: isRecord(attrRes["context_attribution"])
+								? attrRes["context_attribution"]
+								: null;
+						if (info) {
+							const promptLimit = info["promptTokenLimit"] ?? info["prompt_token_limit"];
+							const totalTokens = info["totalTokens"] ?? info["total_tokens"];
+							if (typeof promptLimit === "number" && Number.isSafeInteger(promptLimit) && promptLimit > 0) {
+								collector.setContextAttribution(
+									promptLimit,
+									typeof totalTokens === "number" && Number.isSafeInteger(totalTokens) && totalTokens > 0
+										? totalTokens
+										: null,
+								);
+							}
+						}
+					}
+				}
+			} catch (attrErr) {
+				if (attrErr instanceof CancelledError || ctx.signal.aborted) {
+					throw attrErr instanceof CancelledError ? attrErr : new CancelledError();
+				}
+				// Experimental RPC may be unavailable or time out without affecting the turn.
+			}
+			if (ctx.signal.aborted) {
+				throw new CancelledError();
+			}
 			collector.throwIfFailed();
 			resetIdleTimer();
 			await withAbortAndTimeout(
-				session.rpc.sendMessages({ messages: [], maxToolTurns: 1 }),
+				() => activeTurnSession.rpc.sendMessages({ messages: [], maxToolTurns: 1 }),
 				ctx.signal,
 				DEFAULT_OPERATION_TIMEOUT_MS,
 				"Copilot timed out while sending request.",

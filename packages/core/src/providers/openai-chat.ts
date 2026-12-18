@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { cloudEndpoint } from "../cloud-presets.js";
 import { extractPlainText } from "../compaction.js";
+import { expandOutgoingImages } from "../image-files.js";
 import type { ToolSpec } from "../prompt.js";
 import { proxyFetch } from "../proxy.js";
 import {
@@ -472,7 +473,9 @@ export class OpenAIChatProvider implements ModelProvider {
 		const idMap = new Map<string, string>();
 		let messages: JsonObject[] = [{ role: "system", content: ctx.prompt }];
 
-		for (const it of normalizeChatImages(ctx.items)) {
+		for (const it of normalizeChatImages(
+			expandOutgoingImages(ctx.items, this.name, ctx.sessionDir, cfg.image_max_bytes),
+		)) {
 			const role = it["role"];
 			if (role === "assistant") {
 				const m: Record<string, JsonValue> = {};
