@@ -1,6 +1,6 @@
 import type { JsonObject, ProviderName } from "./types.js";
 
-export const CORE_VERSION = "0.1.10";
+export const CORE_VERSION = "0.1.11";
 
 export function isJsonObject(value: unknown): value is JsonObject {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
