@@ -28,6 +28,28 @@ if (corePkg.dependencies && Object.keys(corePkg.dependencies).length > 0) {
 	errors.push("@freehandts/core must have zero runtime dependencies for container portability.");
 }
 
+const LAYER_ORDER = new Map([
+	["@freehandts/core", 0],
+	["@freehandts/host", 1],
+	["@freehandts/sdk", 2],
+	["@freehandts/cli", 3],
+	["@freehandts/desktop", 4],
+]);
+for (const pkgDir of ["core", "host", "sdk", "cli"]) {
+	const pkgJson = JSON.parse(readFileSync(join(ROOT, "packages", pkgDir, "package.json"), "utf8"));
+	const ownRank = LAYER_ORDER.get(pkgJson.name) ?? -1;
+	for (const dep of Object.keys(pkgJson.dependencies ?? {})) {
+		if (!dep.startsWith("@freehandts/")) {
+			errors.push(`${pkgJson.name} must not declare third-party runtime dependency '${dep}'.`);
+			continue;
+		}
+		const depRank = LAYER_ORDER.get(dep) ?? 99;
+		if (depRank >= ownRank) {
+			errors.push(`${pkgJson.name} violates layer DAG by depending on '${dep}'.`);
+		}
+	}
+}
+
 // Generated from prompt.md, runtime/progress.py and runtime/agent.py at the check-reference revision.
 const contract = [
 	["base prompt", VERBATIM_PROMPT, "aea7a9a804c2c1fa32fc42b90b36dd4cc49cc320afddf1f8ea624766e010802c"],
@@ -56,6 +78,16 @@ const harborDefaults = JSON.parse(
 );
 if (JSON.stringify(harborDefaults) !== JSON.stringify(DEFAULT_CONFIG)) {
 	errors.push("integrations/harbor/src/freehandts_harbor/default_config.json differs from DEFAULT_CONFIG.");
+}
+
+const safepathSrc = readFileSync(join(ROOT, "packages/host/src/safepath.ts"), "utf8");
+if (/\breadFileSync\b/.test(safepathSrc)) {
+	errors.push("packages/host/src/safepath.ts must use bounded descriptor reads rather than unbounded readFileSync.");
+}
+for (const nonCorePerl of [/\buse B\b/, /\bJSON::PP\b/, /\bUnicode::Normalize\b/, /\bDigest::SHA\b/]) {
+	if (nonCorePerl.test(safepathSrc)) {
+		errors.push(`packages/host/src/safepath.ts embeds non-minimal Perl module matching ${nonCorePerl}.`);
+	}
 }
 
 const anyPattern = /(:\s*any\b|<any>|as\s+any\b|\bany\[\])/;

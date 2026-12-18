@@ -518,12 +518,3 @@ export function attachedImages(
 ): ResponseImagePart[] {
 	return prepareAttachedImages(directory, images, homeDir, options).map((item) => item.part);
 }
-
-export async function attachedImagesAsync(
-	directory: string,
-	images: readonly ImageReference[],
-	homeDir?: string,
-	options?: StoreImageOptions,
-): Promise<ResponseImagePart[]> {
-	return (await prepareAttachedImagesAsync(directory, images, homeDir, options)).map((item) => item.part);
-}

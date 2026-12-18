@@ -254,6 +254,49 @@ test("status, diff, path traversal guard, stage, unstage, discard, and explicit 
 	}
 });
 
+test("status follows chained symbolic refs for local and remote HEAD and matches the push plan", async () => {
+	const { root, repo } = await createTempRepo("freehand-git-symref-");
+	try {
+		gitExec(repo, "remote", "add", "origin", "https://example.com/team/repo.git");
+		gitExec(repo, "config", "push.default", "current");
+		await writeFile(join(repo, "README.md"), "changed\n");
+		gitExec(repo, "stash", "push", "-m", "saved work");
+		gitExec(repo, "symbolic-ref", "refs/heads/alias", "refs/heads/main");
+		gitExec(repo, "symbolic-ref", "HEAD", "refs/heads/alias");
+		gitExec(repo, "update-ref", "refs/remotes/origin/trunk", "HEAD");
+		gitExec(repo, "symbolic-ref", "refs/remotes/origin/alias", "refs/remotes/origin/trunk");
+		gitExec(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/alias");
+
+		for (const packed of [false, true]) {
+			if (packed) gitExec(repo, "pack-refs", "--all", "--prune");
+			const status = await readGitStatus(repo, { checkGhAvailable: async () => false });
+			assert.equal(status.repo, true);
+			assert.equal(status.branch, "main");
+			assert.equal(status.defaultBranch, "trunk");
+			assert.equal(status.pushTo, "origin/main");
+			assert.equal(status.stashes.length, 1);
+			const plan = await planGitPush(repo);
+			assert.equal(status.pushTarget.branch, plan.branch);
+			assert.equal(status.pushTarget.into, plan.into);
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("push planning rejects HEAD as a destination branch name", async () => {
+	const { root, repo } = await createTempRepo("freehand-git-head-name-");
+	try {
+		gitExec(repo, "remote", "add", "origin", "https://example.com/team/repo.git");
+		gitExec(repo, "config", "remote.origin.push", "HEAD:refs/heads/HEAD");
+		const status = await readGitStatus(repo, { checkGhAvailable: async () => false });
+		assert.equal(status.pushTarget, null);
+		await assert.rejects(() => planGitPush(repo), /does not name one branch/i);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("branches, merge conflict reporting, and stash push/pop", async () => {
 	const { root, home, repo } = await createTempRepo("freehand-git-branch-");
 	try {

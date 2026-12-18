@@ -216,36 +216,74 @@ export function isCombiningCodePoint(cp: number): boolean {
 	);
 }
 
-export function charWidth(ch: string): number {
-	const cp = ch.codePointAt(0);
-	if (cp === undefined || cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+function codePointWidth(cp: number): number {
+	if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+	if (cp <= 0x7e) return 1;
 	if (isCombiningCodePoint(cp)) return 0;
 	return isWideCodePoint(cp) ? 2 : 1;
 }
 
+function classifyAsciiAndVt(text: string): "printable_ascii" | "no_vt" | "has_vt" {
+	let purePrintableAscii = true;
+	for (let i = 0; i < text.length; i += 1) {
+		const c = text.charCodeAt(i);
+		if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
+			return "has_vt";
+		}
+		if (c < 0x20 || c > 0x7e) {
+			purePrintableAscii = false;
+		}
+	}
+	return purePrintableAscii ? "printable_ascii" : "no_vt";
+}
+
+export function charWidth(ch: string): number {
+	const cp = ch.codePointAt(0);
+	return cp === undefined ? 0 : codePointWidth(cp);
+}
+
 export function cellWidth(text: string): number {
-	const plain = stripVTControlCharacters(text);
+	const kind = classifyAsciiAndVt(text);
+	if (kind === "printable_ascii") return text.length;
+	const plain = kind === "has_vt" ? stripVTControlCharacters(text) : text;
 	let total = 0;
-	for (const ch of plain) {
-		total += charWidth(ch);
+	for (let i = 0; i < plain.length; ) {
+		const cp = plain.codePointAt(i)!;
+		total += codePointWidth(cp);
+		i += cp > 0xffff ? 2 : 1;
 	}
 	return total;
 }
 
 export function fitCells(text: string, maxWidth: number): string {
 	if (maxWidth <= 0) return "";
-	if (cellWidth(text) <= maxWidth) return text;
-	if (maxWidth === 1) return "…";
-	const plain = stripVTControlCharacters(text);
-	let out = "";
-	let used = 0;
-	for (const ch of plain) {
-		const w = charWidth(ch);
-		if (used + w > maxWidth - 1) break;
-		out += ch;
-		used += w;
+	const kind = classifyAsciiAndVt(text);
+	if (kind === "printable_ascii") {
+		if (text.length <= maxWidth) return text;
+		return maxWidth === 1 ? "…" : `${text.slice(0, maxWidth - 1)}…`;
 	}
-	return `${out}…`;
+	const plain = kind === "has_vt" ? stripVTControlCharacters(text) : text;
+	let total = 0;
+	let cutIndex = 0;
+	let cutDone = false;
+	for (let i = 0; i < plain.length; ) {
+		const cp = plain.codePointAt(i)!;
+		const step = cp > 0xffff ? 2 : 1;
+		const w = codePointWidth(cp);
+		if (!cutDone) {
+			if (total + w > maxWidth - 1) {
+				cutDone = true;
+			} else {
+				cutIndex = i + step;
+			}
+		}
+		total += w;
+		if (total > maxWidth) {
+			return maxWidth === 1 ? "…" : `${plain.slice(0, cutIndex).replace(/\u200d+$/u, "")}…`;
+		}
+		i += step;
+	}
+	return text;
 }
 
 export function padCells(text: string, width: number): string {
@@ -330,7 +368,7 @@ export function wrapCjkText(text: string, maxWidth: number): string[] {
 		let currentW = 0;
 		for (const tok of tokens) {
 			const tokW = cellWidth(tok);
-			if (currentW === 0 && /^\s+$/.test(tok)) {
+			if (currentW === 0 && /^\s+$/.test(tok) && tokW <= width) {
 				current += tok;
 				currentW += tokW;
 				continue;
@@ -345,6 +383,12 @@ export function wrapCjkText(text: string, maxWidth: number): string[] {
 				current = "";
 				currentW = 0;
 				if (/^\s+$/.test(tok)) continue;
+			} else if (current.length > 0 && tokW <= width) {
+				// Leading indentation + token exceeds width, while token alone fits on a fresh line.
+				result.push(current);
+				current = tok;
+				currentW = tokW;
+				continue;
 			}
 			if (tokW <= width) {
 				current = tok;
@@ -353,7 +397,7 @@ export function wrapCjkText(text: string, maxWidth: number): string[] {
 				for (const ch of Array.from(tok)) {
 					const cw = charWidth(ch);
 					if (currentW + cw > width && current.length > 0) {
-						result.push(current);
+						result.push(current.replace(/\u200d+$/u, ""));
 						current = ch;
 						currentW = cw;
 					} else {

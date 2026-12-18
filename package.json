@@ -20,6 +20,7 @@
 		"typecheck": "tsc -b --pretty false",
 		"check:reference": "npm run build && node scripts/check-reference.mjs",
 		"check:invariants": "node scripts/check-invariants.mjs",
+		"check:formal": "node scripts/verify-invariants-formal.mjs",
 		"check": "npm run typecheck && npm run check:invariants",
 		"test": "npm run build && npm run test:only",
 		"test:only": "node --test --test-concurrency=4 'tests/dist/**/*.test.js'",

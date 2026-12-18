@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
+	type BigIntStats,
 	closeSync,
 	copyFileSync,
 	cpSync,
@@ -14,6 +15,7 @@ import {
 	mkdtempSync,
 	openSync,
 	readdirSync,
+	readSync,
 	realpathSync,
 	readFileSync,
 	renameSync,
@@ -2478,52 +2480,261 @@ export function readTranscriptItems(sessionDir: string): JsonObject[] {
 	return readTranscriptItemsOrNull(sessionDir) ?? [];
 }
 
-export function firstUserText(sessionDir: string): string {
-	for (const it of readTranscriptItems(sessionDir)) {
-		if (it["role"] !== "user") continue;
-		const content = it["content"];
-		let text = "";
-		if (typeof content === "string") {
-			text = content;
-		} else if (Array.isArray(content)) {
-			text = content
-				.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
-				.join("");
-		} else if (Array.isArray(it["parts"])) {
-			text = it["parts"]
-				.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
-				.join("");
+const TRANSCRIPT_HEAD_BYTES = 32_768;
+const TRANSCRIPT_HEAD_SCRATCH = Buffer.allocUnsafe(TRANSCRIPT_HEAD_BYTES);
+const MAX_SESSION_INFO_CACHE = 4_096;
+
+const sessionInfoCache = new Map<string, { readonly stamp: string; readonly summary: SessionSummary }>();
+
+function sessionEntryStat(path: string): BigIntStats | undefined {
+	try {
+		return statSync(path, { bigint: true, throwIfNoEntry: false });
+	} catch {
+		// An inaccessible entry must not prevent listing the rest of the sessions.
+		return undefined;
+	}
+}
+
+function extractUserTitleFromItem(it: JsonObject): string | null {
+	if (it["role"] !== "user") return null;
+	const content = it["content"];
+	let text = "";
+	if (typeof content === "string") {
+		text = content;
+	} else if (Array.isArray(content)) {
+		text = content
+			.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
+			.join("");
+	} else if (Array.isArray(it["parts"])) {
+		text = it["parts"]
+			.map((c) => (isJsonObject(c) && typeof c["text"] === "string" ? c["text"] : ""))
+			.join("");
+	}
+	const trimmed = withoutContextPrefix(text).trim();
+	return trimmed ? clipTitle(trimmed.split(/\r?\n/, 1)[0] ?? "") : "";
+}
+
+function skipJsonWs(text: string, from: number): number {
+	let i = from;
+	while (i < text.length) {
+		const c = text.charCodeAt(i);
+		if (c !== 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) break;
+		i += 1;
+	}
+	return i;
+}
+
+function scanJsonStringEnd(text: string, start: number): number {
+	let i = start + 1;
+	while (i < text.length) {
+		const c = text.charCodeAt(i);
+		if (c === 0x5c) {
+			i += 2;
+			if (i > text.length) return -1;
+			continue;
 		}
-		const trimmed = withoutContextPrefix(text).trim();
-		return trimmed ? clipTitle(trimmed.split(/\r?\n/, 1)[0] ?? "") : "";
+		if (c === 0x22) return i + 1;
+		i += 1;
+	}
+	return -1;
+}
+
+function scanJsonValueEnd(text: string, start: number): number {
+	if (start >= text.length) return -1;
+	const first = text.charCodeAt(start);
+	if (first === 0x22) return scanJsonStringEnd(text, start);
+	if (first === 0x7b || first === 0x5b) {
+		let depth = 1;
+		let i = start + 1;
+		while (i < text.length) {
+			const c = text.charCodeAt(i);
+			if (c === 0x22) {
+				i = scanJsonStringEnd(text, i);
+				if (i < 0) return -1;
+				continue;
+			}
+			if (c === 0x7b || c === 0x5b) {
+				depth += 1;
+			} else if (c === 0x7d || c === 0x5d) {
+				depth -= 1;
+				if (depth === 0) return i + 1;
+			}
+			i += 1;
+		}
+		return -1;
+	}
+	let i = start;
+	while (i < text.length) {
+		const c = text.charCodeAt(i);
+		if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x2c || c === 0x5d || c === 0x7d) {
+			return i;
+		}
+		i += 1;
+	}
+	return -1;
+}
+
+function tryExtractFirstUserTitleFromPrefix(prefix: string): string | null {
+	try {
+		let i = skipJsonWs(prefix, 0);
+		if (i >= prefix.length) return null;
+		let arrPos = -1;
+		if (prefix.charCodeAt(i) === 0x5b) {
+			arrPos = i + 1;
+		} else if (prefix.charCodeAt(i) === 0x7b) {
+			i += 1;
+			while (i < prefix.length) {
+				i = skipJsonWs(prefix, i);
+				if (i >= prefix.length || prefix.charCodeAt(i) !== 0x22) return null;
+				const keyEnd = scanJsonStringEnd(prefix, i);
+				if (keyEnd < 0) return null;
+				const key: unknown = JSON.parse(prefix.slice(i, keyEnd));
+				i = skipJsonWs(prefix, keyEnd);
+				if (i >= prefix.length || prefix.charCodeAt(i) !== 0x3a) return null;
+				const valStart = skipJsonWs(prefix, i + 1);
+				if (valStart >= prefix.length) return null;
+				if (key === "items") {
+					if (prefix.charCodeAt(valStart) !== 0x5b) return null;
+					arrPos = valStart + 1;
+					break;
+				}
+				const valEnd = scanJsonValueEnd(prefix, valStart);
+				if (valEnd < 0) return null;
+				i = skipJsonWs(prefix, valEnd);
+				if (i >= prefix.length || prefix.charCodeAt(i) !== 0x2c) return null;
+				i += 1;
+			}
+		}
+		if (arrPos < 0) return null;
+		let p = arrPos;
+		while (p < prefix.length) {
+			p = skipJsonWs(prefix, p);
+			if (p >= prefix.length) return null;
+			if (prefix.charCodeAt(p) === 0x5d) return "";
+			const elemEnd = scanJsonValueEnd(prefix, p);
+			if (elemEnd < 0) return null;
+			const elem: unknown = JSON.parse(prefix.slice(p, elemEnd));
+			if (isJsonObject(elem)) {
+				const found = extractUserTitleFromItem(elem);
+				if (found !== null) return found;
+			}
+			p = skipJsonWs(prefix, elemEnd);
+			if (p >= prefix.length) return null;
+			const sepCode = prefix.charCodeAt(p);
+			if (sepCode === 0x2c) {
+				p += 1;
+				continue;
+			}
+			if (sepCode === 0x5d) return "";
+			return null;
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+export function firstUserText(sessionDir: string): string {
+	return readFirstUserTitle(sessionDir, sessionEntryStat(join(sessionDir, "transcript.json"))) ?? "";
+}
+
+function readFirstUserTitle(sessionDir: string, st: BigIntStats | undefined): string | null {
+	if (!st?.isFile()) return "";
+	if (st.size > TRANSCRIPT_HEAD_BYTES) {
+		let fd = -1;
+		let prefix: string | null = null;
+		try {
+			fd = openSync(join(sessionDir, "transcript.json"), "r");
+			let total = 0;
+			while (total < TRANSCRIPT_HEAD_BYTES) {
+				const n = readSync(fd, TRANSCRIPT_HEAD_SCRATCH, total, TRANSCRIPT_HEAD_BYTES - total, total);
+				if (n <= 0) break;
+				total += n;
+			}
+			prefix = TRANSCRIPT_HEAD_SCRATCH.subarray(0, total).toString("utf8");
+		} catch {
+			prefix = null;
+		} finally {
+			if (fd >= 0) {
+				try {
+					closeSync(fd);
+				} catch {}
+			}
+		}
+		if (prefix !== null) {
+			const fast = tryExtractFirstUserTitleFromPrefix(prefix);
+			if (fast !== null) return fast;
+		}
+	}
+	const items = readTranscriptItemsOrNull(sessionDir);
+	if (!items) return null;
+	for (const it of items) {
+		const found = extractUserTitleFromItem(it);
+		if (found !== null) return found;
 	}
 	return "";
 }
 
+function fileStatStamp(st: BigIntStats | undefined): string {
+	if (!st || !st.isFile()) return "-";
+	return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+
+function mtimeSecondsFromBigInt(st: BigIntStats): number {
+	const ms = Number(st.mtimeNs / 1_000_000_000n) * 1000 + Number(st.mtimeNs % 1_000_000_000n) / 1e6;
+	return ms / 1000;
+}
+
+function cloneSessionSummary(summary: SessionSummary): SessionSummary {
+	return {
+		...summary,
+		meta: structuredClone(summary.meta),
+	};
+}
+
+function cacheSessionSummary(sessionDir: string, stamp: string, summary: SessionSummary): void {
+	if (!sessionInfoCache.has(sessionDir) && sessionInfoCache.size >= MAX_SESSION_INFO_CACHE) {
+		const oldest = sessionInfoCache.keys().next().value;
+		if (oldest !== undefined) sessionInfoCache.delete(oldest);
+	}
+	sessionInfoCache.set(sessionDir, { stamp, summary: cloneSessionSummary(summary) });
+}
+
 export function sessionInfo(sessionDir: string): SessionSummary | null {
 	const sessFile = join(sessionDir, "session.json");
-	if (!existsSync(sessFile)) return null;
+	const sessSt = sessionEntryStat(sessFile);
+	if (!sessSt?.isFile()) return null;
+	const metaFile = join(sessionDir, ".state", "meta.json");
+	const msgFile = join(sessionDir, "messages.json");
+	const transFile = join(sessionDir, "transcript.json");
+	const metaSt = sessionEntryStat(metaFile);
+	const msgSt = sessionEntryStat(msgFile);
+	const transSt = sessionEntryStat(transFile);
+	const stamp = `${fileStatStamp(sessSt)}|${fileStatStamp(metaSt)}|${fileStatStamp(msgSt)}|${fileStatStamp(transSt)}`;
+	const cached = sessionInfoCache.get(sessionDir);
+	if (cached && cached.stamp === stamp) {
+		return cloneSessionSummary(cached.summary);
+	}
 	try {
 		const data: unknown = JSON.parse(readFileSync(sessFile, "utf8"));
 		if (!isJsonObject(data)) return null;
-		const metaFile = join(sessionDir, ".state", "meta.json");
+		let cacheable = true;
 		let meta: JsonObject = {};
-		let updated = statSync(sessFile).mtimeMs / 1000;
-		if (existsSync(metaFile)) {
+		let updated = mtimeSecondsFromBigInt(sessSt);
+		if (metaSt?.isFile()) {
 			try {
 				const rawMeta: unknown = JSON.parse(readFileSync(metaFile, "utf8"));
 				if (isJsonObject(rawMeta)) {
 					meta = rawMeta;
-					updated = statSync(metaFile).mtimeMs / 1000;
+					updated = mtimeSecondsFromBigInt(metaSt);
 				}
 			} catch {
-				// Corrupt or unreadable runtime metadata must not hide an otherwise valid session.
+				cacheable = false;
 			}
 		}
 		let asked = 0;
 		let hasMessages = false;
-		const msgFile = join(sessionDir, "messages.json");
-		if (existsSync(msgFile)) {
+		if (msgSt?.isFile()) {
 			try {
 				const records: unknown = JSON.parse(readFileSync(msgFile, "utf8"));
 				if (Array.isArray(records) && records.length > 0) {
@@ -2533,13 +2744,15 @@ export function sessionInfo(sessionDir: string): SessionSummary | null {
 					}
 					hasMessages = true;
 				}
-			} catch {}
+			} catch {
+				cacheable = false;
+			}
 		}
 		asked = asked || updated;
 		const turns = typeof meta["turn"] === "number" ? meta["turn"] : 0;
 		const title =
-			typeof data["title"] === "string" && data["title"] ? data["title"] : firstUserText(sessionDir);
-		return {
+			typeof data["title"] === "string" && data["title"] ? data["title"] : readFirstUserTitle(sessionDir, transSt);
+		const summary: SessionSummary = {
 			id: typeof data["id"] === "string" ? data["id"] : basename(sessionDir),
 			path: sessionDir,
 			cwd: typeof data["cwd"] === "string" ? data["cwd"] : sessionDir,
@@ -2551,21 +2764,34 @@ export function sessionInfo(sessionDir: string): SessionSummary | null {
 			updated,
 			asked,
 			hasMessages,
-			title,
+			title: title ?? "",
 			meta,
 		};
+		if (cacheable && title !== null) cacheSessionSummary(sessionDir, stamp, summary);
+		return summary;
 	} catch {
 		return null;
 	}
 }
 
-export function allSessions(homeDir: string = freehandHome()): SessionSummary[] {
+function* sessionDirectories(homeDir: string, prefix = ""): Generator<string> {
 	const root = sessionsRootDir(homeDir);
-	if (!existsSync(root) || !statSync(root).isDirectory()) return [];
+	let entries;
+	try {
+		entries = readdirSync(root, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		if (!entry.name.startsWith(prefix)) continue;
+		const dir = join(root, entry.name);
+		if (entry.isDirectory() || (entry.isSymbolicLink() && sessionEntryStat(dir)?.isDirectory())) yield dir;
+	}
+}
+
+export function allSessions(homeDir: string = freehandHome()): SessionSummary[] {
 	const out: SessionSummary[] = [];
-	for (const name of readdirSync(root)) {
-		const dir = join(root, name);
-		if (!statSync(dir).isDirectory()) continue;
+	for (const dir of sessionDirectories(homeDir)) {
 		const info = sessionInfo(dir);
 		if (info && (info.turns > 0 || info.hasMessages)) {
 			out.push(info);
@@ -2595,13 +2821,12 @@ export function sessionsForCwd(
 }
 
 export function findSession(prefix: string, homeDir: string = freehandHome()): string | null {
-	const root = sessionsRootDir(homeDir);
-	if (!existsSync(root) || !statSync(root).isDirectory()) return null;
-	const matches = readdirSync(root)
-		.filter((name) => name.startsWith(prefix))
-		.map((name) => join(root, name))
-		.filter((p) => statSync(p).isDirectory());
-	return matches.length === 1 ? (matches[0] ?? null) : null;
+	let match: string | null = null;
+	for (const dir of sessionDirectories(homeDir, prefix)) {
+		if (match !== null) return null;
+		match = dir;
+	}
+	return match;
 }
 
 export function setSessionTitle(sessionDir: string, title: string): void {

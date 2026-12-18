@@ -17,6 +17,7 @@ import {
 	type ModelProvider,
 	type ProviderSendContext,
 } from "./base.js";
+import { geminiCallKey } from "./gemini-call.js";
 import {
 	DEFAULT_CONFIG,
 	isJsonObject,
@@ -146,9 +147,7 @@ export class GeminiProvider implements ModelProvider {
 			if (!Array.isArray(it["parts"])) continue;
 			for (const p of it["parts"]) {
 				if (isJsonObject(p) && isJsonObject(p["functionResponse"])) {
-					const fr = p["functionResponse"];
-					const id = typeof fr["id"] === "string" ? fr["id"] : String(fr["name"] ?? "");
-					if (id) answered.add(id);
+					answered.add(geminiCallKey(p["functionResponse"]).id);
 				}
 			}
 		}
@@ -157,9 +156,8 @@ export class GeminiProvider implements ModelProvider {
 			if (it["role"] !== "model" || !Array.isArray(it["parts"])) continue;
 			for (const p of it["parts"]) {
 				if (isJsonObject(p) && isJsonObject(p["functionCall"])) {
-					const fc = p["functionCall"];
-					const id = typeof fc["id"] === "string" ? fc["id"] : String(fc["name"] ?? "");
-					if (id && !answered.has(id)) {
+					const { id } = geminiCallKey(p["functionCall"]);
+					if (!answered.has(id)) {
 						open.push(id);
 					}
 				}
@@ -178,9 +176,7 @@ export class GeminiProvider implements ModelProvider {
 				const responses: JsonObject[] = [];
 				for (const p of it["parts"]) {
 					if (isJsonObject(p) && isJsonObject(p["functionCall"])) {
-						const fc = p["functionCall"];
-						const id = typeof fc["id"] === "string" ? fc["id"] : String(fc["name"] ?? "bash");
-						const name = typeof fc["name"] === "string" ? fc["name"] : "bash";
+						const { id, name } = geminiCallKey(p["functionCall"]);
 						if (missing.has(id)) {
 							responses.push({
 								functionResponse: {

@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
@@ -27,8 +27,11 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import { ensurePrivateHome, freehandHome, isJsonObject, withFileLock } from "@freehandts/core";
+
 import { resolveSystemGitBinary } from "./linked-worktree.js";
+import { readRegularFileSlice } from "./session-log.js";
 import {
 	checkWithinRoot,
 	disposeRegisteredPendingCleanup,
@@ -43,6 +46,7 @@ import {
 	safeWriteBytes,
 } from "./safepath.js";
 
+const execFileAsync = promisify(execFile);
 const SNAPSHOT_TIMEOUT_MS = 30_000;
 const MAX_FILE_BYTES = 1024 * 1024;
 const ALWAYS_LEFT_OUT = [
@@ -356,29 +360,12 @@ export function ignoresCase(folder: string): boolean {
 		try {
 			const other = lstatSync(join(dirname(candidate), swapped), { bigint: true });
 			if (own.dev === other.dev && own.ino === other.ino) {
-				if (own.isDirectory() || own.nlink === 1n) {
-					return true;
-				}
+				if (own.isDirectory() || own.nlink === 1n) return true;
 				continue;
 			}
-			let stillThere = false;
-			try {
-				const again = lstatSync(candidate, { bigint: true });
-				stillThere = again.dev === own.dev && again.ino === own.ino;
-			} catch {
-				stillThere = false;
-			}
-			if (stillThere) return false;
-		} catch {
-			let stillThere = false;
-			try {
-				const again = lstatSync(candidate, { bigint: true });
-				stillThere = again.dev === own.dev && again.ino === own.ino;
-			} catch {
-				stillThere = false;
-			}
-			if (stillThere) return false;
-		}
+		} catch {}
+		const again = lstatSync(candidate, { bigint: true, throwIfNoEntry: false });
+		if (again && again.dev === own.dev && again.ino === own.ino) return false;
 	}
 	return probeDirectoryCaseInsensitive(folder);
 }
@@ -416,10 +403,6 @@ function writeAtomicExclusiveUtf8(targetPath: string, content: string): void {
 	}
 }
 
-function directoryIsCaseInsensitive(dirPath: string): boolean {
-	return ignoresCase(dirPath);
-}
-
 // Git treats a nested checkout as a gitlink. Its files and index are separate
 // even when two linked worktrees share the same Git object store.
 export function workspacesOverlap(leftPath: string, rightPath: string): boolean {
@@ -434,7 +417,7 @@ export function workspacesOverlap(leftPath: string, rightPath: string): boolean 
 	// Only fold case for non-existent path tails when the existing physical ancestor is actually case-insensitive.
 	if (exactSame === null) {
 		const probeDir = existsSync(left) ? left : existsSync(right) ? right : existsSync(dirname(left)) ? dirname(left) : dirname(right);
-		if (existsSync(probeDir) && directoryIsCaseInsensitive(probeDir)) {
+		if (existsSync(probeDir) && ignoresCase(probeDir)) {
 			cmpLeft = left.toLowerCase();
 			cmpRight = right.toLowerCase();
 		}
@@ -694,6 +677,13 @@ export class Snapshots {
 	private consecutiveTimeouts = 0;
 	private repoLockHeld = 0;
 	private ignoreCase: boolean | null = null;
+	private cachedProjectExclusion: {
+		readonly dotGitStamp: string;
+		readonly kind: "standalone" | "subdir" | "root";
+		readonly excludeSource: string | null;
+		readonly anchorPath: string | null;
+		excludeStamp: string;
+	} | null = null;
 	public readonly workdir: string;
 	public disabledReason: string | null = null;
 
@@ -867,50 +857,70 @@ export class Snapshots {
 		}
 	}
 
-	private runGit(args: readonly string[], extraEnv?: Readonly<Record<string, string>>): string {
+	private buildGitArgs(args: readonly string[]): string[] {
 		// Pass core.ignorecase=true when the work tree ignores case (e.g. macOS, Windows, or Windows drive in WSL),
 		// even if the snapshot repository itself sits on a case-sensitive filesystem or had core.ignorecase=false.
 		const caseArgs = this.isCaseInsensitive() ? (["-c", "core.ignorecase=true"] as const) : ([] as const);
+		return [
+			...SAFE_GIT_ARGS,
+			...caseArgs,
+			`--git-dir=${this.gitDir}`,
+			`--work-tree=${this.workdir}`,
+			...GIT_IDENTITY_ARGS,
+			...args,
+		];
+	}
+
+	private mapGitError(err: unknown): never {
+		const code = err && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
+		const killed = err && typeof err === "object" && "killed" in err ? (err as { killed?: unknown }).killed : undefined;
+		const signal = err && typeof err === "object" && "signal" in err ? (err as { signal?: unknown }).signal : undefined;
+		if (code === "ENOENT") {
+			this.permanentDisabled = true;
+			throw new SnapshotError("git is not installed");
+		}
+		if (code === "ETIMEDOUT" || (killed === true && signal === "SIGTERM")) {
+			this.clearStaleIndexLock();
+			const secs = Math.max(1, Math.round(this.timeoutMs / 1000));
+			throw new SnapshotTimeout(`snapshot took longer than ${secs}s (too many files?)`);
+		}
+		const msg =
+			err && typeof err === "object" && "stderr" in err
+				? String((err as { stderr?: unknown }).stderr ?? "")
+				: err instanceof Error
+					? err.message
+					: String(err);
+		const errors = msg.split(/\r?\n/).filter((line) => /^(?:error|fatal):/.test(line));
+		throw new SnapshotError((errors.length ? errors.join("\n") : msg).trim().slice(0, 500) || "git snapshot command failed");
+	}
+
+	private runGit(args: readonly string[], extraEnv?: Readonly<Record<string, string>>): string {
 		try {
-			return execFileSync(
-				this.gitBin,
-				[
-					...SAFE_GIT_ARGS,
-					...caseArgs,
-					`--git-dir=${this.gitDir}`,
-					`--work-tree=${this.workdir}`,
-					...GIT_IDENTITY_ARGS,
-					...args,
-				],
-				{
-					cwd: this.workdir,
-					env: cleanGitEnv(extraEnv),
-					encoding: "utf8",
-					timeout: this.timeoutMs,
-					maxBuffer: 32 * 1024 * 1024,
-				},
-			);
+			return execFileSync(this.gitBin, this.buildGitArgs(args), {
+				cwd: this.workdir,
+				env: cleanGitEnv(extraEnv),
+				encoding: "utf8",
+				timeout: this.timeoutMs,
+				maxBuffer: 32 * 1024 * 1024,
+			});
 		} catch (err) {
-			const code = err && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
-			const killed = err && typeof err === "object" && "killed" in err ? (err as { killed?: unknown }).killed : undefined;
-			const signal = err && typeof err === "object" && "signal" in err ? (err as { signal?: unknown }).signal : undefined;
-			if (code === "ENOENT") {
-				this.permanentDisabled = true;
-				throw new SnapshotError("git is not installed");
-			}
-			if (code === "ETIMEDOUT" || (killed === true && signal === "SIGTERM")) {
-				this.clearStaleIndexLock();
-				const secs = Math.max(1, Math.round(this.timeoutMs / 1000));
-				throw new SnapshotTimeout(`snapshot took longer than ${secs}s (too many files?)`);
-			}
-			const msg =
-				err && typeof err === "object" && "stderr" in err
-					? String((err as { stderr?: unknown }).stderr ?? "")
-					: err instanceof Error
-						? err.message
-						: String(err);
-			const errors = msg.split(/\r?\n/).filter(line => /^(?:error|fatal):/.test(line));
-			throw new SnapshotError((errors.length ? errors.join("\n") : msg).trim().slice(0, 500) || "git snapshot command failed");
+			return this.mapGitError(err);
+		}
+	}
+
+	private async runGitAsync(args: readonly string[], extraEnv?: Readonly<Record<string, string>>): Promise<string> {
+		try {
+			const { stdout } = await execFileAsync(this.gitBin, this.buildGitArgs(args), {
+				cwd: this.workdir,
+				env: cleanGitEnv(extraEnv),
+				encoding: "utf8",
+				timeout: this.timeoutMs,
+				maxBuffer: 32 * 1024 * 1024,
+				windowsHide: true,
+			});
+			return stdout;
+		} catch (err) {
+			return this.mapGitError(err);
 		}
 	}
 
@@ -967,10 +977,9 @@ export class Snapshots {
 		return actual.join("/");
 	}
 
-	private captureTrackedCases(commit: string): Record<string, string> {
+	private captureTrackedCasesFromPaths(paths: readonly string[]): Record<string, string> {
 		const out: Record<string, string> = {};
 		const dirCache = new Map<string, ReadonlyMap<string, string>>();
-		const paths = this.runGit(["ls-tree", "-r", "--name-only", "-z", commit]).split("\0").filter(Boolean);
 		for (const treePath of paths) {
 			const actual = this.actualDiskRelPath(treePath, dirCache);
 			if (actual && actual !== treePath && actual.toLowerCase() === treePath.toLowerCase()) {
@@ -978,6 +987,16 @@ export class Snapshots {
 			}
 		}
 		return out;
+	}
+
+	private captureTrackedCases(commit: string): Record<string, string> {
+		const paths = this.runGit(["ls-tree", "-r", "--name-only", "-z", commit]).split("\0").filter(Boolean);
+		return this.captureTrackedCasesFromPaths(paths);
+	}
+
+	private async captureTrackedCasesAsync(commit: string): Promise<Record<string, string>> {
+		const paths = (await this.runGitAsync(["ls-tree", "-r", "--name-only", "-z", commit])).split("\0").filter(Boolean);
+		return this.captureTrackedCasesFromPaths(paths);
 	}
 
 	private detectCaseRenames(commit: string, beforeMismatches?: Readonly<Record<string, string>>): SnapshotCaseRename[] {
@@ -1112,23 +1131,146 @@ export class Snapshots {
 		return missing.length > 0;
 	}
 
-	private syncProjectExclusions(): boolean {
-		let output: string;
-		try {
-			output = execFileSync(resolveSystemGitBinary(), [...SAFE_GIT_ARGS, "rev-parse", "--show-prefix", "--git-path", "info/exclude"], {
-				cwd: this.workdir, env: cleanGitEnv(), encoding: "utf8", timeout: 5_000,
-				stdio: ["ignore", "pipe", "ignore"],
-			});
-		} catch {
-			return false; // Standalone workspace.
+	private static statEntryStamp(st: BigIntStats | undefined): string {
+		if (!st) return "-";
+		return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+	}
+
+	private hasAncestorDotGit(): boolean {
+		let cur = dirname(this.workdir);
+		while (true) {
+			if (lstatSync(join(cur, ".git"), { throwIfNoEntry: false }) !== undefined) {
+				return true;
+			}
+			const parent = dirname(cur);
+			if (parent === cur) return false;
+			cur = parent;
 		}
-		const [prefix, path] = output.trimEnd().split("\n");
-		if (prefix) return true;
-		if (path) {
-			const source = resolve(this.workdir, path);
-			if (existsSync(source)) this.appendExclusions(readFileSync(source, "utf8").split(/\r?\n/));
+	}
+
+	private checkCachedProjectExclusion(dotGitStamp: string): boolean | null {
+		const cached = this.cachedProjectExclusion;
+		if (!cached || cached.dotGitStamp !== dotGitStamp) return null;
+		if (cached.kind === "standalone") {
+			return this.hasAncestorDotGit() ? null : false;
+		}
+		if (!cached.anchorPath || !existsSync(cached.anchorPath)) return null;
+		if (cached.kind === "subdir") return true;
+		if (cached.excludeSource) {
+			const exSt = statSync(cached.excludeSource, { bigint: true, throwIfNoEntry: false });
+			const nextStamp = Snapshots.statEntryStamp(exSt);
+			if (nextStamp !== cached.excludeStamp) {
+				if (exSt?.isFile()) {
+					this.appendExclusions(readFileSync(cached.excludeSource, "utf8").split(/\r?\n/));
+				}
+				cached.excludeStamp = nextStamp;
+			}
 		}
 		return false;
+	}
+
+	private recordProjectExclusionOutput(dotGitStamp: string, output: string): boolean {
+		const lines = output.replace(/\r?\n$/, "").split(/\r?\n/);
+		const prefix = lines[0] ?? "";
+		const excludeRel = lines[1] ?? "";
+		const gitDirRel = lines[2] ?? "";
+		const anchorPath = gitDirRel ? resolve(this.workdir, gitDirRel) : null;
+		if (prefix) {
+			this.cachedProjectExclusion = {
+				dotGitStamp,
+				kind: "subdir",
+				excludeSource: null,
+				anchorPath,
+				excludeStamp: "-",
+			};
+			return true;
+		}
+		const source = excludeRel ? resolve(this.workdir, excludeRel) : null;
+		let excludeStamp = "-";
+		if (source) {
+			const exSt = statSync(source, { bigint: true, throwIfNoEntry: false });
+			excludeStamp = Snapshots.statEntryStamp(exSt);
+			if (exSt?.isFile()) {
+				this.appendExclusions(readFileSync(source, "utf8").split(/\r?\n/));
+			}
+		}
+		this.cachedProjectExclusion = {
+			dotGitStamp,
+			kind: "root",
+			excludeSource: source,
+			anchorPath,
+			excludeStamp,
+		};
+		return false;
+	}
+
+	private syncProjectExclusions(): boolean {
+		const dotGitStamp = Snapshots.statEntryStamp(
+			lstatSync(join(this.workdir, ".git"), { bigint: true, throwIfNoEntry: false }),
+		);
+		const cached = this.checkCachedProjectExclusion(dotGitStamp);
+		if (cached !== null) return cached;
+		let output: string;
+		try {
+			output = execFileSync(
+				resolveSystemGitBinary(),
+				[...SAFE_GIT_ARGS, "rev-parse", "--show-prefix", "--git-path", "info/exclude", "--git-dir"],
+				{
+					cwd: this.workdir,
+					env: cleanGitEnv(),
+					encoding: "utf8",
+					timeout: 5_000,
+					stdio: ["ignore", "pipe", "ignore"],
+				},
+			);
+		} catch {
+			if (dotGitStamp === "-" && !this.hasAncestorDotGit()) {
+				this.cachedProjectExclusion = {
+					dotGitStamp,
+					kind: "standalone",
+					excludeSource: null,
+					anchorPath: null,
+					excludeStamp: "-",
+				};
+			}
+			return false;
+		}
+		return this.recordProjectExclusionOutput(dotGitStamp, output);
+	}
+
+	private async syncProjectExclusionsAsync(): Promise<boolean> {
+		const dotGitStamp = Snapshots.statEntryStamp(
+			lstatSync(join(this.workdir, ".git"), { bigint: true, throwIfNoEntry: false }),
+		);
+		const cached = this.checkCachedProjectExclusion(dotGitStamp);
+		if (cached !== null) return cached;
+		let output: string;
+		try {
+			const res = await execFileAsync(
+				resolveSystemGitBinary(),
+				[...SAFE_GIT_ARGS, "rev-parse", "--show-prefix", "--git-path", "info/exclude", "--git-dir"],
+				{
+					cwd: this.workdir,
+					env: cleanGitEnv(),
+					encoding: "utf8",
+					timeout: 5_000,
+					windowsHide: true,
+				},
+			);
+			output = res.stdout;
+		} catch {
+			if (dotGitStamp === "-" && !this.hasAncestorDotGit()) {
+				this.cachedProjectExclusion = {
+					dotGitStamp,
+					kind: "standalone",
+					excludeSource: null,
+					anchorPath: null,
+					excludeStamp: "-",
+				};
+			}
+			return false;
+		}
+		return this.recordProjectExclusionOutput(dotGitStamp, output);
 	}
 
 	private excludeProjectIgnoredPaths(paths: readonly string[]): Set<string> {
@@ -1168,9 +1310,8 @@ export class Snapshots {
 		return this.appendExclusions(nestedPaths.map(path => `/${escapeGitignoreLiteral(path)}/`));
 	}
 
-	private excludeUntrackedFiles(): boolean {
-		const projectSubdir = this.syncProjectExclusions();
-		let paths = this.runGit(["ls-files", "--cached", "--others", "--exclude-standard", "-t", "-z"]).split("\0").filter(Boolean);
+	private finalizeExcludedUntrackedPaths(rawLsFiles: string, projectSubdir: boolean): boolean {
+		let paths = rawLsFiles.split("\0").filter(Boolean);
 		if (projectSubdir) {
 			const ignored = this.excludeProjectIgnoredPaths(paths.filter(path => path.startsWith("? ")).map(path => path.slice(2)));
 			paths = paths.filter(path => !path.startsWith("? ") || !ignored.has(path.slice(2)));
@@ -1191,6 +1332,18 @@ export class Snapshots {
 		}
 		this.appendExclusions(big);
 		return nestedRepoAdded;
+	}
+
+	private excludeUntrackedFiles(): boolean {
+		const projectSubdir = this.syncProjectExclusions();
+		const rawLsFiles = this.runGit(["ls-files", "--cached", "--others", "--exclude-standard", "-t", "-z"]);
+		return this.finalizeExcludedUntrackedPaths(rawLsFiles, projectSubdir);
+	}
+
+	private async excludeUntrackedFilesAsync(): Promise<boolean> {
+		const projectSubdir = await this.syncProjectExclusionsAsync();
+		const rawLsFiles = await this.runGitAsync(["ls-files", "--cached", "--others", "--exclude-standard", "-t", "-z"]);
+		return this.finalizeExcludedUntrackedPaths(rawLsFiles, projectSubdir);
 	}
 
 	private get pendingCleanupsPath(): string {
@@ -1712,50 +1865,95 @@ export class Snapshots {
 		input: string,
 		extraEnv?: Readonly<Record<string, string>>,
 	): string {
-		const caseArgs = this.isCaseInsensitive() ? (["-c", "core.ignorecase=true"] as const) : ([] as const);
-		const res = spawnSync(
-			this.gitBin,
-			[
-				...SAFE_GIT_ARGS,
-				...caseArgs,
-				`--git-dir=${this.gitDir}`,
-				`--work-tree=${this.workdir}`,
-				...GIT_IDENTITY_ARGS,
-				...args,
-			],
-			{
-				cwd: this.workdir,
-				env: cleanGitEnv(extraEnv),
-				input,
-				encoding: "utf8",
-				timeout: this.timeoutMs,
-				maxBuffer: 32 * 1024 * 1024,
-			},
-		);
+		const res = spawnSync(this.gitBin, this.buildGitArgs(args), {
+			cwd: this.workdir,
+			env: cleanGitEnv(extraEnv),
+			input,
+			encoding: "utf8",
+			timeout: this.timeoutMs,
+			maxBuffer: 32 * 1024 * 1024,
+		});
 		if (res.error) {
-			const code = "code" in res.error ? (res.error as NodeJS.ErrnoException).code : undefined;
-			if (code === "ENOENT") {
-				this.permanentDisabled = true;
-				throw new SnapshotError("git is not installed");
-			}
-			if (code === "ETIMEDOUT") {
-				this.clearStaleIndexLock();
-				const secs = Math.max(1, Math.round(this.timeoutMs / 1000));
-				throw new SnapshotTimeout(`snapshot took longer than ${secs}s (too many files?)`);
-			}
-			throw new SnapshotError(res.error.message.trim().slice(0, 500) || "git snapshot command failed");
+			return this.mapGitError(res.error);
 		}
 		if (res.signal === "SIGTERM" && res.status === null) {
-			this.clearStaleIndexLock();
-			const secs = Math.max(1, Math.round(this.timeoutMs / 1000));
-			throw new SnapshotTimeout(`snapshot took longer than ${secs}s (too many files?)`);
+			return this.mapGitError({ killed: true, signal: "SIGTERM" });
 		}
 		if (res.status !== 0) {
-			const msg = String(res.stderr ?? "");
-			const errors = msg.split(/\r?\n/).filter((line) => /^(?:error|fatal):/.test(line));
-			throw new SnapshotError((errors.length ? errors.join("\n") : msg).trim().slice(0, 500) || "git snapshot command failed");
+			return this.mapGitError({ stderr: res.stderr });
 		}
 		return String(res.stdout ?? "");
+	}
+
+	private async runGitWithStdinAsync(
+		args: readonly string[],
+		input: string,
+		extraEnv?: Readonly<Record<string, string>>,
+	): Promise<string> {
+		return await new Promise<string>((resolvePromise, rejectPromise) => {
+			const child = spawn(this.gitBin, this.buildGitArgs(args), {
+				cwd: this.workdir,
+				env: cleanGitEnv(extraEnv),
+				stdio: ["pipe", "pipe", "pipe"],
+				windowsHide: true,
+			});
+			let stdout = "";
+			let stderr = "";
+			let timedOut = false;
+			let settled = false;
+			const finish = (fn: () => void) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				fn();
+			};
+			const timer = setTimeout(() => {
+				timedOut = true;
+				try {
+					child.kill("SIGTERM");
+				} catch {}
+			}, this.timeoutMs);
+			child.stdout.setEncoding("utf8");
+			child.stderr.setEncoding("utf8");
+			child.stdout.on("data", (chunk: string) => {
+				stdout += chunk;
+			});
+			child.stderr.on("data", (chunk: string) => {
+				stderr += chunk;
+			});
+			child.on("error", (err) => {
+				finish(() => {
+					try {
+						this.mapGitError(err);
+					} catch (mapped) {
+						rejectPromise(mapped);
+					}
+				});
+			});
+			child.on("close", (code, signal) => {
+				finish(() => {
+					if (timedOut || (signal === "SIGTERM" && code === null)) {
+						try {
+							this.mapGitError({ killed: true, signal: "SIGTERM" });
+						} catch (mapped) {
+							rejectPromise(mapped);
+						}
+						return;
+					}
+					if (code !== 0) {
+						try {
+							this.mapGitError({ stderr });
+						} catch (mapped) {
+							rejectPromise(mapped);
+						}
+						return;
+					}
+					resolvePromise(stdout);
+				});
+			});
+			child.stdin.on("error", () => {});
+			child.stdin.end(input, "utf8");
+		});
 	}
 
 	private inspectWinDirectoryIdentity(targetDir: string): string | null {
@@ -2104,12 +2302,12 @@ export class Snapshots {
 		};
 	}
 
-	private stageWorktreeExcludingPendingCleanups(extraEnv?: Readonly<Record<string, string>>): void {
+	private preparePendingCleanupStagePlan(extraEnv?: Readonly<Record<string, string>>): {
+		readonly literalSpecs: readonly string[];
+		readonly dynamicExcludeSpecs: readonly string[];
+	} | null {
 		const { allExcludedRelPaths } = this.verifyAndRefreshPendingCleanupPathsBeforeStage();
-		if (allExcludedRelPaths.length === 0) {
-			this.runGit(["add", "-A"], extraEnv);
-			return;
-		}
+		if (allExcludedRelPaths.length === 0) return null;
 		const excludeBlockSet = new Set<string>();
 		for (const relPath of allExcludedRelPaths) {
 			if (!/[\r\n]/.test(relPath)) excludeBlockSet.add(relPath);
@@ -2126,14 +2324,7 @@ export class Snapshots {
 		if (unignoredCandidates.length > 0) {
 			const checkRes = spawnSync(
 				this.gitBin,
-				[
-					...SAFE_GIT_ARGS,
-					`--git-dir=${this.gitDir}`,
-					`--work-tree=${this.workdir}`,
-					"check-ignore",
-					"--stdin",
-					"-z",
-				],
+				[...SAFE_GIT_ARGS, `--git-dir=${this.gitDir}`, `--work-tree=${this.workdir}`, "check-ignore", "--stdin", "-z"],
 				{
 					cwd: this.workdir,
 					env: cleanGitEnv(extraEnv),
@@ -2147,24 +2338,61 @@ export class Snapshots {
 				alreadyIgnored = new Set(checkRes.stdout.split("\0").filter(Boolean));
 			}
 		}
-		const dynamicExcludeSpecs = unignoredCandidates
-			.filter((p) => !alreadyIgnored.has(p))
-			.map((p) => `:(exclude,literal)${p}`);
-		if (dynamicExcludeSpecs.length === 0) {
+		return {
+			literalSpecs,
+			dynamicExcludeSpecs: unignoredCandidates
+				.filter((p) => !alreadyIgnored.has(p))
+				.map((p) => `:(exclude,literal)${p}`),
+		};
+	}
+
+	private stageWorktreeExcludingPendingCleanups(extraEnv?: Readonly<Record<string, string>>): void {
+		const plan = this.preparePendingCleanupStagePlan(extraEnv);
+		if (!plan) {
+			this.runGit(["add", "-A"], extraEnv);
+			return;
+		}
+		if (plan.dynamicExcludeSpecs.length === 0) {
 			this.runGit(["add", "-A"], extraEnv);
 		} else {
 			this.runGitWithStdin(
 				["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-				`${[".", ...dynamicExcludeSpecs].join("\0")}\0`,
+				`${[".", ...plan.dynamicExcludeSpecs].join("\0")}\0`,
 				extraEnv,
 			);
 		}
 		this.runGitWithStdin(
 			["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"],
-			`${literalSpecs.join("\0")}\0`,
+			`${plan.literalSpecs.join("\0")}\0`,
 			extraEnv,
 		);
-		const leaked = this.runGit(["ls-files", "-z", "--", ...literalSpecs], extraEnv);
+		const leaked = this.runGit(["ls-files", "-z", "--", ...plan.literalSpecs], extraEnv);
+		if (leaked.split("\0").some(Boolean)) {
+			throw new SnapshotError("Cannot capture snapshot while internal pending cleanup artifacts remain staged.");
+		}
+	}
+
+	private async stageWorktreeExcludingPendingCleanupsAsync(extraEnv?: Readonly<Record<string, string>>): Promise<void> {
+		const plan = this.preparePendingCleanupStagePlan(extraEnv);
+		if (!plan) {
+			await this.runGitAsync(["add", "-A"], extraEnv);
+			return;
+		}
+		if (plan.dynamicExcludeSpecs.length === 0) {
+			await this.runGitAsync(["add", "-A"], extraEnv);
+		} else {
+			await this.runGitWithStdinAsync(
+				["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+				`${[".", ...plan.dynamicExcludeSpecs].join("\0")}\0`,
+				extraEnv,
+			);
+		}
+		await this.runGitWithStdinAsync(
+			["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"],
+			`${plan.literalSpecs.join("\0")}\0`,
+			extraEnv,
+		);
+		const leaked = await this.runGitAsync(["ls-files", "-z", "--", ...plan.literalSpecs], extraEnv);
 		if (leaked.split("\0").some(Boolean)) {
 			throw new SnapshotError("Cannot capture snapshot while internal pending cleanup artifacts remain staged.");
 		}
@@ -2507,13 +2735,25 @@ export class Snapshots {
 		});
 	}
 
-	private commitCurrentTree(message: string): string {
+	private readDirectHeadSha(): string | null {
+		// Leave packed, symbolic and unusual refs to git rev-parse.
+		const readRef = (name: string) => {
+			const file = readRegularFileSlice(join(this.gitDir, name), 4096, "head");
+			return file && !file.clipped ? file.text.replace(/\r?\n$/, "") : "";
+		};
+		const head = readRef("HEAD");
+		const branch = /^ref: (refs\/heads\/[A-Za-z0-9_-]+)$/.exec(head);
+		const value = branch ? readRef(branch[1]!) : head;
+		return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value) ? value : null;
+	}
+
+	private async commitCurrentTreeAsync(message: string): Promise<string> {
 		this.ensureRepoInitialized();
 		this.syncPendingCleanups();
-		this.excludeUntrackedFiles();
-		this.stageWorktreeExcludingPendingCleanups();
-		this.runGit(["commit", "-q", "--allow-empty", "--no-verify", "-m", message]);
-		return this.runGit(["rev-parse", "HEAD"]).trim();
+		await this.excludeUntrackedFilesAsync();
+		await this.stageWorktreeExcludingPendingCleanupsAsync();
+		await this.runGitAsync(["commit", "-q", "--allow-empty", "--no-verify", "-m", message]);
+		return this.readDirectHeadSha() ?? (await this.runGitAsync(["rev-parse", "HEAD"])).trim();
 	}
 
 	private snapshotReadOnlyTreeSha(onNestedRepoAdded?: () => void): string {
@@ -2539,11 +2779,11 @@ export class Snapshots {
 	public async checkpoint(label: string): Promise<string | null> {
 		if (this.permanentDisabled) return null;
 		try {
-			return await this.withRepoLock(() => {
+			return await this.withRepoLock(async () => {
 				mkdirSync(this.workdir, { recursive: true });
-				const commit = this.commitCurrentTree(`before: ${label.slice(0, 200)}`);
+				const commit = await this.commitCurrentTreeAsync(`before: ${label.slice(0, 200)}`);
 				const list = this.entries();
-				const caseBefore = this.isCaseInsensitive() ? this.captureTrackedCases(commit) : undefined;
+				const caseBefore = this.isCaseInsensitive() ? await this.captureTrackedCasesAsync(commit) : undefined;
 				list.push({
 					commit,
 					label: label.slice(0, 200),
@@ -2579,7 +2819,15 @@ export class Snapshots {
 		readonly gate: () => Promise<void>;
 		readonly commitPromise: Promise<string | null>;
 	} {
-		const commitPromise = this.checkpoint(label);
+		if (this.permanentDisabled) {
+			const commitPromise = Promise.resolve(null);
+			return { gate: async () => {}, commitPromise };
+		}
+		const commitPromise = existsSync(join(this.gitDir, "HEAD"))
+			? new Promise<void>((resolve) => {
+					setImmediate(resolve);
+				}).then(() => this.checkpoint(label))
+			: this.checkpoint(label);
 		const gate = async () => {
 			await commitPromise;
 		};

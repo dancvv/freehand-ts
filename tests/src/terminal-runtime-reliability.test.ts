@@ -27,6 +27,7 @@ import { ensurePrivateHome, freehandHome, isJsonObject, type JsonObject } from "
 import {
 	createSession,
 	ignoresCase,
+	resolveSystemGitBinary,
 	SnapshotConflict,
 	SnapshotError,
 	Snapshots,
@@ -746,7 +747,8 @@ test("snapshots clean stale index.lock, protect active freehand.lock, recover tr
 		mkdirSync(binDir);
 		const counterFile = join(root, "timeout-count.txt");
 		const slowGit = join(binDir, "slow-git");
-		const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+		const resolvedGit = resolveSystemGitBinary();
+		const realGit = resolvedGit !== "git" ? resolvedGit : execFileSync("which", ["git"], { encoding: "utf8" }).trim();
 		writeFileSync(
 			slowGit,
 			[

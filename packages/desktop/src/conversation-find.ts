@@ -9,15 +9,19 @@ const IGNORED_TAGS = new Set(["BUTTON", "SCRIPT", "STYLE", "TEMPLATE", "DIALOG",
 const HIGHLIGHT_ALL = "conversation-find";
 const HIGHLIGHT_ACTIVE = "conversation-find-active";
 
+function foldSearchCase(text: string): string {
+	return text.replaceAll("\u0130", "i").toLowerCase().replaceAll("\u03c2", "\u03c3");
+}
+
 /**
  * Literal, case-insensitive substring matcher that never interprets regex metacharacters
  * and safely maps UTF-16 offsets even if Unicode case folding changes string length.
  */
 export function findLiteralMatches(haystack: string, needle: string): TextMatchSpan[] {
 	if (!haystack || !needle) return [];
-	const query = needle.toLowerCase();
+	const query = foldSearchCase(needle);
 	if (!query) return [];
-	const lowered = haystack.toLowerCase();
+	const lowered = foldSearchCase(haystack);
 	if (lowered.length === haystack.length) {
 		const spans: TextMatchSpan[] = [];
 		let index = lowered.indexOf(query);
@@ -34,7 +38,7 @@ export function findLiteralMatches(haystack: string, needle: string): TextMatchS
 	for (let i = 0; i < haystack.length; ) {
 		const codePoint = haystack.codePointAt(i)!;
 		const charLen = codePoint > 0xffff ? 2 : 1;
-		const piece = haystack.slice(i, i + charLen).toLowerCase();
+		const piece = foldSearchCase(haystack.slice(i, i + charLen));
 		for (let k = 0; k < piece.length; k += 1) {
 			origStartForLowered.push(i);
 			origEndForLowered.push(i + charLen);
@@ -47,7 +51,7 @@ export function findLiteralMatches(haystack: string, needle: string): TextMatchS
 	while (index !== -1) {
 		const start = origStartForLowered[index];
 		const end = origEndForLowered[index + query.length - 1];
-		if (start !== undefined && end !== undefined && end > start) {
+		if (start !== undefined && end !== undefined && end > start && (spans.length === 0 || start >= spans[spans.length - 1]!.end)) {
 			spans.push({ start, end });
 		}
 		index = folded.indexOf(query, index + query.length);

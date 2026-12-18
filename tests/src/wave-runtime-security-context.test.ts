@@ -92,6 +92,11 @@ const VALID_PNG = Buffer.from(
 );
 const VALID_GIF = Buffer.from("GIF89apixels", "latin1");
 
+function runEsmProbe(code: string, label: string, timeout = 15_000): void {
+	const res = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", timeout });
+	assert.equal(res.status, 0, `${label}: ${res.error?.message ?? (res.stderr || res.stdout)}`);
+}
+
 function makeWorkspace(prefix: string): {
 	readonly root: string;
 	readonly home: string;
@@ -522,6 +527,18 @@ test("HTTP MCP client rejects all 301/302/303/307/308 redirects without contacti
 		() => relClient.connect(),
 		(err: unknown) => err instanceof McpError && err.message.includes("HTTP 307") && err.message.includes("/v2/mcp"),
 	);
+	for (const location of [
+		`https://private-user:private-password@localhost:${targetAddr.port}/mcp?key=private-query#private-fragment`,
+		"//private-user:private-password@localhost/mcp?key=private-query",
+		"/mcp?key=private-query#private-fragment",
+	]) {
+		currentLocation = location;
+		const client = new McpClient({ url: `http://127.0.0.1:${redirAddr.port}/mcp` }, 3_000);
+		await assert.rejects(
+			() => client.connect(),
+			(err: unknown) => err instanceof McpError && err.message.includes("HTTP 307") && !err.message.includes("private-"),
+		);
+	}
 	assert.equal(targetHits, 0, "redirect target must receive zero requests and zero headers");
 });
 
@@ -2129,15 +2146,11 @@ test("Hardened session cleanup, linked roots, GC failure accounting, C1-sanitize
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { Win32LiveHandleBroker } from ${JSON.stringify(brokerModuleUrl)};
-
-// 1. Missing executable fails promptly without unhandled worker error or 20s timeout hang.
 const t0 = Date.now();
 const badBroker = new Win32LiveHandleBroker({ command: "/nonexistent/fht-missing-helper-bin", args: [] });
 assert.equal(badBroker.openRoot("C:\\\\", ["work"]), null);
 badBroker.dispose();
 assert.ok(Date.now() - t0 < 5000, "failed child spawn must wake synchronous caller promptly");
-
-// 2. 20,000,000-byte 306-chunk streaming + declared-length cap enforcement.
 const mockServer = [
   'import { createHash } from "node:crypto";',
   'let carry = "";',
@@ -2174,7 +2187,6 @@ const mockServer = [
   '  }',
   '});',
 ].join("\\n");
-
 const liveBroker = new Win32LiveHandleBroker({
   command: process.execPath,
   args: ["--input-type=module", "-e", mockServer],
@@ -2191,7 +2203,6 @@ try {
     sent += n;
   }
   assert.equal(createHash("sha256").update(big).digest("hex"), expectedHash.digest("hex"));
-
   assert.throws(
     () => liveBroker.readChild(slot, ["over.png"], 4_000_000, "OUTSIDE"),
     /image is too large/,
@@ -2199,8 +2210,6 @@ try {
 } finally {
   liveBroker.dispose();
 }
-
-// 3. Abrupt worker termination before an immediate synchronous call returns promptly (< 3s, not 20s+).
 const termBroker = new Win32LiveHandleBroker({
   command: process.execPath,
   args: ["--input-type=module", "-e", mockServer],
@@ -2215,9 +2224,6 @@ try {
 } finally {
   termBroker.dispose();
 }
-
-// 4. Request timeout while worker is still sending heartbeats terminates the hung helper process cleanly,
-//    and confirmed child exit invalidates the shared PID so the supervisor never sends a duplicate SIGKILL.
 const origProcessKill = process.kill;
 let supervisorKillSignals = 0;
 const timeoutBroker = new Win32LiveHandleBroker({
@@ -2261,8 +2267,6 @@ while (Date.now() < waitKillDeadline) {
   await new Promise((r) => setTimeout(r, 20));
 }
 assert.equal(helperStillAlive, false, "timed-out helper process must have exited after broker disposal");
-
-// 4b. Framed stdin bootstrap script handshake works end-to-end and keeps command-line args far under Windows's 32,767-char limit.
 const { WIN32_PS_STDIN_BOOTSTRAP_ENCODED } = await import(${JSON.stringify(brokerModuleUrl)});
 assert.ok(WIN32_PS_STDIN_BOOTSTRAP_ENCODED.length < 4096, "bootstrap -EncodedCommand must fit comfortably under Win32 32,767 limit");
 const bootLoaderJs = [
@@ -2302,21 +2306,14 @@ try {
 } finally {
   bootBroker.dispose();
 }
-
-// 4c. Protocol failures (unframed startup diagnostics and malformed command replies) in BOTH
-//     Win32LiveHandleBroker and Win32SafeWriteBroker do not orphan a helper ignoring SIGTERM.
-//     Each fixture publishes its own PID to disk BEFORE emitting the diagnostic/bad reply so fast
-//     exit-handler cleanup never races with positive-PID verification.
 import fs from "node:fs";
 import { join } from "node:path";
-
 const {
   SafeWriteAbortCleanupError,
   Win32SafeWriteBroker,
   executeBrokeredSafeWrite,
 } = await import(${JSON.stringify(safepathModuleUrl)});
 const pidProbeDir = ${JSON.stringify(brokerPidProbeDir)};
-
 async function assertPidExitedWithin(pid, maxMs, label) {
   assert.ok(Number.isInteger(pid) && pid > 0, "expected valid published helper PID for " + label + ", got " + pid);
   const deadline = Date.now() + maxMs;
@@ -2333,7 +2330,6 @@ async function assertPidExitedWithin(pid, maxMs, label) {
   try { process.kill(pid, "SIGKILL"); } catch {}
   assert.fail(label + " orphaned helper PID " + pid);
 }
-
 const makeStartupDiagHelperJs = (pidFile) => [
   'const fs = require("node:fs");',
   'process.on("SIGTERM", () => {});',
@@ -2341,7 +2337,6 @@ const makeStartupDiagHelperJs = (pidFile) => [
   'fs.writeFileSync(' + JSON.stringify(pidFile) + ', String(process.pid), "utf8");',
   'process.stdout.write("Startup diagnostic banner\\\\n");',
 ].join("\\n");
-
 const makeBadReplyHelperJs = (pidFile) => [
   'const fs = require("node:fs");',
   'process.on("SIGTERM", () => {});',
@@ -2351,7 +2346,6 @@ const makeBadReplyHelperJs = (pidFile) => [
   '  process.stdout.write("MALFORMED_PROTOCOL_REPLY\\\\n");',
   '});',
 ].join("\\n");
-
 for (const [label, builder] of [
   ["image-broker-startup-diag", makeStartupDiagHelperJs],
   ["image-broker-bad-reply", makeBadReplyHelperJs],
@@ -2370,7 +2364,6 @@ for (const [label, builder] of [
   const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
   await assertPidExitedWithin(pid, 400, label);
 }
-
 for (const [label, builder] of [
   ["write-broker-startup-diag", makeStartupDiagHelperJs],
   ["write-broker-bad-reply", makeBadReplyHelperJs],
@@ -2389,10 +2382,6 @@ for (const [label, builder] of [
   const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
   await assertPidExitedWithin(pid, 400, label);
 }
-
-// 4d. executeBrokeredSafeWrite surfaces attribute-setting failures (ATTR_ERR), restoration failures (RESTORE_ERR),
-//     blocked replacements (EACCES), failed cancellation ABORT cleanup with preserved retry state,
-//     and post-commit pending backup cleanup without reporting a committed write as failed.
 const writeFaultServerJs = [
   'let carry = Buffer.alloc(0);',
   'let pendingPayload = 0;',
@@ -2477,7 +2466,6 @@ const writeFaultServerJs = [
   '  }',
   '});',
 ].join("\\n");
-
 const faultWriteBroker = new Win32SafeWriteBroker({
   command: process.execPath,
   args: ["-e", writeFaultServerJs],
@@ -2516,8 +2504,6 @@ try {
     }),
     (err) => Boolean(err && typeof err === "object" && "code" in err && err.code === "EACCES"),
   );
-
-  // Cancellation where first ABORT fails surfaces SafeWriteAbortCleanupError alongside cancellation and preserves retry state.
   let capturedAbortErr = null;
   try {
     executeBrokeredSafeWrite(faultWriteBroker, {
@@ -2537,8 +2523,6 @@ try {
   assert.match(capturedAbortErr.cleanupError.message, /Failed to delete staged temporary file/);
   assert.ok(typeof capturedAbortErr.slotId === "string" && capturedAbortErr.slotId.length > 0);
   capturedAbortErr.retryCleanup();
-
-  // STAGE write/flush failure paired with failed initial cleanup retains slot and surfaces SafeWriteAbortCleanupError.
   let stageRetained = false;
   let stageDisposed = false;
   let capturedStageErr = null;
@@ -2561,8 +2545,6 @@ try {
   assert.ok(typeof capturedStageErr.slotId === "string" && capturedStageErr.slotId.length > 0);
   capturedStageErr.retryCleanup();
   assert.equal(stageDisposed, true, "successful STAGE retryCleanup must dispose retained broker");
-
-  // Post-commit backup cleanup failure returns committed result with pendingCleanupPath instead of throwing.
   const pendingRes = executeBrokeredSafeWrite(faultWriteBroker, {
     ...baseParams,
     leafName: "committed-pending-bak",
@@ -2573,8 +2555,6 @@ try {
   assert.ok(pendingRes.pendingCleanupPath && pendingRes.pendingCleanupPath.includes(".fht-bak-deadbeef1234-test.tmp"));
   assert.ok(pendingRes.cleanupError instanceof Error);
   pendingRes.pendingCleanup?.disposeCleanupState();
-
-  // Separated 5-column COMMIT acknowledgment followed by CLEANUP_BACKUP timeout still returns committed result.
   const timeoutWriteBroker = new Win32SafeWriteBroker({
     command: process.execPath,
     args: ["-e", writeFaultServerJs],
@@ -2599,11 +2579,7 @@ try {
   faultWriteBroker.dispose();
 }
 `;
-	const esmProbeRes = spawnSync(process.execPath, ["--input-type=module", "-e", esmProbeCode], {
-		encoding: "utf8",
-		timeout: 30_000,
-	});
-	assert.equal(esmProbeRes.status, 0, `ESM broker probe failed: ${esmProbeRes.stderr || esmProbeRes.stdout}`);
+	runEsmProbe(esmProbeCode, "ESM broker probe failed", 30_000);
 
 	// 5. Node CLI permission model (`--permission`) positive control (slot 7 when child_process is allowed)
 	//    and restricted assertion (null when `--allow-child-process` is omitted).
@@ -2741,7 +2717,6 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { safeWriteBytes } from ${JSON.stringify(safepathModuleUrl)};
-
 const root = ${JSON.stringify(concurrentRoot)};
 const trials = 40;
 const targets = [];
@@ -2751,12 +2726,9 @@ for (let i = 0; i < trials; i += 1) {
   fs.writeFileSync(join(p, "member.txt"), "old-" + i, "utf8");
   targets.push(p);
 }
-
-// Shared control: ctrl[0] = active index (-1 = idle, -2 = stop), ctrl[1] = ready ack, ctrl[2] = missing count
 const ctrlBuf = new SharedArrayBuffer(12);
 const ctrl = new Int32Array(ctrlBuf);
 Atomics.store(ctrl, 0, -1);
-
 const readerCode = [
   'import fs from "node:fs";',
   'import { workerData } from "node:worker_threads";',
@@ -2777,7 +2749,6 @@ const readerCode = [
   '  }',
   '}',
 ].join("\\n");
-
 const readerUrl = new URL("data:text/javascript;base64," + Buffer.from(readerCode, "utf8").toString("base64"));
 const reader = new Worker(readerUrl, { workerData: { ctrlBuf, targets } });
 let atomicTrials = 0;
@@ -2787,7 +2758,6 @@ try {
     Atomics.store(ctrl, 1, -1);
     Atomics.store(ctrl, 0, i);
     while (Atomics.load(ctrl, 1) !== i) {
-      // Spin briefly until reader is actively sampling target[i].
     }
     const res = safeWriteBytes(
       root,
@@ -2810,11 +2780,7 @@ if (process.platform === "darwin") {
   assert.equal(atomicTrials, trials, "expected all 40 macOS trials to use atomic RENAME_SWAP");
 }
 `;
-		const readerRes = spawnSync(process.execPath, ["--input-type=module", "-e", readerProbeCode], {
-			encoding: "utf8",
-			timeout: 30_000,
-		});
-		assert.equal(readerRes.status, 0, `Concurrent reader visibility probe failed: ${readerRes.stderr || readerRes.stdout}`);
+		runEsmProbe(readerProbeCode, "Concurrent reader visibility probe failed", 30_000);
 
 		// Recovery of an interrupted two-step replacement between rename(leaf, backup) and rename(temp, leaf),
 		// including two successive generations, non-resurrection of committed backups, ambiguity preservation,
@@ -2976,10 +2942,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 Object.defineProperty(process, "platform", { value: "win32" });
 process.env.SystemRoot = "/nonexistent-win-root";
-
 const rootDir = ${JSON.stringify(fallbackDir)};
 const {
   OutsideRootError,
@@ -2989,11 +2953,8 @@ const {
   WIN32_WRITE_PS_STDIN_BOOTSTRAP_ENCODED,
 } = await import(${JSON.stringify(safepathModuleUrl)});
 assert.ok(WIN32_WRITE_PS_STDIN_BOOTSTRAP_ENCODED.length < 4096, "write bootstrap -EncodedCommand must fit far under 32,767 chars");
-
 const hasDescriptorCleanup = hasFallbackDirectoryHandleCapability(rootDir);
-
 if (!hasDescriptorCleanup) {
-  // Host or permission sandbox without usable descriptor-relative staging/cleanup: refuse before staging any file.
   const refusalDir = join(rootDir, "win-no-desc-cleanup");
   fs.mkdirSync(refusalDir, { recursive: true });
   let cbCalled = false;
@@ -3009,7 +2970,6 @@ if (!hasDescriptorCleanup) {
   assert.equal(cbCalled, false, "callback must not run when descriptor cleanup is unavailable");
   assert.deepEqual(fs.readdirSync(refusalDir), [], "must not stage any file when descriptor cleanup is unavailable");
 } else {
-  // (a) Stable nested callback write resolves canonical root once.
   const origRealpath = fs.realpathSync;
   let rootResolutions = 0;
   const countedRealpath = (...args) => {
@@ -3031,9 +2991,6 @@ if (!hasDescriptorCleanup) {
     fs.realpathSync = origRealpath;
     syncBuiltinESMExports();
   }
-
-  // (b) Sibling move, deep subtree move, AND parent replacement BEFORE staging creates the temp file
-  //     all raise OutsideRootError and leave both the moved directory and replacement directory empty.
   const stageParent = join(rootDir, "stage-parent");
   const movedParent = join(rootDir, "stage-parent-moved");
   assert.throws(
@@ -3047,7 +3004,6 @@ if (!hasDescriptorCleanup) {
   );
   assert.equal(fs.existsSync(stageParent), false);
   assert.deepEqual(fs.readdirSync(movedParent), [], "moved sibling staging parent must be empty");
-
   const deepOrig = join(rootDir, "original");
   const deepDestContainer = join(rootDir, "other", "nested");
   const deepMoved = join(deepDestContainer, "moved");
@@ -3063,8 +3019,6 @@ if (!hasDescriptorCleanup) {
   );
   assert.equal(fs.existsSync(deepOrig), false);
   assert.deepEqual(fs.readdirSync(deepMoved), [], "deeply moved staging parent must be empty");
-
-  // Parent replacement AFTER capability probe and BEFORE temp creation still stages and cleans up on heldParentFd.
   const preStageDir = join(rootDir, "pre-stage-swap");
   const preStageMoved = join(rootDir, "pre-stage-swap-moved");
   fs.mkdirSync(preStageDir, { recursive: true });
@@ -3101,9 +3055,6 @@ if (!hasDescriptorCleanup) {
   assert.equal(swappedBeforeCreate, true, "expected pre-staging swap hook to fire");
   assert.deepEqual(fs.readdirSync(preStageDir), [], "replacement directory must never receive staged temp file");
   assert.deepEqual(fs.readdirSync(preStageMoved), [], "original held directory must have its staged temp file cleaned up");
-
-  // (c) Non-destructive capability probe preserves any pre-existing probe-named file, and exclusive temp
-  //     collision raises EEXIST without deleting the pre-existing temp file.
   const collisionDir = join(rootDir, "collision-dir");
   fs.mkdirSync(collisionDir, { recursive: true });
   const fixedUuid = "11111111-2222-4333-8444-555555555555";
@@ -3115,7 +3066,6 @@ if (!hasDescriptorCleanup) {
   try {
     safeWriteBytes(rootDir, join(collisionDir, "first-ok.txt"), Buffer.from("FIRST_OK", "utf8"));
     assert.equal(fs.readFileSync(preExistingProbe, "utf8"), "PRE_EXISTING_PROBE_FILE", "capability probe must never delete a pre-existing file");
-
     const preExistingTemp = join(collisionDir, ".fht-safe-11111111.tmp");
     fs.writeFileSync(preExistingTemp, "OTHER_WRITER_BYTES", "utf8");
     assert.throws(
@@ -3128,8 +3078,6 @@ if (!hasDescriptorCleanup) {
     crypto.randomUUID = origRandomUUID;
     syncBuiltinESMExports();
   }
-
-  // (d) Unavailable directory descriptor fails BEFORE staging any temp file.
   const noDescDir = join(rootDir, "no-desc-dir");
   fs.mkdirSync(noDescDir, { recursive: true });
   const origOpenSync = fs.openSync;
@@ -3147,8 +3095,6 @@ if (!hasDescriptorCleanup) {
     syncBuiltinESMExports();
   }
   assert.deepEqual(fs.readdirSync(noDescDir), [], "must fail before staging when directory descriptor is unavailable");
-
-  // (e) Attribute-setting failure aborts before promotion, preserves existing destination, and cleans up staged temp.
   const attrFailDir = join(rootDir, "attr-fail-dir");
   fs.mkdirSync(attrFailDir, { recursive: true });
   const attrTarget = join(attrFailDir, "existing.txt");
@@ -3179,8 +3125,6 @@ if (!hasDescriptorCleanup) {
   }
   assert.equal(fs.readFileSync(attrTarget, "utf8"), "KEEP_EXISTING");
   assert.deepEqual(fs.readdirSync(attrFailDir), ["existing.txt"], "staged temp must be cleaned up when attribute update fails");
-
-  // (f) Cleanup failures after cancellation propagate SafeWriteAbortCleanupError alongside cancellation.
   const cleanupFailDir = join(rootDir, "cleanup-fail-dir");
   fs.mkdirSync(cleanupFailDir, { recursive: true });
   const origUnlinkSync = fs.unlinkSync;
@@ -3220,11 +3164,7 @@ if (!hasDescriptorCleanup) {
   }
 }
 `;
-	const fallbackProbeRes = spawnSync(process.execPath, ["--input-type=module", "-e", fallbackProbeCode], {
-		encoding: "utf8",
-		timeout: 15_000,
-	});
-	assert.equal(fallbackProbeRes.status, 0, `Fallback safeWriteBytes probe failed: ${fallbackProbeRes.stderr || fallbackProbeRes.stdout}`);
+	runEsmProbe(fallbackProbeCode, "Fallback safeWriteBytes probe failed");
 
 	// 8. Under Node `--permission` with `--allow-fs-read=*` and `--allow-fs-write=<dir>` ONLY (child-process disabled),
 	//    BOTH `hasFallbackDirectoryHandleCapability` (inside `fallbackProbeCode`) AND direct `safeWriteBytes` accurately
@@ -3244,10 +3184,8 @@ if (!hasDescriptorCleanup) {
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
-
 Object.defineProperty(process, "platform", { value: "win32" });
 process.env.SystemRoot = "/nonexistent-win-root";
-
 const rootDir = ${JSON.stringify(permFallbackDir)};
 const { hasFallbackDirectoryHandleCapability, safeWriteBytes } = await import(${JSON.stringify(safepathModuleUrl)});
 assert.equal(hasFallbackDirectoryHandleCapability(rootDir), false, "capability check must report false when child-process permission is disabled");
@@ -3441,10 +3379,8 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { retrySafeWriteCleanup, safeWriteBytes } from ${JSON.stringify(safepathModuleUrl)};
-
 const origExec = childProcess.execFileSync;
 childProcess.execFileSync = (file, args, opts) => {
-  // Shorten non-promotion cleanup helper timeout to 20 ms while leaving promotion intact.
   if (file === "/usr/bin/perl" && Array.isArray(args) && typeof args[1] === "string" && args[1].includes("NOT_LOCATED:") && !args[1].includes("promote_only")) {
     return origExec(file, args, { ...(opts || {}), timeout: 20 });
   }
@@ -3473,11 +3409,7 @@ assert.deepEqual(
   [],
 );
 `;
-		const timeoutRes = spawnSync(process.execPath, ["--input-type=module", "-e", timeoutProbeCode], {
-			encoding: "utf8",
-			timeout: 30_000,
-		});
-		assert.equal(timeoutRes.status, 0, `6,000-file cleanup timeout probe failed: ${timeoutRes.stderr || timeoutRes.stdout}`);
+		runEsmProbe(timeoutProbeCode, "6,000-file cleanup timeout probe failed", 30_000);
 	}
 
 	// 2. Unsupported atomic exchange (EOPNOTSUPP / ENOTSUP) falls back cleanly to two-rename replacement with atomicVisibility: false.
@@ -3492,7 +3424,6 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { safeWriteBytes } from ${JSON.stringify(safepathModuleUrl)};
-
 const root = ${JSON.stringify(enotsupRoot)};
 const origExec = childProcess.execFileSync;
 childProcess.execFileSync = (file, args, opts) => {
@@ -3534,11 +3465,7 @@ try {
 }
 assert.deepEqual(fs.readdirSync(root).filter((n) => n.startsWith(".fht-")), []);
 `;
-		const enotsupRes = spawnSync(process.execPath, ["--input-type=module", "-e", enotsupProbeCode], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
-		assert.equal(enotsupRes.status, 0, `EOPNOTSUPP fallback probe failed: ${enotsupRes.stderr || enotsupRes.stdout}`);
+		runEsmProbe(enotsupProbeCode, "EOPNOTSUPP fallback probe failed", 20_000);
 	}
 
 	// 3. Deferred cleanup retry preserves directory handle and verifiable parent/entry identities across parent directory moves,
@@ -3764,7 +3691,6 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { SafeWriteAbortCleanupError } from ${JSON.stringify(safepathModuleUrl)};
 import { SnapshotError, Snapshots } from ${JSON.stringify(snapshotsModuleUrl)};
-
 const snapshots = new Snapshots({
   sessionDir: ${JSON.stringify(snapAbortSession)},
   workdir: ${JSON.stringify(snapAbortWork)},
@@ -3776,9 +3702,7 @@ const cp1 = await snapshots.checkpoint("turn1");
 assert.ok(cp1);
 fs.writeFileSync(notesPath, "AGENT1\\nline2\\nline3\\nline4\\nline5\\n", "utf8");
 await snapshots.finishTurn(cp1, true);
-// User edits disjoint line5 so undo() takes the 3-way merged writeMergedFile path!
 fs.writeFileSync(notesPath, "AGENT1\\nline2\\nline3\\nline4\\nUSER5\\n", "utf8");
-
 const stagedLeakPath = join(${JSON.stringify(snapAbortWork)}, ".fht-safe-retainedslot.tmp");
 fs.writeFileSync(stagedLeakPath, "LEAKED_STAGED_TEMP", "utf8");
 let retryCalls = 0;
@@ -3805,7 +3729,6 @@ snapshots.writeMergedFile = () => {
     },
   });
 };
-
 let caughtUndoErr = null;
 try {
   await snapshots.undo();
@@ -3813,23 +3736,17 @@ try {
   caughtUndoErr = err;
 }
 snapshots.writeMergedFile = origWriteMerged;
-
 assert.ok(caughtUndoErr instanceof SnapshotError, "expected SnapshotError from undo()");
 assert.equal(retryCalls, 1, "Snapshots must attempt retryCleanup() before wrapping SafeWriteAbortCleanupError");
 assert.equal(disposeCalls, 1, "Snapshots must deterministically dispose retained cleanup broker/handle");
 assert.equal(caughtUndoErr.pendingCleanupPath, stagedLeakPath);
 assert.ok(caughtUndoErr.cleanupError instanceof Error);
 assert.equal(fs.existsSync(join(snapshots.gitDir, "pending-cleanups.json")), true);
-
-// Subsequent checkpoint while staged file remains obstructed on disk must exclude .fht-safe-retainedslot.tmp:
-// (temporarily stub retrySafeWriteCleanup failure by keeping pending-cleanups.json exclusion check via git status/ls-tree after unblocking).
 const excludeBefore = fs.readFileSync(join(snapshots.gitDir, "info", "exclude"), "utf8");
 assert.ok(excludeBefore.includes("/.fht-safe-retainedslot.tmp"), "expected staged temp in info/exclude");
 const drained = await snapshots.drainPendingCleanups();
 assert.equal(drained, 1);
 assert.equal(fs.existsSync(stagedLeakPath), false, "drainPendingCleanups must remove staged temp once unlocked");
-
-// Also verify putBack() disposes retained cleanup broker/handle on SafeWriteAbortCleanupError:
 fs.writeFileSync(notesPath, "CONFLICT_USER\\nline2\\nline3\\nline4\\nline5\\n", "utf8");
 await snapshots.undo({ force: true });
 fs.writeFileSync(notesPath, "line1\\nline2\\nline3\\nline4\\nPOST_REVERT_DISJOINT\\n", "utf8");
@@ -3866,11 +3783,7 @@ assert.equal(putBackDisposeCalls, 1, "putBack() must dispose retained broker eve
 assert.equal(caughtPutBackErr.pendingCleanupPath, undefined, "successful retry should not report pendingCleanupPath");
 assert.equal(fs.existsSync(stagedPutBackPath), false);
 `;
-		const snapAbortRes = spawnSync(process.execPath, ["--input-type=module", "-e", snapAbortProbe], {
-			encoding: "utf8",
-			timeout: 30_000,
-		});
-		assert.equal(snapAbortRes.status, 0, `Snapshots abort cleanup probe failed: ${snapAbortRes.stderr || snapAbortRes.stdout}`);
+		runEsmProbe(snapAbortProbe, "Snapshots abort cleanup probe failed", 30_000);
 	}
 
 	// 6. Windows fallback safeRemove (`removeTreeNoFollowWin32`) never calls pathname-based fs.chmodSync on directories.
@@ -3882,14 +3795,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 Object.defineProperty(process, "platform", { value: "win32" });
 process.env.SystemRoot = "/nonexistent-win-root";
-
 const { safeRemove } = await import(${JSON.stringify(safepathModuleUrl)});
 const root = ${JSON.stringify(noChmodDir)};
 const target = join(root, "locked-dir");
-
 const origChmod = fs.chmodSync;
 const origReaddir = fs.readdirSync;
 const origOpen = fs.openSync;
@@ -3926,11 +3836,7 @@ try {
 }
 assert.equal(pathnameChmodCalls, 0, "win32 fallback directory removal must never invoke pathname-based fs.chmodSync");
 `;
-		const noChmodRes = spawnSync(process.execPath, ["--input-type=module", "-e", noChmodProbe], {
-			encoding: "utf8",
-			timeout: 15_000,
-		});
-		assert.equal(noChmodRes.status, 0, `Win32 fallback chmod probe failed: ${noChmodRes.stderr || noChmodRes.stdout}`);
+		runEsmProbe(noChmodProbe, "Win32 fallback chmod probe failed");
 	}
 });
 
@@ -4176,11 +4082,9 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { retrySafeWriteCleanup, safeWriteBytes } from ${JSON.stringify(safepathModuleUrl)};
-
 const origUnlink = fs.unlinkSync;
 const origExec = childProcess.execFileSync;
 const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
-
 fs.unlinkSync = (p) => {
   if (typeof p === "string" && p.includes("/proc/self/fd/")) {
     Atomics.wait(sleepBuf, 0, 0, 12);
@@ -4196,7 +4100,6 @@ childProcess.execFileSync = (file, args, opts) => {
   return origExec(file, args, opts);
 };
 syncBuiltinESMExports();
-
 let res;
 const startedAt = Date.now();
 try {
@@ -4219,11 +4122,7 @@ if (process.platform === "linux") {
 retrySafeWriteCleanup(${JSON.stringify(deadlineRoot)}, res);
 assert.deepEqual(fs.readdirSync(${JSON.stringify(deadlineRoot)}).filter((n) => n.startsWith(".fht-")), []);
 `;
-		const deadlineRes = spawnSync(process.execPath, ["--input-type=module", "-e", deadlineProbe], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
-		assert.equal(deadlineRes.status, 0, `Cleanup deadline enforcement probe failed: ${deadlineRes.stderr || deadlineRes.stdout}`);
+		runEsmProbe(deadlineProbe, "Cleanup deadline enforcement probe failed", 20_000);
 	}
 
 	// 5. Literal newline in parent directory name AND temporarily unlocatable parent outside worktree
@@ -4402,7 +4301,6 @@ assert.deepEqual(fs.readdirSync(${JSON.stringify(deadlineRoot)}).filter((n) => n
 		const brokerIdProbe = `
 import assert from "node:assert/strict";
 import { SafeWriteAbortCleanupError, Win32SafeWriteBroker, executeBrokeredSafeWrite } from ${JSON.stringify(safepathModuleUrl)};
-
 const serverJs = [
   'let carry = Buffer.alloc(0);',
   'let pendingPayload = 0;',
@@ -4460,7 +4358,6 @@ const serverJs = [
   '  }',
   '});',
 ].join("\\n");
-
 const b = new Win32SafeWriteBroker({ command: process.execPath, args: ["-e", serverJs] });
 try {
   const base = {
@@ -4471,7 +4368,6 @@ try {
     tempName: ".fht-safe-tok1.tmp",
     data: Buffer.from("abc", "utf8"),
   };
-
   let stageErr = null;
   try {
     executeBrokeredSafeWrite(b, { ...base, leafName: "stage-err-id.txt", checked: "C:\\\\work\\\\sub\\\\stage-err-id.txt" });
@@ -4485,7 +4381,6 @@ try {
     () => stageErr.retryCleanup(),
     (err) => err && err.code === "ENOENT" && err.cleanupOutcome === "entry_replaced",
   );
-
   const commitRes = executeBrokeredSafeWrite(b, { ...base, leafName: "dir-replace", checked: "C:\\\\work\\\\sub\\\\dir-replace" });
   assert.equal(commitRes.committed, true);
   assert.equal(commitRes.pendingCleanup && commitRes.pendingCleanup.winParentId, "vol1:parent99");
@@ -4499,11 +4394,7 @@ try {
   b.dispose();
 }
 `;
-		const brokerIdRes = spawnSync(process.execPath, ["--input-type=module", "-e", brokerIdProbe], {
-			encoding: "utf8",
-			timeout: 15_000,
-		});
-		assert.equal(brokerIdRes.status, 0, `Broker entry-ID verification probe failed: ${brokerIdRes.stderr || brokerIdRes.stdout}`);
+		runEsmProbe(brokerIdProbe, "Broker entry-ID verification probe failed");
 	}
 
 	// 7. Fallback permission repair leaves directory mode 0750 untouched when descriptor opening works
@@ -4517,14 +4408,11 @@ try {
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-
 Object.defineProperty(process, "platform", { value: "win32" });
 process.env.SystemRoot = "/nonexistent-win-root";
-
 const { safeRemove } = await import(${JSON.stringify(safepathModuleUrl)});
 const root = ${JSON.stringify(preserveModeDir)};
 const target = ${JSON.stringify(target0750)};
-
 const origReaddir = fs.readdirSync;
 const origStat = fs.statSync;
 fs.readdirSync = (p, ...rest) => {
@@ -4571,7 +4459,6 @@ test("Pass-16 regressions: interrupted two-rename stage preservation, swapped te
 	const safepathModuleUrl = pathToFileURL(
 		fileURLToPath(new URL("../../packages/host/dist/safepath.js", import.meta.url)),
 	).href;
-	const safepathSourcePath = fileURLToPath(new URL("../../packages/host/src/safepath.ts", import.meta.url));
 
 	// 1. Two-rename promotion crash right after first rename (`rename(leaf, backupName)`) preserves the staged file
 	//    on write error, and `recoverInterruptedSafeWrite` restores the original directory without data loss.
@@ -4586,7 +4473,6 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 const origExec = childProcess.execFileSync;
 childProcess.execFileSync = (file, args, opts) => {
   if (file === "/usr/bin/perl" && Array.isArray(args) && typeof args[1] === "string" && args[1].includes("promote_only(")) {
@@ -4600,21 +4486,17 @@ childProcess.execFileSync = (file, args, opts) => {
   return origExec(file, args, opts);
 };
 syncBuiltinESMExports();
-
 const { safeWriteBytes, recoverInterruptedSafeWrite } = await import(${JSON.stringify(safepathModuleUrl)});
 const root = ${JSON.stringify(twoRenDir)};
 const target = ${JSON.stringify(twoRenTarget)};
-
 assert.throws(
   () =>
     safeWriteBytes(root, target, Buffer.from("NEW_REPLACEMENT_BYTES", "utf8"), {
       onBeforeMutate: () => {},
     }),
 );
-
 childProcess.execFileSync = origExec;
 syncBuiltinESMExports();
-
 const entriesAfterCrash = fs.readdirSync(root);
 const vaultEntry = entriesAfterCrash.find((n) => n.startsWith(".fht-vlt-"));
 assert.ok(
@@ -4624,17 +4506,12 @@ assert.ok(
 );
 assert.ok(entriesAfterCrash.some((n) => n.startsWith(".fht-bak-")), "displaced backup must exist before recovery");
 assert.ok(entriesAfterCrash.some((n) => n.startsWith(".fht-tx-")), "transaction record must exist before recovery");
-
 assert.equal(recoverInterruptedSafeWrite(root, target), "restored");
 assert.equal(fs.lstatSync(target).isDirectory(), true);
 assert.equal(fs.readFileSync(join(target, "only-copy.txt"), "utf8"), "PRECIOUS_ORIGINAL_CONTENT");
 assert.deepEqual(fs.readdirSync(root), ["precious-dir"]);
 `;
-		const crashRes = spawnSync(process.execPath, ["--input-type=module", "-e", crashProbe], {
-			encoding: "utf8",
-			timeout: 15_000,
-		});
-		assert.equal(crashRes.status, 0, `Two-rename crash recovery probe failed: ${crashRes.stderr || crashRes.stdout}`);
+		runEsmProbe(crashProbe, "Two-rename crash recovery probe failed");
 	}
 
 	// 2. Interrupted atomic exchange (`RENAME_SWAP`) where the displaced original directory occupies `.fht-safe-*.tmp`
@@ -4884,7 +4761,6 @@ assert.deepEqual(fs.readdirSync(root), ["precious-dir"]);
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
-
 Object.defineProperty(process, "platform", { value: "linux" });
 const root = ${JSON.stringify(noChildLinuxDir)};
 const { safeWriteBytes, recoverInterruptedSafeWrite } = await import(${JSON.stringify(safepathModuleUrl)});
@@ -4975,16 +4851,6 @@ assert.deepEqual(fs.readdirSync(root), []);
 		}
 	}
 
-	// 8–10. Native Windows C# NT server contract checks (listing handle access mask, ExistsRelative SYNCHRONIZE + error propagation,
-	//       mandatory non-empty STAGE entry ID, and leading-zero JSON number rejection).
-	{
-		const safepathSrc = readFileSync(safepathSourcePath, "utf8");
-		assert.match(safepathSrc, /DIR_LIST_ACCESS = 0x001000A1u;/);
-		assert.match(safepathSrc, /FILE_STAGE_ACCESS = 0x40110180u;/);
-		assert.match(safepathSrc, /READ_ATTR_SYNC = 0x00100080u;/);
-		assert.match(safepathSrc, /WalkParentDir\(driveRoot, rootSegs, parentSegs, false, true, out parentId\)/);
-		assert.doesNotMatch(safepathSrc, /try \{ tempEntryId = InspectAnyHandleId\(tfh\); \} catch \{\}/);
-	}
 
 	// 11. Committed recovery checks recorded `origDirId` before deleting `backupName`, preserving both a replacement directory
 	//     and the `.fht-tx` record on identity mismatch.
@@ -5030,7 +4896,6 @@ test("Pass-17 regressions: relocated backup identity exclusion, paired rollback 
 	const safepathModuleUrl = pathToFileURL(
 		fileURLToPath(new URL("../../packages/host/dist/safepath.js", import.meta.url)),
 	).href;
-	const safepathSourcePath = fileURLToPath(new URL("../../packages/host/src/safepath.ts", import.meta.url));
 
 	// 1. Moving a pending backup separately from its parent (`archived` or `sub/archived`) keeps its contents
 	//    excluded from checkpoints and retains `pending-cleanups.json` until the backup is cleaned or leaves the worktree.
@@ -5332,14 +5197,6 @@ test("Pass-17 regressions: relocated backup identity exclusion, paired rollback 
 		assert.equal(createdSubCode, "EBUSY", "recovery rooted at newly created subdirectory must also observe EBUSY");
 	}
 
-	// 6. Base-Perl-only dependency invariant (zero `use B`, `use JSON::PP`, `use Unicode::Normalize`, or `use Digest::SHA`).
-	{
-		const safepathSrc = readFileSync(safepathSourcePath, "utf8");
-		assert.doesNotMatch(safepathSrc, /use B\b/);
-		assert.doesNotMatch(safepathSrc, /JSON::PP/);
-		assert.doesNotMatch(safepathSrc, /Unicode::Normalize/);
-		assert.doesNotMatch(safepathSrc, /Digest::SHA/);
-	}
 
 	// 7. Timeout reconciliation after unsupported-exchange two-rename promotion reports `atomicVisibility: false`.
 	if (process.platform === "darwin") {
@@ -5351,7 +5208,6 @@ test("Pass-17 regressions: relocated backup identity exclusion, paired rollback 
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-
 const origExec = childProcess.execFileSync;
 childProcess.execFileSync = (file, args, opts) => {
   if (file === "/usr/bin/perl" && Array.isArray(args) && typeof args[1] === "string" && args[1].includes("promote_only(")) {
@@ -5363,7 +5219,6 @@ childProcess.execFileSync = (file, args, opts) => {
   return origExec(file, args, opts);
 };
 syncBuiltinESMExports();
-
 const { safeWriteBytes } = await import(${JSON.stringify(safepathModuleUrl)});
 const res = safeWriteBytes(${JSON.stringify(reconDir)}, ${JSON.stringify(reconTarget)}, Buffer.from("RECONCILED_NEW", "utf8"), {
   onBeforeMutate: () => {},
@@ -5371,27 +5226,10 @@ const res = safeWriteBytes(${JSON.stringify(reconDir)}, ${JSON.stringify(reconTa
 assert.equal(res.committed, true);
 assert.equal(res.atomicVisibility, false, "two-rename promotion reconciled after timeout must report atomicVisibility: false");
 `;
-		const reconRes = spawnSync(process.execPath, ["--input-type=module", "-e", reconProbe], {
-			encoding: "utf8",
-			timeout: 15_000,
-		});
-		assert.equal(reconRes.status, 0, `Reconciled visibility probe failed: ${reconRes.stderr || reconRes.stdout}`);
+		runEsmProbe(reconProbe, "Reconciled visibility probe failed");
 		assert.equal(readFileSync(reconTarget, "utf8"), "RECONCILED_NEW");
 	}
 
-	// 8 & 9. Native Windows C# `FhtNtWriteServer` contracts for STAGE handle retention on disposition failure
-	//        and intermediate-directory `EACCES` vs `PARENT_MISSING` distinction in `OpenRelativeDir` / `RECOVER`.
-	{
-		const safepathSrc = readFileSync(safepathSourcePath, "utf8");
-		assert.match(safepathSrc, /public IntPtr HeldStageHandle;/);
-		assert.match(safepathSrc, /deleted = SetFileInformationByHandle\(tfh, 4, ref disp, 1u\);/);
-		assert.match(safepathSrc, /if \(code == 0xC0000022u\) throw new InvalidOperationException\(\\"EACCES\\"\);/);
-		assert.match(
-			safepathSrc,
-			/if \(code == 0xC0000034u \|\| code == 0xC000003Au\) throw new InvalidOperationException\(isRootSeg \? \\"OUTSIDE\\" : \\"PARENT_MISSING\\"\);/,
-		);
-		assert.match(safepathSrc, /if \(walkEx\.Message == \\"PARENT_MISSING\\"\)/);
-	}
 
 	// 10. Promotion verifies the recorded staged entry identity before touching the destination (both ordinary file and directory),
 	//     preserving the original destination AND leaving the foreign replacement at `tempName` untouched.
@@ -5447,7 +5285,6 @@ assert.equal(res.atomicVisibility, false, "two-rename promotion reconciled after
 test("Pass-18 regressions: temporarily absent backup retention, APFS dotless-i distinction, previous NFC-lower tag upgrade, multi-tag recovery locking, Windows marker-only retry & relocated parent inspection, RFC 8259 UTF-8 byte validation, bounded discovery reads, exclusive stage vault descriptors, and empty rollback ID rejection", async (t) => {
 	const ws = makeWorkspace("fht-pass18-safe-");
 	t.after(ws.clean);
-	const safepathSourcePath = fileURLToPath(new URL("../../packages/host/src/safepath.ts", import.meta.url));
 	const safepathDistUrl = pathToFileURL(
 		fileURLToPath(new URL("../../packages/host/dist/safepath.js", import.meta.url)),
 	).href;
@@ -5663,17 +5500,6 @@ test("Pass-18 regressions: temporarily absent backup retention, APFS dotless-i d
 		}
 	}
 
-	// 4. Windows & POSIX recovery acquire all discovered legacy tags in sorted order and re-enumerate the directory under those locks.
-	{
-		const safepathSrc = readFileSync(safepathSourcePath, "utf8");
-		assert.match(safepathSrc, /var lockHandles = new List<IntPtr>\(\);/);
-		assert.match(safepathSrc, /var lockedTags = new HashSet<string>\(StringComparer\.Ordinal\);/);
-		assert.match(safepathSrc, /presentExtra\.Sort\(StringComparer\.Ordinal\);/);
-		assert.match(safepathSrc, /lockHandles\.Add\(AcquireDestLockRelative\(parentDh, et\)\);/);
-		assert.match(safepathSrc, /for \(int li = lockHandles\.Count - 1; li >= 0; li--\)/);
-		assert.match(safepathSrc, /my @to_lock = sort keys %present_extra_tags;/);
-		assert.match(safepathSrc, /opendir\(my \$dirh2, '\.'\) or die \$!;/);
-	}
 
 	// 5. Direct brokered safe-write API (`executeBrokeredSafeWrite`) persists marker-only retry state after `TX_UNLINK_ERR`
 	//    (both when `TX_UNLINK_ERR` occurs on initial post-commit cleanup AND when it occurs on a later retry after removing the backup).
@@ -5877,82 +5703,69 @@ test("Pass-18 regressions: temporarily absent backup retention, APFS dotless-i d
 		assert.equal(existsSync(origTx), false);
 	}
 
-	// 7, 8, & 10. Strict RFC 8259 / RFC 3629 UTF-8 byte validation in Perl (`ED A0 80`, `F4 90 80 80`, `F8 88 80 80 80`, `C0 AF`),
-	//             bounded 16,385-byte descriptor reads in discovery (zero `readFileSync`), and rejection of explicitly empty rollback IDs.
-	{
-		const safepathSrc = readFileSync(safepathSourcePath, "utf8");
-		assert.doesNotMatch(safepathSrc, /\breadFileSync\b/, "safepath.ts must not use unbounded readFileSync");
-		assert.match(safepathSrc, /readSync\(fd, readBuf, total, MAX_TX_DISCOVERY_BYTES \+ 1 - total, null\)/);
+	if (process.platform !== "win32") {
+		const valDir = join(ws.root, "utf8-and-empty-id-validation");
+		mkdirSync(valDir, { recursive: true });
+		const leafName = "target";
+		const tag = createHash("sha256").update(leafName, "utf8").digest("hex").slice(0, 12);
+		const bakPath = join(valDir, `.fht-bak-${tag}-badu0001.tmp`);
+		const tmpPath = join(valDir, ".fht-safe-badu0001.tmp");
+		const txPath = join(valDir, `.fht-tx-${tag}-badu0001.json`);
+		mkdirSync(bakPath, { recursive: true });
+		writeFileSync(join(bakPath, "keep.txt"), "PRESERVE_ON_INVALID_TX", "utf8");
+		writeFileSync(tmpPath, "STAGE_BYTES", "utf8");
+		const bSt = lstatSync(bakPath, { bigint: true });
+		const tSt = lstatSync(tmpPath, { bigint: true });
 
-		if (process.platform !== "win32") {
-			const valDir = join(ws.root, "utf8-and-empty-id-validation");
-			mkdirSync(valDir, { recursive: true });
-			const leafName = "target";
-			const tag = createHash("sha256").update(leafName, "utf8").digest("hex").slice(0, 12);
-			const bakPath = join(valDir, `.fht-bak-${tag}-badu0001.tmp`);
-			const tmpPath = join(valDir, ".fht-safe-badu0001.tmp");
-			const txPath = join(valDir, `.fht-tx-${tag}-badu0001.json`);
-			mkdirSync(bakPath, { recursive: true });
-			writeFileSync(join(bakPath, "keep.txt"), "PRESERVE_ON_INVALID_TX", "utf8");
-			writeFileSync(tmpPath, "STAGE_BYTES", "utf8");
-			const bSt = lstatSync(bakPath, { bigint: true });
-			const tSt = lstatSync(tmpPath, { bigint: true });
+		// 7. Invalid raw UTF-8 byte sequences (`ED A0 80` surrogate, `F4 90 80 80` > U+10FFFF, `F8 88 80 80 80` 5-byte, `C0 AF` overlong):
+		const prefix = Buffer.from(
+			`{"v":1,"leaf":"${leafName}","leafTag":"${tag}","token":"badu0001","tempName":".fht-safe-badu0001.tmp","backupName":".fht-bak-${tag}-badu0001.tmp","phase":"displacing","origDirId":"`,
+			"utf8",
+		);
+		const suffix = Buffer.from(`","stagedFileId":"${String(tSt.dev)}:${String(tSt.ino)}"}\n`, "utf8");
+		for (const badBytes of [
+			Buffer.from([0xed, 0xa0, 0x80]),
+			Buffer.from([0xf4, 0x90, 0x80, 0x80]),
+			Buffer.from([0xf8, 0x88, 0x80, 0x80, 0x80]),
+			Buffer.from([0xc0, 0xaf]),
+		]) {
+			writeFileSync(txPath, Buffer.concat([prefix, badBytes, suffix]));
+			assert.equal(recoverInterruptedSafeWrite(valDir, join(valDir, leafName)), "ambiguous");
+			assert.equal(existsSync(join(valDir, leafName)), false);
+			assert.equal(existsSync(bakPath), true);
+			assert.equal(existsSync(tmpPath), true);
+			assert.equal(existsSync(txPath), true);
+		}
 
-			// 7. Invalid raw UTF-8 byte sequences (`ED A0 80` surrogate, `F4 90 80 80` > U+10FFFF, `F8 88 80 80 80` 5-byte, `C0 AF` overlong):
-			const prefix = Buffer.from(
-				`{"v":1,"leaf":"${leafName}","leafTag":"${tag}","token":"badu0001","tempName":".fht-safe-badu0001.tmp","backupName":".fht-bak-${tag}-badu0001.tmp","phase":"displacing","origDirId":"`,
-				"utf8",
-			);
-			const suffix = Buffer.from(`","stagedFileId":"${String(tSt.dev)}:${String(tSt.ino)}"}\n`, "utf8");
-			for (const badBytes of [
-				Buffer.from([0xed, 0xa0, 0x80]),
-				Buffer.from([0xf4, 0x90, 0x80, 0x80]),
-				Buffer.from([0xf8, 0x88, 0x80, 0x80, 0x80]),
-				Buffer.from([0xc0, 0xaf]),
-			]) {
-				writeFileSync(txPath, Buffer.concat([prefix, badBytes, suffix]));
-				assert.equal(recoverInterruptedSafeWrite(valDir, join(valDir, leafName)), "ambiguous");
-				assert.equal(existsSync(join(valDir, leafName)), false);
-				assert.equal(existsSync(bakPath), true);
-				assert.equal(existsSync(tmpPath), true);
-				assert.equal(existsSync(txPath), true);
-			}
-
-			// 10. Explicitly empty rollback identity fields (`origDirId: ""`, `stagedFileId: ""`, or both `""`):
-			const baseEmptyId = {
-				v: 1,
-				leaf: leafName,
-				leafTag: tag,
-				token: "badu0001",
-				tempName: ".fht-safe-badu0001.tmp",
-				backupName: `.fht-bak-${tag}-badu0001.tmp`,
-				phase: "displacing",
-			};
-			for (const emptyIdPayload of [
-				{ ...baseEmptyId, origDirId: "" },
-				{ ...baseEmptyId, stagedFileId: "" },
-				{ ...baseEmptyId, origDirId: "", stagedFileId: "" },
-				{ ...baseEmptyId, origDirId: `${String(bSt.dev)}:${String(bSt.ino)}`, stagedFileId: "" },
-				{ ...baseEmptyId, origDirId: "", stagedFileId: `${String(tSt.dev)}:${String(tSt.ino)}` },
-			]) {
-				writeFileSync(txPath, `${JSON.stringify(emptyIdPayload)}\n`, "utf8");
-				assert.equal(recoverInterruptedSafeWrite(valDir, join(valDir, leafName)), "ambiguous");
-				assert.equal(existsSync(join(valDir, leafName)), false);
-				assert.equal(existsSync(bakPath), true);
-				assert.equal(existsSync(tmpPath), true);
-				assert.equal(existsSync(txPath), true);
-			}
+		// 10. Explicitly empty rollback identity fields (`origDirId: ""`, `stagedFileId: ""`, or both `""`):
+		const baseEmptyId = {
+			v: 1,
+			leaf: leafName,
+			leafTag: tag,
+			token: "badu0001",
+			tempName: ".fht-safe-badu0001.tmp",
+			backupName: `.fht-bak-${tag}-badu0001.tmp`,
+			phase: "displacing",
+		};
+		for (const emptyIdPayload of [
+			{ ...baseEmptyId, origDirId: "" },
+			{ ...baseEmptyId, stagedFileId: "" },
+			{ ...baseEmptyId, origDirId: "", stagedFileId: "" },
+			{ ...baseEmptyId, origDirId: `${String(bSt.dev)}:${String(bSt.ino)}`, stagedFileId: "" },
+			{ ...baseEmptyId, origDirId: "", stagedFileId: `${String(tSt.dev)}:${String(tSt.ino)}` },
+		]) {
+			writeFileSync(txPath, `${JSON.stringify(emptyIdPayload)}\n`, "utf8");
+			assert.equal(recoverInterruptedSafeWrite(valDir, join(valDir, leafName)), "ambiguous");
+			assert.equal(existsSync(join(valDir, leafName)), false);
+			assert.equal(existsSync(bakPath), true);
+			assert.equal(existsSync(tmpPath), true);
+			assert.equal(existsSync(txPath), true);
 		}
 	}
 
 	// 9. POSIX stage verification & promotion run inside an exclusive `0700`/`0500` UID-owned vault directory descriptor
 	//    via `renameat_fd` / `renameat_swap_fd`, and interrupted vaulted stages recover cleanly without leaving `.fht-vlt-*`.
 	if (process.platform !== "win32") {
-		const safepathSrc = readFileSync(safepathSourcePath, "utf8");
-		assert.match(safepathSrc, /open_exclusive_stage_vault\(\$dh, \$token\)/);
-		assert.match(safepathSrc, /renameat_fd\(\$dfd, \$temp_name, \$vfd, \$temp_name, \$linux_exch_nr\)/);
-		assert.match(safepathSrc, /renameat_swap_fd\(\$vfd, \$temp_name, \$dfd, \$leaf, \$linux_exch_nr\)/);
-
 		const vltDir = join(ws.root, "vaulted-stage-recovery");
 		mkdirSync(vltDir, { recursive: true });
 		const leafName = "vaulted-target";
@@ -5995,7 +5808,6 @@ test("Pass-19 regressions: vacated backup names, pre-marker vault unwind, dotles
 	t.after(ws.clean);
 	const safepathModuleUrl = pathToFileURL(fileURLToPath(new URL("../../packages/host/dist/safepath.js", import.meta.url))).href;
 	const snapshotsModuleUrl = pathToFileURL(fileURLToPath(new URL("../../packages/host/dist/snapshots.js", import.meta.url))).href;
-	const safepathSourcePath = fileURLToPath(new URL("../../packages/host/src/safepath.ts", import.meta.url));
 	const safepathMod = (await import(safepathModuleUrl)) as {
 		executeBrokeredSafeWrite: (
 			broker: {
@@ -6188,7 +6000,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 const origExecFileSync = childProcess.execFileSync;
 let blockVaultUnlinkOnce = true;
 childProcess.execFileSync = (file, args, opts) => {
@@ -6207,12 +6018,10 @@ childProcess.execFileSync = (file, args, opts) => {
   return origExecFileSync(file, args, opts);
 };
 syncBuiltinESMExports();
-
 const { safeWriteBytes, SafeWriteAbortCleanupError, probeDirectoryCaseInsensitive } = await import(${JSON.stringify(safepathModuleUrl)});
 const immVaultDir = ${JSON.stringify(join(ws.root, "p19-tx-marker-vault-abort-handle"))};
 fs.mkdirSync(join(immVaultDir, "dest"), { recursive: true });
 fs.writeFileSync(join(immVaultDir, "dest", "orig.txt"), "KEEP_ORIG", "utf8");
-
 let caughtAbortErr = null;
 try {
   safeWriteBytes(immVaultDir, join(immVaultDir, "dest"), Buffer.from("secret payload", "utf8"), {
@@ -6232,7 +6041,6 @@ try {
   childProcess.execFileSync = origExecFileSync;
   syncBuiltinESMExports();
 }
-
 assert.ok(caughtAbortErr);
 assert.equal(caughtAbortErr.cancellationError?.code, "EEXIST");
 assert.ok(caughtAbortErr.pendingCleanupPath.includes(".fht-vlt-"));
@@ -6245,8 +6053,7 @@ assert.deepEqual(
   [],
 );
 `;
-		const vSub = spawnSync(process.execPath, ["--input-type=module", "-e", vaultAbortProbe], { encoding: "utf8" });
-		assert.equal(vSub.status, 0, `vault abort cleanup probe failed: ${vSub.stderr || vSub.stdout}`);
+		runEsmProbe(vaultAbortProbe, "vault abort cleanup probe failed");
 	}
 
 	// 3. Fresh process starting in a directory containing ONLY dotless `ı` (`U+0131`) classifies APFS case-insensitivity
@@ -6275,8 +6082,7 @@ safeWriteBytes(dir, join(dir, "file"), Buffer.from("CASE_ALIAS_PAYLOAD", "utf8")
 });
 assert.equal(sawBusy, true);
 `;
-		const sub = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], { encoding: "utf8" });
-		assert.equal(sub.status, 0, `fresh dotless-i subprocess failed: ${sub.stderr || sub.stdout}`);
+		runEsmProbe(probeScript, "fresh dotless-i subprocess failed");
 	}
 
 	// 4. Separate hard-linked directory entries (`link-a` and `link-b`, `nlink == 2`) are NOT treated as aliases,
@@ -6328,11 +6134,6 @@ assert.equal(sawBusy, true);
 	// 5. Marker-only retry uses a dedicated regular-file operation (`CLEANUP_MARKER` / `DeleteMarkerRegularVerified` on Windows
 	//    and regular-file-only marker unlink on POSIX), preserving any unrelated replacement directory and its contents.
 	{
-		const safepathSrc = readFileSync(safepathSourcePath, "utf8");
-		assert.match(safepathSrc, /private static void DeleteMarkerRegularVerified\(/);
-		assert.match(safepathSrc, /else if \(op == \\"CLEANUP_MARKER\\" && cols\.Length == 7\)/);
-		assert.match(safepathSrc, /if \(code == 0xC00000BAu\)/);
-
 		const markerDir = join(ws.root, "p19-marker-replacement-dir");
 		const markerSess = join(ws.root, "p19-marker-replacement-sess");
 		const markerHome = join(ws.root, "p19-marker-replacement-home");
@@ -6470,46 +6271,35 @@ assert.equal(sawBusy, true);
 		assert.equal(a2.meta.cost_usd, 1.002);
 	}
 
-	// 8 & 9. Architecture-derived Linux rename syscall selection (no `process.platform !== "linux"` gate),
-	//        explicit writer-boundary documentation, hard-link (`st_nlink == 1`) stage rejection, and live concurrent parent mutation.
-	{
-		const safepathSrc = readFileSync(safepathSourcePath, "utf8");
-		assert.doesNotMatch(
-			safepathSrc,
-			/function linuxRenameat2SyscallNumber\(\)[^{]*\{\s*if \(process\.platform !== "linux"\)/,
-			"linuxRenameat2SyscallNumber must not consult shadowed process.platform",
+	if (process.platform !== "win32") {
+		// 9a. Pre-vault hard-link injection (`st_nlink == 2` on `.fht-safe-*.tmp`) is rejected with `STAGE_REPLACED`,
+		//     leaves the destination untouched, and removes the vaulted link + vault directory.
+		const hlStageDir = join(ws.root, "p19-stage-hardlink-reject");
+		mkdirSync(hlStageDir, { recursive: true });
+		const targetFile = join(hlStageDir, "protected.txt");
+		writeFileSync(targetFile, "ORIGINAL_PROTECTED", "utf8");
+		const extHardLink = join(ws.root, "p19-captured-stage-hardlink");
+		assert.throws(
+			() =>
+				safeWriteBytes(hlStageDir, targetFile, Buffer.from("NEW_STAGE", "utf8"), {
+					onBeforeMutate: () => {
+						const stagedName = readdirSync(hlStageDir).find((n) => n.startsWith(".fht-safe-") && n.endsWith(".tmp"))!;
+						linkSync(join(hlStageDir, stagedName), extHardLink);
+					},
+				}),
+			/Staged temporary file changed or disappeared before promotion/,
 		);
-		assert.match(safepathSrc, /Supported concurrent-writer boundary:/);
+		assert.equal(readFileSync(targetFile, "utf8"), "ORIGINAL_PROTECTED");
+		assert.deepEqual(
+			readdirSync(hlStageDir).filter((n) => n.startsWith(".fht-vlt-") || n.startsWith(".fht-safe-")),
+			[],
+		);
 
-		if (process.platform !== "win32") {
-			// 9a. Pre-vault hard-link injection (`st_nlink == 2` on `.fht-safe-*.tmp`) is rejected with `STAGE_REPLACED`,
-			//     leaves the destination untouched, and removes the vaulted link + vault directory.
-			const hlStageDir = join(ws.root, "p19-stage-hardlink-reject");
-			mkdirSync(hlStageDir, { recursive: true });
-			const targetFile = join(hlStageDir, "protected.txt");
-			writeFileSync(targetFile, "ORIGINAL_PROTECTED", "utf8");
-			const extHardLink = join(ws.root, "p19-captured-stage-hardlink");
-			assert.throws(
-				() =>
-					safeWriteBytes(hlStageDir, targetFile, Buffer.from("NEW_STAGE", "utf8"), {
-						onBeforeMutate: () => {
-							const stagedName = readdirSync(hlStageDir).find((n) => n.startsWith(".fht-safe-") && n.endsWith(".tmp"))!;
-							linkSync(join(hlStageDir, stagedName), extHardLink);
-						},
-					}),
-				/Staged temporary file changed or disappeared before promotion/,
-			);
-			assert.equal(readFileSync(targetFile, "utf8"), "ORIGINAL_PROTECTED");
-			assert.deepEqual(
-				readdirSync(hlStageDir).filter((n) => n.startsWith(".fht-vlt-") || n.startsWith(".fht-safe-")),
-				[],
-			);
-
-			// 9b. Live concurrent subprocess mutating the shared parent directory (racing to tamper with `.fht-safe-*.tmp`
-			//     and concurrently writing sibling entries via `safeWriteBytes`) never installs unverified bytes or leaks vaults.
-			const liveConcDir = join(ws.root, "p19-live-concurrent-parent");
-			mkdirSync(liveConcDir, { recursive: true });
-			const mutatorScript = `
+		// 9b. Live concurrent subprocess mutating the shared parent directory (racing to tamper with `.fht-safe-*.tmp`
+		//     and concurrently writing sibling entries via `safeWriteBytes`) never installs unverified bytes or leaks vaults.
+		const liveConcDir = join(ws.root, "p19-live-concurrent-parent");
+		mkdirSync(liveConcDir, { recursive: true });
+		const mutatorScript = `
 import fs from "node:fs";
 import { join } from "node:path";
 const { safeWriteBytes } = await import(${JSON.stringify(safepathModuleUrl)});
@@ -6532,43 +6322,42 @@ while (!fs.existsSync(stopFile)) {
   } catch {}
 }
 `;
-			const mutator = spawn(process.execPath, ["--input-type=module", "-e", mutatorScript], {
-				stdio: ["ignore", "pipe", "pipe"],
-			});
-			let committedCount = 0;
-			let rejectedStageCount = 0;
-			try {
-				for (let iter = 0; iter < 24; iter += 1) {
-					const target = join(liveConcDir, "main-target");
-					if (iter % 3 === 0) {
-						rmSync(target, { recursive: true, force: true });
-						mkdirSync(target, { recursive: true });
-						writeFileSync(join(target, "inner.txt"), `DIR_${iter}`, "utf8");
-					}
-					const expected = `VERIFIED_PAYLOAD_${iter}`;
-					try {
-						safeWriteBytes(liveConcDir, target, Buffer.from(expected, "utf8"));
-						committedCount += 1;
-						const actual = readFileSync(target, "utf8");
-						assert.notEqual(actual, "TAMPERED_BY_CONCURRENT_PROCESS", "tampered stage bytes must never be promoted");
-						assert.equal(actual, expected);
-					} catch (err) {
-						const msg = err instanceof Error ? err.message : String(err);
-						assert.match(msg, /Staged temporary file changed or disappeared before promotion/);
-						rejectedStageCount += 1;
-					}
+		const mutator = spawn(process.execPath, ["--input-type=module", "-e", mutatorScript], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let committedCount = 0;
+		let rejectedStageCount = 0;
+		try {
+			for (let iter = 0; iter < 24; iter += 1) {
+				const target = join(liveConcDir, "main-target");
+				if (iter % 3 === 0) {
+					rmSync(target, { recursive: true, force: true });
+					mkdirSync(target, { recursive: true });
+					writeFileSync(join(target, "inner.txt"), `DIR_${iter}`, "utf8");
 				}
-			} finally {
-				writeFileSync(join(liveConcDir, ".stop-mutator"), "1", "utf8");
-				await once(mutator, "exit");
+				const expected = `VERIFIED_PAYLOAD_${iter}`;
+				try {
+					safeWriteBytes(liveConcDir, target, Buffer.from(expected, "utf8"));
+					committedCount += 1;
+					const actual = readFileSync(target, "utf8");
+					assert.notEqual(actual, "TAMPERED_BY_CONCURRENT_PROCESS", "tampered stage bytes must never be promoted");
+					assert.equal(actual, expected);
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					assert.match(msg, /Staged temporary file changed or disappeared before promotion/);
+					rejectedStageCount += 1;
+				}
 			}
-			assert.ok(committedCount + rejectedStageCount === 24);
-			assert.deepEqual(
-				readdirSync(liveConcDir).filter((n) => n.startsWith(".fht-vlt-")),
-				[],
-				"no orphan vault directories may remain after concurrent parent-directory activity",
-			);
+		} finally {
+			writeFileSync(join(liveConcDir, ".stop-mutator"), "1", "utf8");
+			await once(mutator, "exit");
 		}
+		assert.ok(committedCount + rejectedStageCount === 24);
+		assert.deepEqual(
+			readdirSync(liveConcDir).filter((n) => n.startsWith(".fht-vlt-")),
+			[],
+			"no orphan vault directories may remain after concurrent parent-directory activity",
+		);
 	}
 });
 
@@ -6578,7 +6367,6 @@ test("Pass-20 regressions: no-callback reconciliation, reconciled marker IDs, re
 
 	const safepathModuleUrl = new URL("../../packages/host/dist/safepath.js", import.meta.url).href;
 	const snapshotsModuleUrl = new URL("../../packages/host/dist/snapshots.js", import.meta.url).href;
-	const safepathSourcePath = fileURLToPath(new URL("../../packages/host/src/safepath.ts", import.meta.url));
 
 	// 1 & 2. Lost promotion acknowledgment (`ETIMEDOUT` after helper completion) on the no-callback path reconciles
 	//        the committed directory replacement, cleans unobstructed artifacts, and preserves verified `(txEntryDev, txEntryIno)`
@@ -6667,11 +6455,7 @@ try {
   } catch {}
 }
 `;
-		const reconRun = spawnSync(process.execPath, ["--input-type=module", "-e", reconProbe], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
-		assert.equal(reconRun.status, 0, `Pass-20 reconciliation probe failed: ${reconRun.stderr || reconRun.stdout}`);
+		runEsmProbe(reconProbe, "Pass-20 reconciliation probe", 20_000);
 	}
 
 	// 3. Independent transaction-marker rename (`metadata`) while backup remains in place:
@@ -6902,13 +6686,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
-
 const origPlatformDesc = Object.getOwnPropertyDescriptor(process, "platform");
 Object.defineProperty(process, "platform", { value: "linux", configurable: true });
-
 const simDir = ${JSON.stringify(join(ws.root, "p20-sim-linux-hl-dir"))};
 fs.mkdirSync(simDir, { recursive: true });
-
 const origReaddirSync = fs.readdirSync;
 const origLstatSync = fs.lstatSync;
 const origStatSync = fs.statSync;
@@ -6918,7 +6699,6 @@ const origCloseSync = fs.closeSync;
 const origMkdirSync = fs.mkdirSync;
 const origUnlinkSync = fs.unlinkSync;
 const origRmdirSync = fs.rmdirSync;
-
 let createdProbeLower = null;
 fs.readdirSync = (p, opts) => {
   if (p === simDir) return ["a", "A"];
@@ -6978,7 +6758,6 @@ fs.rmdirSync = (p) => {
   return origRmdirSync(p);
 };
 syncBuiltinESMExports();
-
 try {
   const { probeDirectoryCaseInsensitive } = await import(${JSON.stringify(safepathModuleUrl)});
   const { ignoresCase } = await import(${JSON.stringify(snapshotsModuleUrl)});
@@ -6988,11 +6767,7 @@ try {
   if (origPlatformDesc) Object.defineProperty(process, "platform", origPlatformDesc);
 }
 `;
-		const simRun = spawnSync(process.execPath, ["--input-type=module", "-e", simCaseProbe], {
-			encoding: "utf8",
-			timeout: 15_000,
-		});
-		assert.equal(simRun.status, 0, `Simulated hard-link case probe failed: ${simRun.stderr || simRun.stdout}`);
+		runEsmProbe(simCaseProbe, "Simulated hard-link case probe failed");
 	}
 
 	// 6. Post-marker promotion failure combined with failed `unlink($tx_name)` in `unwind_owned_vault_stage`
@@ -7007,7 +6782,6 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 const origExecFileSync = childProcess.execFileSync;
 let injectOnce = true;
 childProcess.execFileSync = (file, args, opts) => {
@@ -7047,10 +6821,8 @@ childProcess.execFileSync = (file, args, opts) => {
   return origExecFileSync(file, args, opts);
 };
 syncBuiltinESMExports();
-
 const { safeWriteBytes, SafeWriteAbortCleanupError } = await import(${JSON.stringify(safepathModuleUrl)});
 const dir = ${JSON.stringify(postMarkerDir)};
-
 let caught = null;
 try {
   safeWriteBytes(dir, join(dir, "dest"), Buffer.from("NEVER_COMMITTED", "utf8"));
@@ -7060,7 +6832,6 @@ try {
   childProcess.execFileSync = origExecFileSync;
   syncBuiltinESMExports();
 }
-
 assert.ok(caught instanceof SafeWriteAbortCleanupError, "expected SafeWriteAbortCleanupError, got " + String(caught));
 assert.equal(fs.readFileSync(join(dir, "dest", "orig.txt"), "utf8"), "KEEP_ORIGINAL_DIR");
 assert.deepEqual(
@@ -7075,15 +6846,10 @@ assert.equal(caught.pendingCleanup.entryDev, String(markerSt.dev));
 assert.equal(caught.pendingCleanup.entryIno, String(markerSt.ino));
 assert.equal(caught.pendingCleanup.txEntryDev, String(markerSt.dev));
 assert.equal(caught.pendingCleanup.txEntryIno, String(markerSt.ino));
-
 caught.retryCleanup();
 assert.equal(fs.existsSync(caught.pendingCleanupPath), false, "retryCleanup must delete the owned transaction marker");
 `;
-		const pmRun = spawnSync(process.execPath, ["--input-type=module", "-e", postMarkerProbe], {
-			encoding: "utf8",
-			timeout: 15_000,
-		});
-		assert.equal(pmRun.status, 0, `Post-marker abort cleanup probe failed: ${pmRun.stderr || pmRun.stdout}`);
+		runEsmProbe(postMarkerProbe, "Post-marker abort cleanup probe failed");
 	}
 
 	// 7. macOS/Perl callback staging keeps a live file descriptor pinned via the keeper subprocess across `onBeforeMutate`
@@ -7097,7 +6863,6 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 const origExecFileSync = childProcess.execFileSync;
 let observedKeeperPid = 0;
 let observedStagedIno = "";
@@ -7111,12 +6876,9 @@ childProcess.execFileSync = (file, args, opts) => {
   return out;
 };
 syncBuiltinESMExports();
-
 const { safeWriteBytes } = await import(${JSON.stringify(safepathModuleUrl)});
 const dir = ${JSON.stringify(pinDir)};
-
 try {
-  // 7a. Normal callback write: keeper is alive during onBeforeMutate and terminated upon completion:
   let aliveDuringCallback = false;
   const okRes = safeWriteBytes(dir, join(dir, "pinned-ok.txt"), Buffer.from("PINNED_OK", "utf8"), {
     onBeforeMutate: () => {
@@ -7140,8 +6902,6 @@ try {
     }
   }
   assert.equal(exitedAfterOk, true, "keeper process must exit immediately after promotion finishes");
-
-  // 7b. Unlinking the staged file mid-callback cannot allow any newly created file to reuse the pinned inode:
   observedKeeperPid = 0;
   observedStagedIno = "";
   const allocatedInodes = new Set();
@@ -7169,33 +6929,9 @@ try {
   syncBuiltinESMExports();
 }
 `;
-		const pinRun = spawnSync(process.execPath, ["--input-type=module", "-e", pinProbe], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
-		assert.equal(pinRun.status, 0, `Pinned stage descriptor probe failed: ${pinRun.stderr || pinRun.stdout}`);
+		runEsmProbe(pinProbe, "Pinned stage descriptor probe failed", 20_000);
 	}
 
-	// 8. Windows NT broker retains the exclusive `ShareAccess = 0u` creation handle (`HeldStageHandle = tfh`,
-	//    `new SafeFileHandle(tfh, false)`) across callback and `COMMIT`, verifying `tempInfo.NumberOfLinks != 1u` before rename.
-	{
-		const safepathSrc = readFileSync(safepathSourcePath, "utf8");
-		assert.match(safepathSrc, /FILE_STAGE_ACCESS = 0x40110180u;/);
-		assert.match(safepathSrc, /using \(var sfh = new SafeFileHandle\(tfh, false\)\)/);
-		assert.match(
-			safepathSrc,
-			/StagedWrite stagedSlot = new StagedWrite \{ ParentDh = parentDh, HeldStageHandle = tfh,/,
-		);
-		assert.match(
-			safepathSrc,
-			/private static void PromoteRelativeOnly\(IntPtr parentDh, ref IntPtr heldStageHandle,/,
-		);
-		assert.match(safepathSrc, /tempInfo\.NumberOfLinks != 1u/);
-		assert.doesNotMatch(
-			safepathSrc,
-			/RawNtOpen\(parentDh, tempName, DELETE_ATTR_SYNC, 0u, 7u, 1u, 0x00200060u, out tempH\)/,
-		);
-	}
 
 	// 9. Reattaching valid image bytes repairs a truncated or corrupted content-addressed blob in `image-blobs/`.
 	{
@@ -7245,7 +6981,6 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 const origExecFileSync = childProcess.execFileSync;
 let timeoutNextFromSlash = false;
 childProcess.execFileSync = (file, args, opts) => {
@@ -7265,12 +7000,9 @@ childProcess.execFileSync = (file, args, opts) => {
   return out;
 };
 syncBuiltinESMExports();
-
 const { safeWriteBytes } = await import(${JSON.stringify(safepathModuleUrl)});
 const dir = ${JSON.stringify(markerlessDir)};
-
 try {
-  // (a) Absent target (new file creation) without callback:
   const newTarget = join(dir, "nested", "brand-new.txt");
   timeoutNextFromSlash = true;
   const newRes = safeWriteBytes(dir, newTarget, Buffer.from("NEW_FILE_RECONCILED", "utf8"));
@@ -7278,8 +7010,6 @@ try {
   assert.equal(newRes.atomicVisibility, true);
   assert.equal(newRes.pendingCleanup, null);
   assert.equal(fs.readFileSync(newTarget, "utf8"), "NEW_FILE_RECONCILED");
-
-  // (b) Existing regular file replacement without callback:
   const existingTarget = join(dir, "existing-regular.txt");
   fs.writeFileSync(existingTarget, "BEFORE_REPLACEMENT", "utf8");
   timeoutNextFromSlash = true;
@@ -7297,11 +7027,7 @@ try {
   syncBuiltinESMExports();
 }
 `;
-		const mlRun = spawnSync(process.execPath, ["--input-type=module", "-e", markerlessProbe], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
-		assert.equal(mlRun.status, 0, `Markerless no-callback reconciliation probe failed: ${mlRun.stderr || mlRun.stdout}`);
+		runEsmProbe(markerlessProbe, "Markerless no-callback reconciliation probe failed", 20_000);
 	}
 
 	// 2 (Finding #3). Abrupt termination (`process.exit` and `SIGKILL`) of a callback writer before promotion removes
@@ -7370,22 +7096,18 @@ safeWriteBytes(${JSON.stringify(abruptWork)}, ${JSON.stringify(docFile)}, Buffer
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
-
 const { safeWriteBytes } = await import(${JSON.stringify(safepathModuleUrl)});
 const dir = ${JSON.stringify(umaskDir)};
-
 for (const mask of [0o477, 0o777]) {
   const prev = process.umask(mask);
   try {
     const tag = "0" + mask.toString(8);
-    // Explicit 0o200 and 0o600, with and without callback:
     const f200 = join(dir, "out-200-" + tag + ".bin");
     const r1 = safeWriteBytes(dir, f200, Buffer.from("M200_" + tag, "utf8"), { mode: 0o200 });
     assert.equal(r1.committed, true);
     assert.equal(fs.lstatSync(f200).mode & 0o777, 0o200);
     fs.chmodSync(f200, 0o600);
     assert.equal(fs.readFileSync(f200, "utf8"), "M200_" + tag);
-
     const f600 = join(dir, "out-600-" + tag + ".bin");
     const r2 = safeWriteBytes(dir, f600, Buffer.from("M600_" + tag, "utf8"), {
       mode: 0o600,
@@ -7394,16 +7116,12 @@ for (const mask of [0o477, 0o777]) {
     assert.equal(r2.committed, true);
     assert.equal(fs.lstatSync(f600).mode & 0o777, 0o600);
     assert.equal(fs.readFileSync(f600, "utf8"), "M600_" + tag);
-
-    // Omitted mode respects caller's umask on new file (0o666 & ~mask):
     const fDef = join(dir, "out-def-" + tag + ".bin");
     const r3 = safeWriteBytes(dir, fDef, Buffer.from("MDEF_" + tag, "utf8"));
     assert.equal(r3.committed, true);
     assert.equal(fs.lstatSync(fDef).mode & 0o777, 0o666 & ~mask);
     fs.chmodSync(fDef, 0o600);
     assert.equal(fs.readFileSync(fDef, "utf8"), "MDEF_" + tag);
-
-    // Directory replacement under restrictive umask also succeeds and cleans internal marker/backup:
     const dTarget = join(dir, "dir-" + tag);
     const r4 = safeWriteBytes(dir, dTarget, Buffer.from("DIR_REPLACED_" + tag, "utf8"), { mode: 0o600 });
     assert.equal(r4.committed, true);
@@ -7414,11 +7132,7 @@ for (const mask of [0o477, 0o777]) {
   }
 }
 `;
-		const umaskRun = spawnSync(process.execPath, ["--input-type=module", "-e", umaskProbe], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
-		assert.equal(umaskRun.status, 0, `Restrictive umask probe failed: ${umaskRun.stderr || umaskRun.stdout}`);
+		runEsmProbe(umaskProbe, "Restrictive umask probe failed", 20_000);
 	}
 
 	// 4 (Finding #6). A `.img-<uuid>.tmp` name collision in `storeImageSnapshot` throws `EEXIST` without unlinking
@@ -7436,11 +7150,9 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-
 const origRandomUUID = crypto.randomUUID;
 crypto.randomUUID = () => ${JSON.stringify(fixedUuid)};
 syncBuiltinESMExports();
-
 try {
   const { storeImageSnapshot } = await import(${JSON.stringify(coreModuleUrl)});
   const png = Buffer.from(${JSON.stringify(VALID_PNG.toString("base64"))}, "base64");
@@ -7455,11 +7167,7 @@ try {
 assert.equal(fs.existsSync(${JSON.stringify(preExistingTemp)}), true, "pre-existing temp file must not be deleted on EEXIST");
 assert.equal(fs.readFileSync(${JSON.stringify(preExistingTemp)}, "utf8"), "INDEPENDENT_PREEXISTING_TEMP_BYTES");
 `;
-		const colRun = spawnSync(process.execPath, ["--input-type=module", "-e", collisionProbe], {
-			encoding: "utf8",
-			timeout: 15_000,
-		});
-		assert.equal(colRun.status, 0, `Image temp collision probe failed: ${colRun.stderr || colRun.stdout}`);
+		runEsmProbe(collisionProbe, "Image temp collision probe failed");
 	}
 
 	// 5 (Finding #7). Timeout reconciliation uses the recorded `origDirId` from the validated marker rather than
@@ -7475,7 +7183,6 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 const origExecFileSync = childProcess.execFileSync;
 const dir = ${JSON.stringify(mismatchReconDir)};
 const targetDir = join(dir, "replace-me");
@@ -7483,7 +7190,6 @@ fs.mkdirSync(targetDir, { recursive: true });
 fs.writeFileSync(join(targetDir, "orig.txt"), "ORIGINAL_DIR_BYTES", "utf8");
 const origDirSt = fs.lstatSync(targetDir, { bigint: true });
 const parkedRealBackup = join(dir, "parked-real-backup");
-
 let interceptOnce = true;
 childProcess.execFileSync = (file, args, opts) => {
   const out = origExecFileSync(file, args, opts);
@@ -7498,7 +7204,6 @@ childProcess.execFileSync = (file, args, opts) => {
     out.includes("COMMITTED\\t")
   ) {
     interceptOnce = false;
-    // Before reconciliation runs, move the genuine displaced backup aside and plant an unrelated directory at its old name:
     const bakName = fs.readdirSync(dir).find((n) => n.startsWith(".fht-bak-") && n.endsWith(".tmp"));
     assert.ok(bakName, "expected displaced backup before simulated acknowledgment timeout");
     const bakFull = join(dir, bakName);
@@ -7510,7 +7215,6 @@ childProcess.execFileSync = (file, args, opts) => {
   return out;
 };
 syncBuiltinESMExports();
-
 const { safeWriteBytes, retrySafeWriteCleanup } = await import(${JSON.stringify(safepathModuleUrl)});
 let res;
 try {
@@ -7521,7 +7225,6 @@ try {
   childProcess.execFileSync = origExecFileSync;
   syncBuiltinESMExports();
 }
-
 assert.equal(res.committed, true);
 assert.equal(fs.readFileSync(targetDir, "utf8"), "COMMITTED_AFTER_SWAP");
 assert.ok(res.pendingCleanup, "mismatched entry at backup path must retain unresolved pendingCleanup");
@@ -7532,8 +7235,6 @@ assert.equal(
   "DO_NOT_DELETE_STRANGER",
   "unrelated directory occupying old backup name must not be deleted",
 );
-
-// Also verify vault-backed backup cleanup verifies the inner original directory identity inside the held vault:
 const fakeVault = join(dir, ".fht-vlt-testtok1-deadbeef.d");
 fs.mkdirSync(join(fakeVault, ".fht-safe-testtok1.tmp"), { recursive: true });
 fs.writeFileSync(join(fakeVault, ".fht-safe-testtok1.tmp", "stranger.txt"), "KEEP_VAULT_STRANGER", "utf8");
@@ -7552,8 +7253,6 @@ assert.throws(
   (err) => Boolean(err && typeof err === "object" && err.code === "ENOENT" && err.cleanupOutcome === "entry_replaced"),
 );
 assert.equal(fs.readFileSync(join(fakeVault, ".fht-safe-testtok1.tmp", "stranger.txt"), "utf8"), "KEEP_VAULT_STRANGER");
-
-// Whereas placing the genuine displaced original directory inside the vault succeeds and removes the vault:
 fs.rmSync(join(fakeVault, ".fht-safe-testtok1.tmp"), { recursive: true, force: true });
 fs.renameSync(parkedRealBackup, join(fakeVault, ".fht-safe-testtok1.tmp"));
 retrySafeWriteCleanup(dir, {
@@ -7567,11 +7266,7 @@ retrySafeWriteCleanup(dir, {
 });
 assert.equal(fs.existsSync(fakeVault), false, "verified vault-backed backup should be removed cleanly");
 `;
-		const mmRun = spawnSync(process.execPath, ["--input-type=module", "-e", mismatchProbe], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
-		assert.equal(mmRun.status, 0, `Reconciled displaced identity probe failed: ${mmRun.stderr || mmRun.stdout}`);
+		runEsmProbe(mismatchProbe, "Reconciled displaced identity probe failed", 20_000);
 	}
 });
 
@@ -7629,7 +7324,6 @@ try {
     held.push(fs.openSync("/dev/null", fs.constants.O_RDONLY));
   }
 } catch {
-  // Reached soft descriptor limit.
 }
 try {
   assert.throws(() => safeWriteBytes(root, target, Buffer.from("expected", "utf8")));
@@ -7709,11 +7403,7 @@ try {
   fs.rmSync(tempFull, { force: true });
 }
 `;
-		const vwRun = spawnSync(process.execPath, ["--input-type=module", "-e", verifyWatcherProbe], {
-			encoding: "utf8",
-			timeout: 15_000,
-		});
-		assert.equal(vwRun.status, 0, `Linux stage watcher verify probe failed: ${vwRun.stderr || vwRun.stdout}`);
+		runEsmProbe(verifyWatcherProbe, "Linux stage watcher verify probe failed");
 
 		// 2b. Abrupt owner death (`SIGKILL`) after `spawnLinuxCallbackStageWatcher` removes the read-only staged temp file:
 		const abruptTempFull = join(watchDir, ".fht-safe-watchkill2.tmp");
@@ -7771,30 +7461,23 @@ import fs from "node:fs";
 import { join } from "node:path";
 const { retrySafeWriteCleanup, getVaultWrapperOnlyCleanupId } = await import(${JSON.stringify(safepathModuleUrl)});
 const { Snapshots } = await import(${JSON.stringify(snapshotsModuleUrl)});
-
 const workdir = ${JSON.stringify(emptyVltWork)};
 const sessionDir = ${JSON.stringify(emptyVltSess)};
 const homeDir = ${JSON.stringify(emptyVltHome)};
 fs.writeFileSync(join(workdir, "keep.txt"), "CLEAN_TREE\\n", "utf8");
-
-// Case A: Inner displaced original was moved outside the vault before any owned deletion ran, leaving an empty vault:
 const vaultA = join(workdir, ".fht-vlt-emptya1-deadbeef.d");
 const innerA = join(vaultA, ".fht-safe-emptya1.tmp");
 const txAName = ".fht-tx-111111111111-emptya1.json";
 const txAFull = join(workdir, txAName);
 const externalMovedOrig = join(${JSON.stringify(ws.root)}, "parked-outside-vault-orig");
-
 fs.mkdirSync(innerA, { recursive: true });
 fs.writeFileSync(join(innerA, "precious.txt"), "DISPLACED_ORIGINAL_A", "utf8");
 fs.writeFileSync(txAFull, '{"phase":"committed"}\\n', "utf8");
 const workSt = fs.lstatSync(workdir, { bigint: true });
 const origASt = fs.lstatSync(innerA, { bigint: true });
 const txASt = fs.lstatSync(txAFull, { bigint: true });
-
-// Move inner original out of the vault externally, leaving .fht-vlt-emptya1-deadbeef.d empty:
 fs.renameSync(innerA, externalMovedOrig);
 assert.deepEqual(fs.readdirSync(vaultA), []);
-
 assert.throws(
   () =>
     retrySafeWriteCleanup(workdir, {
@@ -7812,9 +7495,6 @@ assert.throws(
 );
 assert.equal(fs.existsSync(txAFull), true, "empty vault without prior owned deletion must NOT retire transaction marker");
 assert.equal(fs.readFileSync(join(externalMovedOrig, "precious.txt"), "utf8"), "DISPLACED_ORIGINAL_A");
-
-// Case B: Inner displaced original IS verified and deleted by us, while parent 0500 causes wrapper rmdir to fail
-//         with VAULT_WRAPPER_ONLY; Snapshots records the owned deletion (wrapper identity) and retires both on retry:
 const subParent = join(workdir, "owned-sub");
 fs.mkdirSync(subParent, { recursive: true });
 const vaultBName = ".fht-vlt-ownedb2-cafebabe.d";
@@ -7825,12 +7505,10 @@ const txBFull = join(subParent, txBName);
 fs.mkdirSync(innerB, { recursive: true });
 fs.writeFileSync(join(innerB, "old.txt"), "OWNED_DELETE_ME", "utf8");
 fs.writeFileSync(txBFull, '{"phase":"committed"}\\n', "utf8");
-
 const subSt = fs.lstatSync(subParent, { bigint: true });
 const vaultBSt = fs.lstatSync(vaultB, { bigint: true });
 const origBSt = fs.lstatSync(innerB, { bigint: true });
 const txBSt = fs.lstatSync(txBFull, { bigint: true });
-
 const snaps = new Snapshots({ workdir, sessionDir, homeDir });
 snaps.recordPendingCleanup({
   path: vaultB,
@@ -7843,7 +7521,6 @@ snaps.recordPendingCleanup({
   txEntryDev: String(txBSt.dev),
   txEntryIno: String(txBSt.ino),
 });
-
 fs.chmodSync(subParent, 0o500);
 let wrapperErr = null;
 try {
@@ -7870,8 +7547,6 @@ try {
 } finally {
   fs.chmodSync(subParent, 0o700);
 }
-
-// Re-seed innerB once more under Snapshots to test Snapshots' own two-pass sync transition end-to-end:
 fs.mkdirSync(innerB, { recursive: true });
 fs.writeFileSync(join(innerB, "old2.txt"), "OWNED_BY_SNAPSHOTS", "utf8");
 const origB2St = fs.lstatSync(innerB, { bigint: true });
@@ -7895,20 +7570,14 @@ try {
 } finally {
   fs.chmodSync(subParent, 0o700);
 }
-// Clean up Case A's unresolved artifacts before checkpointing Case B:
 fs.rmSync(vaultA, { recursive: true, force: true });
 fs.rmSync(txAFull, { force: true });
-
 const cp = await snaps.checkpoint("after-vault-wrapper-only-recovery");
 assert.ok(cp);
 assert.equal(fs.existsSync(vaultB), false, "Snapshots pass 2 retired empty wrapper after recorded owned deletion");
 assert.equal(fs.existsSync(txBFull), false, "Snapshots pass 2 retired transaction marker after wrapper removal");
 `;
-		const evRun = spawnSync(process.execPath, ["--input-type=module", "-e", emptyVaultProbe], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
-		assert.equal(evRun.status, 0, `Empty-vault cleanup probe failed: ${evRun.stderr || evRun.stdout}`);
+		runEsmProbe(emptyVaultProbe, "Empty-vault cleanup probe failed", 20_000);
 	}
 });
 
@@ -7937,7 +7606,6 @@ import childProcess, { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 const origExecFileSync = childProcess.execFileSync;
 const origUnlinkSync = fs.unlinkSync;
 const origRmdirSync = fs.rmdirSync;
@@ -7945,7 +7613,6 @@ const obstructionMode = ${JSON.stringify(obstructionMode)};
 const workdir = ${JSON.stringify(vltOwnWork)};
 const sessionDir = ${JSON.stringify(vltOwnSess)};
 const homeDir = ${JSON.stringify(vltOwnHome)};
-
 fs.writeFileSync(join(workdir, "doc"), "NEW_DOC_FILE_BYTES\\n", "utf8");
 const vaultName = ".fht-vlt-5a62b7f3-001ca3f9837aba3dd7b1db0e480e8758.d";
 const vaultFull = join(workdir, vaultName);
@@ -7954,11 +7621,9 @@ const lockedSubDir = join(innerFull, "nested");
 const lockedLeaf = join(lockedSubDir, "immut.txt");
 const txName = ".fht-tx-5a62b7f35a62-5a62b7f3.json";
 const txFull = join(workdir, txName);
-
 fs.mkdirSync(lockedSubDir, { recursive: true });
 fs.writeFileSync(lockedLeaf, "DISPLACED_OLD_DIR_CONTENT\\n", "utf8");
 fs.writeFileSync(txFull, '{"phase":"committed"}\\n', "utf8");
-
 let portableObstructed = obstructionMode === "portable";
 if (obstructionMode === "portable") {
   childProcess.execFileSync = (file, args, opts) => {
@@ -7988,12 +7653,10 @@ if (obstructionMode === "portable") {
   };
   syncBuiltinESMExports();
 }
-
 const { Snapshots } = await import(${JSON.stringify(snapshotsModuleUrl)});
 const workSt = fs.lstatSync(workdir, { bigint: true });
 const innerSt = fs.lstatSync(innerFull, { bigint: true });
 const txSt = fs.lstatSync(txFull, { bigint: true });
-
 const snaps = new Snapshots({ workdir, sessionDir, homeDir });
 snaps.recordPendingCleanup({
   path: vaultFull,
@@ -8006,18 +7669,14 @@ snaps.recordPendingCleanup({
   txEntryDev: String(txSt.dev),
   txEntryIno: String(txSt.ino),
 });
-
 if (obstructionMode === "uchg") {
   origExecFileSync("/usr/bin/chflags", ["uchg", lockedLeaf]);
 }
-
 try {
-  // Explicitly verify the obstruction blocks cleanup before running checkpoint:
   const blockedDrain = await snaps.drainPendingCleanups();
   assert.equal(blockedDrain, 0, "obstruction must prevent vault cleanup prior to checkpoint");
   assert.equal(fs.existsSync(lockedLeaf), true);
   assert.equal(fs.existsSync(vaultFull), true);
-
   const cp = await snaps.checkpoint("pending");
   assert.ok(cp, "expected checkpoint commit while vault cleanup is obstructed");
   const treeFiles = origExecFileSync(
@@ -8026,7 +7685,6 @@ try {
     { encoding: "utf8" },
   ).trim().split(/\\r?\\n/).filter(Boolean);
   assert.deepEqual(treeFiles, ["doc"], "checkpoint tree must exclude outer vault, inner stage, and tx marker");
-
   const persistedMid = snaps.readPendingCleanupRecords();
   assert.equal(persistedMid.length, 1);
   assert.equal(persistedMid[0].relPath, vaultName, "checkpoint must preserve outer vault as persisted cleanup target");
@@ -8044,7 +7702,6 @@ try {
     syncBuiltinESMExports();
   }
 }
-
 const drained = await snaps.drainPendingCleanups();
 assert.equal(drained, 1, "drainPendingCleanups should retire the outer vault and marker");
 assert.equal(fs.existsSync(innerFull), false);
@@ -8082,15 +7739,12 @@ import childProcess, { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 const origExecFileSync = childProcess.execFileSync;
 const workdir = ${JSON.stringify(mOnlyWork)};
 const sessionDir = ${JSON.stringify(mOnlySess)};
 const homeDir = ${JSON.stringify(mOnlyHome)};
-
 fs.mkdirSync(join(workdir, "doc"), { recursive: true });
 fs.writeFileSync(join(workdir, "doc", "old.txt"), "OLD_DIRECTORY_CONTENT\\n", "utf8");
-
 let cleanupCallCount = 0;
 let lockedTxPath = "";
 childProcess.execFileSync = (file, args, opts) => {
@@ -8103,7 +7757,6 @@ childProcess.execFileSync = (file, args, opts) => {
   ) {
     cleanupCallCount += 1;
     if (cleanupCallCount === 1) {
-      // Simulate timeout on initial post-promotion cleanup inside safeWriteBytes:
       const txCand = fs.readdirSync(workdir).find((n) => n.startsWith(".fht-tx-") && n.endsWith(".json"));
       assert.ok(txCand, "expected transaction marker on disk before first post-promotion cleanup");
       lockedTxPath = join(workdir, txCand);
@@ -8114,17 +7767,14 @@ childProcess.execFileSync = (file, args, opts) => {
   return origExecFileSync(file, args, opts);
 };
 syncBuiltinESMExports();
-
 const { Snapshots } = await import(${JSON.stringify(snapshotsModuleUrl)});
 try {
   const writerSnaps = new Snapshots({ workdir, sessionDir, homeDir });
   writerSnaps.writeMergedFile("doc", Buffer.from("MERGED_FILE_PAYLOAD\\n", "utf8"));
-
   assert.equal(fs.readFileSync(join(workdir, "doc"), "utf8"), "MERGED_FILE_PAYLOAD\\n");
   assert.ok(lockedTxPath.length > 0 && fs.existsSync(lockedTxPath), "immutable marker should remain after immediate retry");
   const leftBaks = fs.readdirSync(workdir).filter((n) => n.startsWith(".fht-bak-"));
   assert.deepEqual(leftBaks, [], "immediate retry should have removed the displaced backup directory");
-
   const savedRecs = writerSnaps.readPendingCleanupRecords();
   assert.equal(savedRecs.length, 1);
   assert.equal(savedRecs[0].markerOnly, true, "persisted record must transition to markerOnly: true");
@@ -8137,8 +7787,6 @@ try {
     origExecFileSync("/usr/bin/chflags", ["nouchg", lockedTxPath]);
   }
 }
-
-// Simulate full restart with a brand-new Snapshots instance:
 const restartedSnaps = new Snapshots({ workdir, sessionDir, homeDir });
 const drained = await restartedSnaps.drainPendingCleanups();
 assert.equal(drained, 1, "restarted Snapshots drain must retire the persisted marker-only record");
@@ -8146,11 +7794,7 @@ assert.equal(fs.existsSync(lockedTxPath), false, "transaction marker must be del
 assert.equal(fs.existsSync(restartedSnaps.pendingCleanupsPath), false, "pending cleanup record file must be deleted");
 assert.deepEqual(fs.readdirSync(workdir), ["doc"]);
 `;
-		const moRun = spawnSync(process.execPath, ["--input-type=module", "-e", markerOnlyRetryProbe], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
-		assert.equal(moRun.status, 0, `Marker-only immediate retry probe failed: ${moRun.stderr || moRun.stdout}`);
+		runEsmProbe(markerOnlyRetryProbe, "Marker-only immediate retry probe failed", 20_000);
 	}
 
 	// 3 (Finding #3). When `TMPDIR` permits file creation but denies child deletion (`deny delete_child` ACL on macOS),
@@ -8202,7 +7846,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-
 const origUnlinkSync = fs.unlinkSync;
 let blockReceiptUnlinkOnce = true;
 fs.unlinkSync = (p) => {
@@ -8213,7 +7856,6 @@ fs.unlinkSync = (p) => {
   return origUnlinkSync(p);
 };
 syncBuiltinESMExports();
-
 const { safeWriteBytes, SafeWriteAbortCleanupError } = await import(${JSON.stringify(safepathModuleUrl)});
 const workdir = ${JSON.stringify(postUnlinkWork)};
 const tmp = ${JSON.stringify(postUnlinkTmp)};

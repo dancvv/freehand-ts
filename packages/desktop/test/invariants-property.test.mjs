@@ -1,9 +1,10 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { sessionUiDirectory } from "@freehandts/host";
+import { resolveSystemGitBinary, sessionUiDirectory } from "@freehandts/host";
 import { AttentionStore } from "../dist/attention.js";
 import {
 	formatFilesForModel,
@@ -13,9 +14,11 @@ import {
 	splitMessageFiles,
 } from "../dist/composer-files-format.js";
 import { inspectPickedFile, invalidateComposerFileIndex, searchComposerFiles } from "../dist/composer-files-main.js";
-import { validateCloneUrl } from "../dist/ipc-schema.js";
-import { resolvePromptEnter } from "../dist/composer-keymap.js";
+import { continueComposerList, resolvePromptEnter } from "../dist/composer-keymap.js";
 import { readDraft, saveDraft, takeWindowDraft } from "../dist/composer-store.js";
+import { findLiteralMatches, stepMatchIndex } from "../dist/conversation-find.js";
+import { planGitPush, resolvePushTarget, validateExternalHttpsUrl, webUrlForRemote } from "../dist/git-workbench-core.js";
+import { validateCloneUrl } from "../dist/ipc-schema.js";
 import {
 	formatQuoteBlock,
 	insertQuoteIntoDraft,
@@ -375,5 +378,145 @@ test("property: resolvePromptEnter satisfies exhaustive decision table independe
 				}
 			}
 		}
+	}
+});
+
+test("property: findLiteralMatches obeys Unicode case-folding symmetry, literal completeness, non-overlap, and cyclic stepMatchIndex", () => {
+	const cases = [
+		["ΟΣ", "Σ"],
+		["ΟΣ", "σ"],
+		["ος", "Σ"],
+		["ος", "σ"],
+		["İSTANBUL", "istanbul"],
+		["istanbul", "İ"],
+		["İSTANBUL", "i"],
+		["İİ", "İ"],
+		["STRAẞE", "ß"],
+		["straße", "ẞ"],
+		["[a-z]+.*(foo|bar)$^", ".*(foo|bar)"],
+		["🚀中文ΟΣİ测试🚀", "ΟΣİ"],
+	];
+	for (const [haystack, needle] of cases) {
+		const spans = findLiteralMatches(haystack, needle);
+		assert.ok(spans.length >= 1, `Expected match for ${JSON.stringify(needle)} in ${JSON.stringify(haystack)}`);
+		for (let i = 0; i < spans.length; i += 1) {
+			const sp = spans[i];
+			assert.ok(sp.start >= 0 && sp.start < sp.end && sp.end <= haystack.length);
+			if (i > 0) assert.ok(spans[i - 1].end <= sp.start);
+		}
+	}
+
+	const rand = createPrng(0xf19d);
+	const chars = ["a", "A", "Σ", "σ", "ς", "İ", "i", "ß", "ẞ", "中", "🚀", ".", "*", "["];
+	for (let trial = 0; trial < 300; trial += 1) {
+		let hay = "";
+		const n = 4 + Math.floor(rand() * 20);
+		for (let i = 0; i < n; i += 1) hay += pick(rand, chars);
+		const cps = [...hay];
+		const a = Math.floor(rand() * cps.length);
+		const b = a + 1 + Math.floor(rand() * Math.min(4, cps.length - a));
+		const sub = cps.slice(a, b).join("");
+		const spans = findLiteralMatches(hay, sub);
+		assert.ok(spans.length >= 1, `Exact substring ${JSON.stringify(sub)} not found in ${JSON.stringify(hay)}`);
+		for (let i = 1; i < spans.length; i += 1) {
+			assert.ok(spans[i - 1].end <= spans[i].start);
+		}
+	}
+
+	for (let count = 1; count <= 12; count += 1) {
+		for (let idx = 0; idx < count; idx += 1) {
+			assert.equal(stepMatchIndex(stepMatchIndex(idx, count, 1), count, -1), idx);
+			assert.equal(stepMatchIndex(stepMatchIndex(idx, count, -1), count, 1), idx);
+		}
+	}
+});
+
+test("property: continueComposerList obeys two-press continuation and clean empty-item exit across randomized list prefixes", () => {
+	const rand = createPrng(0x1157);
+	const indents = ["", " ", "  ", "\t", "    "];
+	const bullets = ["-", "*", "+", "•"];
+	const numbers = [1, 2, 9, 42, 999_999_998, 999_999_999];
+	const puncts = [".", ")"];
+	const tasks = ["[ ]", "[x]", "[X]"];
+
+	for (let trial = 0; trial < 250; trial += 1) {
+		const indent = pick(rand, indents);
+		const spaces = " ".repeat(1 + Math.floor(rand() * 3));
+		const kind = Math.floor(rand() * 3);
+		let prefix;
+		if (kind === 0) {
+			prefix = `${indent}${pick(rand, bullets)}${spaces}`;
+		} else if (kind === 1) {
+			prefix = `${indent}${pick(rand, numbers)}${pick(rand, puncts)}${spaces}`;
+		} else {
+			prefix = `${indent}${pick(rand, ["-", "*", "+"])}${spaces}${pick(rand, tasks)}${spaces}`;
+		}
+		const body = `item-${trial}`;
+		const line = `${prefix}${body}`;
+
+		const step1 = continueComposerList(line, line.length);
+		assert.ok(step1 && step1.text.startsWith("\n"));
+		if (kind === 2) assert.ok(step1.text.includes("[ ]"), "Continued task item must reset checkbox to unchecked");
+		const after1 = line.slice(0, step1.start) + step1.text + line.slice(step1.end);
+
+		const step2 = continueComposerList(after1, after1.length);
+		assert.ok(step2 && step2.text === "", "Second Enter on empty continued item must exit list");
+		const after2 = after1.slice(0, step2.start) + step2.text + after1.slice(step2.end);
+		assert.equal(after2, `${line}\n`);
+	}
+});
+
+test("property: Git push policy multi-occurrence overrides, boolean synonyms, sole non-origin remote, and remote web URL safety", async () => {
+	const gitBin = resolveSystemGitBinary();
+	const root = mkdtempSync(join(tmpdir(), "freehand-prop-gitpolicy-"));
+	try {
+		const remoteDir = join(root, "upstream.git");
+		const repoDir = join(root, "repo");
+		mkdirSync(remoteDir, { recursive: true });
+		mkdirSync(repoDir, { recursive: true });
+		const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+		const git = (cwd, ...args) =>
+			execFileSync(gitBin, args, {
+				cwd,
+				stdio: ["ignore", "pipe", "pipe"],
+				encoding: "utf8",
+				env: { ...gitEnv, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: devNull },
+			});
+		git(remoteDir, "init", "--bare");
+		git(repoDir, "init", "-b", "feat/prop");
+		git(repoDir, "config", "user.name", "Test");
+		git(repoDir, "config", "user.email", "test@example.invalid");
+		writeFileSync(join(repoDir, "a.txt"), "hello\n");
+		git(repoDir, "add", "a.txt");
+		git(repoDir, "commit", "-m", "init");
+		// Sole non-origin remote named "upstream"
+		git(repoDir, "remote", "add", "upstream", remoteDir);
+
+		// Multi-occurrence push.default: `current` overridden by `simple` + false autoSetupRemote synonym (`off`)
+		git(repoDir, "config", "--add", "push.default", "current");
+		git(repoDir, "config", "--add", "push.default", "simple");
+		git(repoDir, "config", "--add", "push.autoSetupRemote", "yes");
+		git(repoDir, "config", "--add", "push.autoSetupRemote", "off");
+
+		// Untracked branch with effective push.default=simple and autoSetupRemote=off has no implicit policy target,
+		// so explicit publish ("upstream/feat/prop") must remain allowed!
+		assert.equal(await resolvePushTarget(repoDir, "feat/prop"), null);
+		const publishPlan = await planGitPush(repoDir, "upstream", { mode: "publish" });
+		assert.equal(publishPlan.remote, "upstream");
+		assert.equal(publishPlan.into, "feat/prop");
+		assert.equal(publishPlan.setUpstream, true);
+
+		// Overriding autoSetupRemote with `on` turns implicit policy back on for sole remote `upstream`!
+		git(repoDir, "config", "--add", "push.autoSetupRemote", "on");
+		const autoTarget = await resolvePushTarget(repoDir, "feat/prop");
+		assert.deepEqual(autoTarget, { remote: "upstream", ref: "refs/heads/feat/prop" });
+
+		// Remote web URL conversion & HTTPS URL validation invariants
+		assert.equal(webUrlForRemote("git@github.com:dancvv/freehand-ts.git"), "https://github.com/dancvv/freehand-ts");
+		assert.equal(webUrlForRemote("ssh://git@github.com:22/dancvv/freehand-ts.git"), "https://github.com/dancvv/freehand-ts");
+		assert.throws(() => validateExternalHttpsUrl("javascript:alert(1)"));
+		assert.throws(() => validateExternalHttpsUrl("http://insecure.example.com/pr"));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });

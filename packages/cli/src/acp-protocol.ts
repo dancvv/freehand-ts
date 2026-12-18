@@ -340,8 +340,12 @@ function imagePart(data: string, mimeType: string): ResponseImagePart {
 	return { type: "input_image", image_url: data.startsWith("data:") ? data : `data:${mimeType};base64,${data}`, detail: "auto" };
 }
 
+function normalizeMimeEssence(mimeType: string): string {
+	return mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+}
+
 function isExplicitBinaryMime(mimeType: string): boolean {
-	const normalized = mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+	const normalized = normalizeMimeEssence(mimeType);
 	return normalized.startsWith("audio/") || normalized.startsWith("video/") || normalized.startsWith("font/") || BINARY_MIME_TYPES.has(normalized);
 }
 
@@ -386,7 +390,8 @@ function validatedImagePart(data: string, mimeType: string): ResponseImagePart {
 		throw new AcpError(JSONRPC_INVALID_PARAMS, "Invalid base64 image data.");
 	}
 	const bytes = Buffer.from(cleaned, "base64");
-	const normalizedMime = mimeType.toLowerCase() === "image/jpg" ? "image/jpeg" : mimeType.toLowerCase();
+	const essence = normalizeMimeEssence(mimeType);
+	const normalizedMime = essence === "image/jpg" ? "image/jpeg" : essence;
 	const detected = detectImageMimeFromBytes(bytes);
 	if (!detected || detected !== normalizedMime) {
 		throw new AcpError(JSONRPC_INVALID_PARAMS, `Image bytes do not match declared mimeType ${mimeType}.`);
@@ -436,7 +441,7 @@ export function convertAcpPromptBlocks(blocks: readonly JsonObject[], cwd?: stri
 					append(label ? `${label}:\n${resource.text}` : resource.text, true);
 				} else if (typeof resource.blob === "string") {
 					const mimeType = typeof resource.mimeType === "string" ? resource.mimeType : "application/octet-stream";
-					if (mimeType.startsWith("image/")) pushImage(validatedImagePart(resource.blob, mimeType));
+					if (normalizeMimeEssence(mimeType).startsWith("image/")) pushImage(validatedImagePart(resource.blob, mimeType));
 					else {
 						const decoded = decodeUtf8ResourceBlob(resource.blob, mimeType);
 						if (decoded !== null) append(label ? `${label}:\n${decoded}` : decoded, true);

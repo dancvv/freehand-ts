@@ -670,9 +670,15 @@ const INCOMPLETE_REPLY_RE =
 	/(?:\x1b|\x1b\]|\x1b\](?:1|10|11|12|4)|\x1b\](?:10|11|12|4);[^\x07\x1b]*\x1b?|\x1b\[|\x1b\[[?>][0-9;]*|\x1b\[[0-9]+(?:;[0-9]*)?)$/;
 
 export function stripTerminalReplies(chunk: string, carry: { buf: string }): string {
+	if (carry.buf.length === 0 && !chunk.includes("\x1b")) {
+		return chunk;
+	}
 	const combined = carry.buf + chunk;
 	carry.buf = "";
 	const cleaned = combined.replace(TERMINAL_REPLY_RE, "");
+	if (!cleaned.includes("\x1b")) {
+		return cleaned;
+	}
 	const tail = INCOMPLETE_REPLY_RE.exec(cleaned);
 	if (tail && tail[0].length < OSC_REPLY_MAX_CHARS) {
 		carry.buf = tail[0];

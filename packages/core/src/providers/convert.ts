@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { IMAGE_SNAPSHOT_PREFIX } from "../image-files.js";
 import { parseDataUrl } from "./base.js";
+import { geminiCallKey } from "./gemini-call.js";
 import { isJsonObject, type JsonObject, type JsonValue, type ProviderName } from "../types.js";
 
 const OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format";
@@ -48,7 +49,11 @@ function sanitizeAnthropicToolId(raw: string, map: Map<string, string>): string 
 	}
 	const stem = raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48).replace(/^_+|_+$/g, "") || "call";
 	const hash = createHash("sha256").update(raw).digest("hex").slice(0, 12);
-	const cand = `${stem}_${hash}`.slice(0, 64);
+	let cand = `${stem}_${hash}`.slice(0, 64);
+	for (let suffix = 2; used.has(cand); suffix += 1) {
+		const tail = `_${hash}_${suffix}`;
+		cand = `${stem.slice(0, Math.max(1, 64 - tail.length))}${tail}`;
+	}
 	map.set(raw, cand);
 	return cand;
 }
@@ -231,10 +236,11 @@ export function geminiToResponses(items: readonly JsonObject[]): JsonObject[] {
 						texts = [];
 					}
 					const fc = p["functionCall"];
+					const { id, name } = geminiCallKey(fc);
 					out.push({
 						type: "function_call",
-						call_id: String(fc["id"] ?? fc["name"] ?? "call"),
-						name: String(fc["name"] ?? "bash"),
+						call_id: id,
+						name,
 						arguments: JSON.stringify(fc["args"] ?? {}),
 					});
 				}
@@ -251,7 +257,7 @@ export function geminiToResponses(items: readonly JsonObject[]): JsonObject[] {
 					const respObj = isJsonObject(fr["response"]) ? fr["response"] : {};
 					out.push({
 						type: "function_call_output",
-						call_id: String(fr["id"] ?? fr["name"] ?? "call"),
+						call_id: geminiCallKey(fr).id,
 						output: typeof respObj["output"] === "string" ? respObj["output"] : JSON.stringify(respObj),
 					});
 				} else {
@@ -413,6 +419,7 @@ export function responsesToChat(items: readonly JsonObject[]): JsonObject[] {
 
 export function responsesToGemini(items: readonly JsonObject[]): JsonObject[] {
 	const out: JsonObject[] = [];
+	const callNames = new Map<string, string>();
 	const push = (role: "user" | "model", parts: JsonObject[]) => {
 		if (parts.length === 0) return;
 		const last = out.at(-1);
@@ -437,10 +444,11 @@ export function responsesToGemini(items: readonly JsonObject[]): JsonObject[] {
 			}
 			const name = String(it["name"] ?? "bash");
 			const id = String(it["call_id"] ?? name);
+			callNames.set(id, name);
 			push("model", [{ functionCall: { id, name, args } }]);
 		} else if (typ === "function_call_output") {
 			const id = String(it["call_id"] ?? "bash");
-			const name = id.includes(":") ? (id.split(":", 1)[0] ?? "bash") : "bash";
+			const name = callNames.get(id) ?? (id.includes(":") ? (id.split(":", 1)[0] ?? "bash") : "bash");
 			push("user", [
 				{
 					functionResponse: {

@@ -249,6 +249,19 @@ class StdioMcpTransport implements McpTransport {
 
 const MCP_HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+function redirectLocationForError(location: string | null): string {
+	const path = location?.split(/[?#]/, 1)[0]
+		?.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ")
+		.trim();
+	if (!path) return "another address";
+	const networkPath = /^[\\/]{2}/.test(path);
+	if (!networkPath && !/^[a-z][a-z\d+.-]*:/i.test(path)) return path.slice(0, 500);
+	const url = URL.parse(networkPath ? "https:" + path : path);
+	if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) return "another address";
+	const prefix = networkPath ? "//" : url.protocol + "//";
+	return (prefix + url.host + url.pathname).slice(0, 500);
+}
+
 class HttpMcpTransport implements McpTransport {
 	private readonly url: string;
 	private readonly baseHeaders: Record<string, string>;
@@ -291,10 +304,7 @@ class HttpMcpTransport implements McpTransport {
 		});
 		if (MCP_HTTP_REDIRECT_STATUSES.has(resp.status)) {
 			void resp.body?.cancel().catch(() => {});
-			const rawLocation = resp.headers.get("location");
-			const where = rawLocation
-				? rawLocation.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").trim().slice(0, 500) || "another address"
-				: "another address";
+			const where = redirectLocationForError(resp.headers.get("location"));
 			throw new McpError(
 				`the server redirected (HTTP ${resp.status}) to ${where}; redirects are not followed, ` +
 					"because the configured headers are for this address only. Check the complete " +

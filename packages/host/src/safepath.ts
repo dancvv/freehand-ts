@@ -4071,6 +4071,20 @@ const DARWIN_COMMIT_TEMP_ON_PARENT_PERL = [
 	"close($dh);",
 ].join("\n");
 
+const DARWIN_CLEANUP_DISPLACED_TAIL_PERL = [
+	"my $has_tx = (defined($tx_name) && $tx_name ne '' && index($tx_name, '/') < 0) ? 1 : 0;",
+	"eval { remove_displaced_at($dh, $displaced, $exp_entry_dev, $exp_entry_ino); 1; } or do { my $re = $@; close($dh); die $re; };",
+	"chdir($dh) or die $!;",
+	"if ($has_tx) {",
+	"  my @tst2 = lstat($tx_name);",
+	"  if (@tst2 && !-l _ && -f _) {",
+	"    my $tx_id_ok = (!defined($exp_tx_dev) || $exp_tx_dev eq '' || !defined($exp_tx_ino) || $exp_tx_ino eq '' || ($tst2[0] == $exp_tx_dev && $tst2[1] == $exp_tx_ino)) ? 1 : 0;",
+	"    if ($tx_id_ok && !unlink($tx_name) && !$!{ENOENT}) { my $uerr = $!; close($dh); die \"TX_UNLINK_ERR:$uerr\\n\"; }",
+	"  }",
+	"}",
+	"close($dh);",
+].join("\n");
+
 const DARWIN_CLEANUP_DISPLACED_ON_PARENT_PERL = [
 	"use strict;",
 	"use warnings;",
@@ -4079,33 +4093,11 @@ const DARWIN_CLEANUP_DISPLACED_ON_PARENT_PERL = [
 	DARWIN_REMOVE_AT_SUB_PERL,
 	"my ($exp_dev, $exp_ino, $displaced, $exp_entry_dev, $exp_entry_ino, $tx_name, $require_present, $exp_tx_dev, $exp_tx_ino) = @ARGV;",
 	"die 'OUTSIDE:displaced' if !defined($displaced) || $displaced eq '' || index($displaced, '/') >= 0;",
-	"open(my $raw_dh, '<&=', 3) or die \"PARENT_NOT_LOCATED:$displaced\\n\";",
-	"my @rst = stat($raw_dh);",
-	"if (!@rst || !-d _ || ($exp_dev ne '' && $exp_ino ne '' && ($rst[0] != $exp_dev || $rst[1] != $exp_ino))) {",
-	"  close($raw_dh);",
-	"  die \"PARENT_NOT_LOCATED:$displaced\\n\";",
-	"}",
-	"chdir($raw_dh) or do { close($raw_dh); die $!; };",
-	"my $dh = $raw_dh;",
-	"my $has_tx = (defined($tx_name) && $tx_name ne '' && index($tx_name, '/') < 0) ? 1 : 0;",
-	"eval { remove_displaced_at($dh, $displaced, $exp_entry_dev, $exp_entry_ino); 1; } or do {",
-	"  my $re = $@;",
-	"  close($dh);",
-	"  die $re;",
-	"};",
-	"chdir($dh) or die $!;",
-	"if ($has_tx) {",
-	"  my @tst2 = lstat($tx_name);",
-	"  if (@tst2 && !-l _ && -f _) {",
-	"    my $tx_id_ok = (!defined($exp_tx_dev) || $exp_tx_dev eq '' || !defined($exp_tx_ino) || $exp_tx_ino eq '' || ($tst2[0] == $exp_tx_dev && $tst2[1] == $exp_tx_ino)) ? 1 : 0;",
-	"    if ($tx_id_ok && !unlink($tx_name) && !$!{ENOENT}) {",
-	"      my $uerr = $!;",
-	"      close($dh);",
-	"      die \"TX_UNLINK_ERR:$uerr\\n\";",
-	"    }",
-	"  }",
-	"}",
-	"close($dh);",
+	"open(my $dh, '<&=', 3) or die \"PARENT_NOT_LOCATED:$displaced\\n\";",
+	"my @rst = stat($dh);",
+	"if (!@rst || !-d _ || ($exp_dev ne '' && $exp_ino ne '' && ($rst[0] != $exp_dev || $rst[1] != $exp_ino))) { close($dh); die \"PARENT_NOT_LOCATED:$displaced\\n\"; }",
+	"chdir($dh) or do { close($dh); die $!; };",
+	DARWIN_CLEANUP_DISPLACED_TAIL_PERL,
 ].join("\n");
 
 const DARWIN_CLEANUP_DISPLACED_FROM_SLASH_PERL = [
@@ -4118,43 +4110,28 @@ const DARWIN_CLEANUP_DISPLACED_FROM_SLASH_PERL = [
 	"die 'OUTSIDE:displaced' if !defined($displaced) || $displaced eq '' || index($displaced, '/') >= 0;",
 	"die 'OUTSIDE:args' if !defined($root_count) || $root_count < 0 || scalar(@rest) < $root_count;",
 	"my @root_segs = splice(@rest, 0, $root_count);",
-	"my @parent_parts = @rest;",
 	"my $dh = walk_from_slash($slash_dev, $slash_ino, \\@root_segs);",
-	"for my $seg (@parent_parts) {",
+	"for my $seg (@rest) {",
 	"  die \"OUTSIDE:$seg\\n\" if !defined($seg) || $seg eq '' || $seg eq '.' || $seg eq '..' || index($seg, '/') >= 0;",
 	"  my $next;",
-	"  if (!sysopen($next, $seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)) {",
-	"    close($dh);",
-	"    die \"PARENT_NOT_LOCATED:$displaced\\n\" if $!{ENOENT};",
-	"    die \"OUTSIDE:$seg\\n\" if $!{ELOOP} || $!{ENOTDIR};",
-	"    die $!;",
-	"  }",
-	"  close($dh);",
-	"  $dh = $next;",
-	"  chdir($dh) or die $!;",
+	"  if (!sysopen($next, $seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)) { close($dh); die \"PARENT_NOT_LOCATED:$displaced\\n\" if $!{ENOENT}; die \"OUTSIDE:$seg\\n\" if $!{ELOOP} || $!{ENOTDIR}; die $!; }",
+	"  close($dh); $dh = $next; chdir($dh) or die $!;",
 	"}",
 	"my @pst = stat($dh) or die $!;",
-	"if ($exp_dev ne '' && $exp_ino ne '' && ($pst[0] != $exp_dev || $pst[1] != $exp_ino)) {",
-	"  close($dh);",
-	"  die \"PARENT_NOT_LOCATED:$displaced\\n\";",
-	"}",
-	"my $has_tx = (defined($tx_name) && $tx_name ne '' && index($tx_name, '/') < 0) ? 1 : 0;",
-	"eval { remove_displaced_at($dh, $displaced, $exp_entry_dev, $exp_entry_ino); 1; } or do {",
-	"  my $re = $@;",
-	"  close($dh);",
-	"  die $re;",
-	"};",
-	"chdir($dh) or die $!;",
-	"if ($has_tx) {",
-	"  my @tst2 = lstat($tx_name);",
-	"  if (@tst2 && !-l _ && -f _) {",
-	"    my $tx_id_ok = (!defined($exp_tx_dev) || $exp_tx_dev eq '' || !defined($exp_tx_ino) || $exp_tx_ino eq '' || ($tst2[0] == $exp_tx_dev && $tst2[1] == $exp_tx_ino)) ? 1 : 0;",
-	"    if ($tx_id_ok && !unlink($tx_name) && !$!{ENOENT}) {",
-	"      my $uerr = $!;",
-	"      close($dh);",
-	"      die \"TX_UNLINK_ERR:$uerr\\n\";",
-	"    }",
+	"if ($exp_dev ne '' && $exp_ino ne '' && ($pst[0] != $exp_dev || $pst[1] != $exp_ino)) { close($dh); die \"PARENT_NOT_LOCATED:$displaced\\n\"; }",
+	DARWIN_CLEANUP_DISPLACED_TAIL_PERL,
+].join("\n");
+
+const DARWIN_CLEANUP_MARKER_TAIL_PERL = [
+	"my @mst = lstat($marker_name);",
+	"if (!@mst) { if (defined($require_present) && $require_present eq '1') { close($dh); die \"ENTRY_NOT_LOCATED:$marker_name\\n\"; } close($dh); exit 0; }",
+	"if (-l _ || !-f _) { close($dh); die \"ENTRY_REPLACED:$marker_name\\n\"; }",
+	"if (defined($exp_entry_dev) && $exp_entry_dev ne '' && defined($exp_entry_ino) && $exp_entry_ino ne '' && ($mst[0] != $exp_entry_dev || $mst[1] != $exp_entry_ino)) { close($dh); die \"ENTRY_REPLACED:$marker_name\\n\"; }",
+	"if (!unlink($marker_name) && !$!{ENOENT}) {",
+	"  if (($!{EACCES} || $!{EPERM}) && sysopen(my $mfh, $marker_name, O_RDONLY | O_NOFOLLOW)) {",
+	"    my @fst = stat($mfh); if (@fst && -f _ && $fst[0] == $mst[0] && $fst[1] == $mst[1]) { chmod(0600, $mfh); } close($mfh);",
 	"  }",
+	"  unlink($marker_name) or ($!{ENOENT} ? 1 : do { my $e = $!; close($dh); die $e; });",
 	"}",
 	"close($dh);",
 ].join("\n");
@@ -4167,38 +4144,9 @@ const DARWIN_CLEANUP_MARKER_ON_PARENT_PERL = [
 	"die 'OUTSIDE:marker' if !defined($marker_name) || $marker_name eq '' || index($marker_name, '/') >= 0;",
 	"open(my $dh, '<&=', 3) or die \"PARENT_NOT_LOCATED:$marker_name\\n\";",
 	"my @rst = stat($dh);",
-	"if (!@rst || !-d _ || ($exp_dev ne '' && $exp_ino ne '' && ($rst[0] != $exp_dev || $rst[1] != $exp_ino))) {",
-	"  close($dh);",
-	"  die \"PARENT_NOT_LOCATED:$marker_name\\n\";",
-	"}",
+	"if (!@rst || !-d _ || ($exp_dev ne '' && $exp_ino ne '' && ($rst[0] != $exp_dev || $rst[1] != $exp_ino))) { close($dh); die \"PARENT_NOT_LOCATED:$marker_name\\n\"; }",
 	"chdir($dh) or do { close($dh); die $!; };",
-	"my @mst = lstat($marker_name);",
-	"if (!@mst) {",
-	"  if (defined($require_present) && $require_present eq '1') { close($dh); die \"ENTRY_NOT_LOCATED:$marker_name\\n\"; }",
-	"  close($dh);",
-	"  exit 0;",
-	"}",
-	"if (-l _ || !-f _) {",
-	"  close($dh);",
-	"  die \"ENTRY_REPLACED:$marker_name\\n\";",
-	"}",
-	"if (defined($exp_entry_dev) && $exp_entry_dev ne '' && defined($exp_entry_ino) && $exp_entry_ino ne '') {",
-	"  if ($mst[0] != $exp_entry_dev || $mst[1] != $exp_entry_ino) {",
-	"    close($dh);",
-	"    die \"ENTRY_REPLACED:$marker_name\\n\";",
-	"  }",
-	"}",
-	"if (!unlink($marker_name) && !$!{ENOENT}) {",
-	"  if ($!{EACCES} || $!{EPERM}) {",
-	"    if (sysopen(my $mfh, $marker_name, O_RDONLY | O_NOFOLLOW)) {",
-	"      my @fst = stat($mfh);",
-	"      if (@fst && -f _ && $fst[0] == $mst[0] && $fst[1] == $mst[1]) { chmod(0600, $mfh); }",
-	"      close($mfh);",
-	"    }",
-	"  }",
-	"  unlink($marker_name) or ($!{ENOENT} ? 1 : do { my $e = $!; close($dh); die $e; });",
-	"}",
-	"close($dh);",
+	DARWIN_CLEANUP_MARKER_TAIL_PERL,
 ].join("\n");
 
 const DARWIN_CLEANUP_MARKER_FROM_SLASH_PERL = [
@@ -4210,53 +4158,16 @@ const DARWIN_CLEANUP_MARKER_FROM_SLASH_PERL = [
 	"die 'OUTSIDE:marker' if !defined($marker_name) || $marker_name eq '' || index($marker_name, '/') >= 0;",
 	"die 'OUTSIDE:args' if !defined($root_count) || $root_count < 0 || scalar(@rest) < $root_count;",
 	"my @root_segs = splice(@rest, 0, $root_count);",
-	"my @parent_parts = @rest;",
 	"my $dh = walk_from_slash($slash_dev, $slash_ino, \\@root_segs);",
-	"for my $seg (@parent_parts) {",
+	"for my $seg (@rest) {",
 	"  die \"OUTSIDE:$seg\\n\" if !defined($seg) || $seg eq '' || $seg eq '.' || $seg eq '..' || index($seg, '/') >= 0;",
 	"  my $next;",
-	"  if (!sysopen($next, $seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)) {",
-	"    close($dh);",
-	"    die \"PARENT_NOT_LOCATED:$marker_name\\n\" if $!{ENOENT};",
-	"    die \"OUTSIDE:$seg\\n\" if $!{ELOOP} || $!{ENOTDIR};",
-	"    die $!;",
-	"  }",
-	"  close($dh);",
-	"  $dh = $next;",
-	"  chdir($dh) or die $!;",
+	"  if (!sysopen($next, $seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)) { close($dh); die \"PARENT_NOT_LOCATED:$marker_name\\n\" if $!{ENOENT}; die \"OUTSIDE:$seg\\n\" if $!{ELOOP} || $!{ENOTDIR}; die $!; }",
+	"  close($dh); $dh = $next; chdir($dh) or die $!;",
 	"}",
 	"my @pst = stat($dh) or die $!;",
-	"if ($exp_dev ne '' && $exp_ino ne '' && ($pst[0] != $exp_dev || $pst[1] != $exp_ino)) {",
-	"  close($dh);",
-	"  die \"PARENT_NOT_LOCATED:$marker_name\\n\";",
-	"}",
-	"my @mst = lstat($marker_name);",
-	"if (!@mst) {",
-	"  if (defined($require_present) && $require_present eq '1') { close($dh); die \"ENTRY_NOT_LOCATED:$marker_name\\n\"; }",
-	"  close($dh);",
-	"  exit 0;",
-	"}",
-	"if (-l _ || !-f _) {",
-	"  close($dh);",
-	"  die \"ENTRY_REPLACED:$marker_name\\n\";",
-	"}",
-	"if (defined($exp_entry_dev) && $exp_entry_dev ne '' && defined($exp_entry_ino) && $exp_entry_ino ne '') {",
-	"  if ($mst[0] != $exp_entry_dev || $mst[1] != $exp_entry_ino) {",
-	"    close($dh);",
-	"    die \"ENTRY_REPLACED:$marker_name\\n\";",
-	"  }",
-	"}",
-	"if (!unlink($marker_name) && !$!{ENOENT}) {",
-	"  if ($!{EACCES} || $!{EPERM}) {",
-	"    if (sysopen(my $mfh, $marker_name, O_RDONLY | O_NOFOLLOW)) {",
-	"      my @fst = stat($mfh);",
-	"      if (@fst && -f _ && $fst[0] == $mst[0] && $fst[1] == $mst[1]) { chmod(0600, $mfh); }",
-	"      close($mfh);",
-	"    }",
-	"  }",
-	"  unlink($marker_name) or ($!{ENOENT} ? 1 : do { my $e = $!; close($dh); die $e; });",
-	"}",
-	"close($dh);",
+	"if ($exp_dev ne '' && $exp_ino ne '' && ($pst[0] != $exp_dev || $pst[1] != $exp_ino)) { close($dh); die \"PARENT_NOT_LOCATED:$marker_name\\n\"; }",
+	DARWIN_CLEANUP_MARKER_TAIL_PERL,
 ].join("\n");
 
 const DARWIN_CLEANUP_VAULT_STAGE_ON_PARENT_PERL = [
@@ -5688,7 +5599,7 @@ function unlinkMarkerRegularAtLinuxDirFd(
 	unlinkAtLinuxDirFd(dirFd, markerName, false);
 }
 
-function buildProcfsPendingCleanup(params: {
+type PosixPendingCleanupParams = {
 	readonly retainedFd: number;
 	readonly parentPath: string;
 	readonly parentDev: string;
@@ -5700,105 +5611,9 @@ function buildProcfsPendingCleanup(params: {
 	readonly txEntryDev?: string | null;
 	readonly txEntryIno?: string | null;
 	readonly markerOnly?: boolean;
-}): SafeWritePendingCleanup {
-	const controller = createRetainedFdController(params.retainedFd);
-	const markerOnly = Boolean(params.markerOnly && params.txName);
-	const primaryName = markerOnly ? params.txName! : params.displacedName;
-	const secondaryTx = markerOnly ? null : params.txName;
-	let effEntryDev = markerOnly ? (params.txEntryDev ?? null) : params.entryDev;
-	let effEntryIno = markerOnly ? (params.txEntryIno ?? null) : params.entryIno;
-	const fullPath = join(params.parentPath, primaryName);
-	let displacedRemovedByUs = false;
-	let cleaned = false;
-	const entry: { -readonly [K in keyof SafeWritePendingCleanup]: SafeWritePendingCleanup[K] } = {
-		path: fullPath,
-		entryName: primaryName,
-		txName: secondaryTx,
-		...(markerOnly ? { markerOnly: true } : {}),
-		parentDev: params.parentDev,
-		parentIno: params.parentIno,
-		entryDev: effEntryDev,
-		entryIno: effEntryIno,
-		txEntryDev: params.txEntryDev ?? null,
-		txEntryIno: params.txEntryIno ?? null,
-		retryCleanup: () => {
-			if (cleaned) return;
-			const fd = controller.getFd();
-			if (fd < 0) {
-				throw new Error(`Cleanup state for ${fullPath} was already disposed before removal completed`);
-			}
-			const pst = fstatSync(fd, { bigint: true });
-			if (!pst.isDirectory() || String(pst.dev) !== params.parentDev || String(pst.ino) !== params.parentIno) {
-				throw createUnlocatedCleanupError(
-					`ENOENT: parent directory identity changed for '${fullPath}'`,
-					"parent_unlocated",
-				);
-			}
-			if (markerOnly) {
-				unlinkMarkerRegularAtLinuxDirFd(fd, primaryName, fullPath, effEntryDev, effEntryIno, true);
-				cleaned = true;
-				pendingCleanupRegistry.delete(fullPath);
-				controller.close();
-				return;
-			}
-			if (!displacedRemovedByUs) {
-				try {
-					removeVerifiedDisplacedAtLinuxDirFd(fd, primaryName, fullPath, effEntryDev, effEntryIno);
-				} catch (dispErr) {
-					const wrapperOnly = getVaultWrapperOnlyCleanupId(dispErr);
-					if (wrapperOnly) {
-						effEntryDev = wrapperOnly.dev;
-						effEntryIno = wrapperOnly.ino;
-					}
-					throw dispErr;
-				}
-				displacedRemovedByUs = true;
-			}
-			if (secondaryTx) {
-				try {
-					unlinkMarkerRegularAtLinuxDirFd(
-						fd,
-						secondaryTx,
-						join(params.parentPath, secondaryTx),
-						params.txEntryDev ?? null,
-						params.txEntryIno ?? null,
-						false,
-					);
-				} catch (txErr) {
-					if (errorCode(txErr) !== "ENOENT") {
-						throw Object.assign(
-							txErr instanceof Error ? txErr : new Error(String(txErr)),
-							{ txOnlyRemaining: true },
-						);
-					}
-				}
-			}
-			cleaned = true;
-			pendingCleanupRegistry.delete(fullPath);
-			controller.close();
-		},
-		disposeCleanupState: () => {
-			pendingCleanupRegistry.delete(fullPath);
-			controller.close();
-		},
-	};
-	registerPendingCleanup(entry);
-	return entry;
-}
+};
 
-function buildPerlPendingCleanup(params: {
-	readonly retainedFd: number;
-	readonly parentPath: string;
-	readonly parentDev: string;
-	readonly parentIno: string;
-	readonly displacedName: string;
-	readonly txName: string | null;
-	readonly entryDev: string | null;
-	readonly entryIno: string | null;
-	readonly txEntryDev?: string | null;
-	readonly txEntryIno?: string | null;
-	readonly markerOnly?: boolean;
-}): SafeWritePendingCleanup {
+function buildPosixPendingCleanup(mode: "procfs" | "perl", params: PosixPendingCleanupParams): SafeWritePendingCleanup {
 	const controller = createRetainedFdController(params.retainedFd);
 	const markerOnly = Boolean(params.markerOnly && params.txName);
 	const primaryName = markerOnly ? params.txName! : params.displacedName;
@@ -5822,49 +5637,48 @@ function buildPerlPendingCleanup(params: {
 		retryCleanup: () => {
 			if (cleaned) return;
 			const fd = controller.getFd();
-			if (fd < 0) {
-				throw new Error(`Cleanup state for ${fullPath} was already disposed before removal completed`);
-			}
-			if (markerOnly) {
-				runDarwinPerlMutation(DARWIN_CLEANUP_MARKER_ON_PARENT_PERL, fd, [
-					params.parentDev,
-					params.parentIno,
-					primaryName,
-					effEntryDev ?? "",
-					effEntryIno ?? "",
-					"1",
-				]);
+			if (fd < 0) throw new Error(`Cleanup state for ${fullPath} was already disposed before removal completed`);
+			if (mode === "procfs") {
+				const pst = fstatSync(fd, { bigint: true });
+				if (!pst.isDirectory() || String(pst.dev) !== params.parentDev || String(pst.ino) !== params.parentIno) {
+					throw createUnlocatedCleanupError(`ENOENT: parent directory identity changed for '${fullPath}'`, "parent_unlocated");
+				}
+				if (markerOnly) {
+					unlinkMarkerRegularAtLinuxDirFd(fd, primaryName, fullPath, effEntryDev, effEntryIno, true);
+				} else {
+					if (!displacedRemovedByUs) {
+						try {
+							removeVerifiedDisplacedAtLinuxDirFd(fd, primaryName, fullPath, effEntryDev, effEntryIno);
+						} catch (dispErr) {
+							const wrapperOnly = getVaultWrapperOnlyCleanupId(dispErr);
+							if (wrapperOnly) { effEntryDev = wrapperOnly.dev; effEntryIno = wrapperOnly.ino; }
+							throw dispErr;
+						}
+						displacedRemovedByUs = true;
+					}
+					if (secondaryTx) {
+						try {
+							unlinkMarkerRegularAtLinuxDirFd(fd, secondaryTx, join(params.parentPath, secondaryTx), params.txEntryDev ?? null, params.txEntryIno ?? null, false);
+						} catch (txErr) {
+							if (errorCode(txErr) !== "ENOENT") {
+								throw Object.assign(txErr instanceof Error ? txErr : new Error(String(txErr)), { txOnlyRemaining: true });
+							}
+						}
+					}
+				}
+			} else if (markerOnly) {
+				runDarwinPerlMutation(DARWIN_CLEANUP_MARKER_ON_PARENT_PERL, fd, [params.parentDev, params.parentIno, primaryName, effEntryDev ?? "", effEntryIno ?? "", "1"]);
 			} else if (displacedRemovedByUs && secondaryTx) {
-				runDarwinPerlMutation(DARWIN_CLEANUP_MARKER_ON_PARENT_PERL, fd, [
-					params.parentDev,
-					params.parentIno,
-					secondaryTx,
-					params.txEntryDev ?? "",
-					params.txEntryIno ?? "",
-					"0",
-				]);
+				runDarwinPerlMutation(DARWIN_CLEANUP_MARKER_ON_PARENT_PERL, fd, [params.parentDev, params.parentIno, secondaryTx, params.txEntryDev ?? "", params.txEntryIno ?? "", "0"]);
 			} else {
 				try {
 					runDarwinPerlMutation(DARWIN_CLEANUP_DISPLACED_ON_PARENT_PERL, fd, [
-						params.parentDev,
-						params.parentIno,
-						primaryName,
-						effEntryDev ?? "",
-						effEntryIno ?? "",
-						secondaryTx ?? "",
-						"1",
-						params.txEntryDev ?? "",
-						params.txEntryIno ?? "",
+						params.parentDev, params.parentIno, primaryName, effEntryDev ?? "", effEntryIno ?? "", secondaryTx ?? "", "1", params.txEntryDev ?? "", params.txEntryIno ?? "",
 					]);
 				} catch (err) {
 					const wrapperOnly = getVaultWrapperOnlyCleanupId(err);
-					if (wrapperOnly) {
-						effEntryDev = wrapperOnly.dev;
-						effEntryIno = wrapperOnly.ino;
-					}
-					if (isTxUnlinkOnlyError(err)) {
-						displacedRemovedByUs = true;
-					}
+					if (wrapperOnly) { effEntryDev = wrapperOnly.dev; effEntryIno = wrapperOnly.ino; }
+					if (isTxUnlinkOnlyError(err)) displacedRemovedByUs = true;
 					throw err;
 				}
 			}
@@ -5880,6 +5694,9 @@ function buildPerlPendingCleanup(params: {
 	registerPendingCleanup(entry);
 	return entry;
 }
+
+const buildProcfsPendingCleanup = (params: PosixPendingCleanupParams) => buildPosixPendingCleanup("procfs", params);
+const buildPerlPendingCleanup = (params: PosixPendingCleanupParams) => buildPosixPendingCleanup("perl", params);
 
 function buildVaultAbortCleanupError(params: {
 	readonly payload: VaultAbortCleanupPayload;
@@ -5973,7 +5790,7 @@ function buildVaultAbortCleanupError(params: {
 	});
 }
 
-function buildProcfsAbortCleanupError(params: {
+type StagedAbortCleanupParams = {
 	readonly preErr: unknown;
 	readonly cleanErr: unknown;
 	readonly retainedFd: number;
@@ -5983,7 +5800,9 @@ function buildProcfsAbortCleanupError(params: {
 	readonly tempName: string;
 	readonly entryDev: string | null;
 	readonly entryIno: string | null;
-}): SafeWriteAbortCleanupError {
+};
+
+function buildStagedAbortCleanupError(mode: "procfs" | "perl", params: StagedAbortCleanupParams): SafeWriteAbortCleanupError {
 	const cleanupError = params.cleanErr instanceof Error ? params.cleanErr : new Error(String(params.cleanErr));
 	const pendingPath = join(params.parentPath, params.tempName);
 	const controller = createRetainedFdController(params.retainedFd);
@@ -6005,93 +5824,33 @@ function buildProcfsAbortCleanupError(params: {
 		retry: () => {
 			if (cleaned) return;
 			const fd = controller.getFd();
-			if (fd < 0) {
-				throw new Error(`Cleanup state for ${pendingPath} was already disposed before staged file removal`);
-			}
-			const pst = fstatSync(fd, { bigint: true });
-			if (!pst.isDirectory() || String(pst.dev) !== params.parentDev || String(pst.ino) !== params.parentIno) {
-				throw createUnlocatedCleanupError(
-					`ENOENT: parent directory identity changed for '${pendingPath}'`,
-					"parent_unlocated",
-				);
-			}
-			const tempEntry = `/proc/self/fd/${fd}/${params.tempName}`;
-			const est = lstatSync(tempEntry, { bigint: true, throwIfNoEntry: false });
-			if (!est) {
-				throw createUnlocatedCleanupError(
-					`ENOENT: original staged file could not be located '${pendingPath}'`,
-					"entry_missing",
-				);
-			}
-			if (params.entryDev !== null && params.entryIno !== null) {
-				if (String(est.dev) !== params.entryDev || String(est.ino) !== params.entryIno) {
-					throw createUnlocatedCleanupError(
-						`ENOENT: staged file identity changed at '${pendingPath}'`,
-						"entry_replaced",
-					);
+			if (fd < 0) throw new Error(`Cleanup state for ${pendingPath} was already disposed before staged file removal`);
+			if (mode === "procfs") {
+				const pst = fstatSync(fd, { bigint: true });
+				if (!pst.isDirectory() || String(pst.dev) !== params.parentDev || String(pst.ino) !== params.parentIno) {
+					throw createUnlocatedCleanupError(`ENOENT: parent directory identity changed for '${pendingPath}'`, "parent_unlocated");
 				}
+				const tempEntry = `/proc/self/fd/${fd}/${params.tempName}`;
+				const est = lstatSync(tempEntry, { bigint: true, throwIfNoEntry: false });
+				if (!est) throw createUnlocatedCleanupError(`ENOENT: original staged file could not be located '${pendingPath}'`, "entry_missing");
+				if (params.entryDev !== null && params.entryIno !== null && (String(est.dev) !== params.entryDev || String(est.ino) !== params.entryIno)) {
+					throw createUnlocatedCleanupError(`ENOENT: staged file identity changed at '${pendingPath}'`, "entry_replaced");
+				}
+				unlinkSync(tempEntry);
+			} else {
+				runDarwinPerlMutation(DARWIN_CLEANUP_TEMP_ON_PARENT_PERL, fd, [
+					params.parentDev, params.parentIno, params.tempName, params.entryDev ?? "", params.entryIno ?? "", "1",
+				]);
 			}
-			unlinkSync(tempEntry);
 			cleaned = true;
 			controller.close();
 		},
-		dispose: () => {
-			controller.close();
-		},
+		dispose: () => { controller.close(); },
 	});
 }
 
-function buildPerlAbortCleanupError(params: {
-	readonly preErr: unknown;
-	readonly cleanErr: unknown;
-	readonly retainedFd: number;
-	readonly parentPath: string;
-	readonly parentDev: string;
-	readonly parentIno: string;
-	readonly tempName: string;
-	readonly entryDev: string | null;
-	readonly entryIno: string | null;
-}): SafeWriteAbortCleanupError {
-	const cleanupError = params.cleanErr instanceof Error ? params.cleanErr : new Error(String(params.cleanErr));
-	const pendingPath = join(params.parentPath, params.tempName);
-	const controller = createRetainedFdController(params.retainedFd);
-	let cleaned = false;
-	return new SafeWriteAbortCleanupError({
-		message: `${params.preErr instanceof Error ? params.preErr.message : String(params.preErr)}; failed to clean staged file ${pendingPath}: ${cleanupError.message}`,
-		cancellationError: params.preErr,
-		cleanupError,
-		pendingCleanupPath: pendingPath,
-		pendingCleanup: {
-			path: pendingPath,
-			entryName: params.tempName,
-			txName: null,
-			parentDev: params.parentDev,
-			parentIno: params.parentIno,
-			entryDev: params.entryDev,
-			entryIno: params.entryIno,
-		},
-		retry: () => {
-			if (cleaned) return;
-			const fd = controller.getFd();
-			if (fd < 0) {
-				throw new Error(`Cleanup state for ${pendingPath} was already disposed before staged file removal`);
-			}
-			runDarwinPerlMutation(DARWIN_CLEANUP_TEMP_ON_PARENT_PERL, fd, [
-				params.parentDev,
-				params.parentIno,
-				params.tempName,
-				params.entryDev ?? "",
-				params.entryIno ?? "",
-				"1",
-			]);
-			cleaned = true;
-			controller.close();
-		},
-		dispose: () => {
-			controller.close();
-		},
-	});
-}
+const buildProcfsAbortCleanupError = (params: StagedAbortCleanupParams) => buildStagedAbortCleanupError("procfs", params);
+const buildPerlAbortCleanupError = (params: StagedAbortCleanupParams) => buildStagedAbortCleanupError("perl", params);
 
 function locateDirectorySegmentsByIdentityWithinRoot(
 	realRoot: string,

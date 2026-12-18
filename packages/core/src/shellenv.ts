@@ -59,9 +59,9 @@ function wildcardToRegExp(pattern: string): RegExp {
 		}
 	}
 	try {
-		return new RegExp(`${out}$`, "i");
+		return new RegExp(`${out}$`, "is");
 	} catch {
-		return new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&")}$`, "i");
+		return new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&")}$`, "is");
 	}
 }
 

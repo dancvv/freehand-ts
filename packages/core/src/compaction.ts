@@ -6,6 +6,7 @@
 import { createHash } from "node:crypto";
 import type { ModelProvider } from "./providers/base.js";
 import { convertTranscript, formatModelJson } from "./providers/convert.js";
+import { geminiCallKey } from "./providers/gemini-call.js";
 import {
 	DEFAULT_COMPACTION,
 	isJsonObject,
@@ -192,11 +193,9 @@ function callsAndResults(item: JsonObject): { readonly calls: string[]; readonly
 		} else if (block["type"] === "tool_result" && typeof block["tool_use_id"] === "string") {
 			results.push(block["tool_use_id"]);
 		} else if (isJsonObject(block["functionCall"])) {
-			const fc = block["functionCall"];
-			calls.push(typeof fc["id"] === "string" ? fc["id"] : String(fc["name"] ?? "call"));
+			calls.push(geminiCallKey(block["functionCall"]).id);
 		} else if (isJsonObject(block["functionResponse"])) {
-			const fr = block["functionResponse"];
-			results.push(typeof fr["id"] === "string" ? fr["id"] : String(fr["name"] ?? "call"));
+			results.push(geminiCallKey(block["functionResponse"]).id);
 		}
 	}
 	return { calls, results };
@@ -229,7 +228,7 @@ export function prepareCompaction(
 		? firstText.slice(COMPACTION_PREFIX.length, firstText.length - COMPACTION_SUFFIX.length)
 		: "";
 
-	const pending = new Set<string>();
+	const pending = new Map<string, number>();
 	const valid: number[] = [];
 	for (let i = 0; i < items.length; i += 1) {
 		const item = items[i]!;
@@ -254,8 +253,14 @@ export function prepareCompaction(
 		) {
 			valid.push(i);
 		}
-		for (const c of calls) pending.add(c);
-		for (const r of results) pending.delete(r);
+		for (const c of calls) pending.set(c, (pending.get(c) ?? 0) + 1);
+		for (const r of results) {
+			const count = pending.get(r);
+			if (count !== undefined) {
+				if (count <= 1) pending.delete(r);
+				else pending.set(r, count - 1);
+			}
+		}
 	}
 	if (pending.size > 0) {
 		return null;

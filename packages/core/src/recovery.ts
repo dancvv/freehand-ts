@@ -488,6 +488,13 @@ export function loadBatchCheckpoint(
 			if (!trimmed) continue;
 
 			if (!start) {
+				if (!ev.terminated) {
+					return {
+						status: "unrecoverable",
+						reason: `unterminated batch_start record on line ${ev.lineNumber}`,
+						lineNumber: ev.lineNumber,
+					};
+				}
 				let startRaw: unknown;
 				try {
 					startRaw = JSON.parse(trimmed);
@@ -511,15 +518,15 @@ export function loadBatchCheckpoint(
 				continue;
 			}
 
+			if (!ev.terminated) {
+				truncatedTail = true;
+				break;
+			}
+
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(trimmed);
 			} catch (err) {
-				// A genuinely torn final write has no terminating newline at EOF; preserve earlier complete results.
-				if (!ev.terminated) {
-					truncatedTail = true;
-					break;
-				}
 				return {
 					status: "unrecoverable",
 					reason: `corrupt JSON record on line ${ev.lineNumber}: ${err instanceof Error ? err.message : String(err)}`,
@@ -530,10 +537,6 @@ export function loadBatchCheckpoint(
 
 			const rec = parseCheckpointResult(parsed, start.batch_id, allowedIds!);
 			if (!rec) {
-				if (!ev.terminated) {
-					truncatedTail = true;
-					break;
-				}
 				return {
 					status: "unrecoverable",
 					reason: `invalid tool_result record on line ${ev.lineNumber}`,

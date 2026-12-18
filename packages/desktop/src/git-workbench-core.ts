@@ -466,10 +466,19 @@ function linkOrCopyGitEntry(src: string, dst: string): "linked" | "copied" | "sk
 	}
 }
 
+interface GitMetadataSnapshot {
+	readonly gitDir: string;
+	readonly commonDir: string;
+	readonly rawConfig: string;
+	readonly rawConfigBuf: Buffer;
+}
+
 interface FrozenGitReadContext {
 	readonly filterNames: readonly string[];
 	readonly env: NodeJS.ProcessEnv;
+	readonly rawConfig: string;
 	readonly rawConfigBuf: Buffer;
+	readonly commonDir: string;
 }
 
 async function readFullGitConfigBuffer(root: string): Promise<Buffer | null> {
@@ -488,77 +497,184 @@ async function readFullGitConfigBuffer(root: string): Promise<Buffer | null> {
 	}
 }
 
-async function readGitMetadataSnapshot(root: string): Promise<{
-	readonly gitDir: string;
-	readonly commonDir: string;
-	readonly rawConfig: string;
-	readonly rawConfigBuf: Buffer;
-}> {
-	try {
-		const [gitDirOut, commonDirOut, cfgOut] = await Promise.all([
-			execFileAsync(
-				resolveSystemGitBinary(),
-				[...WRITE_GIT_ARGS, "rev-parse", "--path-format=absolute", "--git-dir"],
-				{
-					cwd: root,
-					env: cleanGitEnv(),
-					encoding: "utf8",
-					maxBuffer: 1024 * 1024,
-					timeout: READ_TIMEOUT_MS,
-					windowsHide: true,
-				},
-			),
-			execFileAsync(
-				resolveSystemGitBinary(),
-				[...WRITE_GIT_ARGS, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-				{
-					cwd: root,
-					env: cleanGitEnv(),
-					encoding: "utf8",
-					maxBuffer: 1024 * 1024,
-					timeout: READ_TIMEOUT_MS,
-					windowsHide: true,
-				},
-			),
-			execFileAsync(resolveSystemGitBinary(), [...WRITE_GIT_ARGS, "config", "-z", "--includes", "--list"], {
+function throwGitMetadataSnapshotError(error: unknown): never {
+	const info = extractExecFailure(error);
+	if (info.code === "ENOENT") {
+		throw new Error("Could not start git. Is it installed?");
+	}
+	const detail = (info.stderr || info.message).trim();
+	throw new Error(
+		detail
+			? `Could not safely snapshot Git configuration: ${detail.slice(-500)}`
+			: "Could not safely snapshot Git configuration; automatic Git read was refused.",
+	);
+}
+
+function directStandardGitDir(root: string): string | null {
+	const dotGit = join(root, ".git");
+	const st = lstatSync(dotGit, { throwIfNoEntry: false });
+	if (!st || !st.isDirectory() || st.isSymbolicLink()) return null;
+	if (existsSync(join(dotGit, "commondir"))) return null;
+	if (!lstatSync(join(dotGit, "HEAD"), { throwIfNoEntry: false })?.isFile()) return null;
+	return dotGit;
+}
+
+async function resolveGitDirsExact(
+	root: string,
+	gitBin: string,
+	env: NodeJS.ProcessEnv,
+): Promise<{ readonly gitDir: string; readonly commonDir: string }> {
+	const [gitDirOut, commonDirOut] = await Promise.all([
+		execFileAsync(
+			gitBin,
+			[...WRITE_GIT_ARGS, "rev-parse", "--path-format=absolute", "--git-dir"],
+			{
 				cwd: root,
-				env: cleanGitEnv(),
+				env,
+				encoding: "utf8",
+				maxBuffer: 1024 * 1024,
+				timeout: READ_TIMEOUT_MS,
+				windowsHide: true,
+			},
+		),
+		execFileAsync(
+			gitBin,
+			[...WRITE_GIT_ARGS, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+			{
+				cwd: root,
+				env,
+				encoding: "utf8",
+				maxBuffer: 1024 * 1024,
+				timeout: READ_TIMEOUT_MS,
+				windowsHide: true,
+			},
+		),
+	]);
+	const gitDir = stripGitLineTerminator(gitDirOut.stdout);
+	const commonDir = stripGitLineTerminator(commonDirOut.stdout);
+	if (!gitDir || !commonDir) {
+		throw new Error("Could not resolve Git metadata directories.");
+	}
+	return { gitDir, commonDir };
+}
+
+async function readGitMetadataSnapshot(root: string): Promise<GitMetadataSnapshot> {
+	try {
+		const gitBin = resolveSystemGitBinary();
+		const env = cleanGitEnv();
+		const stdGitDir = directStandardGitDir(root);
+		if (stdGitDir !== null) {
+			const cfgOut = await execFileAsync(gitBin, [...WRITE_GIT_ARGS, "config", "-z", "--includes", "--list"], {
+				cwd: root,
+				env,
+				encoding: "buffer",
+				maxBuffer: GIT_CONFIG_SNAPSHOT_MAX_BUFFER,
+				timeout: READ_TIMEOUT_MS,
+				windowsHide: true,
+			});
+			return {
+				gitDir: stdGitDir,
+				commonDir: stdGitDir,
+				rawConfig: cfgOut.stdout.toString("utf8"),
+				rawConfigBuf: cfgOut.stdout,
+			};
+		}
+		const [dirs, cfgOut] = await Promise.all([
+			resolveGitDirsExact(root, gitBin, env),
+			execFileAsync(gitBin, [...WRITE_GIT_ARGS, "config", "-z", "--includes", "--list"], {
+				cwd: root,
+				env,
 				encoding: "buffer",
 				maxBuffer: GIT_CONFIG_SNAPSHOT_MAX_BUFFER,
 				timeout: READ_TIMEOUT_MS,
 				windowsHide: true,
 			}),
 		]);
-		const gitDir = stripGitLineTerminator(gitDirOut.stdout);
-		const commonDir = stripGitLineTerminator(commonDirOut.stdout);
-		if (!gitDir || !commonDir) {
-			throw new Error("Could not resolve Git metadata directories.");
-		}
 		return {
-			gitDir,
-			commonDir,
+			gitDir: dirs.gitDir,
+			commonDir: dirs.commonDir,
 			rawConfig: cfgOut.stdout.toString("utf8"),
 			rawConfigBuf: cfgOut.stdout,
 		};
 	} catch (error) {
-		const info = extractExecFailure(error);
-		if (info.code === "ENOENT") {
-			throw new Error("Could not start git. Is it installed?");
-		}
-		const detail = (info.stderr || info.message).trim();
-		throw new Error(
-			detail
-				? `Could not safely snapshot Git configuration: ${detail.slice(-500)}`
-				: "Could not safely snapshot Git configuration; automatic Git read was refused.",
-		);
+		return throwGitMetadataSnapshotError(error);
 	}
+}
+
+async function resolveGitRepoAndMetadata(
+	canonicalCwd: string,
+): Promise<{ readonly root: string; readonly metadata: GitMetadataSnapshot } | null> {
+	const gitBin = resolveSystemGitBinary();
+	const env = cleanGitEnv();
+	const [revSettled, cfgSettled] = await Promise.allSettled([
+		execFileAsync(
+			gitBin,
+			[...READ_GIT_ARGS, "rev-parse", "--path-format=absolute", "--show-toplevel"],
+			{
+				cwd: canonicalCwd,
+				env,
+				encoding: "utf8",
+				maxBuffer: 1024 * 1024,
+				timeout: READ_TIMEOUT_MS,
+				windowsHide: true,
+			},
+		),
+		execFileAsync(gitBin, [...WRITE_GIT_ARGS, "config", "-z", "--includes", "--list"], {
+			cwd: canonicalCwd,
+			env,
+			encoding: "buffer",
+			maxBuffer: GIT_CONFIG_SNAPSHOT_MAX_BUFFER,
+			timeout: READ_TIMEOUT_MS,
+			windowsHide: true,
+		}),
+	]);
+	if (revSettled.status === "rejected") {
+		const info = extractExecFailure(revSettled.reason);
+		const msg = (info.stderr || info.stdout || info.message).trim();
+		if (/bad config|unable to read config|invalid config/i.test(msg)) {
+			throw new Error(`Could not safely snapshot Git configuration: ${msg.slice(-500)}`);
+		}
+		return null;
+	}
+	const rawRoot = stripGitLineTerminator(revSettled.value.stdout);
+	if (!rawRoot) return null;
+	const root = canonicalExistingDirectory(rawRoot);
+	if (!root) return null;
+	if (root !== canonicalCwd) {
+		return { root, metadata: await readGitMetadataSnapshot(root) };
+	}
+	if (cfgSettled.status === "rejected") {
+		return throwGitMetadataSnapshotError(cfgSettled.reason);
+	}
+	const stdGitDir = directStandardGitDir(root);
+	let dirs: { readonly gitDir: string; readonly commonDir: string };
+	if (stdGitDir !== null) {
+		dirs = { gitDir: stdGitDir, commonDir: stdGitDir };
+	} else {
+		try {
+			dirs = await resolveGitDirsExact(root, gitBin, env);
+		} catch (error) {
+			return throwGitMetadataSnapshotError(error);
+		}
+	}
+	return {
+		root,
+		metadata: {
+			gitDir: dirs.gitDir,
+			commonDir: dirs.commonDir,
+			rawConfig: cfgSettled.value.stdout.toString("utf8"),
+			rawConfigBuf: cfgSettled.value.stdout,
+		},
+	};
 }
 
 async function withFrozenGitReadContext<T>(
 	root: string,
 	fn: (ctx: FrozenGitReadContext) => Promise<T>,
+	preloadedMetadata?: GitMetadataSnapshot,
 ): Promise<T> {
-	const { gitDir, commonDir, rawConfig, rawConfigBuf } = await readGitMetadataSnapshot(root);
+	const { gitDir, commonDir, rawConfig, rawConfigBuf } =
+		preloadedMetadata ?? (await readGitMetadataSnapshot(root));
 
 	const filters = new Set<string>();
 	const frozenLines: string[] = [];
@@ -623,7 +739,13 @@ async function withFrozenGitReadContext<T>(
 		env["GIT_WORK_TREE"] = root;
 		env["GIT_CONFIG_NOSYSTEM"] = "1";
 		env["GIT_CONFIG_GLOBAL"] = emptyGlobal;
-		return await fn({ filterNames: [...filters].sort(), env, rawConfigBuf });
+		return await fn({
+			filterNames: [...filters].sort(),
+			env,
+			rawConfig,
+			rawConfigBuf,
+			commonDir,
+		});
 	} finally {
 		rmSync(outerDir, { recursive: true, force: true });
 	}
@@ -1059,7 +1181,16 @@ function parseStashes(raw: string): GitStashEntry[] {
 	return stashes;
 }
 
+const GH_AVAILABILITY_TTL_MS = 60_000;
+let ghAvailabilityCache: { readonly pathKey: string; readonly ok: boolean; readonly expiresAt: number } | null = null;
+
 async function defaultCheckGhAvailable(): Promise<boolean> {
+	const pathKey = process.env["PATH"] ?? "";
+	const now = Date.now();
+	if (ghAvailabilityCache && ghAvailabilityCache.pathKey === pathKey && now < ghAvailabilityCache.expiresAt) {
+		return ghAvailabilityCache.ok;
+	}
+	let ok = false;
 	try {
 		await execFileAsync("gh", ["--version"], {
 			env: cleanGitEnv(),
@@ -1067,10 +1198,12 @@ async function defaultCheckGhAvailable(): Promise<boolean> {
 			timeout: 3000,
 			windowsHide: true,
 		});
-		return true;
+		ok = true;
 	} catch {
-		return false;
+		ok = false;
 	}
+	ghAvailabilityCache = { pathKey, ok, expiresAt: now + GH_AVAILABILITY_TTL_MS };
+	return ok;
 }
 
 function splitGitLinesExact(raw: string): string[] {
@@ -1267,9 +1400,34 @@ async function resolveDefaultBranch(root: string, remote: string, branches: read
 	return branches[0] ?? "";
 }
 
+function isSimpleValidAsciiBranchName(name: string): boolean {
+	if (
+		!name ||
+		name.length > 200 ||
+		name === "HEAD" ||
+		name === "@" ||
+		name.startsWith("-") ||
+		name.startsWith("/") ||
+		name.endsWith("/") ||
+		name.endsWith(".") ||
+		name.includes("..") ||
+		name.includes("//") ||
+		!/^[A-Za-z0-9._/-]+$/.test(name)
+	) {
+		return false;
+	}
+	for (const seg of name.split("/")) {
+		if (!seg || seg.startsWith(".") || seg.endsWith(".lock")) return false;
+	}
+	return true;
+}
+
 async function isValidBranchRef(root: string, name: string): Promise<boolean> {
 	if (!name || name.length > 200 || !isWellFormedUnicodeString(name) || name.startsWith("-") || hasControlChars(name)) {
 		return false;
+	}
+	if (isSimpleValidAsciiBranchName(name)) {
+		return true;
 	}
 	const res = await gitTryReadExactUtf8(root, ["check-ref-format", "--branch", name]);
 	return res.ok && res.value === name;
@@ -1513,58 +1671,12 @@ function hasExplicitBranchPushPolicy(
 	return false;
 }
 
-async function resolveAutoSetupRemote(
+async function evaluateGitBoolEntries(
 	root: string,
-	parsed: ParsedBranchPushConfig,
+	configKey: string,
+	entries: readonly (string | null)[],
 ): Promise<boolean | "invalid"> {
-	if (parsed.autoSetupRemoteEntries.length === 0) return false;
-	let lastBool = false;
-	for (const entry of parsed.autoSetupRemoteEntries) {
-		if (entry === null) {
-			lastBool = true;
-			continue;
-		}
-		const low = entry.toLowerCase();
-		if (low === "true" || low === "yes" || low === "on" || low === "1") {
-			lastBool = true;
-			continue;
-		}
-		if (KNOWN_FALSE_GIT_BOOLS.has(low)) {
-			lastBool = false;
-			continue;
-		}
-		try {
-			const res = await execFileAsync(
-				resolveSystemGitBinary(),
-				[...WRITE_GIT_ARGS, "config", "--includes", "--type=bool", "--get-all", "push.autosetupremote"],
-				{
-					cwd: root,
-					env: cleanGitEnv(),
-					encoding: "utf8",
-					maxBuffer: GIT_CONFIG_SNAPSHOT_MAX_BUFFER,
-					timeout: READ_TIMEOUT_MS,
-					windowsHide: true,
-				},
-			);
-			const lines = res.stdout.split(/\r?\n/).filter(Boolean);
-			return lines.length > 0 && lines[lines.length - 1] === "true";
-		} catch {
-			return "invalid";
-		}
-	}
-	return lastBool;
-}
-
-async function isRemoteMirrorBlockedFromParsed(
-	root: string,
-	remote: string,
-	parsed: ParsedBranchPushConfig,
-): Promise<boolean> {
-	if (!remote || !isWellFormedUnicodeString(remote) || remote.startsWith("-") || hasControlChars(remote)) return true;
-	if (parsed.invalidUtf8Remotes.has(remote)) return true;
-	const entries = parsed.remoteMirrorEntries.get(remote);
-	if (!entries || entries.length === 0) return false;
-
+	if (entries.length === 0) return false;
 	let lastBool = false;
 	for (const entry of entries) {
 		if (entry === null) {
@@ -1583,7 +1695,7 @@ async function isRemoteMirrorBlockedFromParsed(
 		try {
 			const res = await execFileAsync(
 				resolveSystemGitBinary(),
-				[...WRITE_GIT_ARGS, "config", "--includes", "--type=bool", "--get-all", `remote.${remote}.mirror`],
+				[...WRITE_GIT_ARGS, "config", "--includes", "--type=bool", "--get-all", configKey],
 				{
 					cwd: root,
 					env: cleanGitEnv(),
@@ -1594,12 +1706,32 @@ async function isRemoteMirrorBlockedFromParsed(
 				},
 			);
 			const lines = res.stdout.split(/\r?\n/).filter(Boolean);
-			return lines.length === 0 || lines[lines.length - 1] !== "false";
+			if (lines.length === 0) return "invalid";
+			return lines[lines.length - 1] === "true";
 		} catch {
-			return true;
+			return "invalid";
 		}
 	}
 	return lastBool;
+}
+
+async function resolveAutoSetupRemote(
+	root: string,
+	parsed: ParsedBranchPushConfig,
+): Promise<boolean | "invalid"> {
+	return await evaluateGitBoolEntries(root, "push.autosetupremote", parsed.autoSetupRemoteEntries);
+}
+
+async function isRemoteMirrorBlockedFromParsed(
+	root: string,
+	remote: string,
+	parsed: ParsedBranchPushConfig,
+): Promise<boolean> {
+	if (!remote || !isWellFormedUnicodeString(remote) || remote.startsWith("-") || hasControlChars(remote)) return true;
+	if (parsed.invalidUtf8Remotes.has(remote)) return true;
+	const entries = parsed.remoteMirrorEntries.get(remote);
+	if (!entries || entries.length === 0) return false;
+	return (await evaluateGitBoolEntries(root, `remote.${remote}.mirror`, entries)) !== false;
 }
 
 async function isRemoteMirrorBlocked(
@@ -1852,10 +1984,11 @@ export async function readGitStatus(cwd: string, hooks: GitCommandHooks = {}): P
 	if (!canonicalCwd) {
 		return { repo: false, cwd, reason: "Working folder does not exist." };
 	}
-	const root = await resolveGitRoot(canonicalCwd);
-	if (!root) {
+	const resolvedRepo = await resolveGitRepoAndMetadata(canonicalCwd);
+	if (!resolvedRepo) {
 		return { repo: false, cwd: canonicalCwd, reason: "This folder is not a Git repository." };
 	}
+	const { root, metadata } = resolvedRepo;
 
 	const {
 		porcelainRaw,
@@ -1869,82 +2002,111 @@ export async function readGitStatus(cwd: string, hooks: GitCommandHooks = {}): P
 		hasHeadRaw,
 		ghAvailable,
 		rawConfigBuf,
-	} = await withFrozenGitReadContext(root, async ({ filterNames, env, rawConfigBuf: frozenConfigBuf }) => {
-		const [
-			porcelain,
-			currentBranchState,
-			branchesList,
-			worktreesList,
-			remotesList,
-			stashesList,
-			upstreamRef,
-			hasHeadRef,
-			ghOk,
-		] = await Promise.all([
-			gitRead(
-				root,
-				["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty"],
-				READ_TIMEOUT_MS,
-				filterNames,
-				env,
-			),
-			readCurrentBranchState(root),
-			readLocalBranchesExact(root),
-			gitTryRead(root, ["worktree", "list", "--porcelain", "-z"], READ_TIMEOUT_MS, []),
-			readConfiguredRemotesExact(root),
-			gitTryRead(root, ["stash", "list", "--format=%gd%x09%gs"], READ_TIMEOUT_MS, []),
-			readUpstreamAbbrevExact(root),
-			gitTryRead(root, ["rev-parse", "--verify", "--quiet", "HEAD"], READ_TIMEOUT_MS, []),
-			(hooks.checkGhAvailable ?? defaultCheckGhAvailable)(),
-		]);
+		commonDir,
+		canSkipRemoteHead,
+	} = await withFrozenGitReadContext(
+		root,
+		async ({
+			filterNames,
+			env,
+			rawConfig,
+			rawConfigBuf: frozenConfigBuf,
+			commonDir: frozenCommonDir,
+		}) => {
+			const lowerConfig = rawConfig.toLowerCase();
+			const refStorageExt = lowerConfig.includes("extensions.refstorage");
+			const looseRefsOnly = !refStorageExt && !existsSync(join(frozenCommonDir, "packed-refs"));
+			const canSkipRemoteHead = looseRefsOnly && !existsSync(join(frozenCommonDir, "refs", "remotes"));
+			const canSkipUpstream = !lowerConfig.includes(".merge");
+			const canSkipRemotes =
+				!refStorageExt &&
+				!lowerConfig.includes("remote.") &&
+				!existsSync(join(frozenCommonDir, "remotes")) &&
+				!existsSync(join(frozenCommonDir, "branches"));
+			const canSkipStashes =
+				looseRefsOnly &&
+				!existsSync(join(frozenCommonDir, "refs", "stash")) &&
+				!existsSync(join(frozenCommonDir, "logs", "refs", "stash"));
 
-		let parsedFiles = parsePorcelainStatus(porcelain);
-		if (filterNames.length > 0 && parsedFiles.length > 0) {
-			const wanted = new Set(filterNames);
-			const filteredPaths = new Set<string>();
-			const paths = parsedFiles.map((file) => file.path);
-			for (let i = 0; i < paths.length; i += 200) {
-				const attrOut = await gitRead(
+			const [
+				porcelain,
+				currentBranchState,
+				branchesList,
+				worktreesList,
+				remotesList,
+				stashesList,
+				upstreamRef,
+				ghOk,
+			] = await Promise.all([
+				gitRead(
 					root,
-					["check-attr", "-z", "filter", "--", ...paths.slice(i, i + 200)],
+					["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty"],
 					READ_TIMEOUT_MS,
 					filterNames,
 					env,
-				);
-				const fields = attrOut.split("\0");
-				for (let j = 0; j + 2 < fields.length; j += 3) {
-					if (wanted.has(fields[j + 2] ?? "")) {
-						filteredPaths.add(fields[j]!);
+				),
+				readCurrentBranchState(root),
+				readLocalBranchesExact(root),
+				gitTryRead(root, ["worktree", "list", "--porcelain", "-z"], READ_TIMEOUT_MS, []),
+				canSkipRemotes ? Promise.resolve([] as string[]) : readConfiguredRemotesExact(root),
+				canSkipStashes ? Promise.resolve("") : gitTryRead(root, ["stash", "list", "--format=%gd%x09%gs"], READ_TIMEOUT_MS, []),
+				canSkipUpstream ? Promise.resolve("") : readUpstreamAbbrevExact(root),
+				(hooks.checkGhAvailable ?? defaultCheckGhAvailable)(),
+			]);
+
+			const hasHeadRef = branchesList.includes(currentBranchState.branch)
+				? "HEAD"
+				: await gitTryRead(root, ["rev-parse", "--verify", "--quiet", "HEAD"], READ_TIMEOUT_MS, []);
+
+			let parsedFiles = parsePorcelainStatus(porcelain);
+			if (filterNames.length > 0 && parsedFiles.length > 0) {
+				const wanted = new Set(filterNames);
+				const filteredPaths = new Set<string>();
+				const paths = parsedFiles.map((file) => file.path);
+				for (let i = 0; i < paths.length; i += 200) {
+					const attrOut = await gitRead(
+						root,
+						["check-attr", "-z", "filter", "--", ...paths.slice(i, i + 200)],
+						READ_TIMEOUT_MS,
+						filterNames,
+						env,
+					);
+					const fields = attrOut.split("\0");
+					for (let j = 0; j + 2 < fields.length; j += 3) {
+						if (wanted.has(fields[j + 2] ?? "")) {
+							filteredPaths.add(fields[j]!);
+						}
 					}
 				}
+				parsedFiles = parsedFiles.map((file) => ({
+					...file,
+					unchecked: filteredPaths.has(file.path) && file.worktree !== "?" && file.worktree !== "D",
+				}));
 			}
-			parsedFiles = parsedFiles.map((file) => ({
-				...file,
-				unchecked: filteredPaths.has(file.path) && file.worktree !== "?" && file.worktree !== "D",
-			}));
-		}
 
-		return {
-			porcelainRaw: porcelain,
-			files: parsedFiles,
-			branchState: currentBranchState,
-			branches: branchesList,
-			worktreesRaw: worktreesList,
-			remoteNames: remotesList,
-			stashesRaw: stashesList,
-			upstreamRaw: upstreamRef,
-			hasHeadRaw: hasHeadRef,
-			ghAvailable: ghOk,
-			rawConfigBuf: frozenConfigBuf,
-		};
-	});
+			return {
+				porcelainRaw: porcelain,
+				files: parsedFiles,
+				branchState: currentBranchState,
+				branches: branchesList,
+				worktreesRaw: worktreesList,
+				remoteNames: remotesList,
+				stashesRaw: stashesList,
+				upstreamRaw: upstreamRef,
+				hasHeadRaw: hasHeadRef,
+				ghAvailable: ghOk,
+				rawConfigBuf: frozenConfigBuf,
+				commonDir: frozenCommonDir,
+				canSkipRemoteHead,
+			};
+		},
+		metadata,
+	);
 	void porcelainRaw;
 	const branchRaw = branchState.branch;
 	const worktrees = parseWorktrees(worktreesRaw, root);
 	const mainWorktree = worktrees[0]?.path ?? root;
-	const parsedPushConfig = branchState.nonUtf8
-		? null
-		: parsePushPolicyFromConfigBuffer(rawConfigBuf, branchRaw);
+	const parsedPushConfig = branchState.nonUtf8 ? null : parsePushPolicyFromConfigBuffer(rawConfigBuf, branchRaw);
 	const [upstreamRemoteName, effectiveAutoSetup] = await Promise.all([
 		upstreamRaw
 			? resolveUpstreamRemoteExact(root, branchRaw, upstreamRaw, remoteNames, parsedPushConfig)
@@ -1967,7 +2129,7 @@ export async function readGitStatus(cwd: string, hooks: GitCommandHooks = {}): P
 		Promise.all(
 			remoteNames.map(async (name): Promise<GitRemoteEntry> => {
 				const [fetchUrl, pushUrls] = await Promise.all([
-					readRemoteFetchUrlExact(root, name),
+					readRemoteFetchUrlFast(root, name, rawConfigBuf, commonDir),
 					readRemotePushUrls(root, name, rawConfigBuf).then(
 						(urls) => [...urls],
 						(): string[] => [],
@@ -1998,7 +2160,7 @@ export async function readGitStatus(cwd: string, hooks: GitCommandHooks = {}): P
 			}
 			return { ahead: 0, behind: 0 };
 		})(),
-		resolveDefaultBranch(root, primaryRemote, branches),
+		resolveDefaultBranch(root, canSkipRemoteHead ? "" : primaryRemote, branches),
 		hasHeadRaw ? gitTryRead(root, ["log", "-30", "--format=%h%x09%an%x09%ar%x09%s"], READ_TIMEOUT_MS, []) : Promise.resolve(""),
 		!useConfiguredPushPolicy && primaryRemote && branchRaw
 			? parsedPushConfig
@@ -2350,6 +2512,60 @@ function decodeStrictUtf8(bytes: Uint8Array, errorMessage: string): string {
 	}
 }
 
+async function readRemoteFetchUrlFast(
+	root: string,
+	remote: string,
+	rawConfigBuf: Buffer,
+	commonDir?: string,
+): Promise<string> {
+	if (
+		commonDir &&
+		!remote.includes("..") &&
+		!remote.includes("/") &&
+		!remote.includes("\\") &&
+		(existsSync(join(commonDir, "remotes", remote)) || existsSync(join(commonDir, "branches", remote)))
+	) {
+		return await readRemoteFetchUrlExact(root, remote);
+	}
+	const remoteBuf = Buffer.from(remote, "utf8");
+	let firstFetchUrl: string | null = null;
+	let entryStart = 0;
+	while (entryStart < rawConfigBuf.length) {
+		const nulIdx = rawConfigBuf.indexOf(0x00, entryStart);
+		const entryEnd = nulIdx < 0 ? rawConfigBuf.length : nulIdx;
+		const entryBuf = rawConfigBuf.subarray(entryStart, entryEnd);
+		entryStart = nulIdx < 0 ? rawConfigBuf.length : nulIdx + 1;
+		if (entryBuf.length === 0) continue;
+		const nlIdx = entryBuf.indexOf(0x0a);
+		const keyBuf = nlIdx < 0 ? entryBuf : entryBuf.subarray(0, nlIdx);
+		const valBuf = nlIdx < 0 ? null : entryBuf.subarray(nlIdx + 1);
+		const firstDot = keyBuf.indexOf(0x2e);
+		const lastDot = keyBuf.lastIndexOf(0x2e);
+		if (firstDot <= 0 || lastDot <= firstDot + 1 || firstDot > 16 || keyBuf.length - lastDot > 32) {
+			continue;
+		}
+		const section = keyBuf.subarray(0, firstDot).toString("latin1").toLowerCase();
+		const variable = keyBuf.subarray(lastDot + 1).toString("latin1").toLowerCase();
+		if (section === "url" && variable === "insteadof") {
+			return await readRemoteFetchUrlExact(root, remote);
+		}
+		if (section === "remote" && variable === "url" && keyBuf.subarray(firstDot + 1, lastDot).equals(remoteBuf)) {
+			if (valBuf === null) return await readRemoteFetchUrlExact(root, remote);
+			const decoded = tryDecodeStrictUtf8(valBuf);
+			if (decoded === null || decoded.includes("\n") || decoded.includes("\r")) {
+				return await readRemoteFetchUrlExact(root, remote);
+			}
+			if (firstFetchUrl === null) {
+				firstFetchUrl = decoded;
+			}
+		}
+	}
+	if (firstFetchUrl !== null) {
+		return firstFetchUrl;
+	}
+	return await readRemoteFetchUrlExact(root, remote);
+}
+
 async function readRemoteFetchUrlExact(root: string, remote: string): Promise<string> {
 	try {
 		const res = await execFileAsync(resolveSystemGitBinary(), [...READ_GIT_ARGS, "remote", "get-url", "--", remote], {
@@ -2394,8 +2610,9 @@ async function readRemotePushUrls(root: string, remote: string, preloadedConfigB
 		}
 	}
 
-	let rawPushUrlCount = 0;
-	let rawFetchUrlCount = 0;
+	const directPushUrls: string[] = [];
+	const directFetchUrls: string[] = [];
+	let hasUrlRewrite = false;
 	const remoteBuf = Buffer.from(remote, "utf8");
 	const frozenUrlLines: string[] = ['[core]\n\trepositoryformatversion = "0"\n\tbare = "true"\n'];
 	let entryStart = 0;
@@ -2431,8 +2648,8 @@ async function readRemotePushUrls(root: string, remote: string, preloadedConfigB
 			);
 			validateTransportPushUrl(val);
 			frozenUrlLines.push(encodeFrozenGitConfigEntry(`${key}\n${val}`));
-			if (variable === "pushurl") rawPushUrlCount += 1;
-			else rawFetchUrlCount += 1;
+			if (variable === "pushurl") directPushUrls.push(val);
+			else directFetchUrls.push(val);
 		} else if (section === "url" && (variable === "insteadof" || variable === "pushinsteadof")) {
 			const key = decodeStrictUtf8(
 				keyBuf,
@@ -2459,13 +2676,17 @@ async function readRemotePushUrls(root: string, remote: string, preloadedConfigB
 			) {
 				throw new Error("Repository configures an invalid Git URL rewrite.");
 			}
+			hasUrlRewrite = true;
 			frozenUrlLines.push(encodeFrozenGitConfigEntry(`${key}\n${val}`));
 		}
 	}
 
-	const maxSourceCount = rawPushUrlCount > 0 ? rawPushUrlCount : rawFetchUrlCount;
+	const maxSourceCount = directPushUrls.length > 0 ? directPushUrls.length : directFetchUrls.length;
 	if (maxSourceCount === 0) {
 		throw new Error(`Remote "${remote}" does not configure a push destination URL.`);
+	}
+	if (!hasUrlRewrite) {
+		return Object.freeze(directPushUrls.length > 0 ? directPushUrls : directFetchUrls);
 	}
 
 	const outerDir = mkdtempSync(join(tmpdir(), "fht-git-url-"));
