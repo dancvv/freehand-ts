@@ -3129,14 +3129,16 @@ if (!hasDescriptorCleanup) {
   fs.mkdirSync(cleanupFailDir, { recursive: true });
   const origUnlinkSync = fs.unlinkSync;
   const origExecFileSync = childProcess.execFileSync;
+  // The Linux stage watcher also receives the temp name before the callback runs.
+  let cancelling = false;
   fs.unlinkSync = (p) => {
-    if (typeof p === "string" && p.includes("/.fht-safe-")) {
+    if (cancelling && typeof p === "string" && p.includes("/.fht-safe-")) {
       throw Object.assign(new Error("EIO: simulated procfs cleanup failure"), { code: "EIO" });
     }
     return origUnlinkSync(p);
   };
   childProcess.execFileSync = (file, args, opts) => {
-    if (file === "/usr/bin/perl" && (!opts || !opts.input) && Array.isArray(args) && args.some((a) => typeof a === "string" && a.startsWith(".fht-safe-"))) {
+    if (cancelling && file === "/usr/bin/perl" && (!opts || !opts.input) && Array.isArray(args) && args.some((a) => typeof a === "string" && a.startsWith(".fht-safe-"))) {
       throw new Error("simulated perl unlink failure");
     }
     return origExecFileSync(file, args, opts);
@@ -3147,6 +3149,7 @@ if (!hasDescriptorCleanup) {
     try {
       safeWriteBytes(rootDir, join(cleanupFailDir, "cancel.txt"), Buffer.from("CLEANUP_PROBE", "utf8"), {
         onBeforeMutate: () => {
+          cancelling = true;
           throw new Error("cancel callback");
         },
       });
@@ -5944,9 +5947,12 @@ test("Pass-19 regressions: vacated backup names, pre-marker vault unwind, dotles
 				txEntryDev: String(txSt.dev),
 				txEntryIno: String(txSt.ino),
 			});
+			// Model a locked backup for one checkpoint, then allow the real cleanup to retry.
+			t.mock.method(snaps as unknown as { syncPendingCleanups(): number }, "syncPendingCleanups", () => 0, { times: 1 });
 			const cp1 = await snaps.checkpoint("cp1-portable");
 			assert.ok(cp1);
 			assert.deepEqual(listTree(cp1), ["doc", "keep.txt"]);
+			assert.equal(readFileSync(join(archivePath, "old"), "utf8"), "DISPLACED_SECRET\n");
 
 			const parkedArchive = join(outsidePark, "parked-archive-portable");
 			renameSync(archivePath, parkedArchive);
